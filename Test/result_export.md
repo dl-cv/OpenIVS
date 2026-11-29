@@ -22,3 +22,13 @@ python -B Test/compare_export_results.py <第一份报告JSON> <第二份报告J
 该脚本比较推理参数、全部结果字段以及对应Mask的全部有效字节，核验每个文件字节数与报告一致。比较报告包含对象数、Mask数和差异位置；完全相同退出0，存在差异退出1。已有比较报告拒绝覆盖。
 
 C#在`finally`中释放全部结果Mask，并通过`using`释放输入、转换图和模型；C++使用Mat、结果容器与Model的作用域析构释放对应资源，独占文件句柄在正常或异常路径均关闭。
+
+## 混合子模型流程
+
+`mixed_model_input.json`按现有节点端口与连线格式，依次连接原图输入、旧实例分割模型、非线性实例分割模型及返回结果。模型节点透传原始图像，最后只返回非线性节点结果。通过以下命令复用测试平台现有打包器，把两个已生成DVT原样嵌入新的DVST；不执行加密或推理。
+
+```text
+python -B Test/prepare_mixed_model_input.py --packer <测试平台源码>/test_backend/utils_dvs_pack.py --legacy-model <旧模型.dvt> --nonlinear-model <非线性模型.dvt> --output <工作目录>/mixed.dvst
+```
+
+准备程序调用既有`pack_dvs_objects`并通过`read_dvs_objects`读回检查完整字节。对该DVST使用上述`export-result`，同一语言分别输入原始TIFF和Core映射PNG，再调用统一比较脚本。首个模型节点为`id=2/order=2/model_path=legacy.dvt`，预期汇总模型信息的`pipeline`没有`ImagePreprocess`；第二个模型节点为`id=3/order=3/model_path=nonlinear.dvt`，其实际加载信息应包含该模块。最终运行时读取`GetDvsModelInfo`可核对两个子模型的信息与顺序。
