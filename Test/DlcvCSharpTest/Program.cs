@@ -91,6 +91,8 @@ namespace DlcvCSharpTest
             Model.EnableConsoleLog = false;
             try
             {
+                if (args != null && args.Length >= 1 && args[0] == "export-result")
+                    return RunExportResult(args);
                 if (args != null && args.Length >= 1 && args[0] == "category-block-selftest") return CategoryBlockSelfTest.Run(args);
                 if (args != null && args.Length >= 1 && (args[0] == "demo-four-models-memory-selftest" || args[0] == "demo-single-model-memory-selftest"))
                     return DemoFourModelsMemorySelfTest.Run(args);
@@ -9511,6 +9513,71 @@ namespace DlcvCSharpTest
             }
 
             return string.Join(" || ", parts);
+        }
+
+        private static int RunExportResult(string[] args)
+        {
+            if (args.Length != 4 && args.Length != 5)
+                throw new ArgumentException("用法：export-result <模型> <图片> <输出JSON> [设备编号]");
+            string output = Path.GetFullPath(args[3]);
+            string directory = Path.GetDirectoryName(output);
+            if (!Directory.Exists(directory) || File.Exists(output) ||
+                Directory.GetFiles(directory, Path.GetFileName(output) + ".mask-*.bin").Length != 0)
+                throw new IOException("输出目录须已存在，且没有同名报告或Mask文件");
+            int device = args.Length == 5 ? int.Parse(args[4], CultureInfo.InvariantCulture) : 0;
+            using (var decoded = Cv2.ImDecode(File.ReadAllBytes(args[2]), ImreadModes.Unchanged))
+            using (var converted = new Mat())
+            using (var model = new Model(args[1], device))
+            {
+                if (decoded.Empty()) throw new InvalidDataException("图片读取失败");
+                Mat input = decoded;
+                if (decoded.Channels() == 3 || decoded.Channels() == 4)
+                {
+                    Cv2.CvtColor(decoded, converted, decoded.Channels() == 3
+                        ? ColorConversionCodes.BGR2RGB : ColorConversionCodes.BGRA2RGB);
+                    input = converted;
+                }
+                var parameters = new JObject { ["threshold"] = 0.5, ["with_mask"] = true };
+                var result = model.Infer(input, parameters);
+                try
+                {
+                    var samples = JArray.Parse(BuildStructuredResultSignature(result));
+                    for (int sampleIndex = 0; sampleIndex < result.SampleResults.Count; sampleIndex++)
+                    {
+                        samples[sampleIndex]["extra_info"] = CanonicalizeSignatureToken(result.SampleResults[sampleIndex].ExtraInfo);
+                        for (int objectIndex = 0; objectIndex < result.SampleResults[sampleIndex].Results.Count; objectIndex++)
+                        {
+                            var mask = result.SampleResults[sampleIndex].Results[objectIndex].Mask;
+                            if (mask == null || mask.Empty()) continue;
+                            string file = Path.GetFileName(output) + ".mask-" + sampleIndex + "-" + objectIndex + ".bin";
+                            int rowBytes = checked(mask.Cols * (int)mask.ElemSize());
+                            var row = new byte[rowBytes];
+                            using (var stream = new FileStream(Path.Combine(directory, file), FileMode.CreateNew, FileAccess.Write))
+                            {
+                                for (int y = 0; y < mask.Rows; y++)
+                                {
+                                    Marshal.Copy(mask.Ptr(y), row, 0, rowBytes);
+                                    stream.Write(row, 0, rowBytes);
+                                }
+                            }
+                            samples[sampleIndex]["results"][objectIndex]["mask"]["file"] = file;
+                        }
+                    }
+                    var report = new JObject
+                    {
+                        ["model_info"] = model.GetModelInfo(), ["parameters"] = parameters,
+                        ["input"] = new JObject { ["width"] = input.Width, ["height"] = input.Height,
+                            ["channels"] = input.Channels(), ["type"] = input.Type().ToString() },
+                        ["sample_results"] = samples
+                    };
+                    using (var stream = new FileStream(output, FileMode.CreateNew, FileAccess.Write))
+                    using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+                        writer.Write(report.ToString(Formatting.Indented));
+                }
+                finally { DisposeResultMasks(result); }
+            }
+            Console.WriteLine("完整结果已保存：" + output);
+            return 0;
         }
 
         private static string BuildStructuredResultSignature(Utils.CSharpResult result)
