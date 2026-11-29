@@ -5663,6 +5663,7 @@ namespace DlcvCSharpTest
                             return 1;
                         }
                     }
+                    CheckMixedFlowInput(disposables);
                     Console.WriteLine("Model 通道顺序和16位灰度自测通过");
                     return 0;
                 }
@@ -5684,6 +5685,43 @@ namespace DlcvCSharpTest
                         try { disposables[i]?.Dispose(); } catch { }
                     }
                 }
+            }
+        }
+
+        private static void CheckMixedFlowInput(List<Mat> disposables)
+        {
+            var prepare = typeof(Model).GetMethod("PrepareInferImages", BindingFlags.NonPublic | BindingFlags.Instance);
+            var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+            using (var flow = new Model())
+            using (var legacy = new Model())
+            using (var nonlinear = new Model())
+            using (var gray = new Mat(1, 2, MatType.CV_16UC1))
+            {
+                gray.Set<ushort>(0, 0, 257);
+                gray.Set<ushort>(0, 1, 65535);
+                var legacyInfo = new JObject { ["pipeline"] = new JArray(new JObject { ["type"] = "Resize" }) };
+                var nonlinearInfo = new JObject { ["pipeline"] = new JArray(new JObject { ["type"] = "ImagePreprocess" }) };
+                foreach (var model in new[] { flow, legacy, nonlinear })
+                    typeof(Model).GetField("_expectedChCache", flags).SetValue(model, 3);
+                typeof(Model).GetField("_isDvsMode", flags).SetValue(flow, true);
+                typeof(Model).GetField("_cachedModelInfo", flags).SetValue(flow, legacyInfo.DeepClone());
+                typeof(Model).GetField("_cachedModelInfo", flags).SetValue(legacy, legacyInfo);
+                typeof(Model).GetField("_cachedModelInfo", flags).SetValue(nonlinear, nonlinearInfo);
+                Func<Model, List<Mat>, List<Mat>> run = (model, images) =>
+                {
+                    object[] parameters = { images, null };
+                    var prepared = (List<Mat>)prepare.Invoke(model, parameters);
+                    disposables.AddRange((List<Mat>)parameters[1]);
+                    return prepared;
+                };
+                var flowImages = run(flow, new List<Mat> { gray });
+                var oldImages = run(legacy, flowImages);
+                var newImages = run(nonlinear, flowImages);
+                if (flowImages[0].Type() != MatType.CV_16UC1 || flowImages[0].Data != gray.Data ||
+                    oldImages[0].Type() != MatType.CV_8UC3 || oldImages[0].At<Vec3b>(0, 0).Item0 != 1 ||
+                    newImages[0].Type() != MatType.CV_16UC1 || newImages[0].Data != gray.Data ||
+                    newImages[0].At<ushort>(0, 0) != 257 || newImages[0].At<ushort>(0, 1) != 65535)
+                    throw new InvalidOperationException("首个旧模型与后续非线性模型未分别处理原始16位输入");
             }
         }
 

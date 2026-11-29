@@ -1791,8 +1791,8 @@ namespace dlcv_infer_csharp
                 if (img != null && img.Type() == MatType.CV_16UC1)
                 {
                     var pipeline = _cachedModelInfo?["pipeline"] as JArray;
-                    preserveGray16 = pipeline != null && pipeline.Any(step =>
-                        step is JObject && (string)step["type"] == "ImagePreprocess");
+                    preserveGray16 = _isDvsMode || (pipeline != null && pipeline.Any(step =>
+                        step is JObject && (string)step["type"] == "ImagePreprocess"));
                 }
                 list.Add(PrepareInferImage(img, ec, disposables, preserveGray16));
             }

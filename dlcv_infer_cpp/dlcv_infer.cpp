@@ -2950,6 +2950,10 @@ namespace dlcv_infer {
                 continue;
             }
             if (im.type() == CV_16UC1) {
+                if (_isFlowGraphMode) {
+                    out.push_back(im);
+                    continue;
+                }
                 std::lock_guard<std::mutex> lock(_modelInfoMutex);
                 const json info = getModelInfoLocked();
                 const auto pipeline = info.find("pipeline");

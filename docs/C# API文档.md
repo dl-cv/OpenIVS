@@ -574,7 +574,7 @@ using (var model = ModelFactory.CreateFromIndex(existingIndex))
 ## 11. 图像预处理约定
 
 1. **调用层责任**：读取图像后，将 BGR/BGRA 转换为 RGB（`COLOR_BGR2RGB` / `COLOR_BGRA2RGB`）。
-2. **API 层责任**：模型信息顶层 `pipeline` 数组包含 `type="ImagePreprocess"` 时，`CV_16UC1` 原始灰度输入保留位深和单通道，通过现有 JSON 输入字段 `dtype="uint16"` 交给 SDK 中的模型 `ImagePreprocess` 处理器。其余输入按模型期望通道数（1 或 3）补齐或压缩通道，并统一位深到 `CV_8U`。
+2. **API 层责任**：DVS入口保留16位灰度，各普通子模型分别按自身配置处理；首个子模型的汇总信息不用于提前转换位深。普通模型信息顶层 `pipeline` 数组包含 `type="ImagePreprocess"` 时，`CV_16UC1` 原始灰度输入保留位深和单通道，通过现有 JSON 输入字段 `dtype="uint16"` 交给 SDK 中的模型 `ImagePreprocess` 处理器。其余输入按模型期望通道数（1 或 3）补齐或压缩通道，并统一位深到 `CV_8U`。
 3. **输入约束**：`Model` 的 `Infer`/`InferBatch` 接受 `OpenCvSharp.Mat`，空图像或转换失败时抛出异常。
 
 ---

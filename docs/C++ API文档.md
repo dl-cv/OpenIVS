@@ -648,7 +648,7 @@ auto nodes = dlcv_infer::Model::GetLastFlowNodeTimings();
 
 ### 19.3 推理前图像规整
 
-`prepareInferInputBatch()` 会先从模型信息推断目标通道数，并用 `_expectedChCache` 缓存结果。模型信息顶层 `pipeline` 数组包含 `type="ImagePreprocess"` 时，`CV_16UC1` 输入保留原始像素、单通道和位深，经现有 JSON 输入字段 `dtype="uint16"` 送入 SDK，由模型保存的 `ImagePreprocess` 处理器映射为 8 位；文件读取需使用 `IMREAD_UNCHANGED`。其余输入先统一位深到 `CV_8U`，再按模型输入做最小必要的通道规整：三通道模型会把单通道输入补成 `RGB`，单通道模型会把三/四通道输入压成灰度；接口不负责 `BGR/BGRA -> RGB` 颜色顺序整理，三通道颜色图仍由调用方先按 RGB 送入。
+`prepareInferInputBatch()` 会先从模型信息推断目标通道数，并用 `_expectedChCache` 缓存结果。DVS/Flow入口先保留16位灰度，让每个普通子模型按自身配置处理；流程汇总的第一个子模型信息不用于提前转换位深。普通模型信息顶层 `pipeline` 数组包含 `type="ImagePreprocess"` 时，`CV_16UC1` 输入保留原始像素、单通道和位深，经现有 JSON 输入字段 `dtype="uint16"` 送入 SDK，由模型保存的 `ImagePreprocess` 处理器映射为 8 位；文件读取需使用 `IMREAD_UNCHANGED`。其余输入先统一位深到 `CV_8U`，再按模型输入做最小必要的通道规整：三通道模型会把单通道输入补成 `RGB`，单通道模型会把三/四通道输入压成灰度；接口不负责 `BGR/BGRA -> RGB` 颜色顺序整理，三通道颜色图仍由调用方先按 RGB 送入。
 
 ### 19.4 推理、结果与计时
 
