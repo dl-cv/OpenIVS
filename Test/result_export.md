@@ -13,4 +13,12 @@ DlcvCSharpTest.exe export-result <模型路径> <图片路径> <输出JSON绝对
 
 同一语言内比较`sample_results`的全部字段，排除`mask.file`文件名后，再逐字节比较对应`.bin`。原始TIFF与Core映射PNG使用同一带`ImagePreprocess`的模型；旧RGB回归使用同一图片、同一模型分别运行旧SDK和新SDK。`input`与模型加载信息分别记录，不作为像素推理结果相等的比较字段。两种语言各自进行对照，不要求跨语言字段表示完全一致。
 
+统一比较入口：
+
+```text
+python -B Test/compare_export_results.py <第一份报告JSON> <第二份报告JSON> --output <新的比较报告JSON>
+```
+
+该脚本比较推理参数、全部结果字段以及对应Mask的全部有效字节，核验每个文件字节数与报告一致。比较报告包含对象数、Mask数和差异位置；完全相同退出0，存在差异退出1。已有比较报告拒绝覆盖。
+
 C#在`finally`中释放全部结果Mask，并通过`using`释放输入、转换图和模型；C++使用Mat、结果容器与Model的作用域析构释放对应资源，独占文件句柄在正常或异常路径均关闭。
