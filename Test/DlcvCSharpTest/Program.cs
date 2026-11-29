@@ -5640,7 +5640,21 @@ namespace DlcvCSharpTest
                         return 1;
                     }
 
-                    Console.WriteLine("Model 通道顺序自测通过");
+                    using (var gray16 = new Mat(1, 3, MatType.CV_16UC1))
+                    {
+                        gray16.Set<ushort>(0, 0, 0);
+                        gray16.Set<ushort>(0, 1, 257);
+                        gray16.Set<ushort>(0, 2, 65535);
+                        var preserved = helper.Invoke(null, new object[] { gray16, 3, disposables }) as Mat;
+                        if (preserved == null || preserved.Type() != MatType.CV_16UC1 ||
+                            preserved.Data != gray16.Data || preserved.At<ushort>(0, 1) != 257 ||
+                            preserved.At<ushort>(0, 2) != 65535)
+                        {
+                            Console.WriteLine("自测失败：16位灰度输入发生改变");
+                            return 1;
+                        }
+                    }
+                    Console.WriteLine("Model 通道顺序和16位灰度自测通过");
                     return 0;
                 }
                 catch (TargetInvocationException ex)

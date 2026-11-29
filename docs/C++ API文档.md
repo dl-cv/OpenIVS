@@ -434,7 +434,7 @@ std::string  convertGbkToUtf8(const std::string& inputGbk);         // GBK → U
 ```cpp
 namespace dlcv_infer::image_input {
 
-// 将输入图像归一化为模型期望的通道数和位深（CV_8U）
+// 保留16位灰度，其余输入转换为模型期望通道数和CV_8U
 // 调用层已负责 BGR→RGB 转换；此函数负责 1/3/4 通道的补齐或压缩。
 cv::Mat NormalizeInferInputImage(const cv::Mat& src, int expectedChannels);
 
@@ -648,7 +648,7 @@ auto nodes = dlcv_infer::Model::GetLastFlowNodeTimings();
 
 ### 19.3 推理前图像规整
 
-`prepareInferInputBatch()` 会先从模型信息推断目标通道数，并用 `_expectedChCache` 缓存结果。当前入口会先统一位深到 `CV_8U`，再按模型输入做最小必要的通道规整：三通道模型会把单通道输入补成 `RGB`，单通道模型会把三/四通道输入压成灰度；接口不负责 `BGR/BGRA -> RGB` 颜色顺序整理，三通道颜色图仍由调用方先按 RGB 送入。
+`prepareInferInputBatch()` 会先从模型信息推断目标通道数，并用 `_expectedChCache` 缓存结果。`CV_16UC1` 输入保留原始像素、单通道和位深，经现有 JSON 输入字段 `dtype="uint16"` 送入 SDK，由模型保存的 `ImagePreprocess` 处理器映射为 8 位；文件读取需使用 `IMREAD_UNCHANGED`。其余输入先统一位深到 `CV_8U`，再按模型输入做最小必要的通道规整：三通道模型会把单通道输入补成 `RGB`，单通道模型会把三/四通道输入压成灰度；接口不负责 `BGR/BGRA -> RGB` 颜色顺序整理，三通道颜色图仍由调用方先按 RGB 送入。
 
 ### 19.4 推理、结果与计时
 

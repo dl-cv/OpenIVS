@@ -48,6 +48,19 @@ namespace ImageViewerDisplayTest
                 {
                     viewer.CreateControl();
 
+                    using (var gray16 = new Mat(1, 3, MatType.CV_16UC1))
+                    {
+                        gray16.Set<ushort>(0, 0, 0);
+                        gray16.Set<ushort>(0, 1, 32768);
+                        gray16.Set<ushort>(0, 2, 65535);
+                        viewer.UpdateImage(gray16);
+                        var bitmap16 = (Bitmap)viewer.image;
+                        checks["gray16_display"] = bitmap16.Width == 3 && bitmap16.Height == 1 &&
+                            bitmap16.GetPixel(0, 0).R == 0 && bitmap16.GetPixel(1, 0).R == 128 &&
+                            bitmap16.GetPixel(2, 0).R == 255 && gray16.At<ushort>(0, 1) == 32768;
+                        Check(checks, failures, "gray16_display", "16位灰度显示或原始像素不正确");
+                    }
+
                     using (var image = new Mat(SourceHeight, SourceWidth, MatType.CV_8UC3, new Scalar(30, 60, 90)))
                     using (var fullImageMask = new Mat(SourceHeight, SourceWidth, MatType.CV_8UC1, Scalar.All(0)))
                     {

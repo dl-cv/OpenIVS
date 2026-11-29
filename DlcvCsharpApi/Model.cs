@@ -1772,7 +1772,8 @@ namespace dlcv_infer_csharp
         private static Mat PrepareInferImage(Mat src, int expectedChannels, List<Mat> disposables)
         {
             if (src == null || src.Empty()) return src;
-            // 接口层统一位深，并按模型输入通道数做最小必要规整（例如 1->3 通道复制）。
+            // 非线性预处理需要原始灰度值，位深和通道由模型内处理器转换。
+            if (src.Type() == MatType.CV_16UC1) return src;
             Mat normalizedDepth = ConvertMatDepthTo8U(src, disposables);
             return ConvertMatChannels(normalizedDepth, expectedChannels, disposables);
         }
@@ -2246,6 +2247,8 @@ namespace dlcv_infer_csharp
                         ["channels"] = channels,
                         ["image_ptr"] = (ulong)processImage.Data.ToInt64()
                     };
+                    if (processImage.Type() == MatType.CV_16UC1)
+                        imageInfo["dtype"] = "uint16";
 
                     imageInfoList.Add(imageInfo);
                 }
