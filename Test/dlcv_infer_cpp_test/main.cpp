@@ -1352,12 +1352,14 @@ int RunImagePrepCheck() {
         gray16.at<std::uint16_t>(0, 1) = 257;
         gray16.at<std::uint16_t>(0, 2) = 65535;
         const cv::Mat rgb = dlcv_infer::image_input::NormalizeInferInputImage(gray16, 3);
-        if (rgb.type() != CV_16UC1 || rgb.data != gray16.data) {
-            return fail("16-bit grayscale must retain its original buffer and type");
+        if (rgb.type() != CV_8UC3) {
+            return fail("16-bit grayscale to RGB type mismatch");
         }
-        if (rgb.at<std::uint16_t>(0, 0) != 0 || rgb.at<std::uint16_t>(0, 1) != 257 ||
-            rgb.at<std::uint16_t>(0, 2) != 65535) {
-            return fail("16-bit grayscale pixel value mismatch");
+        const cv::Vec3b p0 = rgb.at<cv::Vec3b>(0, 0);
+        const cv::Vec3b p1 = rgb.at<cv::Vec3b>(0, 1);
+        const cv::Vec3b p2 = rgb.at<cv::Vec3b>(0, 2);
+        if (p0 != cv::Vec3b(0, 0, 0) || p1 != cv::Vec3b(1, 1, 1) || p2 != cv::Vec3b(255, 255, 255)) {
+            return fail("16-bit grayscale to RGB pixel value mismatch");
         }
     }
 

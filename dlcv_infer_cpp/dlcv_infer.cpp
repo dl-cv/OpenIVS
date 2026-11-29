@@ -1088,7 +1088,7 @@ cv::Mat NormalizeInferInputImage(const cv::Mat& src, int expectedChannels) {
         return {};
     }
     // 应用层负责把 OpenCV 读盘得到的 BGR/BGRA 颜色图整理为 RGB；
-    // 16 位灰度交给模型内预处理，其余输入按模型期望通道数和 8U 位深整理。
+    // 接口层按模型期望通道数补齐或压缩通道，并统一位深到 8U。
     return dlcv_infer::image_input::NormalizeInferInputImage(src, expectedChannels);
 }
 
@@ -2948,6 +2948,19 @@ namespace dlcv_infer {
             if (allowFlowFastPassThrough && !im.empty() && im.depth() == CV_8U && im.channels() == ec) {
                 out.push_back(im);
                 continue;
+            }
+            if (im.type() == CV_16UC1) {
+                std::lock_guard<std::mutex> lock(_modelInfoMutex);
+                const json info = getModelInfoLocked();
+                const auto pipeline = info.find("pipeline");
+                if (pipeline != info.end() && pipeline->is_array() &&
+                    std::any_of(pipeline->begin(), pipeline->end(), [](const json& step) {
+                        return step.is_object() && step.contains("type") &&
+                            step.at("type") == "ImagePreprocess";
+                    })) {
+                    out.push_back(im);
+                    continue;
+                }
             }
             out.push_back(NormalizeInferInputImage(im, ec));
         }

@@ -75,10 +75,6 @@ inline cv::Mat NormalizeInferInputImage(const cv::Mat& src, int expectedChannels
         return {};
     }
 
-    // 非线性预处理需要原始灰度值，位深和通道由模型内处理器转换。
-    if (src.type() == CV_16UC1) {
-        return src;
-    }
     cv::Mat normalizedDepth = ConvertMatDepthTo8U(src);
     return ConvertMatChannels(normalizedDepth, expectedChannels);
 }

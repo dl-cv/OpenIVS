@@ -5607,7 +5607,7 @@ namespace DlcvCSharpTest
             {
                 try
                 {
-                    var prepared = helper.Invoke(null, new object[] { src, 3, disposables }) as Mat;
+                    var prepared = helper.Invoke(null, new object[] { src, 3, disposables, false }) as Mat;
                     if (prepared == null || prepared.Empty())
                     {
                         Console.WriteLine("PrepareInferImage 返回空图");
@@ -5645,7 +5645,14 @@ namespace DlcvCSharpTest
                         gray16.Set<ushort>(0, 0, 0);
                         gray16.Set<ushort>(0, 1, 257);
                         gray16.Set<ushort>(0, 2, 65535);
-                        var preserved = helper.Invoke(null, new object[] { gray16, 3, disposables }) as Mat;
+                        var legacy = helper.Invoke(null, new object[] { gray16, 3, disposables, false }) as Mat;
+                        if (legacy == null || legacy.Type() != MatType.CV_8UC3 ||
+                            legacy.At<Vec3b>(0, 1).Item0 != 1 || legacy.At<Vec3b>(0, 2).Item0 != 255)
+                        {
+                            Console.WriteLine("自测失败：无预处理模型的16位转换发生改变");
+                            return 1;
+                        }
+                        var preserved = helper.Invoke(null, new object[] { gray16, 3, disposables, true }) as Mat;
                         if (preserved == null || preserved.Type() != MatType.CV_16UC1 ||
                             preserved.Data != gray16.Data || preserved.At<ushort>(0, 1) != 257 ||
                             preserved.At<ushort>(0, 2) != 65535)
