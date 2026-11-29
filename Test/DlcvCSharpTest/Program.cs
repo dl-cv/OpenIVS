@@ -9529,6 +9529,7 @@ namespace DlcvCSharpTest
             using (var converted = new Mat())
             using (var model = new Model(args[1], device))
             {
+                WriteLoadedNativeModulePaths();
                 if (decoded.Empty()) throw new InvalidDataException("图片读取失败");
                 Mat input = decoded;
                 if (decoded.Channels() == 3 || decoded.Channels() == 4)
