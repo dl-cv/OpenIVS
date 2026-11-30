@@ -127,7 +127,7 @@ void DisposeResultMasks(dlcv_infer::Result& out) {
     }
 }
 
-cv::Mat ReadImageRgb(const std::wstring& imagePath) {
+cv::Mat ReadImageRgb(const std::wstring& imagePath, bool preserveDepth = false) {
     FILE* file = nullptr;
     if (_wfopen_s(&file, imagePath.c_str(), L"rb") != 0 || file == nullptr) return {};
     std::unique_ptr<FILE, decltype(&fclose)> holder(file, &fclose);
@@ -137,10 +137,11 @@ cv::Mat ReadImageRgb(const std::wstring& imagePath) {
     std::vector<unsigned char> data(static_cast<size_t>(size));
     if (fread(data.data(), 1, data.size(), file) != data.size()) return {};
 
-    cv::Mat decoded = cv::imdecode(data, cv::IMREAD_COLOR);
+    cv::Mat decoded = cv::imdecode(data, preserveDepth ? cv::IMREAD_UNCHANGED : cv::IMREAD_COLOR);
     if (decoded.empty()) return {};
+    if (decoded.channels() == 1) return decoded;
     cv::Mat rgb;
-    cv::cvtColor(decoded, rgb, cv::COLOR_BGR2RGB);
+    cv::cvtColor(decoded, rgb, decoded.channels() == 4 ? cv::COLOR_BGRA2RGB : cv::COLOR_BGR2RGB);
     return rgb;
 }
 
@@ -1349,8 +1350,8 @@ int RunImagePrepCheck() {
     {
         cv::Mat gray16(1, 3, CV_16UC1);
         gray16.at<std::uint16_t>(0, 0) = 0;
-        gray16.at<std::uint16_t>(0, 1) = 256;
-        gray16.at<std::uint16_t>(0, 2) = 512;
+        gray16.at<std::uint16_t>(0, 1) = 257;
+        gray16.at<std::uint16_t>(0, 2) = 65535;
         const cv::Mat rgb = dlcv_infer::image_input::NormalizeInferInputImage(gray16, 3);
         if (rgb.type() != CV_8UC3) {
             return fail("16-bit grayscale to RGB type mismatch");
@@ -1358,7 +1359,7 @@ int RunImagePrepCheck() {
         const cv::Vec3b p0 = rgb.at<cv::Vec3b>(0, 0);
         const cv::Vec3b p1 = rgb.at<cv::Vec3b>(0, 1);
         const cv::Vec3b p2 = rgb.at<cv::Vec3b>(0, 2);
-        if (p0 != cv::Vec3b(0, 0, 0) || p1 != cv::Vec3b(1, 1, 1) || p2 != cv::Vec3b(2, 2, 2)) {
+        if (p0 != cv::Vec3b(0, 0, 0) || p1 != cv::Vec3b(1, 1, 1) || p2 != cv::Vec3b(255, 255, 255)) {
             return fail("16-bit grayscale to RGB pixel value mismatch");
         }
     }
@@ -5487,9 +5488,78 @@ int RunGetModelInfoCommand(int argc, wchar_t* argv[], bool dvsInfo) {
         return 1;
     }
 }
+void WriteExportFile(const std::filesystem::path& path, const unsigned char* data, size_t size) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("无法创建结果文件，文件可能已存在");
+    try {
+        while (size > 0) {
+            const DWORD count = static_cast<DWORD>(std::min<size_t>(size, MAXDWORD));
+            DWORD written = 0;
+            if (!WriteFile(file, data, count, &written, nullptr) || written != count)
+                throw std::runtime_error("结果文件写入失败");
+            data += written;
+            size -= written;
+        }
+    } catch (...) { CloseHandle(file); throw; }
+    CloseHandle(file);
+}
+
+int RunExportResult(int argc, wchar_t* argv[]) {
+    if (argc != 5 && argc != 6) {
+        PrintUtf8ErrorLine("用法：export-result <模型> <图片> <输出JSON> [设备编号]");
+        return 2;
+    }
+    try {
+        const std::filesystem::path output = std::filesystem::absolute(argv[4]);
+        const auto directory = output.parent_path();
+        const auto prefix = output.filename().wstring() + L".mask-";
+        if (!std::filesystem::is_directory(directory) || std::filesystem::exists(output))
+            throw std::runtime_error("输出目录须已存在，且没有同名报告");
+        for (const auto& entry : std::filesystem::directory_iterator(directory))
+            if (entry.path().filename().wstring().find(prefix) == 0)
+                throw std::runtime_error("同名Mask文件已存在");
+        const cv::Mat input = ReadImageRgb(argv[3], true);
+        if (input.empty()) throw std::runtime_error("图片读取失败");
+        dlcv_infer::Model model(argv[2], argc == 6 ? std::stoi(argv[5]) : 0);
+        const json parameters = {{"threshold", 0.5}, {"with_mask", true}};
+        auto result = model.Infer(input, parameters);
+        json samples = json::array();
+        for (size_t s = 0; s < result.sampleResults.size(); ++s) {
+            json objects = json::array();
+            for (size_t o = 0; o < result.sampleResults[s].results.size(); ++o) {
+                const auto& item = result.sampleResults[s].results[o];
+                json mask = nullptr;
+                if (!item.mask.empty()) {
+                    const auto file = prefix + std::to_wstring(s) + L"-" + std::to_wstring(o) + L".bin";
+                    const cv::Mat contiguous = item.mask.isContinuous() ? item.mask : item.mask.clone();
+                    const size_t bytes = contiguous.total() * contiguous.elemSize();
+                    WriteExportFile(directory / file, contiguous.data, bytes);
+                    mask = {{"file", WideToUtf8(file)}, {"width", item.mask.cols}, {"height", item.mask.rows},
+                        {"type", item.mask.type()}, {"pixel_count", bytes}};
+                }
+                objects.push_back({{"category_id", item.categoryId}, {"category_name", dlcv_infer::convertGbkToUtf8(item.categoryName)},
+                    {"score", item.score}, {"area", item.area}, {"bbox", item.bbox}, {"with_mask", item.withMask},
+                    {"with_bbox", item.withBbox}, {"with_angle", item.withAngle}, {"angle", item.angle},
+                    {"extra_info", item.extraInfo}, {"mask", mask}});
+            }
+            samples.push_back({{"results", objects}, {"extra_info", result.sampleResults[s].extraInfo}});
+        }
+        json report = {{"model_info", model.GetModelInfo()}, {"parameters", parameters},
+            {"input", {{"width", input.cols}, {"height", input.rows}, {"channels", input.channels()},
+                       {"type", MatTypeText(input)}, {"depth", input.depth()}}}, {"sample_results", samples}};
+        const std::string text = report.dump(2);
+        WriteExportFile(output, reinterpret_cast<const unsigned char*>(text.data()), text.size());
+        PrintUtf8Line("完整结果已保存：" + WideToUtf8(output.wstring()));
+        return 0;
+    } catch (const std::exception& error) {
+        PrintUtf8ErrorLine(error.what());
+        return 1;
+    }
+}
 }  // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
+    if (argc >= 2 && std::wstring(argv[1]) == L"export-result") return RunExportResult(argc, argv);
     if (argc >= 2 && std::wstring(argv[1]) == L"default-device-selftest") {
         return RunDefaultDeviceSelfTest(argc, argv);
     }

@@ -91,6 +91,8 @@ namespace DlcvCSharpTest
             Model.EnableConsoleLog = false;
             try
             {
+                if (args != null && args.Length >= 1 && args[0] == "export-result")
+                    return RunExportResult(args);
                 if (args != null && args.Length >= 1 && args[0] == "category-block-selftest") return CategoryBlockSelfTest.Run(args);
                 if (args != null && args.Length >= 1 && (args[0] == "demo-four-models-memory-selftest" || args[0] == "demo-single-model-memory-selftest"))
                     return DemoFourModelsMemorySelfTest.Run(args);
@@ -5607,7 +5609,7 @@ namespace DlcvCSharpTest
             {
                 try
                 {
-                    var prepared = helper.Invoke(null, new object[] { src, 3, disposables }) as Mat;
+                    var prepared = helper.Invoke(null, new object[] { src, 3, disposables, false }) as Mat;
                     if (prepared == null || prepared.Empty())
                     {
                         Console.WriteLine("PrepareInferImage 返回空图");
@@ -5640,7 +5642,29 @@ namespace DlcvCSharpTest
                         return 1;
                     }
 
-                    Console.WriteLine("Model 通道顺序自测通过");
+                    using (var gray16 = new Mat(1, 3, MatType.CV_16UC1))
+                    {
+                        gray16.Set<ushort>(0, 0, 0);
+                        gray16.Set<ushort>(0, 1, 257);
+                        gray16.Set<ushort>(0, 2, 65535);
+                        var legacy = helper.Invoke(null, new object[] { gray16, 3, disposables, false }) as Mat;
+                        if (legacy == null || legacy.Type() != MatType.CV_8UC3 ||
+                            legacy.At<Vec3b>(0, 1).Item0 != 1 || legacy.At<Vec3b>(0, 2).Item0 != 255)
+                        {
+                            Console.WriteLine("自测失败：无预处理模型的16位转换发生改变");
+                            return 1;
+                        }
+                        var preserved = helper.Invoke(null, new object[] { gray16, 3, disposables, true }) as Mat;
+                        if (preserved == null || preserved.Type() != MatType.CV_16UC1 ||
+                            preserved.Data != gray16.Data || preserved.At<ushort>(0, 1) != 257 ||
+                            preserved.At<ushort>(0, 2) != 65535)
+                        {
+                            Console.WriteLine("自测失败：16位灰度输入发生改变");
+                            return 1;
+                        }
+                    }
+                    CheckMixedFlowInput(disposables);
+                    Console.WriteLine("Model 通道顺序和16位灰度自测通过");
                     return 0;
                 }
                 catch (TargetInvocationException ex)
@@ -5661,6 +5685,43 @@ namespace DlcvCSharpTest
                         try { disposables[i]?.Dispose(); } catch { }
                     }
                 }
+            }
+        }
+
+        private static void CheckMixedFlowInput(List<Mat> disposables)
+        {
+            var prepare = typeof(Model).GetMethod("PrepareInferImages", BindingFlags.NonPublic | BindingFlags.Instance);
+            var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+            using (var flow = new Model())
+            using (var legacy = new Model())
+            using (var nonlinear = new Model())
+            using (var gray = new Mat(1, 2, MatType.CV_16UC1))
+            {
+                gray.Set<ushort>(0, 0, 257);
+                gray.Set<ushort>(0, 1, 65535);
+                var legacyInfo = new JObject { ["pipeline"] = new JArray(new JObject { ["type"] = "Resize" }) };
+                var nonlinearInfo = new JObject { ["pipeline"] = new JArray(new JObject { ["type"] = "ImagePreprocess" }) };
+                foreach (var model in new[] { flow, legacy, nonlinear })
+                    typeof(Model).GetField("_expectedChCache", flags).SetValue(model, 3);
+                typeof(Model).GetField("_isDvsMode", flags).SetValue(flow, true);
+                typeof(Model).GetField("_cachedModelInfo", flags).SetValue(flow, legacyInfo.DeepClone());
+                typeof(Model).GetField("_cachedModelInfo", flags).SetValue(legacy, legacyInfo);
+                typeof(Model).GetField("_cachedModelInfo", flags).SetValue(nonlinear, nonlinearInfo);
+                Func<Model, List<Mat>, List<Mat>> run = (model, images) =>
+                {
+                    object[] parameters = { images, null };
+                    var prepared = (List<Mat>)prepare.Invoke(model, parameters);
+                    disposables.AddRange((List<Mat>)parameters[1]);
+                    return prepared;
+                };
+                var flowImages = run(flow, new List<Mat> { gray });
+                var oldImages = run(legacy, flowImages);
+                var newImages = run(nonlinear, flowImages);
+                if (flowImages[0].Type() != MatType.CV_16UC1 || flowImages[0].Data != gray.Data ||
+                    oldImages[0].Type() != MatType.CV_8UC3 || oldImages[0].At<Vec3b>(0, 0).Item0 != 1 ||
+                    newImages[0].Type() != MatType.CV_16UC1 || newImages[0].Data != gray.Data ||
+                    newImages[0].At<ushort>(0, 0) != 257 || newImages[0].At<ushort>(0, 1) != 65535)
+                    throw new InvalidOperationException("首个旧模型与后续非线性模型未分别处理原始16位输入");
             }
         }
 
@@ -9490,6 +9551,72 @@ namespace DlcvCSharpTest
             }
 
             return string.Join(" || ", parts);
+        }
+
+        private static int RunExportResult(string[] args)
+        {
+            if (args.Length != 4 && args.Length != 5)
+                throw new ArgumentException("用法：export-result <模型> <图片> <输出JSON> [设备编号]");
+            string output = Path.GetFullPath(args[3]);
+            string directory = Path.GetDirectoryName(output);
+            if (!Directory.Exists(directory) || File.Exists(output) ||
+                Directory.GetFiles(directory, Path.GetFileName(output) + ".mask-*.bin").Length != 0)
+                throw new IOException("输出目录须已存在，且没有同名报告或Mask文件");
+            int device = args.Length == 5 ? int.Parse(args[4], CultureInfo.InvariantCulture) : 0;
+            using (var decoded = Cv2.ImDecode(File.ReadAllBytes(args[2]), ImreadModes.Unchanged))
+            using (var converted = new Mat())
+            using (var model = new Model(args[1], device))
+            {
+                WriteLoadedNativeModulePaths();
+                if (decoded.Empty()) throw new InvalidDataException("图片读取失败");
+                Mat input = decoded;
+                if (decoded.Channels() == 3 || decoded.Channels() == 4)
+                {
+                    Cv2.CvtColor(decoded, converted, decoded.Channels() == 3
+                        ? ColorConversionCodes.BGR2RGB : ColorConversionCodes.BGRA2RGB);
+                    input = converted;
+                }
+                var parameters = new JObject { ["threshold"] = 0.5, ["with_mask"] = true };
+                var result = model.Infer(input, parameters);
+                try
+                {
+                    var samples = JArray.Parse(BuildStructuredResultSignature(result));
+                    for (int sampleIndex = 0; sampleIndex < result.SampleResults.Count; sampleIndex++)
+                    {
+                        samples[sampleIndex]["extra_info"] = CanonicalizeSignatureToken(result.SampleResults[sampleIndex].ExtraInfo);
+                        for (int objectIndex = 0; objectIndex < result.SampleResults[sampleIndex].Results.Count; objectIndex++)
+                        {
+                            var mask = result.SampleResults[sampleIndex].Results[objectIndex].Mask;
+                            if (mask == null || mask.Empty()) continue;
+                            string file = Path.GetFileName(output) + ".mask-" + sampleIndex + "-" + objectIndex + ".bin";
+                            int rowBytes = checked(mask.Cols * (int)mask.ElemSize());
+                            var row = new byte[rowBytes];
+                            using (var stream = new FileStream(Path.Combine(directory, file), FileMode.CreateNew, FileAccess.Write))
+                            {
+                                for (int y = 0; y < mask.Rows; y++)
+                                {
+                                    Marshal.Copy(mask.Ptr(y), row, 0, rowBytes);
+                                    stream.Write(row, 0, rowBytes);
+                                }
+                            }
+                            samples[sampleIndex]["results"][objectIndex]["mask"]["file"] = file;
+                        }
+                    }
+                    var report = new JObject
+                    {
+                        ["model_info"] = model.GetModelInfo(), ["parameters"] = parameters,
+                        ["input"] = new JObject { ["width"] = input.Width, ["height"] = input.Height,
+                            ["channels"] = input.Channels(), ["type"] = input.Type().ToString() },
+                        ["sample_results"] = samples
+                    };
+                    using (var stream = new FileStream(output, FileMode.CreateNew, FileAccess.Write))
+                    using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+                        writer.Write(report.ToString(Formatting.Indented));
+                }
+                finally { DisposeResultMasks(result); }
+            }
+            Console.WriteLine("完整结果已保存：" + output);
+            return 0;
         }
 
         private static string BuildStructuredResultSignature(Utils.CSharpResult result)
