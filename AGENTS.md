@@ -8,6 +8,16 @@
 - **核心范围**：聚焦 API 封装层（`dlcv_infer_cpp` C/C++ 库、`DlcvCsharpApi` C# 库）及多语言测试程序；WPF 主框架构建在 API 层之上。
 - **文档位置**：技术文档统一放在 `docs/`（总索引见 `docs/README.md`）；保留根目录 `README.md` 原有使用说明与 `README/` 图片，不替换为文档目录。
 
+## 核心源码入口
+
+| 模块 | 关键文件 |
+| --- | --- |
+| C++ API | `dlcv_infer_cpp/dlcv_infer.h`、`dlcv_infer.cpp`、`dlcv_sntl_admin.cpp`、`flow/FlowGraphModel.h`、`ImageInputUtils.h` |
+| C API | `dlcv_infer_cpp/dlcv_infer_c_api.h`、`dlcv_infer_c_api.cpp` |
+| C# API | `DlcvCsharpApi/Model.cs`、`Utils.cs`、`DllLoader.cs`、`DataTypes.cs`、`sntl_admin_csharp.cs`、`flow/FlowGraphModel.cs`、`flow/DvsModel.cs` |
+| 测试程序 | `dlcv_infer_cpp_qt_demo/MainWindow.cpp`、`dlcv_infer_c_qt_demo/MainWindow.cpp`、`dlcv_infer_c_demo/main.cpp`、`DlcvDemo/MainWindow.cs`、`DlcvDemo/I18n.cs` |
+| 压力与控制台测试 | `PressureTestRunner/PressureTestRunner.cs`、`Test/DlcvCSharpTest`、`Test/dlcv_infer_cpp_test`、`Test/dlcv_infer_c_test`、`Test/SentinelManager` |
+
 ## 构建与打包
 
 - **日常单项目编译**：统一通过 `vs-build-1.0.0` 调用 `build_script/build.py`（支持 `.sln` / `.csproj` / `.vcxproj`，默认 `Debug`、`x64`、`Build`、`minimal`；`PackageReference` 工程自动 `/restore`，不手改 `obj/project.assets.json`）。禁止直接调用 `msbuild`、`dotnet`、`devenv` 等本地编译命令。
