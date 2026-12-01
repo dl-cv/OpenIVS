@@ -7892,6 +7892,98 @@ namespace DlcvCSharpTest
                     Console.WriteLine("cross_model=false 应恢复严格 index 分组，实际保留数量: " + strictCount);
                     return 1;
                 }
+
+                // 验证 keep_strategy 三种保留策略与旧流程/非枚举值回退
+                JArray strategyInput = new JArray
+                {
+                    new JObject
+                    {
+                        ["type"] = "local",
+                        ["index"] = 0,
+                        ["origin_index"] = 0,
+                        ["sample_results"] = new JArray
+                        {
+                            new JObject { ["bbox"] = new JArray(50.0, 60.0, 300.0, 300.0), ["category_id"] = 1, ["category_name"] = "target", ["score"] = 0.62 },
+                            new JObject { ["bbox"] = new JArray(85.0, 95.0, 245.0, 245.0), ["category_id"] = 1, ["category_name"] = "target", ["score"] = 0.95 },
+                            new JObject { ["bbox"] = new JArray(105.0, 115.0, 220.0, 220.0), ["category_id"] = 1, ["category_name"] = "target", ["score"] = 0.38 },
+                            new JObject { ["bbox"] = new JArray(440.0, 130.0, 180.0, 180.0), ["category_id"] = 1, ["category_name"] = "target", ["score"] = 0.81 }
+                        }
+                    }
+                };
+                var strategyCases = new[]
+                {
+                    new { Strategy = (string)null, ExpectedFirstX = 50.0 },
+                    new { Strategy = "unknown_value", ExpectedFirstX = 50.0 },
+                    new { Strategy = "high_score", ExpectedFirstX = 50.0 },
+                    new { Strategy = "large_area", ExpectedFirstX = 50.0 },
+                    new { Strategy = "small_area", ExpectedFirstX = 105.0 },
+                    new { Strategy = "high_confidence", ExpectedFirstX = 85.0 }
+                };
+                foreach (var sc in strategyCases)
+                {
+                    var props = new Dictionary<string, object>
+                    {
+                        ["metric"] = "iou",
+                        ["iou_threshold"] = 0.5,
+                        ["per_category"] = false,
+                        ["cross_model"] = true
+                    };
+                    if (sc.Strategy != null) props["keep_strategy"] = sc.Strategy;
+                    var mod = new BBoxIoUDedup(103, properties: props);
+                    ModuleIO io = mod.Process(images, (JArray)strategyInput.DeepClone());
+                    var dets = ((io.ResultList[0] as JObject)?["sample_results"] as JArray);
+                    if (dets == null || dets.Count != 2)
+                    {
+                        Console.WriteLine("keep_strategy 保留数量异常: strategy=" + (sc.Strategy ?? "<null>"));
+                        return 1;
+                    }
+                    double actualX = dets[0]["bbox"][0].Value<double>();
+                    double farX = dets[1]["bbox"][0].Value<double>();
+                    if (Math.Abs(actualX - sc.ExpectedFirstX) > 1e-6 || Math.Abs(farX - 440.0) > 1e-6)
+                    {
+                        Console.WriteLine($"keep_strategy={sc.Strategy ?? "<null>"} 结果不符合预期: firstX={actualX}, expected={sc.ExpectedFirstX}");
+                        return 1;
+                    }
+                }
+
+                // 验证同面积、同置信度排序稳定性及缺失/无效 score 排序位置
+                var equalA = new JObject { ["bbox"] = new JArray(10.0, 10.0, 100.0, 100.0), ["category_id"] = 1, ["category_name"] = "t", ["score"] = 0.88 };
+                var equalB = new JObject { ["bbox"] = new JArray(20.0, 10.0, 100.0, 100.0), ["category_id"] = 1, ["category_name"] = "t", ["score"] = 0.88 };
+                foreach (string strategy in new[] { "large_area", "small_area", "high_confidence" })
+                {
+                    var mod = new BBoxIoUDedup(104, properties: new Dictionary<string, object>
+                    {
+                        ["metric"] = "iou",
+                        ["iou_threshold"] = 0.5,
+                        ["keep_strategy"] = strategy
+                    });
+                    var ioAB = mod.Process(images, new JArray { new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray { equalA.DeepClone(), equalB.DeepClone() } } });
+                    var ioBA = mod.Process(images, new JArray { new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray { equalB.DeepClone(), equalA.DeepClone() } } });
+                    double xAB = ioAB.ResultList[0]["sample_results"][0]["bbox"][0].Value<double>();
+                    double xBA = ioBA.ResultList[0]["sample_results"][0]["bbox"][0].Value<double>();
+                    if (Math.Abs(xAB - 10.0) > 1e-6 || Math.Abs(xBA - 20.0) > 1e-6)
+                    {
+                        Console.WriteLine($"keep_strategy={strategy} 同值顺序稳定性校验失败");
+                        return 1;
+                    }
+                }
+
+                var missingScore = new JObject { ["bbox"] = new JArray(10.0, 10.0, 100.0, 100.0), ["category_id"] = 1, ["category_name"] = "t" };
+                var boolScore = new JObject { ["bbox"] = new JArray(12.0, 10.0, 100.0, 100.0), ["category_id"] = 1, ["category_name"] = "t", ["score"] = true };
+                var zeroScore = new JObject { ["bbox"] = new JArray(20.0, 20.0, 80.0, 80.0), ["category_id"] = 1, ["category_name"] = "t", ["score"] = 0.0 };
+                var confMod = new BBoxIoUDedup(105, properties: new Dictionary<string, object>
+                {
+                    ["metric"] = "iou",
+                    ["iou_threshold"] = 0.5,
+                    ["keep_strategy"] = "high_confidence"
+                });
+                var ioZero = confMod.Process(images, new JArray { new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray { missingScore, boolScore, zeroScore } } });
+                var detsZero = ioZero.ResultList[0]["sample_results"] as JArray;
+                if (detsZero == null || detsZero.Count != 1 || Math.Abs(detsZero[0]["bbox"][0].Value<double>() - 20.0) > 1e-6)
+                {
+                    Console.WriteLine("high_confidence 缺失或 bool 类型 score 排序校验失败");
+                    return 1;
+                }
             }
 
             Console.WriteLine("BBOX IoU 去重自测通过");

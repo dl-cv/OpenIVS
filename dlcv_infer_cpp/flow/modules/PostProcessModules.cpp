@@ -2260,6 +2260,8 @@ private:
         int DetIndex = -1;
         std::array<double, 4> BBox = {0.0, 0.0, 0.0, 0.0};
         double Area = 0.0;
+        bool HasScore = false;
+        double Score = 0.0;
     };
 
 public:
@@ -2270,6 +2272,7 @@ public:
 
         std::string metric = NormalizeMetric(ReadString("metric", "iou"));
         const double threshold = Clamp01(ReadDouble("iou_threshold", 0.5));
+        const std::string keepStrategy = NormalizeKeepStrategy(ReadString("keep_strategy", "large_area"));
         const bool perCategory = ReadBool("per_category", true);
         const bool crossModel = ReadBool("cross_model", true);
         const std::unordered_map<int, std::string> imageGroups = crossModel ? BuildImageGroupsByIndex(images) : std::unordered_map<int, std::string>();
@@ -2325,15 +2328,24 @@ public:
                     groupKey = entryGroupKey + "|__all__";
                 }
 
-                grouped[groupKey].push_back(Candidate{entryIdx, detIdx, bbox, area});
+                double score = 0.0;
+                const bool hasScore = TryExtractScore(det, score);
+                grouped[groupKey].push_back(Candidate{entryIdx, detIdx, bbox, area, hasScore, score});
             }
         }
 
         int removedCount = 0;
         for (auto& kv : grouped) {
             std::vector<Candidate>& items = kv.second;
-            std::sort(items.begin(), items.end(), [](const Candidate& a, const Candidate& b) {
-                if (a.Area != b.Area) return a.Area > b.Area;
+            std::sort(items.begin(), items.end(), [&keepStrategy](const Candidate& a, const Candidate& b) {
+                if (keepStrategy == "small_area") {
+                    if (a.Area != b.Area) return a.Area < b.Area;
+                } else if (keepStrategy == "high_confidence") {
+                    if (a.HasScore != b.HasScore) return a.HasScore;
+                    if (a.HasScore && a.Score != b.Score) return a.Score > b.Score;
+                } else {
+                    if (a.Area != b.Area) return a.Area > b.Area;
+                }
                 if (a.EntryIndex != b.EntryIndex) return a.EntryIndex < b.EntryIndex;
                 return a.DetIndex < b.DetIndex;
             });
@@ -2616,6 +2628,25 @@ private:
         std::transform(metricRaw.begin(), metricRaw.end(), metricRaw.begin(), [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
         if (metricRaw == "ios") return "ios";
         return "iou";
+    }
+
+    static std::string NormalizeKeepStrategy(std::string strategyRaw) {
+        while (!strategyRaw.empty() && std::isspace(static_cast<unsigned char>(strategyRaw.front()))) strategyRaw.erase(strategyRaw.begin());
+        while (!strategyRaw.empty() && std::isspace(static_cast<unsigned char>(strategyRaw.back()))) strategyRaw.pop_back();
+        std::transform(strategyRaw.begin(), strategyRaw.end(), strategyRaw.begin(), [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
+        if (strategyRaw == "small_area" || strategyRaw == "high_confidence") return strategyRaw;
+        return "large_area";
+    }
+
+    static bool TryExtractScore(const Json& det, double& score) {
+        score = 0.0;
+        if (!det.is_object() || !det.contains("score")) return false;
+        const Json& token = det.at("score");
+        if (token.is_null() || token.is_boolean()) return false;
+        double parsed = 0.0;
+        if (!TryReadDouble(token, parsed) || !std::isfinite(parsed)) return false;
+        score = parsed;
+        return true;
     }
 
     static double Clamp01(double v) {
