@@ -78,6 +78,18 @@ dlcv_infer_cpp_qt_demo.exe --help
 - `render` 使用原图作为底图，并把最终结果中的 ROI Mask 缩放到 bbox 后回贴到原图坐标；完整图 Mask 则从 `(0,0)` 绘制。
 - Mask 合成用例和像素断言独立编入 `Test/qt_demo/dlcv_infer_c_qt_mask_test.vcxproj` 与 `Test/qt_demo/dlcv_infer_cpp_qt_mask_test.vcxproj`。两个工程通过构建配置引用各自 Demo 的真实控件源文件，不复制实现，不调用推理运行库；Demo 不包含测试代码或 `mask-visualization-selftest` 入口。独立测试命令为 `<测试EXE> --output <系统临时目录/mask.png>`，使用 Qt offscreen 平台，不显示窗口。
 
+### 真实窗口 ui-test 验证
+
+```text
+dlcv_infer_cpp_qt_demo.exe ui-test --model <模型> --image <图片> --output <临时JSON> [--label-font-scale <0.3..5>] [--result-view <summary|json|model|release>] [--view-region <x,y,width,height>] [-qwindowgeometry <WxH+X+Y>]
+```
+
+- 默认使用窗口的阈值初始值，也可通过原推理参数指定；程序等待设备初始化，复用实际按钮逻辑和绘制组件，成功后保存 UTF-8 JSON 并自动关闭。
+- `--label-font-scale` 接受 `0.3` 到 `5`；`--result-view` 接受 `summary`、`json`、`model`、`release`（`release` 在完成推理后执行“释放模型”，输出 `model_loaded=false` 与释放提示）。
+- `--view-region x,y,width,height` 按原图坐标放大指定区域，仅改变显示范围，推理仍使用完整图片；区域须位于原图范围内。窗口尺寸和位置使用 Qt 原有 `-qwindowgeometry` 参数设置。
+- 设置只写输出目录内的 INI，不读取或修改正常窗口的注册表配置，不启用显卡锁频。截图时由不可见 Desktop 采集正式完整窗口，不用控件导出替代。
+- 退出码：`0` 通过、`1` 运行或验证失败、`2` 参数错误。
+
 ### 两个 Qt Demo 的自动回归
 
 `Test/run_qt_demo_regression.py` 直接运行 C 和 C++ Qt Demo EXE，使用 `Test/qt_demo_regression_cases.json` 中的固定模型清单，不用控制台 API 工程替代 Demo。在 Visual Studio 中构建所需 Demo 或独立 Mask 测试工程（Release x64）。测试 EXE 输出到 `Test/qt_demo/Release/<工程名>/`，不加入 Demo 工程引用或发布流程。
