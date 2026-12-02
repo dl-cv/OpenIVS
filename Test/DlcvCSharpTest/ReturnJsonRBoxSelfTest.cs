@@ -50,6 +50,21 @@ namespace DlcvCSharpTest
                         Require(!result["metadata"].Value<bool>("is_rotated"), "水平框被误判");
                         Require(JToken.DeepEquals(result["bbox"], new JArray(10, 10, 20, 30)), "水平框映射改变");
                     });
+                check("空值 with_angle/angle 保持水平框", () =>
+                {
+                    var detNullWithAngle = Detection(new JArray(30, 50, 40, 20), false, 0.4);
+                    detNullWithAngle["with_angle"] = JValue.CreateNull();
+                    detNullWithAngle["angle"] = JValue.CreateNull();
+                    var res1 = Output(images, Entries(detNullWithAngle));
+                    Require(!res1["metadata"].Value<bool>("is_rotated"), "null with_angle 误判为旋转框");
+                    Require(JToken.DeepEquals(res1["bbox"], new JArray(10, 10, 20, 30)), "null with_angle 映射改变");
+
+                    var detNullAngle = Detection(new JArray(30, 50, 40, 20), true, 0.4);
+                    detNullAngle["angle"] = JValue.CreateNull();
+                    var res2 = Output(images, Entries(detNullAngle));
+                    Require(!res2["metadata"].Value<bool>("is_rotated"), "null angle 误判为旋转框");
+                    Require(JToken.DeepEquals(res2["bbox"], new JArray(10, 10, 20, 30)), "null angle 映射改变");
+                });
                 check("裁图到输出恢复原图旋转框", () =>
                 {
                     var original = new List<ModuleImage> { new ModuleImage(image, image, new TransformationState(200, 150), 0) };
