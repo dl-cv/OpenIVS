@@ -128,7 +128,7 @@ void DisposeResultMasks(dlcv_infer::Result& out) {
     }
 }
 
-cv::Mat ReadImageRgb(const std::wstring& imagePath) {
+cv::Mat ReadImageRgb(const std::wstring& imagePath, bool preserveDepth = false) {
     FILE* file = nullptr;
     if (_wfopen_s(&file, imagePath.c_str(), L"rb") != 0 || file == nullptr) return {};
     std::unique_ptr<FILE, decltype(&fclose)> holder(file, &fclose);
@@ -138,10 +138,11 @@ cv::Mat ReadImageRgb(const std::wstring& imagePath) {
     std::vector<unsigned char> data(static_cast<size_t>(size));
     if (fread(data.data(), 1, data.size(), file) != data.size()) return {};
 
-    cv::Mat decoded = cv::imdecode(data, cv::IMREAD_COLOR);
+    cv::Mat decoded = cv::imdecode(data, preserveDepth ? cv::IMREAD_UNCHANGED : cv::IMREAD_COLOR);
     if (decoded.empty()) return {};
+    if (decoded.channels() == 1) return decoded;
     cv::Mat rgb;
-    cv::cvtColor(decoded, rgb, cv::COLOR_BGR2RGB);
+    cv::cvtColor(decoded, rgb, decoded.channels() == 4 ? cv::COLOR_BGRA2RGB : cv::COLOR_BGR2RGB);
     return rgb;
 }
 
@@ -1350,8 +1351,8 @@ int RunImagePrepCheck() {
     {
         cv::Mat gray16(1, 3, CV_16UC1);
         gray16.at<std::uint16_t>(0, 0) = 0;
-        gray16.at<std::uint16_t>(0, 1) = 256;
-        gray16.at<std::uint16_t>(0, 2) = 512;
+        gray16.at<std::uint16_t>(0, 1) = 257;
+        gray16.at<std::uint16_t>(0, 2) = 65535;
         const cv::Mat rgb = dlcv_infer::image_input::NormalizeInferInputImage(gray16, 3);
         if (rgb.type() != CV_8UC3) {
             return fail("16-bit grayscale to RGB type mismatch");
@@ -1359,7 +1360,7 @@ int RunImagePrepCheck() {
         const cv::Vec3b p0 = rgb.at<cv::Vec3b>(0, 0);
         const cv::Vec3b p1 = rgb.at<cv::Vec3b>(0, 1);
         const cv::Vec3b p2 = rgb.at<cv::Vec3b>(0, 2);
-        if (p0 != cv::Vec3b(0, 0, 0) || p1 != cv::Vec3b(1, 1, 1) || p2 != cv::Vec3b(2, 2, 2)) {
+        if (p0 != cv::Vec3b(0, 0, 0) || p1 != cv::Vec3b(1, 1, 1) || p2 != cv::Vec3b(255, 255, 255)) {
             return fail("16-bit grayscale to RGB pixel value mismatch");
         }
     }
@@ -1861,6 +1862,215 @@ bool RunBBoxIoUDedupNoneVsIdentityCase(std::string& error) {
     return true;
 }
 
+bool RunBBoxIoUDedupKeepStrategyCases(std::string& error) {
+    auto buildFlow = [](const std::string* strategyPtr) -> json {
+        json dedupProps = json::object({
+            {"metric", "iou"},
+            {"iou_threshold", 0.5},
+            {"per_category", false},
+            {"cross_model", true}
+        });
+        if (strategyPtr != nullptr) {
+            dedupProps["keep_strategy"] = *strategyPtr;
+        }
+        auto makeBuildNode = [](int id, double score, double x1, double y1, double x2, double y2) -> json {
+            const int linkImgOut = id * 100 + 1;
+            const int linkResOut = id * 100 + 2;
+            return json::object({
+                {"id", id},
+                {"order", id},
+                {"type", "input/build_results"},
+                {"properties", json::object({
+                    {"category_id", 1},
+                    {"category_name", "target"},
+                    {"score", score},
+                    {"bbox_x1", x1},
+                    {"bbox_y1", y1},
+                    {"bbox_x2", x2},
+                    {"bbox_y2", y2}
+                })},
+                {"inputs", json::array({
+                    json::object({{"type", "image_chan"}, {"link", 101}}),
+                    json::object({{"type", "result_chan"}, {"link", 102}})
+                })},
+                {"outputs", json::array({
+                    json::object({{"type", "image_chan"}, {"links", json::array({linkImgOut})}}),
+                    json::object({{"type", "result_chan"}, {"links", json::array({linkResOut})}})
+                })}
+            });
+        };
+
+        return json::object({
+            {"nodes", json::array({
+                json::object({
+                    {"id", 1},
+                    {"order", 1},
+                    {"type", "input/frontend_image"},
+                    {"outputs", json::array({
+                        json::object({{"type", "image_chan"}, {"links", json::array({101})}}),
+                        json::object({{"type", "result_chan"}, {"links", json::array({102})}})
+                    })}
+                }),
+                makeBuildNode(2, 0.62, 50.0, 60.0, 350.0, 360.0),
+                makeBuildNode(3, 0.95, 85.0, 95.0, 330.0, 340.0),
+                makeBuildNode(4, 0.38, 105.0, 115.0, 325.0, 335.0),
+                makeBuildNode(5, 0.81, 440.0, 130.0, 620.0, 310.0),
+                json::object({
+                    {"id", 6},
+                    {"order", 6},
+                    {"type", "post_process/merge_results"},
+                    {"inputs", json::array({
+                        json::object({{"type", "image_chan"}, {"link", 201}}),
+                        json::object({{"type", "result_chan"}, {"link", 202}}),
+                        json::object({{"type", "image_chan"}, {"link", 301}}),
+                        json::object({{"type", "result_chan"}, {"link", 302}}),
+                        json::object({{"type", "image_chan"}, {"link", 401}}),
+                        json::object({{"type", "result_chan"}, {"link", 402}}),
+                        json::object({{"type", "image_chan"}, {"link", 501}}),
+                        json::object({{"type", "result_chan"}, {"link", 502}})
+                    })},
+                    {"outputs", json::array({
+                        json::object({{"type", "image_chan"}, {"links", json::array({601})}}),
+                        json::object({{"type", "result_chan"}, {"links", json::array({602})}})
+                    })}
+                }),
+                json::object({
+                    {"id", 7},
+                    {"order", 7},
+                    {"type", "post_process/bbox_iou_dedup"},
+                    {"properties", dedupProps},
+                    {"inputs", json::array({
+                        json::object({{"type", "image_chan"}, {"link", 601}}),
+                        json::object({{"type", "result_chan"}, {"link", 602}})
+                    })},
+                    {"outputs", json::array({
+                        json::object({{"type", "image_chan"}, {"links", json::array({701})}}),
+                        json::object({{"type", "result_chan"}, {"links", json::array({702})}})
+                    })}
+                }),
+                json::object({
+                    {"id", 8},
+                    {"order", 8},
+                    {"type", "output/return_json"},
+                    {"inputs", json::array({
+                        json::object({{"type", "image_chan"}, {"link", 701}}),
+                        json::object({{"type", "result_chan"}, {"link", 702}})
+                    })},
+                    {"outputs", json::array()}
+                })
+            })}
+        });
+    };
+
+    struct StrategyCase {
+        bool hasStrategy;
+        std::string strategy;
+        double expectedX;
+    };
+    const std::vector<StrategyCase> cases = {
+        {false, "", 50.0},
+        {true, "unknown_value", 50.0},
+        {true, "high_score", 50.0},
+        {true, "large_area", 50.0},
+        {true, "small_area", 105.0},
+        {true, "high_confidence", 85.0},
+    };
+
+    const std::string tempDir = BuildTempRectCorrectionDir();
+    for (size_t idx = 0; idx < cases.size(); ++idx) {
+        const auto& c = cases[idx];
+        const std::string flowPath = JoinPathA(tempDir, "bbox_dedup_strategy_" + std::to_string(idx) + ".json");
+        {
+            std::ofstream ofs(flowPath, std::ios::binary);
+            if (!ofs) {
+                error = "cannot write temp strategy flow file";
+                return false;
+            }
+            ofs << buildFlow(c.hasStrategy ? &c.strategy : nullptr).dump(2);
+        }
+
+        try {
+            dlcv_infer::flow::FlowGraphModel model;
+            const json loadReport = model.Load(flowPath, 0);
+            if (!loadReport.is_object() || loadReport.value("code", 1) != 0) {
+                error = std::string("strategy flow load failed: ") + loadReport.dump();
+                DeleteFileA(flowPath.c_str());
+                return false;
+            }
+
+            cv::Mat image(480, 720, CV_8UC3, cv::Scalar(0, 255, 0));
+            const json inferRoot = model.InferInternal(std::vector<cv::Mat>{image}, json::object());
+            DeleteFileA(flowPath.c_str());
+            if (!inferRoot.is_object() || inferRoot.value("code", 1) != 0) {
+                error = std::string("strategy flow infer failed: ") + inferRoot.dump();
+                return false;
+            }
+
+            const json results = inferRoot.contains("result_list") ? inferRoot.at("result_list") : json::array();
+            std::vector<double> keptX;
+            if (results.is_array()) {
+                for (const auto& entry : results) {
+                    if (entry.is_object() && entry.contains("sample_results") && entry.at("sample_results").is_array()) {
+                        for (const auto& det : entry.at("sample_results")) {
+                            if (det.is_object() && det.contains("bbox") && det.at("bbox").is_array() && !det.at("bbox").empty()) {
+                                keptX.push_back(det.at("bbox").at(0).get<double>());
+                            }
+                        }
+                    } else if (entry.is_object() && entry.contains("bbox") && entry.at("bbox").is_array() && !entry.at("bbox").empty()) {
+                        keptX.push_back(entry.at("bbox").at(0).get<double>());
+                    }
+                }
+            }
+            if (keptX.size() != 2 ||
+                std::abs(keptX[0] - c.expectedX) > 1e-6 ||
+                std::abs(keptX[1] - 440.0) > 1e-6) {
+                error = "strategy mismatch for '" + c.strategy + "', root=" + inferRoot.dump();
+                return false;
+            }
+        } catch (const std::exception& ex) {
+            DeleteFileA(flowPath.c_str());
+            error = std::string("exception: ") + ex.what();
+            return false;
+        }
+    }
+
+    const auto factory = dlcv_infer::flow::ModuleRegistry::Get("post_process/bbox_iou_dedup");
+    if (!factory) {
+        error = "post_process/bbox_iou_dedup module not registered";
+        return false;
+    }
+
+    const json equalA = {{"bbox", {10.0, 10.0, 100.0, 100.0}}, {"category_id", 1}, {"category_name", "t"}, {"score", 0.88}};
+    const json equalB = {{"bbox", {20.0, 10.0, 100.0, 100.0}}, {"category_id", 1}, {"category_name", "t"}, {"score", 0.88}};
+    for (const std::string& strategy : {"large_area", "small_area", "high_confidence"}) {
+        auto mod = factory(201, "dedup", json::object({{"metric", "iou"}, {"iou_threshold", 0.5}, {"keep_strategy", strategy}}), nullptr);
+        const json inAB = json::array({{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", json::array({equalA, equalB})}}});
+        const json inBA = json::array({{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", json::array({equalB, equalA})}}});
+        const auto outAB = mod->Process({}, inAB);
+        const auto outBA = mod->Process({}, inBA);
+        const double xAB = outAB.ResultList.at(0).at("sample_results").at(0).at("bbox").at(0).get<double>();
+        const double xBA = outBA.ResultList.at(0).at("sample_results").at(0).at("bbox").at(0).get<double>();
+        if (std::abs(xAB - 10.0) > 1e-6 || std::abs(xBA - 20.0) > 1e-6) {
+            error = "tie stability failed for strategy=" + strategy;
+            return false;
+        }
+    }
+
+    const json missingScore = {{"bbox", {10.0, 10.0, 100.0, 100.0}}, {"category_id", 1}, {"category_name", "t"}};
+    const json boolScore = {{"bbox", {12.0, 10.0, 100.0, 100.0}}, {"category_id", 1}, {"category_name", "t"}, {"score", true}};
+    const json zeroScore = {{"bbox", {20.0, 20.0, 80.0, 80.0}}, {"category_id", 1}, {"category_name", "t"}, {"score", 0.0}};
+    auto confMod = factory(202, "dedup", json::object({{"metric", "iou"}, {"iou_threshold", 0.5}, {"keep_strategy", "high_confidence"}}), nullptr);
+    const json inEdge = json::array({{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", json::array({missingScore, boolScore, zeroScore})}}});
+    const auto outEdge = confMod->Process({}, inEdge);
+    const json& detsEdge = outEdge.ResultList.at(0).at("sample_results");
+    if (detsEdge.size() != 1 || std::abs(detsEdge.at(0).at("bbox").at(0).get<double>() - 20.0) > 1e-6) {
+        error = "high_confidence missing/bool score ordering failed: " + outEdge.ResultList.dump();
+        return false;
+    }
+
+    return true;
+}
+
 int RunBBoxIoUDedupSelfTest() {
     auto fail = [](const std::string& message) -> int {
         PrintUtf8Line("bbox_iou_dedup selftest failed: " + message);
@@ -1871,6 +2081,7 @@ int RunBBoxIoUDedupSelfTest() {
     if (!RunBBoxIoUDedupFlowCase(true, 1, error)) return fail(error);
     if (!RunBBoxIoUDedupFlowCase(false, 2, error)) return fail(error);
     if (!RunBBoxIoUDedupNoneVsIdentityCase(error)) return fail(error);
+    if (!RunBBoxIoUDedupKeepStrategyCases(error)) return fail(error);
 
     PrintUtf8Line("bbox_iou_dedup selftest passed");
     return 0;
@@ -5488,9 +5699,78 @@ int RunGetModelInfoCommand(int argc, wchar_t* argv[], bool dvsInfo) {
         return 1;
     }
 }
+void WriteExportFile(const std::filesystem::path& path, const unsigned char* data, size_t size) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("无法创建结果文件，文件可能已存在");
+    try {
+        while (size > 0) {
+            const DWORD count = static_cast<DWORD>(std::min<size_t>(size, MAXDWORD));
+            DWORD written = 0;
+            if (!WriteFile(file, data, count, &written, nullptr) || written != count)
+                throw std::runtime_error("结果文件写入失败");
+            data += written;
+            size -= written;
+        }
+    } catch (...) { CloseHandle(file); throw; }
+    CloseHandle(file);
+}
+
+int RunExportResult(int argc, wchar_t* argv[]) {
+    if (argc != 5 && argc != 6) {
+        PrintUtf8ErrorLine("用法：export-result <模型> <图片> <输出JSON> [设备编号]");
+        return 2;
+    }
+    try {
+        const std::filesystem::path output = std::filesystem::absolute(argv[4]);
+        const auto directory = output.parent_path();
+        const auto prefix = output.filename().wstring() + L".mask-";
+        if (!std::filesystem::is_directory(directory) || std::filesystem::exists(output))
+            throw std::runtime_error("输出目录须已存在，且没有同名报告");
+        for (const auto& entry : std::filesystem::directory_iterator(directory))
+            if (entry.path().filename().wstring().find(prefix) == 0)
+                throw std::runtime_error("同名Mask文件已存在");
+        const cv::Mat input = ReadImageRgb(argv[3], true);
+        if (input.empty()) throw std::runtime_error("图片读取失败");
+        dlcv_infer::Model model(argv[2], argc == 6 ? std::stoi(argv[5]) : 0);
+        const json parameters = {{"threshold", 0.5}, {"with_mask", true}};
+        auto result = model.Infer(input, parameters);
+        json samples = json::array();
+        for (size_t s = 0; s < result.sampleResults.size(); ++s) {
+            json objects = json::array();
+            for (size_t o = 0; o < result.sampleResults[s].results.size(); ++o) {
+                const auto& item = result.sampleResults[s].results[o];
+                json mask = nullptr;
+                if (!item.mask.empty()) {
+                    const auto file = prefix + std::to_wstring(s) + L"-" + std::to_wstring(o) + L".bin";
+                    const cv::Mat contiguous = item.mask.isContinuous() ? item.mask : item.mask.clone();
+                    const size_t bytes = contiguous.total() * contiguous.elemSize();
+                    WriteExportFile(directory / file, contiguous.data, bytes);
+                    mask = {{"file", WideToUtf8(file)}, {"width", item.mask.cols}, {"height", item.mask.rows},
+                        {"type", item.mask.type()}, {"pixel_count", bytes}};
+                }
+                objects.push_back({{"category_id", item.categoryId}, {"category_name", dlcv_infer::convertGbkToUtf8(item.categoryName)},
+                    {"score", item.score}, {"area", item.area}, {"bbox", item.bbox}, {"with_mask", item.withMask},
+                    {"with_bbox", item.withBbox}, {"with_angle", item.withAngle}, {"angle", item.angle},
+                    {"extra_info", item.extraInfo}, {"mask", mask}});
+            }
+            samples.push_back({{"results", objects}, {"extra_info", result.sampleResults[s].extraInfo}});
+        }
+        json report = {{"model_info", model.GetModelInfo()}, {"parameters", parameters},
+            {"input", {{"width", input.cols}, {"height", input.rows}, {"channels", input.channels()},
+                       {"type", MatTypeText(input)}, {"depth", input.depth()}}}, {"sample_results", samples}};
+        const std::string text = report.dump(2);
+        WriteExportFile(output, reinterpret_cast<const unsigned char*>(text.data()), text.size());
+        PrintUtf8Line("完整结果已保存：" + WideToUtf8(output.wstring()));
+        return 0;
+    } catch (const std::exception& error) {
+        PrintUtf8ErrorLine(error.what());
+        return 1;
+    }
+}
 }  // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
+    if (argc >= 2 && std::wstring(argv[1]) == L"export-result") return RunExportResult(argc, argv);
     if (argc >= 2 && std::wstring(argv[1]) == L"default-device-selftest") {
         return RunDefaultDeviceSelfTest(argc, argv);
     }
@@ -5556,6 +5836,15 @@ int wmain(int argc, wchar_t* argv[]) {
     }
     if (argc >= 2 && std::wstring(argv[1]) == L"bbox-iou-dedup-selftest") {
         return RunBBoxIoUDedupSelfTest();
+    }
+    if (argc >= 2 && std::wstring(argv[1]) == L"bbox-iou-dedup-strategy-selftest") {
+        std::string error;
+        if (!RunBBoxIoUDedupKeepStrategyCases(error)) {
+            PrintUtf8Line("bbox_iou_dedup strategy selftest failed: " + error);
+            return 1;
+        }
+        PrintUtf8Line("bbox_iou_dedup strategy selftest passed");
+        return 0;
     }
     if (argc >= 2 && std::wstring(argv[1]) == L"poly-filter-selftest") {
         return RunPolyFilterSelfTest();

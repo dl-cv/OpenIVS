@@ -31,6 +31,13 @@ namespace ImageViewerDisplayTest
             // 绘制异常直接抛回调用方，避免回归时停在默认的 .NET 未处理异常对话框。
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
 
+            if (args.Length > 2 || (args.Length == 2 && args[1] != "--gray16-only"))
+            {
+                Console.Error.WriteLine("用法：ImageViewerDisplayTest.exe <输出目录> [--gray16-only]");
+                return 2;
+            }
+            bool gray16Only = args.Length == 2;
+
             string outputDirectory = args.Length > 0
                 ? Path.GetFullPath(args[0])
                 : Path.Combine(Path.GetTempPath(), "OpenIVS-ImageViewerDisplayTest");
@@ -48,6 +55,31 @@ namespace ImageViewerDisplayTest
                 {
                     viewer.CreateControl();
 
+                    using (var gray16 = new Mat(1, 3, MatType.CV_16UC1))
+                    {
+                        gray16.Set<ushort>(0, 0, 0);
+                        gray16.Set<ushort>(0, 1, 32768);
+                        gray16.Set<ushort>(0, 2, 65535);
+                        viewer.UpdateImage(gray16);
+                        var bitmap16 = (Bitmap)viewer.image;
+                        checks["gray16_display"] = bitmap16.Width == 3 && bitmap16.Height == 1 &&
+                            bitmap16.GetPixel(0, 0).R == 0 && bitmap16.GetPixel(1, 0).R == 128 &&
+                            bitmap16.GetPixel(2, 0).R == 255 && gray16.At<ushort>(0, 1) == 32768;
+                        Check(checks, failures, "gray16_display", "16位灰度显示或原始像素不正确");
+                    }
+
+                    using (var color8 = new Mat(1, 1, MatType.CV_8UC3, new Scalar(30, 60, 90)))
+                    {
+                        viewer.UpdateImage(color8);
+                        var bitmap8 = (Bitmap)viewer.image;
+                        checks["color8_display"] = bitmap8.Width == 1 && bitmap8.Height == 1 &&
+                            bitmap8.GetPixel(0, 0).ToArgb() == Color.FromArgb(90, 60, 30).ToArgb() &&
+                            color8.At<Vec3b>(0, 0).Item0 == 30 &&
+                            color8.At<Vec3b>(0, 0).Item1 == 60 && color8.At<Vec3b>(0, 0).Item2 == 90;
+                        Check(checks, failures, "color8_display", "8位颜色显示或原始像素不正确");
+                    }
+
+                    if (!gray16Only)
                     using (var image = new Mat(SourceHeight, SourceWidth, MatType.CV_8UC3, new Scalar(30, 60, 90)))
                     using (var fullImageMask = new Mat(SourceHeight, SourceWidth, MatType.CV_8UC1, Scalar.All(0)))
                     {
@@ -163,6 +195,7 @@ namespace ImageViewerDisplayTest
                     }
                 }
 
+                if (!gray16Only)
                 using (var viewer = new ImageViewer { Size = new System.Drawing.Size(PanelWidth, PanelHeight) })
                 using (var image = new Mat(24000, 1000, MatType.CV_8UC3, new Scalar(30, 60, 90)))
                 using (var mask = new Mat(24000, 1000, MatType.CV_8UC1, Scalar.All(0)))
@@ -184,6 +217,7 @@ namespace ImageViewerDisplayTest
                     viewer.ClearResults();
                 }
 
+                if (!gray16Only)
                 using (var viewer = new ImageViewer { Size = new System.Drawing.Size(PanelWidth, PanelHeight) })
                 using (var image = new Mat(20283, 28301, MatType.CV_8UC1, Scalar.All(90)))
                 {
@@ -198,6 +232,7 @@ namespace ImageViewerDisplayTest
                     viewer.image = null;
                 }
 
+                if (!gray16Only)
                 using (var viewer = new ImageViewer { Size = new System.Drawing.Size(PanelWidth, PanelHeight) })
                 using (var image = new Mat(900, 1600, MatType.CV_8UC4, new Scalar(30, 60, 90, 0)))
                 using (var mask = new Mat(10, 20, MatType.CV_8UC1, Scalar.All(0)))
@@ -240,11 +275,12 @@ namespace ImageViewerDisplayTest
             var result = new Dictionary<string, object>
             {
                 ["status"] = status,
+                ["mode"] = gray16Only ? "gray16-only" : "full",
                 ["checks"] = checks,
                 ["timings"] = timings,
                 ["failures"] = failures,
                 ["output_directory"] = outputDirectory,
-                ["source_size"] = new[] { SourceWidth, SourceHeight },
+                ["source_size"] = gray16Only ? new[] { 3, 1 } : new[] { SourceWidth, SourceHeight },
                 ["panel_size"] = new[] { PanelWidth, PanelHeight },
                 ["error"] = error == null ? null : error.ToString(),
             };

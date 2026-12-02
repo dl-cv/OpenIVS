@@ -404,7 +404,13 @@ namespace DLCV
             Mat converted = null;
             try
             {
-                if (image.Channels() == 4)
+                if (image.Type() == MatType.CV_16UC1)
+                {
+                    converted = new Mat();
+                    image.ConvertTo(converted, MatType.CV_8UC1, 1.0 / 256.0);
+                    display = converted;
+                }
+                else if (image.Channels() == 4)
                 {
                     converted = new Mat();
                     Cv2.CvtColor(image, converted, ColorConversionCodes.BGRA2BGR);
