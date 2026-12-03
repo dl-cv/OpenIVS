@@ -266,6 +266,33 @@ static std::unordered_map<long long, int> BuildOutputConsumerCount(
     return counts;
 }
 
+static bool IsSingleImageMultiLaneModel(const Json& node, const std::vector<Json>& inMetaList) {
+    const std::string nodeType = node.contains("type") && node.at("type").is_string()
+        ? node.at("type").get<std::string>()
+        : "";
+    std::string typeLower;
+    typeLower.reserve(nodeType.size());
+    for (char c : nodeType) typeLower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    const bool isSingleImageModel =
+        typeLower == "model/det" ||
+        typeLower == "model/rotated_bbox" ||
+        typeLower == "model/instance_seg" ||
+        typeLower == "model/semantic_seg" ||
+        typeLower == "model/det_onnx";
+    if (!isSingleImageModel) return false;
+    for (const auto& p : inMetaList) {
+        if (!p.is_object()) continue;
+        const std::string pt = p.contains("type") && p.at("type").is_string() ? p.at("type").get<std::string>() : "";
+        std::string ptLower;
+        ptLower.reserve(pt.size());
+        for (char c : pt) ptLower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        if (ptLower == "result_chan" || ptLower == "list") {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::map<int, ModuleChannel> GraphExecutor::CollectInputPairs(
     const Json& node,
     const std::unordered_map<int, std::pair<int, int>>& linkToSource,
@@ -277,6 +304,7 @@ std::map<int, ModuleChannel> GraphExecutor::CollectInputPairs(
 
     const auto inMetaList = AsArrayOfObjects(node.at("inputs"));
     if (inMetaList.empty()) return pairs;
+    const bool singleImageMultiLane = IsSingleImageMultiLaneModel(node, inMetaList);
 
     for (int ii = 0; ii < static_cast<int>(inMetaList.size()); ii++) {
         const auto& inp = inMetaList[static_cast<size_t>(ii)];
@@ -295,7 +323,7 @@ std::map<int, ModuleChannel> GraphExecutor::CollectInputPairs(
         auto itSrc = linkToSource.find(linkId);
         if (itSrc == linkToSource.end()) continue;
 
-        const int pairIdx = ii / 2;
+        const int pairIdx = (singleImageMultiLane && dtypeLower == "image_chan") ? ii : (ii / 2);
         ModuleChannel& ch = pairs[pairIdx];
 
         const int srcNodeId = itSrc->second.first;
@@ -423,12 +451,15 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::Run() {
         if (itMain != inputPairs.end()) mainCh = std::move(itMain->second);
 
         std::vector<ModuleChannel> extraChannels;
+        std::vector<int> extraPairIndices;
         for (auto& kv : inputPairs) {
             if (kv.first <= 0) continue;
             extraChannels.push_back(std::move(kv.second));
+            extraPairIndices.push_back(kv.first);
         }
 
         module->ExtraInputsIn = std::move(extraChannels);
+        module->ExtraInputPairIndices = std::move(extraPairIndices);
         module->MainTemplateList = std::move(mainCh.TemplateList);
 
         // 标量输入注入（按索引与名称）

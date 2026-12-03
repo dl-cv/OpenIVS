@@ -756,6 +756,89 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
             check(!saved.empty() && saved.cols == 40 && saved.rows == 50,
                 "second consumer of shared main channel received the expected crop");
         }
+        const auto modelFilePath = std::filesystem::path(L"Y:\\测试模型\\引脚定位-目标检测_PLUS_s.dvt");
+        const auto imgAPath = std::filesystem::path(L"Y:\\测试模型\\引脚定位-目标检测.jpg");
+        if (std::filesystem::exists(modelFilePath) && std::filesystem::exists(imgAPath)) {
+            const auto tmpDir = std::filesystem::temp_directory_path();
+            const auto tmpModel = tmpDir / "openivs_cpp_test_det.dvt";
+            const auto tmpA = tmpDir / "openivs_cpp_test_a.jpg";
+            std::filesystem::copy_file(modelFilePath, tmpModel, std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::copy_file(imgAPath, tmpA, std::filesystem::copy_options::overwrite_existing);
+
+            const std::string modelPath = tmpModel.string();
+            const cv::Mat bgrA = cv::imread(tmpA.string(), cv::IMREAD_COLOR);
+            check(!bgrA.empty(), "cpp real test image loaded");
+            cv::Mat rgbA, rgbFlipped;
+            cv::cvtColor(bgrA, rgbA, cv::COLOR_BGR2RGB);
+            cv::flip(rgbA, rgbFlipped, 1);
+
+            auto runSingle = [&](const cv::Mat& rgb) -> Json {
+                const Json nodes = Json::array({
+                    {{"id", 1}, {"order", 1}, {"type", "input/frontend_image"}, {"inputs", Json::array()}, {"outputs", {{{"type", "image_chan"}, {"links", {1}}}}}},
+                    {{"id", 2}, {"order", 2}, {"type", "model/det"}, {"properties", {{"model_path", modelPath}, {"threshold", 0.5}, {"iou_threshold", 0.2}}},
+                        {"inputs", {{{"name", "image"}, {"type", "image_chan"}, {"link", 1}}}},
+                        {"outputs", {{{"name", "image"}, {"type", "image_chan"}, {"links", {2}}}, {{"name", "results"}, {"type", "result_chan"}, {"links", {3}}}}}},
+                    {{"id", 3}, {"order", 3}, {"type", "output/return_json"}, {"inputs", {{{"name", "image"}, {"type", "image_chan"}, {"link", 2}}, {{"name", "results"}, {"type", "result_chan"}, {"link", 3}}}}, {"outputs", Json::array()}}
+                });
+                const auto p = tmpDir / "openivs-cpp-single-dvt.json";
+                { std::ofstream f(p, std::ios::binary); f << Json{{"nodes", nodes}}.dump(); }
+                FlowGraphModel m;
+                check(m.Load(p.string(), 0).value("code", 1) == 0, "cpp single dvt load");
+                Json res = m.InferInternal({rgb}, Json::object());
+                std::error_code ec; std::filesystem::remove(p, ec);
+                return res["result_list"];
+            };
+
+            const Json baseA = runSingle(rgbA);
+            const Json baseFlip = runSingle(rgbFlipped);
+            check(baseA.is_array() && !baseA.empty() && baseFlip.is_array() && !baseFlip.empty(), "cpp single baseline non-empty");
+
+            // 单模型 2 路：第 1 路直接输原图，第 2 路先水平翻转再输入第 2 路，经双输出接 merge_results，一次 FlowGraphModel 推理返回两路各自完整结果
+            const Json nodes2 = Json::array({
+                {{"id", 1}, {"order", 1}, {"type", "input/frontend_image"}, {"inputs", Json::array()}, {"outputs", {{{"type", "image_chan"}, {"links", {1, 2}}}}}},
+                {{"id", 2}, {"order", 2}, {"type", "pre_process/image_flip"}, {"properties", {{"direction", "horizontal"}}}, {"inputs", {{{"name", "image"}, {"type", "image_chan"}, {"link", 2}}}}, {"outputs", {{{"name", "image"}, {"type", "image_chan"}, {"links", {3}}}}}},
+                {{"id", 3}, {"order", 3}, {"type", "model/det"}, {"properties", {{"model_path", modelPath}, {"threshold", 0.5}, {"iou_threshold", 0.2}, {"multi_input", true}}},
+                    {"inputs", {{{"name", "image"}, {"type", "image_chan"}, {"link", 1}}, {{"name", "image_2"}, {"type", "image_chan"}, {"link", 3}}}},
+                    {"outputs", {{{"name", "image"}, {"type", "image_chan"}, {"links", {4}}}, {{"name", "results"}, {"type", "result_chan"}, {"links", {5}}},
+                                 {{"name", "image_2"}, {"type", "image_chan"}, {"links", {6}}}, {{"name", "results_2"}, {"type", "result_chan"}, {"links", {7}}}}}},
+                {{"id", 4}, {"order", 4}, {"type", "post_process/merge_results"},
+                    {"inputs", {{{"name", "image"}, {"type", "image_chan"}, {"link", 4}}, {{"name", "results"}, {"type", "result_chan"}, {"link", 5}},
+                                 {{"name", "image_2"}, {"type", "image_chan"}, {"link", 6}}, {{"name", "results_2"}, {"type", "result_chan"}, {"link", 7}}}},
+                    {"outputs", {{{"name", "image"}, {"type", "image_chan"}, {"links", {8}}}, {{"name", "results"}, {"type", "result_chan"}, {"links", {9}}}}}},
+                {{"id", 5}, {"order", 5}, {"type", "output/return_json"}, {"inputs", {{{"name", "image"}, {"type", "image_chan"}, {"link", 8}}, {{"name", "results"}, {"type", "result_chan"}, {"link", 9}}}}, {"outputs", Json::array()}}
+            });
+            FlowGraphModel m2;
+            const auto p2 = tmpDir / "openivs-cpp-2lane-dvt.json";
+            { std::ofstream f2(p2, std::ios::binary); f2 << Json{{"nodes", nodes2}}.dump(); }
+            check(m2.Load(p2.string(), 0).value("code", 1) == 0, "cpp 2lane dvt load");
+            Json res2 = m2.InferInternal({rgbA}, Json::object());
+            std::error_code ec;
+            std::filesystem::remove(p2, ec);
+            const auto& sr = res2["result_list"];
+            check(sr.is_array() && sr.size() == baseA.size() + baseFlip.size(),
+                "cpp 2lane dvt detections match single baselines");
+
+            // 验证稀疏空槽（第 1 路断线、第 2 路接图）也能经 FlowGraphModel 正确路由到第 2 路输出
+            const Json nodesSparse = Json::array({
+                {{"id", 1}, {"order", 1}, {"type", "input/frontend_image"}, {"inputs", Json::array()}, {"outputs", {{{"type", "image_chan"}, {"links", {1}}}}}},
+                {{"id", 2}, {"order", 2}, {"type", "model/det"}, {"properties", {{"model_path", modelPath}, {"threshold", 0.5}, {"iou_threshold", 0.2}, {"multi_input", true}}},
+                    {"inputs", {{{"name", "image"}, {"type", "image_chan"}, {"link", nullptr}}, {{"name", "image_2"}, {"type", "image_chan"}, {"link", 1}}}},
+                    {"outputs", {{{"name", "image"}, {"type", "image_chan"}, {"links", {2}}}, {{"name", "results"}, {"type", "result_chan"}, {"links", {3}}},
+                                 {{"name", "image_2"}, {"type", "image_chan"}, {"links", {4}}}, {{"name", "results_2"}, {"type", "result_chan"}, {"links", {5}}}}}},
+                {{"id", 3}, {"order", 3}, {"type", "output/return_json"}, {"inputs", {{{"name", "image"}, {"type", "image_chan"}, {"link", 4}}, {{"name", "results"}, {"type", "result_chan"}, {"link", 5}}}}, {"outputs", Json::array()}}
+            });
+            FlowGraphModel mSparse;
+            const auto pSparse = tmpDir / "openivs-cpp-sparse-dvt.json";
+            { std::ofstream fS(pSparse, std::ios::binary); fS << Json{{"nodes", nodesSparse}}.dump(); }
+            check(mSparse.Load(pSparse.string(), 0).value("code", 1) == 0, "cpp sparse dvt load");
+            Json resSparse = mSparse.InferInternal({rgbA}, Json::object());
+            std::filesystem::remove(pSparse, ec);
+            const auto& srSparse = resSparse["result_list"];
+            check(srSparse.is_array() && srSparse.size() == baseA.size(),
+                "cpp sparse lane2 dvt detections match baseline");
+            std::filesystem::remove(tmpModel, ec);
+            std::filesystem::remove(tmpA, ec);
+        }
         std::cout << "algorithm-modules-selftest passed: " << checks << " assertions" << std::endl;
         return 0;
     } catch (const std::exception& error) {

@@ -97,13 +97,17 @@ namespace DlcvModules
 				var mainResults = inputPairs.TryGetValue(0, out ModuleChannel mainCh2) ? (mainCh2.ResultList ?? new JArray()) : new JArray();
 				var mainTemplates = inputPairs.TryGetValue(0, out ModuleChannel mainCh3) ? (mainCh3.TemplateList ?? new List<SimpleTemplate>()) : new List<SimpleTemplate>();
 				var extraChannels = new List<ModuleChannel>();
+				var extraPairIndices = new List<int>();
 				foreach (var kv in inputPairs.OrderBy(k=>k.Key))
 				{
 					if (kv.Key <= 0) continue;
 					extraChannels.Add(kv.Value);
+					extraPairIndices.Add(kv.Key);
 				}
 				module.ExtraInputsIn.Clear();
 				module.ExtraInputsIn.AddRange(extraChannels);
+				module.ExtraInputPairIndices.Clear();
+				module.ExtraInputPairIndices.AddRange(extraPairIndices);
 				module.MainTemplateList = mainTemplates ?? new List<SimpleTemplate>();
 
 				// 标量输入注入（按索引与名称）。从来源节点 outputs[*].scalars 读取
@@ -452,6 +456,34 @@ namespace DlcvModules
             return map;
         }
 
+        private static readonly HashSet<string> SingleImageMultiLaneModelTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "model/det",
+            "model/rotated_bbox",
+            "model/instance_seg",
+            "model/semantic_seg",
+            "model/det_onnx",
+        };
+
+        private static bool IsSingleImageMultiLaneModel(Dictionary<string, object> node, List<Dictionary<string, object>> inMetaList)
+        {
+            string nodeType = node != null && node.TryGetValue("type", out object tv) && tv != null ? tv.ToString().Trim() : "";
+            if (!SingleImageMultiLaneModelTypes.Contains(nodeType)) return false;
+            if (inMetaList == null) return true;
+            for (int i = 0; i < inMetaList.Count; i++)
+            {
+                var p = inMetaList[i];
+                if (p == null) continue;
+                string pt = p.TryGetValue("type", out object ptv) && ptv != null ? ptv.ToString().Trim() : "";
+                if (string.Equals(pt, "result_chan", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(pt, "list", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         private Dictionary<int, ModuleChannel> CollectInputPairs(Dictionary<string, object> node, Dictionary<int, Tuple<int, int>> linkToSource)
         {
             var pairs = new Dictionary<int, ModuleChannel>();
@@ -462,14 +494,18 @@ namespace DlcvModules
             }
             var inMetaList = AsListOfDict(iv);
             if (inMetaList == null || inMetaList.Count == 0) return pairs;
+            bool singleImageMultiLane = IsSingleImageMultiLaneModel(node, inMetaList);
             for (int ii = 0; ii < inMetaList.Count; ii++)
             {
                 var inp = inMetaList[ii];
                 if (inp == null) continue;
                 int linkId = inp.TryGetValue("link", out object lv) ? SafeToInt(lv, -1) : -1;
                 string dtype = inp.TryGetValue("type", out object tv) && tv != null ? tv.ToString() : null;
+                if (string.Equals(ClassifyPort(dtype), "scalar", StringComparison.OrdinalIgnoreCase)) continue;
                 if (linkId < 0 || !linkToSource.TryGetValue(linkId, out Tuple<int, int> src)) continue;
-                int pairIdx = ii / 2;
+                int pairIdx = (singleImageMultiLane && string.Equals(dtype, "image_chan", StringComparison.OrdinalIgnoreCase))
+                    ? ii
+                    : (ii / 2);
                 if (!pairs.TryGetValue(pairIdx, out ModuleChannel ch))
                 {
                     ch = new ModuleChannel(new List<ModuleImage>(), new JArray());

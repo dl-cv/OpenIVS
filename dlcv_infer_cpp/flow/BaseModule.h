@@ -27,6 +27,8 @@ public:
 
     // 额外输入/输出对，索引与执行器的“扩展端口对”对应
     std::vector<ModuleChannel> ExtraInputsIn;
+    // 与 ExtraInputsIn 1 对 1 对应的原始目标路索引（1 为第 2 路，2 为第 3 路，依此类推），保留稀疏空路信息
+    std::vector<int> ExtraInputPairIndices;
     std::vector<ModuleChannel> ExtraOutputs;
 
     // 主对模版输入（JSON 数组）

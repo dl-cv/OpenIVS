@@ -288,7 +288,150 @@ namespace DlcvModules
 		{
 		}
 
+		protected bool ReadBoolProperty(string key, bool defaultValue)
+		{
+			if (Properties == null || !Properties.TryGetValue(key, out object raw) || raw == null) return defaultValue;
+			try
+			{
+				if (raw is bool value) return value;
+				if (raw is string text)
+				{
+					if (bool.TryParse(text, out bool parsedBool)) return parsedBool;
+					if (int.TryParse(text, out int parsedInt)) return parsedInt != 0;
+				}
+				return Convert.ToBoolean(raw);
+			}
+			catch
+			{
+				return defaultValue;
+			}
+		}
+
+		protected bool ShouldUseMultiLane()
+		{
+			if (ExtraInputsIn != null && ExtraInputsIn.Count > 0) return true;
+			return ReadBoolProperty("multi_input", false);
+		}
+
+		protected Dictionary<int, ModuleChannel> GatherLaneInputs(
+			List<ModuleImage> imageList,
+			JArray resultList,
+			out int targetMaxLane)
+		{
+			var lanes = new Dictionary<int, ModuleChannel>
+			{
+				[0] = new ModuleChannel(
+					imageList != null ? new List<ModuleImage>(imageList) : new List<ModuleImage>(),
+					resultList != null ? (JArray)resultList.DeepClone() : new JArray())
+			};
+			int maxLane = 0;
+			if (ExtraInputsIn != null)
+			{
+				for (int i = 0; i < ExtraInputsIn.Count; i++)
+				{
+					int laneIdx = (ExtraInputPairIndices != null && i < ExtraInputPairIndices.Count && ExtraInputPairIndices[i] > 0)
+						? ExtraInputPairIndices[i]
+						: (i + 1);
+					if (laneIdx > maxLane) maxLane = laneIdx;
+					var ch = ExtraInputsIn[i];
+					lanes[laneIdx] = ch ?? new ModuleChannel(new List<ModuleImage>(), new JArray());
+				}
+			}
+			bool multiEnabled = ReadBoolProperty("multi_input", false);
+			targetMaxLane = Math.Max(maxLane, multiEnabled ? 1 : 0);
+			return lanes;
+		}
+
+		protected void FlattenValidImagesForBatch(
+			Dictionary<int, ModuleChannel> laneInputs,
+			int targetMaxLane,
+			out List<ModuleImage> combinedImages,
+			out List<Tuple<int, int>> flatToLaneLocal)
+		{
+			combinedImages = new List<ModuleImage>();
+			flatToLaneLocal = new List<Tuple<int, int>>();
+			for (int laneId = 0; laneId <= targetMaxLane; laneId++)
+			{
+				ModuleChannel ch;
+				if (!laneInputs.TryGetValue(laneId, out ch) || ch == null || ch.ImageList == null) continue;
+				int localValidIdx = 0;
+				for (int j = 0; j < ch.ImageList.Count; j++)
+				{
+					var tup = Unwrap(ch.ImageList[j]);
+					if (tup.Item2 == null || tup.Item2.Empty()) continue;
+					combinedImages.Add(ch.ImageList[j]);
+					flatToLaneLocal.Add(Tuple.Create(laneId, localValidIdx));
+					localValidIdx += 1;
+				}
+			}
+		}
+
+		protected static void SplitBatchOutputsByLane(
+			ModuleIO combinedIo,
+			int targetMaxLane,
+			List<Tuple<int, int>> flatToLaneLocal,
+			out Dictionary<int, List<ModuleImage>> laneOutImages,
+			out Dictionary<int, JArray> laneGenResults)
+		{
+			laneOutImages = new Dictionary<int, List<ModuleImage>>();
+			laneGenResults = new Dictionary<int, JArray>();
+			for (int laneId = 0; laneId <= targetMaxLane; laneId++)
+			{
+				laneOutImages[laneId] = new List<ModuleImage>();
+				laneGenResults[laneId] = new JArray();
+			}
+			if (combinedIo == null) return;
+			var imgs = combinedIo.ImageList ?? new List<ModuleImage>();
+			var res = combinedIo.ResultList ?? new JArray();
+			for (int flatIdx = 0; flatIdx < imgs.Count && flatIdx < flatToLaneLocal.Count; flatIdx++)
+			{
+				var map = flatToLaneLocal[flatIdx];
+				laneOutImages[map.Item1].Add(imgs[flatIdx]);
+			}
+			for (int rIdx = 0; rIdx < res.Count; rIdx++)
+			{
+				var entry = res[rIdx] as JObject;
+				if (entry == null) continue;
+				int flatIdx = entry.Value<int?>("index") ?? rIdx;
+				if (flatIdx < 0 || flatIdx >= flatToLaneLocal.Count) continue;
+				var map = flatToLaneLocal[flatIdx];
+				var cloned = (JObject)entry.DeepClone();
+				cloned["index"] = map.Item2;
+				laneGenResults[map.Item1].Add(cloned);
+			}
+		}
+
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
+		{
+			if (!ShouldUseMultiLane())
+			{
+				ExtraOutputs.Clear();
+				return ProcessSingleLane(imageList, resultList);
+			}
+
+			int targetMaxLane;
+			var laneInputs = GatherLaneInputs(imageList, resultList, out targetMaxLane);
+			List<ModuleImage> combinedImages;
+			List<Tuple<int, int>> flatToLaneLocal;
+			FlattenValidImagesForBatch(laneInputs, targetMaxLane, out combinedImages, out flatToLaneLocal);
+
+			ModuleIO combinedIo = combinedImages.Count > 0
+				? ProcessSingleLane(combinedImages, null)
+				: new ModuleIO(new List<ModuleImage>(), new JArray());
+
+			Dictionary<int, List<ModuleImage>> laneOutImages;
+			Dictionary<int, JArray> laneGenResults;
+			SplitBatchOutputsByLane(combinedIo, targetMaxLane, flatToLaneLocal, out laneOutImages, out laneGenResults);
+
+			ExtraOutputs.Clear();
+			for (int laneId = 1; laneId <= targetMaxLane; laneId++)
+			{
+				ExtraOutputs.Add(new ModuleChannel(laneOutImages[laneId], laneGenResults[laneId]));
+			}
+			return new ModuleIO(laneOutImages[0], laneGenResults[0]);
+		}
+
+        protected ModuleIO ProcessSingleLane(List<ModuleImage> imageList = null, JArray resultList = null)
 		{
 			var images = imageList ?? new List<ModuleImage>();
 			var outImages = new List<ModuleImage>();
@@ -598,6 +741,65 @@ namespace DlcvModules
 
 		public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
 		{
+			if (!ShouldUseMultiLane())
+			{
+				ExtraOutputs.Clear();
+				return ProcessSingleClsLane(imageList, resultList);
+			}
+
+			int targetMaxLane;
+			var laneInputs = GatherLaneInputs(imageList, resultList, out targetMaxLane);
+			List<ModuleImage> combinedSourceImages;
+			List<Tuple<int, int>> flatToLaneLocal;
+			FlattenValidImagesForBatch(laneInputs, targetMaxLane, out combinedSourceImages, out flatToLaneLocal);
+
+			Dictionary<ModuleImage, ModuleImage> sourceByInferImage;
+			var combinedInferImages = PrepareInferenceImages(
+				combinedSourceImages,
+				ReadBoolProperty("use_affine_img", true),
+				out sourceByInferImage);
+
+			ModuleIO combinedIo = combinedInferImages.Count > 0
+				? base.ProcessSingleLane(combinedInferImages, null)
+				: new ModuleIO(new List<ModuleImage>(), new JArray());
+
+			var combinedImagesOut = combinedIo != null ? (combinedIo.ImageList ?? new List<ModuleImage>()) : new List<ModuleImage>();
+			if (sourceByInferImage != null)
+			{
+				for (int i = 0; i < combinedImagesOut.Count; i++)
+				{
+					ModuleImage srcImg;
+					if (combinedImagesOut[i] != null && sourceByInferImage.TryGetValue(combinedImagesOut[i], out srcImg))
+					{
+						combinedImagesOut[i] = srcImg;
+					}
+				}
+			}
+
+			Dictionary<int, List<ModuleImage>> laneOutImages;
+			Dictionary<int, JArray> laneGenResults;
+			SplitBatchOutputsByLane(
+				new ModuleIO(combinedImagesOut, combinedIo != null ? combinedIo.ResultList : new JArray()),
+				targetMaxLane,
+				flatToLaneLocal,
+				out laneOutImages,
+				out laneGenResults);
+
+			ExtraOutputs.Clear();
+			ModuleIO mainIo = null;
+			for (int laneId = 0; laneId <= targetMaxLane; laneId++)
+			{
+				var inCh = laneInputs.ContainsKey(laneId) ? laneInputs[laneId] : null;
+				var inRes = inCh != null ? inCh.ResultList : null;
+				var laneIo = FinalizeClsLane(laneOutImages[laneId], laneGenResults[laneId], inRes);
+				if (laneId == 0) mainIo = laneIo;
+				else ExtraOutputs.Add(new ModuleChannel(laneIo.ImageList, laneIo.ResultList));
+			}
+			return mainIo ?? new ModuleIO(new List<ModuleImage>(), new JArray());
+		}
+
+		private ModuleIO ProcessSingleClsLane(List<ModuleImage> imageList, JArray resultList)
+		{
 			var sourceImages = imageList ?? new List<ModuleImage>();
 			if (sourceImages.Count == 0)
 			{
@@ -609,7 +811,7 @@ namespace DlcvModules
 				ReadBoolProperty("use_affine_img", true),
 				out sourceByInferImage);
 
-			var baseIo = base.Process(inferImages, resultList);
+			var baseIo = base.ProcessSingleLane(inferImages, null);
 			var imagesOut = baseIo != null ? (baseIo.ImageList ?? new List<ModuleImage>()) : new List<ModuleImage>();
 			var resultsOut = baseIo != null ? (baseIo.ResultList ?? new JArray()) : new JArray();
 
@@ -624,19 +826,30 @@ namespace DlcvModules
 					}
 				}
 			}
+			return FinalizeClsLane(imagesOut, resultsOut, resultList);
+		}
+
+		private ModuleIO FinalizeClsLane(List<ModuleImage> imagesOut, JArray resultsOut, JArray inResultList)
+		{
+			var safeImages = imagesOut ?? new List<ModuleImage>();
+			var safeResults = resultsOut ?? new JArray();
+			if (safeImages.Count == 0 && (inResultList == null || inResultList.Count == 0))
+			{
+				return new ModuleIO(safeImages, safeResults);
+			}
 			int topK = Math.Max(0, ReadInt("top_k", 1));
 			var categoryByIndex = new Dictionary<int, string>();
 
-			int n = Math.Min(resultsOut.Count, imagesOut.Count);
+			int n = Math.Min(safeResults.Count, safeImages.Count);
 			for (int i = 0; i < n; i++)
 			{
-				var entry = resultsOut[i] as JObject;
+				var entry = safeResults[i] as JObject;
 				if (entry == null) continue;
 				var samples = entry["sample_results"] as JArray;
 				if (samples == null) continue;
 				KeepTopKByScore(samples, topK);
 
-				var imgMat = imagesOut[i] != null ? imagesOut[i].ImageObject : null;
+				var imgMat = safeImages[i] != null ? safeImages[i].ImageObject : null;
 				int iw = imgMat != null ? Math.Max(1, imgMat.Width) : 1;
 				int ih = imgMat != null ? Math.Max(1, imgMat.Height) : 1;
 				JObject top1 = null;
@@ -680,10 +893,10 @@ namespace DlcvModules
 				if (categoryName != null) categoryByIndex[index] = categoryName;
 			}
 
-			if (resultList != null && resultList.Count > 0)
+			if (inResultList != null && inResultList.Count > 0)
 			{
 				var overlaidResults = new JArray();
-				foreach (var token in resultList)
+				foreach (var token in inResultList)
 				{
 					var sourceEntry = token as JObject;
 					var overlaidEntry = sourceEntry != null ? (JObject)sourceEntry.DeepClone() : null;
@@ -704,13 +917,13 @@ namespace DlcvModules
 					}
 					overlaidResults.Add(overlaidEntry != null ? (JToken)overlaidEntry : token.DeepClone());
 				}
-				return new ModuleIO(imagesOut, overlaidResults);
+				return new ModuleIO(safeImages, overlaidResults);
 			}
 
-			return new ModuleIO(imagesOut, resultsOut);
+			return new ModuleIO(safeImages, safeResults);
 		}
 
-		private static List<ModuleImage> PrepareInferenceImages(
+		internal static List<ModuleImage> PrepareInferenceImages(
 			List<ModuleImage> sourceImages,
 			bool useAffineImage,
 			out Dictionary<ModuleImage, ModuleImage> sourceByInferImage)
@@ -743,25 +956,6 @@ namespace DlcvModules
 			}
 			return inferImages;
 		}
-
-		private bool ReadBoolProperty(string key, bool defaultValue)
-		{
-			if (Properties == null || !Properties.TryGetValue(key, out object raw) || raw == null) return defaultValue;
-			try
-			{
-				if (raw is bool value) return value;
-				if (raw is string text)
-				{
-					if (bool.TryParse(text, out bool parsedBool)) return parsedBool;
-					if (int.TryParse(text, out int parsedInt)) return parsedInt != 0;
-				}
-				return Convert.ToBoolean(raw);
-			}
-			catch
-			{
-				return defaultValue;
-			}
-		}
 	}
 
 	public class OCRModel : DetModel
@@ -775,53 +969,112 @@ namespace DlcvModules
 
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
         {
+            if (!ShouldUseMultiLane())
+            {
+                ExtraOutputs.Clear();
+                return ProcessSingleOcrLane(imageList, resultList);
+            }
+
+            int targetMaxLane;
+            var laneInputs = GatherLaneInputs(imageList, resultList, out targetMaxLane);
+            List<ModuleImage> combinedSourceImages;
+            List<Tuple<int, int>> flatToLaneLocal;
+            FlattenValidImagesForBatch(laneInputs, targetMaxLane, out combinedSourceImages, out flatToLaneLocal);
+
+            Dictionary<ModuleImage, ModuleImage> sourceByInferImage;
+            var combinedInferImages = ClsModel.PrepareInferenceImages(
+                combinedSourceImages,
+                ReadBoolProperty("use_affine_img", true),
+                out sourceByInferImage);
+
+            ModuleIO combinedIo = combinedInferImages.Count > 0
+                ? base.ProcessSingleLane(combinedInferImages, null)
+                : new ModuleIO(new List<ModuleImage>(), new JArray());
+
+            var combinedImagesOut = combinedIo != null ? (combinedIo.ImageList ?? new List<ModuleImage>()) : new List<ModuleImage>();
+            if (sourceByInferImage != null)
+            {
+                for (int i = 0; i < combinedImagesOut.Count; i++)
+                {
+                    ModuleImage srcImg;
+                    if (combinedImagesOut[i] != null && sourceByInferImage.TryGetValue(combinedImagesOut[i], out srcImg))
+                    {
+                        combinedImagesOut[i] = srcImg;
+                    }
+                }
+            }
+
+            Dictionary<int, List<ModuleImage>> laneOutImages;
+            Dictionary<int, JArray> laneGenResults;
+            SplitBatchOutputsByLane(
+                new ModuleIO(combinedImagesOut, combinedIo != null ? combinedIo.ResultList : new JArray()),
+                targetMaxLane,
+                flatToLaneLocal,
+                out laneOutImages,
+                out laneGenResults);
+
+            ExtraOutputs.Clear();
+            ModuleIO mainIo = null;
+            for (int laneId = 0; laneId <= targetMaxLane; laneId++)
+            {
+                var inCh = laneInputs.ContainsKey(laneId) ? laneInputs[laneId] : null;
+                var inRes = inCh != null ? inCh.ResultList : null;
+                var laneIo = FinalizeOcrLane(laneOutImages[laneId], laneGenResults[laneId], inRes);
+                if (laneId == 0) mainIo = laneIo;
+                else ExtraOutputs.Add(new ModuleChannel(laneIo.ImageList, laneIo.ResultList));
+            }
+            return mainIo ?? new ModuleIO(new List<ModuleImage>(), new JArray());
+        }
+
+        private ModuleIO ProcessSingleOcrLane(List<ModuleImage> imageList, JArray resultList)
+        {
             var sourceImages = imageList ?? new List<ModuleImage>();
             if (sourceImages.Count == 0)
             {
                 return new ModuleIO(new List<ModuleImage>(), CloneResultList(resultList));
             }
-            var inferImages = sourceImages;
-            Dictionary<ModuleImage, ModuleImage> sourceByInferImage = null;
-            if (ReadBoolProperty("use_affine_img", true))
-            {
-                inferImages = new List<ModuleImage>(sourceImages.Count);
-                sourceByInferImage = new Dictionary<ModuleImage, ModuleImage>();
-                foreach (var sourceImage in sourceImages)
-                {
-                    if (sourceImage == null || sourceImage.AffineImage == null || sourceImage.AffineImage.Empty())
-                    {
-                        inferImages.Add(sourceImage);
-                        continue;
-                    }
+            Dictionary<ModuleImage, ModuleImage> sourceByInferImage;
+            var inferImages = ClsModel.PrepareInferenceImages(
+                sourceImages,
+                ReadBoolProperty("use_affine_img", true),
+                out sourceByInferImage);
 
-                    var inferImage = new ModuleImage(
-                        sourceImage.AffineImage,
-                        sourceImage.OriginalImage,
-                        sourceImage.TransformState,
-                        sourceImage.OriginalIndex)
-                    {
-                        AffineImage = sourceImage.AffineImage,
-                        UniqueId = sourceImage.UniqueId,
-                        SlidingMeta = sourceImage.SlidingMeta != null ? (JObject)sourceImage.SlidingMeta.DeepClone() : null
-                    };
-                    inferImages.Add(inferImage);
-                    sourceByInferImage[inferImage] = sourceImage;
-                }
-            }
-
-            var baseIo = base.Process(inferImages, resultList);
+            var baseIo = base.ProcessSingleLane(inferImages, null);
             var imagesOut = baseIo != null ? (baseIo.ImageList ?? new List<ModuleImage>()) : new List<ModuleImage>();
             var resultsOut = baseIo != null ? (baseIo.ResultList ?? new JArray()) : new JArray();
 
-            int n = Math.Min(resultsOut.Count, imagesOut.Count);
+            if (sourceByInferImage != null)
+            {
+                for (int i = 0; i < imagesOut.Count; i++)
+                {
+                    ModuleImage sourceImage;
+                    if (imagesOut[i] != null && sourceByInferImage.TryGetValue(imagesOut[i], out sourceImage))
+                    {
+                        imagesOut[i] = sourceImage;
+                    }
+                }
+            }
+            return FinalizeOcrLane(imagesOut, resultsOut, resultList);
+        }
+
+        private ModuleIO FinalizeOcrLane(List<ModuleImage> imagesOut, JArray resultsOut, JArray inResultList)
+        {
+            var safeImages = imagesOut ?? new List<ModuleImage>();
+            var safeResults = resultsOut ?? new JArray();
+            if (safeImages.Count == 0 && (inResultList == null || inResultList.Count == 0))
+            {
+                return new ModuleIO(safeImages, safeResults);
+            }
+
+            int n = Math.Min(safeResults.Count, safeImages.Count);
             for (int i = 0; i < n; i++)
             {
-                var entry = resultsOut[i] as JObject;
+                var entry = safeResults[i] as JObject;
                 if (entry == null) continue;
                 var samples = entry["sample_results"] as JArray;
                 if (samples == null) continue;
 
-                var imgMat = imagesOut[i] != null ? imagesOut[i].ImageObject : null;
+                var imgMat = safeImages[i] != null ? safeImages[i].ImageObject : null;
                 int iw = imgMat != null ? Math.Max(1, imgMat.Width) : 1;
                 int ih = imgMat != null ? Math.Max(1, imgMat.Height) : 1;
 
@@ -853,7 +1106,7 @@ namespace DlcvModules
             }
 
             var ocrTextByIndex = new Dictionary<int, string>();
-            foreach (var token in resultsOut)
+            foreach (var token in safeResults)
             {
                 var entry = token as JObject;
                 var samples = entry != null ? entry["sample_results"] as JArray : null;
@@ -881,22 +1134,10 @@ namespace DlcvModules
                 }
             }
 
-            if (sourceByInferImage != null)
-            {
-                for (int i = 0; i < imagesOut.Count; i++)
-                {
-                    ModuleImage sourceImage;
-                    if (imagesOut[i] != null && sourceByInferImage.TryGetValue(imagesOut[i], out sourceImage))
-                    {
-                        imagesOut[i] = sourceImage;
-                    }
-                }
-            }
-
-            if (resultList != null && resultList.Count > 0)
+            if (inResultList != null && inResultList.Count > 0)
             {
                 var overlaidResults = new JArray();
-                foreach (var token in resultList)
+                foreach (var token in inResultList)
                 {
                     var sourceEntry = token as JObject;
                     var overlaidEntry = sourceEntry != null ? (JObject)sourceEntry.DeepClone() : null;
@@ -917,29 +1158,10 @@ namespace DlcvModules
                     }
                     overlaidResults.Add(overlaidEntry != null ? (JToken)overlaidEntry : token.DeepClone());
                 }
-                return new ModuleIO(imagesOut, overlaidResults);
+                return new ModuleIO(safeImages, overlaidResults);
             }
 
-            return new ModuleIO(imagesOut, resultsOut);
-        }
-
-        private bool ReadBoolProperty(string key, bool defaultValue)
-        {
-            if (Properties == null || !Properties.TryGetValue(key, out object raw) || raw == null) return defaultValue;
-            try
-            {
-                if (raw is bool value) return value;
-                if (raw is string text)
-                {
-                    if (bool.TryParse(text, out bool parsedBool)) return parsedBool;
-                    if (int.TryParse(text, out int parsedInt)) return parsedInt != 0;
-                }
-                return Convert.ToBoolean(raw);
-            }
-            catch
-            {
-                return defaultValue;
-            }
+            return new ModuleIO(safeImages, safeResults);
         }
 	}
 }

@@ -210,6 +210,25 @@ class DetModelModule : public BaseModelModule {
 public:
     using BaseModelModule::BaseModelModule;
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override;
+
+protected:
+    ModuleIO ProcessSingleLane(const std::vector<ModuleImage>& imageList, const Json& resultList);
+    bool ShouldUseMultiLane() const;
+    std::map<int, ModuleChannel> GatherLaneInputs(
+        const std::vector<ModuleImage>& imageList,
+        const Json& resultList,
+        int& targetMaxLane) const;
+    static void FlattenValidImagesForBatch(
+        const std::map<int, ModuleChannel>& laneInputs,
+        int targetMaxLane,
+        std::vector<ModuleImage>& combinedImages,
+        std::vector<std::pair<int, int>>& flatToLaneLocal);
+    static void SplitBatchOutputsByLane(
+        const ModuleIO& combinedIo,
+        int targetMaxLane,
+        const std::vector<std::pair<int, int>>& flatToLaneLocal,
+        std::map<int, std::vector<ModuleImage>>& laneOutImages,
+        std::map<int, Json>& laneGenResults);
 };
 
 class RotatedBBoxModelModule : public DetModelModule { public: using DetModelModule::DetModelModule; };
