@@ -588,15 +588,14 @@ static void KeepTopKByScore(Json& samples, int topK) {
     samples = std::move(trimmed);
 }
 
-bool DetModelModule::ShouldUseMultiLane() const {
-    if (!ExtraInputsIn.empty()) return true;
-    return ReadBool("multi_input", false);
-}
+namespace {
 
-std::map<int, ModuleChannel> DetModelModule::GatherLaneInputs(
+std::map<int, ModuleChannel> GatherLaneInputs(
+    const DetModelModule& mod,
     const std::vector<ModuleImage>& imageList,
     const Json& resultList,
-    int& targetMaxLane) const {
+    bool multiEnabled,
+    int& targetMaxLane) {
     std::map<int, ModuleChannel> lanes;
     ModuleChannel ch0;
     ch0.ImageList = imageList;
@@ -604,39 +603,48 @@ std::map<int, ModuleChannel> DetModelModule::GatherLaneInputs(
     lanes[0] = std::move(ch0);
 
     int maxLane = 0;
-    for (size_t i = 0; i < ExtraInputsIn.size(); i++) {
-        const int laneIdx = (i < ExtraInputPairIndices.size() && ExtraInputPairIndices[i] > 0)
-            ? ExtraInputPairIndices[i]
+    const auto& extraIn = mod.ExtraInputsIn;
+    const auto& pairIndices = mod.ExtraInputPairIndices;
+    for (size_t i = 0; i < extraIn.size(); i++) {
+        const int laneIdx = (i < pairIndices.size() && pairIndices[i] > 0)
+            ? pairIndices[i]
             : static_cast<int>(i + 1);
         if (laneIdx > maxLane) maxLane = laneIdx;
-        lanes[laneIdx] = ExtraInputsIn[i];
+        lanes[laneIdx] = extraIn[i];
     }
-    const bool multiEnabled = ReadBool("multi_input", false);
     targetMaxLane = std::max(maxLane, multiEnabled ? 1 : 0);
     return lanes;
 }
 
-void DetModelModule::FlattenValidImagesForBatch(
+void FlattenValidImagesForBatch(
     const std::map<int, ModuleChannel>& laneInputs,
     int targetMaxLane,
-    std::vector<ModuleImage>& combinedImages,
+    bool swapAffineImage,
+    std::vector<ModuleImage>& combinedSource,
+    std::vector<ModuleImage>& combinedInfer,
     std::vector<std::pair<int, int>>& flatToLaneLocal) {
-    combinedImages.clear();
+    combinedSource.clear();
+    combinedInfer.clear();
     flatToLaneLocal.clear();
     for (int laneId = 0; laneId <= targetMaxLane; laneId++) {
         auto it = laneInputs.find(laneId);
         if (it == laneInputs.end()) continue;
         int localValidIdx = 0;
-        for (const auto& img : it->second.ImageList) {
-            if (img.ImageObject.empty()) continue;
-            combinedImages.push_back(img);
+        for (const auto& srcWrap : it->second.ImageList) {
+            ModuleImage inferWrap = srcWrap;
+            if (swapAffineImage && !srcWrap.AffineImage.empty()) {
+                inferWrap.ImageObject = srcWrap.AffineImage;
+            }
+            if (inferWrap.ImageObject.empty()) continue;
+            combinedSource.push_back(srcWrap);
+            combinedInfer.push_back(std::move(inferWrap));
             flatToLaneLocal.emplace_back(laneId, localValidIdx);
             localValidIdx += 1;
         }
     }
 }
 
-void DetModelModule::SplitBatchOutputsByLane(
+void SplitBatchOutputsByLane(
     const ModuleIO& combinedIo,
     int targetMaxLane,
     const std::vector<std::pair<int, int>>& flatToLaneLocal,
@@ -649,8 +657,7 @@ void DetModelModule::SplitBatchOutputsByLane(
         laneGenResults[laneId] = Json::array();
     }
     for (size_t flatIdx = 0; flatIdx < combinedIo.ImageList.size() && flatIdx < flatToLaneLocal.size(); flatIdx++) {
-        const int laneId = flatToLaneLocal[flatIdx].first;
-        laneOutImages[laneId].push_back(combinedIo.ImageList[flatIdx]);
+        laneOutImages[flatToLaneLocal[flatIdx].first].push_back(combinedIo.ImageList[flatIdx]);
     }
     if (combinedIo.ResultList.is_array()) {
         int fallbackIdx = 0;
@@ -659,7 +666,9 @@ void DetModelModule::SplitBatchOutputsByLane(
                 fallbackIdx += 1;
                 continue;
             }
-            const int flatIdx = entry.value("index", fallbackIdx);
+            const int flatIdx = (entry.contains("index") && entry.at("index").is_number_integer())
+                ? entry.at("index").get<int>()
+                : fallbackIdx;
             fallbackIdx += 1;
             if (flatIdx < 0 || flatIdx >= static_cast<int>(flatToLaneLocal.size())) continue;
             const auto& mapped = flatToLaneLocal[static_cast<size_t>(flatIdx)];
@@ -670,34 +679,109 @@ void DetModelModule::SplitBatchOutputsByLane(
     }
 }
 
-ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, const Json& resultList) {
-    if (!ShouldUseMultiLane()) {
+ModuleIO OverlayCategoryByIndex(
+    std::vector<ModuleImage> imagesOut,
+    Json resultsOut,
+    const Json& inResultList,
+    const std::unordered_map<int, std::string>& labelByIndex) {
+    if (inResultList.is_array() && !inResultList.empty()) {
+        Json overlaidResults = Json::array();
+        for (const auto& token : inResultList) {
+            Json overlaid = token;
+            if (overlaid.is_object() && overlaid.value("type", std::string()) == "local") {
+                const int index = (overlaid.contains("index") && overlaid.at("index").is_number_integer())
+                    ? overlaid.at("index").get<int>()
+                    : -1;
+                const auto labelIt = labelByIndex.find(index);
+                if (labelIt != labelByIndex.end()
+                    && overlaid.contains("sample_results")
+                    && overlaid["sample_results"].is_array()) {
+                    for (auto& sample : overlaid["sample_results"]) {
+                        if (sample.is_object()) sample["category_name"] = labelIt->second;
+                    }
+                }
+            }
+            overlaidResults.push_back(std::move(overlaid));
+        }
+        return ModuleIO{ std::move(imagesOut), std::move(overlaidResults), Json::array() };
+    }
+    return ModuleIO{ std::move(imagesOut), std::move(resultsOut), Json::array() };
+}
+
+} // namespace
+
+ModuleIO DetModelModule::RunMultiLane(
+    const std::vector<ModuleImage>& imageList,
+    const Json& resultList,
+    bool swapAffineImage,
+    const LaneFinalizeFn& finalizeLane) {
+    const bool hasExtraIn = !ExtraInputsIn.empty();
+    const bool multiEnabled = ReadBool("multi_input", false);
+    if (!hasExtraIn && !multiEnabled) {
         ExtraOutputs.clear();
-        return ProcessSingleLane(imageList, resultList);
+        if (finalizeLane && imageList.empty()) {
+            return ModuleIO{ {}, (resultList.is_array() && !resultList.empty()) ? resultList : Json::array() };
+        }
+        std::vector<ModuleImage> inferImages = imageList;
+        if (swapAffineImage) {
+            for (auto& image : inferImages) {
+                if (!image.AffineImage.empty()) image.ImageObject = image.AffineImage;
+            }
+        }
+        ModuleIO io = ProcessSingleLane(inferImages, finalizeLane ? Json::array() : resultList);
+        if (swapAffineImage) {
+            const size_t count = std::min(io.ImageList.size(), imageList.size());
+            for (size_t i = 0; i < count; i++) io.ImageList[i] = imageList[i];
+        }
+        return finalizeLane
+            ? finalizeLane(std::move(io.ImageList), std::move(io.ResultList), resultList)
+            : io;
     }
 
     int targetMaxLane = 0;
-    const auto laneInputs = GatherLaneInputs(imageList, resultList, targetMaxLane);
-    std::vector<ModuleImage> combinedImages;
+    const auto laneInputs = GatherLaneInputs(*this, imageList, resultList, multiEnabled, targetMaxLane);
+    std::vector<ModuleImage> combinedSource;
+    std::vector<ModuleImage> combinedInfer;
     std::vector<std::pair<int, int>> flatToLaneLocal;
-    FlattenValidImagesForBatch(laneInputs, targetMaxLane, combinedImages, flatToLaneLocal);
+    FlattenValidImagesForBatch(laneInputs, targetMaxLane, swapAffineImage, combinedSource, combinedInfer, flatToLaneLocal);
 
-    ModuleIO combinedIo = combinedImages.empty()
+    ModuleIO combinedIo = combinedInfer.empty()
         ? ModuleIO{ {}, Json::array() }
-        : ProcessSingleLane(combinedImages, Json::array());
+        : ProcessSingleLane(combinedInfer, Json::array());
+    if (swapAffineImage) {
+        const size_t count = std::min(combinedIo.ImageList.size(), combinedSource.size());
+        for (size_t i = 0; i < count; i++) combinedIo.ImageList[i] = combinedSource[i];
+    }
 
     std::map<int, std::vector<ModuleImage>> laneOutImages;
     std::map<int, Json> laneGenResults;
     SplitBatchOutputsByLane(combinedIo, targetMaxLane, flatToLaneLocal, laneOutImages, laneGenResults);
 
     ExtraOutputs.clear();
-    for (int laneId = 1; laneId <= targetMaxLane; laneId++) {
-        ModuleChannel ch;
-        ch.ImageList = std::move(laneOutImages[laneId]);
-        ch.ResultList = std::move(laneGenResults[laneId]);
-        ExtraOutputs.push_back(std::move(ch));
+    ModuleIO mainIo;
+    for (int laneId = 0; laneId <= targetMaxLane; laneId++) {
+        ModuleIO laneIo;
+        if (finalizeLane) {
+            const auto inIt = laneInputs.find(laneId);
+            const Json inRes = (inIt != laneInputs.end()) ? inIt->second.ResultList : Json::array();
+            laneIo = finalizeLane(std::move(laneOutImages[laneId]), std::move(laneGenResults[laneId]), inRes);
+        } else {
+            laneIo = ModuleIO(std::move(laneOutImages[laneId]), std::move(laneGenResults[laneId]), Json::array());
+        }
+        if (laneId == 0) {
+            mainIo = std::move(laneIo);
+        } else {
+            ModuleChannel ch;
+            ch.ImageList = std::move(laneIo.ImageList);
+            ch.ResultList = std::move(laneIo.ResultList);
+            ExtraOutputs.push_back(std::move(ch));
+        }
     }
-    return ModuleIO(std::move(laneOutImages[0]), std::move(laneGenResults[0]), Json::array());
+    return mainIo;
+}
+
+ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, const Json& resultList) {
+    return RunMultiLane(imageList, resultList);
 }
 
 ModuleIO DetModelModule::ProcessSingleLane(const std::vector<ModuleImage>& imageList, const Json& /*resultList*/) {
@@ -913,98 +997,18 @@ static ModuleIO FinalizeClsLane(
     }
 
     EnsureBboxForAllSamples(imagesOut, resultsOut);
-
-    if (inResultList.is_array() && !inResultList.empty()) {
-        Json overlaidResults = Json::array();
-        for (const auto& token : inResultList) {
-            Json overlaid = token;
-            if (overlaid.is_object() && overlaid.value("type", std::string()) == "local") {
-                const int index = overlaid.value("index", -1);
-                const auto categoryIt = categoryByIndex.find(index);
-                if (categoryIt != categoryByIndex.end()
-                    && overlaid.contains("sample_results")
-                    && overlaid["sample_results"].is_array()) {
-                    for (auto& sample : overlaid["sample_results"]) {
-                        if (sample.is_object()) sample["category_name"] = categoryIt->second;
-                    }
-                }
-            }
-            overlaidResults.push_back(std::move(overlaid));
-        }
-        return ModuleIO{ std::move(imagesOut), std::move(overlaidResults), Json::array() };
-    }
-
-    return ModuleIO{ std::move(imagesOut), std::move(resultsOut), Json::array() };
+    return OverlayCategoryByIndex(std::move(imagesOut), std::move(resultsOut), inResultList, categoryByIndex);
 }
 
 ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, const Json& resultList) {
-    const bool useAffineImage = ReadBool("use_affine_img", true);
     const int topK = std::max(0, ReadInt("top_k", 1));
-    if (!ShouldUseMultiLane()) {
-        ExtraOutputs.clear();
-        if (imageList.empty()) {
-            return ModuleIO{ {}, (resultList.is_array() && !resultList.empty()) ? resultList : Json::array() };
-        }
-        std::vector<ModuleImage> inferImages = imageList;
-        if (useAffineImage) {
-            for (auto& image : inferImages) {
-                if (!image.AffineImage.empty()) image.ImageObject = image.AffineImage;
-            }
-        }
-        ModuleIO baseIo = DetModelModule::ProcessSingleLane(inferImages, Json::array());
-        if (useAffineImage) {
-            const size_t count = std::min(baseIo.ImageList.size(), imageList.size());
-            for (size_t i = 0; i < count; i++) baseIo.ImageList[i] = imageList[i];
-        }
-        return FinalizeClsLane(std::move(baseIo.ImageList), std::move(baseIo.ResultList), resultList, topK);
-    }
-
-    int targetMaxLane = 0;
-    const auto laneInputs = GatherLaneInputs(imageList, resultList, targetMaxLane);
-    std::vector<ModuleImage> combinedSourceImages;
-    std::vector<std::pair<int, int>> flatToLaneLocal;
-    FlattenValidImagesForBatch(laneInputs, targetMaxLane, combinedSourceImages, flatToLaneLocal);
-
-    std::vector<ModuleImage> combinedInferImages = combinedSourceImages;
-    if (useAffineImage) {
-        for (auto& image : combinedInferImages) {
-            if (!image.AffineImage.empty()) image.ImageObject = image.AffineImage;
-        }
-    }
-
-    ModuleIO combinedIo = combinedInferImages.empty()
-        ? ModuleIO{ {}, Json::array() }
-        : DetModelModule::ProcessSingleLane(combinedInferImages, Json::array());
-
-    if (useAffineImage) {
-        const size_t count = std::min(combinedIo.ImageList.size(), combinedSourceImages.size());
-        for (size_t i = 0; i < count; i++) combinedIo.ImageList[i] = combinedSourceImages[i];
-    }
-
-    std::map<int, std::vector<ModuleImage>> laneOutImages;
-    std::map<int, Json> laneGenResults;
-    SplitBatchOutputsByLane(combinedIo, targetMaxLane, flatToLaneLocal, laneOutImages, laneGenResults);
-
-    ExtraOutputs.clear();
-    ModuleIO mainIo;
-    for (int laneId = 0; laneId <= targetMaxLane; laneId++) {
-        const auto inIt = laneInputs.find(laneId);
-        const Json inRes = (inIt != laneInputs.end()) ? inIt->second.ResultList : Json::array();
-        ModuleIO laneIo = FinalizeClsLane(
-            std::move(laneOutImages[laneId]),
-            std::move(laneGenResults[laneId]),
-            inRes,
-            topK);
-        if (laneId == 0) {
-            mainIo = std::move(laneIo);
-        } else {
-            ModuleChannel ch;
-            ch.ImageList = std::move(laneIo.ImageList);
-            ch.ResultList = std::move(laneIo.ResultList);
-            ExtraOutputs.push_back(std::move(ch));
-        }
-    }
-    return mainIo;
+    return RunMultiLane(
+        imageList,
+        resultList,
+        ReadBool("use_affine_img", true),
+        [topK](std::vector<ModuleImage> imgs, Json res, const Json& inRes) {
+            return FinalizeClsLane(std::move(imgs), std::move(res), inRes, topK);
+        });
 }
 
 static ModuleIO FinalizeOcrLane(
@@ -1039,95 +1043,11 @@ static ModuleIO FinalizeOcrLane(
         }
     }
 
-    if (inResultList.is_array() && !inResultList.empty()) {
-        Json overlaidResults = Json::array();
-        for (const auto& token : inResultList) {
-            Json overlaid = token;
-            if (overlaid.is_object() && overlaid.value("type", std::string()) == "local") {
-                const int index = overlaid.value("index", -1);
-                const auto textIt = ocrTextByIndex.find(index);
-                if (textIt != ocrTextByIndex.end()
-                    && overlaid.contains("sample_results")
-                    && overlaid["sample_results"].is_array()) {
-                    for (auto& sample : overlaid["sample_results"]) {
-                        if (sample.is_object()) sample["category_name"] = textIt->second;
-                    }
-                }
-            }
-            overlaidResults.push_back(std::move(overlaid));
-        }
-        return ModuleIO{ std::move(imagesOut), std::move(overlaidResults), Json::array() };
-    }
-
-    return ModuleIO{ std::move(imagesOut), std::move(resultsOut), Json::array() };
+    return OverlayCategoryByIndex(std::move(imagesOut), std::move(resultsOut), inResultList, ocrTextByIndex);
 }
 
 ModuleIO OcrModelModule::Process(const std::vector<ModuleImage>& imageList, const Json& resultList) {
-    const bool useAffineImage = ReadBool("use_affine_img", true);
-    if (!ShouldUseMultiLane()) {
-        ExtraOutputs.clear();
-        if (imageList.empty()) {
-            return ModuleIO{ {}, (resultList.is_array() && !resultList.empty()) ? resultList : Json::array() };
-        }
-        std::vector<ModuleImage> inferImages = imageList;
-        if (useAffineImage) {
-            for (auto& image : inferImages) {
-                if (!image.AffineImage.empty()) image.ImageObject = image.AffineImage;
-            }
-        }
-        ModuleIO baseIo = DetModelModule::ProcessSingleLane(inferImages, Json::array());
-        if (useAffineImage) {
-            const size_t count = std::min(baseIo.ImageList.size(), imageList.size());
-            for (size_t i = 0; i < count; i++) baseIo.ImageList[i] = imageList[i];
-        }
-        return FinalizeOcrLane(std::move(baseIo.ImageList), std::move(baseIo.ResultList), resultList);
-    }
-
-    int targetMaxLane = 0;
-    const auto laneInputs = GatherLaneInputs(imageList, resultList, targetMaxLane);
-    std::vector<ModuleImage> combinedSourceImages;
-    std::vector<std::pair<int, int>> flatToLaneLocal;
-    FlattenValidImagesForBatch(laneInputs, targetMaxLane, combinedSourceImages, flatToLaneLocal);
-
-    std::vector<ModuleImage> combinedInferImages = combinedSourceImages;
-    if (useAffineImage) {
-        for (auto& image : combinedInferImages) {
-            if (!image.AffineImage.empty()) image.ImageObject = image.AffineImage;
-        }
-    }
-
-    ModuleIO combinedIo = combinedInferImages.empty()
-        ? ModuleIO{ {}, Json::array() }
-        : DetModelModule::ProcessSingleLane(combinedInferImages, Json::array());
-
-    if (useAffineImage) {
-        const size_t count = std::min(combinedIo.ImageList.size(), combinedSourceImages.size());
-        for (size_t i = 0; i < count; i++) combinedIo.ImageList[i] = combinedSourceImages[i];
-    }
-
-    std::map<int, std::vector<ModuleImage>> laneOutImages;
-    std::map<int, Json> laneGenResults;
-    SplitBatchOutputsByLane(combinedIo, targetMaxLane, flatToLaneLocal, laneOutImages, laneGenResults);
-
-    ExtraOutputs.clear();
-    ModuleIO mainIo;
-    for (int laneId = 0; laneId <= targetMaxLane; laneId++) {
-        const auto inIt = laneInputs.find(laneId);
-        const Json inRes = (inIt != laneInputs.end()) ? inIt->second.ResultList : Json::array();
-        ModuleIO laneIo = FinalizeOcrLane(
-            std::move(laneOutImages[laneId]),
-            std::move(laneGenResults[laneId]),
-            inRes);
-        if (laneId == 0) {
-            mainIo = std::move(laneIo);
-        } else {
-            ModuleChannel ch;
-            ch.ImageList = std::move(laneIo.ImageList);
-            ch.ResultList = std::move(laneIo.ResultList);
-            ExtraOutputs.push_back(std::move(ch));
-        }
-    }
-    return mainIo;
+    return RunMultiLane(imageList, resultList, ReadBool("use_affine_img", true), FinalizeOcrLane);
 }
 
 // 注册

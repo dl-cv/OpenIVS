@@ -924,19 +924,28 @@ namespace DlcvCSharpTest
                     {'id':3,'order':2,'type':'input/build_results','properties':{'category_name':'L3','bbox_x':4,'bbox_y':4,'bbox_w':12,'bbox_h':12},'inputs':[{'type':'image_chan','link':2}],'outputs':[{'type':'image_chan','links':[12]},{'type':'result_chan','links':[]}]}
                 ]");
                 var detNode = JObject.Parse(@"{'id':4,'order':3,'type':'model/det','properties':{'model_path':'mock.dvt','multi_input':true},
-                        'inputs':[{'name':'image','type':'image_chan','link':11},{'name':'image_2','type':'image_chan','link':-1},{'name':'image_3','type':'image_chan','link':12}],
+                        'inputs':[{'name':'image','type':'image_chan','link':11},{'name':'image_2','type':'image_chan','link':null},{'name':'image_3','type':'image_chan','link':12}],
                         'outputs':[{'name':'image','type':'image_chan','links':[]},{'name':'results','type':'result_chan','links':[]},{'name':'image_2','type':'image_chan','links':[]},{'name':'results_2','type':'result_chan','links':[]},{'name':'image_3','type':'image_chan','links':[]},{'name':'results_3','type':'result_chan','links':[]}]}").ToObject<Dictionary<string, object>>();
                 var exec = new GraphExecutor(srcNodes.ToObject<List<Dictionary<string, object>>>(), context);
                 exec.Run();
                 var collectMethod = typeof(GraphExecutor).GetMethod("CollectInputPairs", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
                 Require(collectMethod != null, "CollectInputPairs 方法存在");
-                var pairs = (Dictionary<int, ModuleChannel>)collectMethod.Invoke(exec, new object[] { detNode, new Dictionary<int, Tuple<int, int>> { { 11, Tuple.Create(2, 0) }, { 12, Tuple.Create(3, 0) } } });
-                Require(pairs.ContainsKey(0) && !pairs.ContainsKey(1) && pairs.ContainsKey(2), "model/det 稀疏输入第 1 路与第 3 路应映射为 pairIdx=0 和 pairIdx=2");
+                var pairs = (Dictionary<int, ModuleChannel>)collectMethod.Invoke(exec, new object[] { detNode, new Dictionary<int, Tuple<int, int>> { { 0, Tuple.Create(1, 0) }, { 11, Tuple.Create(2, 0) }, { 12, Tuple.Create(3, 0) } } });
+                Require(pairs.ContainsKey(0) && !pairs.ContainsKey(1) && pairs.ContainsKey(2), "model/det 稀疏 null 连线应映射为 pairIdx=0 和 pairIdx=2，绝不串取 0 号连线");
+
+                // 离线验证 ClsModel 仅提供 AffineImage 时（ImageObject 为空）在 multi_input 下不跳过，并按路独立叠写
+                var emptyBaseA = new Mat();
+                var affineA = new Mat(24, 24, MatType.CV_8UC3, new Scalar(10, 20, 30));
+                var wrapAffine = new ModuleImage(emptyBaseA, new Mat(24, 24, MatType.CV_8UC3), new DlcvModules.TransformationState(24, 24), 0) { AffineImage = affineA };
+                var prepareFn = typeof(ClsModel).GetMethod("PrepareInferenceImages", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                var prepArgs = new object[] { new List<ModuleImage> { wrapAffine }, true, null };
+                var prepared = (List<ModuleImage>)prepareFn.Invoke(null, prepArgs);
+                Require(prepared.Count == 1 && !prepared[0].ImageObject.Empty(), "ClsModel AffineImage 替换应在空图过滤前完成");
 
                 // 验证 ClsModel/OCRModel 双输入端口仍按 ii/2 映射到 0 与 1
                 detNode["type"] = "model/cls";
-                detNode["inputs"] = JArray.Parse("[{'name':'image','type':'image_chan','link':11},{'name':'results','type':'result_chan','link':-1},{'name':'image_2','type':'image_chan','link':12},{'name':'results_2','type':'result_chan','link':-1}]");
-                var clsPairs = (Dictionary<int, ModuleChannel>)collectMethod.Invoke(exec, new object[] { detNode, new Dictionary<int, Tuple<int, int>> { { 11, Tuple.Create(2, 0) }, { 12, Tuple.Create(3, 0) } } });
+                detNode["inputs"] = JArray.Parse("[{'name':'image','type':'image_chan','link':11},{'name':'results','type':'result_chan','link':null},{'name':'image_2','type':'image_chan','link':12},{'name':'results_2','type':'result_chan','link':null}]");
+                var clsPairs = (Dictionary<int, ModuleChannel>)collectMethod.Invoke(exec, new object[] { detNode, new Dictionary<int, Tuple<int, int>> { { 0, Tuple.Create(1, 0) }, { 11, Tuple.Create(2, 0) }, { 12, Tuple.Create(3, 0) } } });
                 Require(clsPairs.ContainsKey(0) && clsPairs.ContainsKey(1), "model/cls 双输入应按 ii/2 映射为 0 和 1");
             }
         }
@@ -998,6 +1007,22 @@ namespace DlcvCSharpTest
                 var lane1Res = (JArray)JObject.FromObject(byNode["4"])["by_image"][0]["results"];
                 var lane2Res = (JArray)JObject.FromObject(byNode["5"])["by_image"][0]["results"];
                 Require(lane1Res.Count == baseA.Count && lane2Res.Count == baseB.Count, "C# 双路 DVT 推理每路检出数量应与单路完全一致");
+                Action<JArray, JArray, string> assertDetEqual = (actual, expected, laneLabel) =>
+                {
+                    for (int k = 0; k < expected.Count; k++)
+                    {
+                        Require(string.Equals(actual[k].Value<string>("category_name"), expected[k].Value<string>("category_name"), StringComparison.Ordinal),
+                            laneLabel + " 检出类别名与单路一致");
+                        var ba = (JArray)actual[k]["bbox"];
+                        var be = (JArray)expected[k]["bbox"];
+                        for (int b = 0; b < be.Count; b++)
+                        {
+                            Require(Math.Abs(ba[b].Value<double>() - be[b].Value<double>()) < 1e-3, laneLabel + " 检出 bbox 与单路一致");
+                        }
+                    }
+                };
+                assertDetEqual(lane1Res, baseA, "Lane1");
+                assertDetEqual(lane2Res, baseB, "Lane2");
             }
         }
 

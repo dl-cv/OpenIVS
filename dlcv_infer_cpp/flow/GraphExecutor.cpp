@@ -277,8 +277,7 @@ static bool IsSingleImageMultiLaneModel(const Json& node, const std::vector<Json
         typeLower == "model/det" ||
         typeLower == "model/rotated_bbox" ||
         typeLower == "model/instance_seg" ||
-        typeLower == "model/semantic_seg" ||
-        typeLower == "model/det_onnx";
+        typeLower == "model/semantic_seg";
     if (!isSingleImageModel) return false;
     for (const auto& p : inMetaList) {
         if (!p.is_object()) continue;

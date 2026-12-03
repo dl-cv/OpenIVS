@@ -352,6 +352,8 @@ namespace DlcvModules
 
 		private static int SafeToInt(object v, int dv)
 		{
+			if (v == null || v == DBNull.Value) return dv;
+			if (v is JValue jv && jv.Type == JTokenType.Null) return dv;
 			try { return Convert.ToInt32(v); } catch { return dv; }
 		}
 
@@ -462,7 +464,6 @@ namespace DlcvModules
             "model/rotated_bbox",
             "model/instance_seg",
             "model/semantic_seg",
-            "model/det_onnx",
         };
 
         private static bool IsSingleImageMultiLaneModel(Dictionary<string, object> node, List<Dictionary<string, object>> inMetaList)
