@@ -425,7 +425,20 @@ static void AppendOutResultItemTyped(
     const auto& geometryTransform = polygonTransform.empty() ? T_c2o : polygonTransform;
 
     if (d.contains("bbox") && d.at("bbox").is_array()) {
-        const Json& bboxLocal = d.at("bbox");
+        Json bboxLocal = d.at("bbox");
+        if (bboxLocal.size() == 4 && d.value("with_angle", false)) {
+            double angle = -100.0;
+            try {
+                if (d.contains("angle") && d.at("angle").is_number()) {
+                    angle = d.at("angle").get<double>();
+                }
+            } catch (...) {
+                angle = -100.0;
+            }
+            if (angle != -100.0) {
+                bboxLocal = Json::array({ bboxLocal.at(0), bboxLocal.at(1), bboxLocal.at(2), bboxLocal.at(3), angle });
+            }
+        }
         const bool isRot = (bboxLocal.size() == 5);
         if (isRot) {
             Json rboxG = RBoxLocalToGlobal(bboxLocal, geometryTransform);

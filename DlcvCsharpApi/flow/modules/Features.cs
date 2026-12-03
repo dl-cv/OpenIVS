@@ -2454,6 +2454,122 @@ namespace DlcvModules
         {
         }
 
+        internal static Point2f[] ExtractDetectionCorners(JObject det, string callerTag)
+        {
+            if (det == null) return null;
+            var bboxToken = det["bbox"];
+            var bboxArr = bboxToken as JArray;
+            if (bboxArr != null)
+            {
+                if (bboxArr.Count >= 5)
+                {
+                    try
+                    {
+                        double cx = bboxArr[0].Value<double>();
+                        double cy = bboxArr[1].Value<double>();
+                        double rw = bboxArr[2].Value<double>();
+                        double rh = bboxArr[3].Value<double>();
+                        double ra = bboxArr[4].Value<double>();
+                        var rect = new RotatedRect(
+                            new Point2f((float)cx, (float)cy),
+                            new Size2f((float)rw, (float)rh),
+                            (float)(ra * 180.0 / Math.PI));
+                        return rect.Points();
+                    }
+                    catch (Exception ex)
+                    {
+                        if (GlobalDebug.PrintDebug) GlobalDebug.Log($"[{callerTag}] 解析 rbox bbox 失败: {ex.Message}");
+                        return null;
+                    }
+                }
+                if (bboxArr.Count == 4)
+                {
+                    try
+                    {
+                        bool withAngle = det["with_angle"]?.Type == JTokenType.Boolean && det["with_angle"].Value<bool>();
+                        var angleToken = det["angle"];
+                        double angle = (angleToken?.Type == JTokenType.Float || angleToken?.Type == JTokenType.Integer)
+                            ? angleToken.Value<double>()
+                            : -100.0;
+                        if (withAngle && angle != -100.0)
+                        {
+                            double cx = bboxArr[0].Value<double>();
+                            double cy = bboxArr[1].Value<double>();
+                            double rw = bboxArr[2].Value<double>();
+                            double rh = bboxArr[3].Value<double>();
+                            var rect = new RotatedRect(
+                                new Point2f((float)cx, (float)cy),
+                                new Size2f((float)rw, (float)rh),
+                                (float)(angle * 180.0 / Math.PI));
+                            return rect.Points();
+                        }
+
+                        double x1 = bboxArr[0].Value<double>();
+                        double y1 = bboxArr[1].Value<double>();
+                        double bw = bboxArr[2].Value<double>();
+                        double bh = bboxArr[3].Value<double>();
+                        double x2 = x1 + bw;
+                        double y2 = y1 + bh;
+                        return new[]
+                        {
+                            new Point2f((float)x1, (float)y1),
+                            new Point2f((float)x2, (float)y1),
+                            new Point2f((float)x2, (float)y2),
+                            new Point2f((float)x1, (float)y2)
+                        };
+                    }
+                    catch (Exception ex)
+                    {
+                        if (GlobalDebug.PrintDebug) GlobalDebug.Log($"[{callerTag}] 解析 4 元 bbox 失败: {ex.Message}");
+                        return null;
+                    }
+                }
+            }
+            else if (bboxToken is JObject bboxObj && bboxObj["cx"] != null)
+            {
+                try
+                {
+                    double cx = bboxObj.Value<double?>("cx") ?? 0.0;
+                    double cy = bboxObj.Value<double?>("cy") ?? 0.0;
+                    double rw = bboxObj.Value<double?>("w") ?? 0.0;
+                    double rh = bboxObj.Value<double?>("h") ?? 0.0;
+                    double ra = bboxObj["angle"] != null
+                        ? bboxObj.Value<double?>("angle") ?? 0.0
+                        : (bboxObj.Value<double?>("theta") ?? 0.0);
+                    var rect = new RotatedRect(
+                        new Point2f((float)cx, (float)cy),
+                        new Size2f((float)rw, (float)rh),
+                        (float)(ra * 180.0 / Math.PI));
+                    return rect.Points();
+                }
+                catch (Exception ex)
+                {
+                    if (GlobalDebug.PrintDebug) GlobalDebug.Log($"[{callerTag}] 解析 dict rbox bbox 失败: {ex.Message}");
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        internal static void WriteRefittedRBox(JObject dNew, Point2f[] ptsNew)
+        {
+            var rr = Cv2.MinAreaRect(ptsNew);
+            double nangRad = rr.Angle * Math.PI / 180.0;
+            dNew["bbox"] = new JArray(
+                (double)rr.Center.X,
+                (double)rr.Center.Y,
+                (double)rr.Size.Width,
+                (double)rr.Size.Height,
+                nangRad
+            );
+            dNew["with_angle"] = true;
+            dNew["angle"] = nangRad;
+            if (dNew["mask_array"] != null)
+            {
+                dNew.Remove("mask_array");
+            }
+        }
+
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
         {
             var images = imageList ?? new List<ModuleImage>();
@@ -2682,100 +2798,7 @@ namespace DlcvModules
                         }
 
                         var dNew = (JObject)d.DeepClone();
-                        var bboxToken = d["bbox"];
-                        Point2f[] ptsCrop = null;
-
-                        // 支持 rbox 与 xyxy
-                        var bboxArr = bboxToken as JArray;
-                        if (bboxArr != null)
-                        {
-                            if (bboxArr.Count == 5)
-                            {
-                                // 旋转框：[cx, cy, w, h, angle(rad)]
-                                try
-                                {
-                                    double cx = bboxArr[0].Value<double>();
-                                    double cy = bboxArr[1].Value<double>();
-                                    double rw = bboxArr[2].Value<double>();
-                                    double rh = bboxArr[3].Value<double>();
-                                    double ra = bboxArr[4].Value<double>();
-                                    float angDeg = (float)(ra * 180.0 / Math.PI);
-                                    var rect = new RotatedRect(
-                                        new Point2f((float)cx, (float)cy),
-                                        new Size2f((float)rw, (float)rh),
-                                        angDeg);
-                                    ptsCrop = rect.Points();
-                                }
-                                catch (Exception ex)
-                                {
-                                    if (GlobalDebug.PrintDebug)
-                                    {
-                                        GlobalDebug.Log("[ImageRotateByClassification] 解析 rbox bbox 失败: " + ex.Message);
-                                    }
-                                    ptsCrop = null;
-                                }
-                            }
-                            else if (bboxArr.Count == 4)
-                            {
-                                // 普通框（统一按 C# 侧 XYWH）：[x, y, w, h]
-                                try
-                                {
-                                    double x1 = bboxArr[0].Value<double>();
-                                    double y1 = bboxArr[1].Value<double>();
-                                    double bw = bboxArr[2].Value<double>();
-                                    double bh = bboxArr[3].Value<double>();
-                                    double x2 = x1 + bw;
-                                    double y2 = y1 + bh;
-                                    ptsCrop = new[]
-                                    {
-                                        new Point2f((float)x1, (float)y1),
-                                        new Point2f((float)x2, (float)y1),
-                                        new Point2f((float)x2, (float)y2),
-                                        new Point2f((float)x1, (float)y2)
-                                    };
-                                }
-                                catch (Exception ex)
-                                {
-                                    if (GlobalDebug.PrintDebug)
-                                    {
-                                        GlobalDebug.Log("[ImageRotateByClassification] 解析 xywh bbox 失败: " + ex.Message);
-                                    }
-                                    ptsCrop = null;
-                                }
-                            }
-                        }
-                        else
-                        {
-                            var bboxObj = bboxToken as JObject;
-                            if (bboxObj != null && bboxObj["cx"] != null)
-                            {
-                                // dict 形式的旋转框：{cx, cy, w, h, angle/theta}
-                                try
-                                {
-                                    double cx = bboxObj.Value<double?>("cx") ?? 0.0;
-                                    double cy = bboxObj.Value<double?>("cy") ?? 0.0;
-                                    double rw = bboxObj.Value<double?>("w") ?? 0.0;
-                                    double rh = bboxObj.Value<double?>("h") ?? 0.0;
-                                    double ra = bboxObj["angle"] != null
-                                        ? bboxObj.Value<double?>("angle") ?? 0.0
-                                        : (bboxObj.Value<double?>("theta") ?? 0.0);
-                                    float angDeg = (float)(ra * 180.0 / Math.PI);
-                                    var rect = new RotatedRect(
-                                        new Point2f((float)cx, (float)cy),
-                                        new Size2f((float)rw, (float)rh),
-                                        angDeg);
-                                    ptsCrop = rect.Points();
-                                }
-                                catch (Exception ex)
-                                {
-                                    if (GlobalDebug.PrintDebug)
-                                    {
-                                        GlobalDebug.Log("[ImageRotateByClassification] 解析 dict rbox bbox 失败: " + ex.Message);
-                                    }
-                                    ptsCrop = null;
-                                }
-                            }
-                        }
+                        Point2f[] ptsCrop = ExtractDetectionCorners(d, "ImageRotateByClassification");
 
                         if (ptsCrop != null && oldTransform != null)
                         {
@@ -2787,23 +2810,8 @@ namespace DlcvModules
                                 // 2. 再从原图映射到矫正后的新图坐标
                                 var ptsNew = TransformPoints3x3(T_o2n, ptsOrig);
 
-                                // 3. 使用最小外接矩形重新拟合旋转框
-                                var rr = Cv2.MinAreaRect(ptsNew);
-                                double nangRad = rr.Angle * Math.PI / 180.0;
-
-                                dNew["bbox"] = new JArray(
-                                    (double)rr.Center.X,
-                                    (double)rr.Center.Y,
-                                    (double)rr.Size.Width,
-                                    (double)rr.Size.Height,
-                                    nangRad
-                                );
-
-                                // 几何已经变化，mask 不再可靠，移除
-                                if (dNew["mask_array"] != null)
-                                {
-                                    dNew.Remove("mask_array");
-                                }
+                                // 3. 使用最小外接矩形重新拟合旋转框并同步 with_angle/angle
+                                WriteRefittedRBox(dNew, ptsNew);
                             }
                             catch (Exception ex)
                             {
@@ -3637,87 +3645,7 @@ namespace DlcvModules
                         }
 
                         var dNew = (JObject)d.DeepClone();
-                        var bboxToken = d["bbox"];
-                        Point2f[] ptsCrop = null;
-
-                        var bboxArr = bboxToken as JArray;
-                        if (bboxArr != null)
-                        {
-                            if (bboxArr.Count == 5)
-                            {
-                                // 旋转框 [cx, cy, w, h, angle(rad)]
-                                try
-                                {
-                                    double cx = bboxArr[0].Value<double>();
-                                    double cy = bboxArr[1].Value<double>();
-                                    double rw = bboxArr[2].Value<double>();
-                                    double rh = bboxArr[3].Value<double>();
-                                    double ra = bboxArr[4].Value<double>();
-                                    float angDeg = (float)(ra * 180.0 / Math.PI);
-                                    var rect = new RotatedRect(
-                                        new Point2f((float)cx, (float)cy),
-                                        new Size2f((float)rw, (float)rh),
-                                        angDeg);
-                                    ptsCrop = rect.Points();
-                                }
-                                catch
-                                {
-                                    ptsCrop = null;
-                                }
-                            }
-                            else if (bboxArr.Count == 4)
-                            {
-                                // 轴对齐框（统一按 C# 侧 XYWH）[x, y, w, h]
-                                try
-                                {
-                                    double x1 = bboxArr[0].Value<double>();
-                                    double y1 = bboxArr[1].Value<double>();
-                                    double bw = bboxArr[2].Value<double>();
-                                    double bh = bboxArr[3].Value<double>();
-                                    double x2 = x1 + bw;
-                                    double y2 = y1 + bh;
-                                    ptsCrop = new[]
-                                    {
-                                        new Point2f((float)x1, (float)y1),
-                                        new Point2f((float)x2, (float)y1),
-                                        new Point2f((float)x2, (float)y2),
-                                        new Point2f((float)x1, (float)y2)
-                                    };
-                                }
-                                catch
-                                {
-                                    ptsCrop = null;
-                                }
-                            }
-                        }
-                        else
-                        {
-                            var bboxObj = bboxToken as JObject;
-                            if (bboxObj != null && bboxObj["cx"] != null)
-                            {
-                                // dict 形式旋转框 {cx, cy, w, h, angle/theta}
-                                try
-                                {
-                                    double cx = bboxObj.Value<double?>("cx") ?? 0.0;
-                                    double cy = bboxObj.Value<double?>("cy") ?? 0.0;
-                                    double rw = bboxObj.Value<double?>("w") ?? 0.0;
-                                    double rh = bboxObj.Value<double?>("h") ?? 0.0;
-                                    double ra = bboxObj["angle"] != null
-                                        ? bboxObj.Value<double?>("angle") ?? 0.0
-                                        : (bboxObj.Value<double?>("theta") ?? 0.0);
-                                    float angDeg = (float)(ra * 180.0 / Math.PI);
-                                    var rect = new RotatedRect(
-                                        new Point2f((float)cx, (float)cy),
-                                        new Size2f((float)rw, (float)rh),
-                                        angDeg);
-                                    ptsCrop = rect.Points();
-                                }
-                                catch
-                                {
-                                    ptsCrop = null;
-                                }
-                            }
-                        }
+                        Point2f[] ptsCrop = ImageRotateByClassification.ExtractDetectionCorners(d, "RBoxCorrection");
 
                         if (ptsCrop != null)
                         {
@@ -3731,21 +3659,7 @@ namespace DlcvModules
                                     // 2. 原图 -> 旋转后
                                     var ptsNew = TransformPoints2x3(Arot, ptsOrig);
 
-                                    var rr = Cv2.MinAreaRect(ptsNew);
-                                    double nangRad = rr.Angle * Math.PI / 180.0;
-
-                                    dNew["bbox"] = new JArray(
-                                        (double)rr.Center.X,
-                                        (double)rr.Center.Y,
-                                        (double)rr.Size.Width,
-                                        (double)rr.Size.Height,
-                                        nangRad
-                                    );
-
-                                    if (dNew["mask_array"] != null)
-                                    {
-                                        dNew.Remove("mask_array");
-                                    }
+                                    ImageRotateByClassification.WriteRefittedRBox(dNew, ptsNew);
                                 }
                                 catch
                                 {

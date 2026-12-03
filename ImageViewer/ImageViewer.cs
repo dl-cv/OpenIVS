@@ -521,7 +521,7 @@ namespace DLCV
                                 : $"{categoryName}";
                             if (!string.IsNullOrEmpty(label))
                             {
-                                using (Font font = new Font("Microsoft YaHei", fontSize))
+                                using (Font font = CreateLabelFont(fontSize))
                                 {
                                     SizeF textSize = e.Graphics.MeasureString(label, font);
                                     float textTopY = topLeftPadding + topLeftLabelIndex * (textSize.Height + topLeftPadding / 2f);
@@ -609,12 +609,13 @@ namespace DLCV
                             string label = LabelDisplayMode == LabelTextMode.CategoryAndScore
                                 ? $"{categoryName} {score:F2}"
                                 : $"{categoryName}";
-                            using (Font font = new Font("Microsoft YaHei", fontSize))
+                            using (Font font = CreateLabelFont(fontSize))
                             {
                                 SizeF textSize = e.Graphics.MeasureString(label, font);
-                                // 将文本位置放在旋转框上方
-                                float textX = cx - textSize.Width / 2;
-                                float textY = cy - h / 2 - textSize.Height - 2;
+                                // 将文本位置放在旋转框外接矩形上方
+                                PointF textLoc = ComputeRotatedLabelLocation(points, textSize);
+                                float textX = textLoc.X;
+                                float textY = textLoc.Y;
 
                                 using (SolidBrush backgroundBrush = new SolidBrush(Color.FromArgb(160, 0, 0, 0)))
                                 {
@@ -660,7 +661,7 @@ namespace DLCV
                             string label = LabelDisplayMode == LabelTextMode.CategoryAndScore
                                 ? $"{categoryName} {score:F2}"
                                 : $"{categoryName}";
-                            using (Font font = new Font("Microsoft YaHei", fontSize))
+                            using (Font font = CreateLabelFont(fontSize))
                             {
                                 SizeF textSize = e.Graphics.MeasureString(label, font);
                                 float textY = y - textSize.Height - 2;
@@ -690,6 +691,25 @@ namespace DLCV
             {
                 DrawLegacyStatusText(e.Graphics, legacyStatusText);
             }
+        }
+
+        internal static Font CreateLabelFont(float fontSize)
+        {
+            return new Font("Microsoft YaHei", fontSize, GraphicsUnit.Pixel);
+        }
+
+        internal static PointF ComputeRotatedLabelLocation(PointF[] points, SizeF textSize)
+        {
+            float minX = points[0].X;
+            float maxX = points[0].X;
+            float minY = points[0].Y;
+            for (int i = 1; i < points.Length; i++)
+            {
+                if (points[i].X < minX) minX = points[i].X;
+                if (points[i].X > maxX) maxX = points[i].X;
+                if (points[i].Y < minY) minY = points[i].Y;
+            }
+            return new PointF((minX + maxX) / 2f - textSize.Width / 2f, minY - textSize.Height - 2f);
         }
 
         private static void DrawLegacyStatusText(Graphics graphics, string statusText)

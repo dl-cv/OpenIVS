@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include <QColor>
 #include <QFont>
@@ -529,16 +530,22 @@ void ImageViewerWidget::drawResults(QPainter& painter, QString& statusText, bool
             };
 
             QPolygonF polygon;
+            qreal minX = std::numeric_limits<qreal>::max();
+            qreal maxX = std::numeric_limits<qreal>::lowest();
+            qreal minY = std::numeric_limits<qreal>::max();
             for (const QPointF& offset : offsets) {
                 const double x = cx + offset.x() * cosA - offset.y() * sinA;
                 const double y = cy + offset.x() * sinA + offset.y() * cosA;
+                minX = std::min(minX, static_cast<qreal>(x));
+                maxX = std::max(maxX, static_cast<qreal>(x));
+                minY = std::min(minY, static_cast<qreal>(y));
                 polygon << QPointF(x, y);
             }
             drawMask(obj, QRectF(cx - w / 2.0, cy - h / 2.0, w, h), true);
             painter.drawPolygon(polygon);
 
-            const qreal textLeftX = static_cast<qreal>(cx) - labelSize.width() / 2.0;
-            const qreal textTopY = static_cast<qreal>(cy) - h / 2.0 - labelSize.height() - 2.0;
+            const qreal textLeftX = (minX + maxX) / 2.0 - labelSize.width() / 2.0;
+            const qreal textTopY = minY - labelSize.height() - 2.0;
             paintLabelBar(textLeftX, textTopY, label, color);
             continue;
         }

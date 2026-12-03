@@ -90,6 +90,111 @@ namespace DlcvCSharpTest
                     }
                     finally { foreach (var crop in cropped.ImageList) crop.ImageObject.Dispose(); }
                 });
+
+                foreach (int rotDeg in new[] { 0, 90, 180, 270 })
+                {
+                    check($"ImageGeneration->ImageRotateByClassification({rotDeg}度)->ReturnJson 四元旋转框一致性", () =>
+                    {
+                        double cx = 110.0, cy = 75.0, rw = 60.0, rh = 24.0, rAngle = -Math.PI / 6.0;
+                        var original = new List<ModuleImage> { new ModuleImage(image, image, new TransformationState(200, 150), 0) };
+                        var det = Detection(new JArray(cx, cy, rw, rh), true, rAngle);
+                        var cropped = new ImageGeneration(1).Process(original, Entries(det));
+                        try
+                        {
+                            Require(cropped.ImageList.Count == 1, "裁图数量错误");
+                            string clsLabel = rotDeg == 0 ? "0" : rotDeg.ToString();
+                            var clsResults = new JArray(new JObject
+                            {
+                                ["type"] = "local",
+                                ["index"] = 0,
+                                ["origin_index"] = 0,
+                                ["transform"] = cropped.ResultList[0]["transform"],
+                                ["sample_results"] = new JArray(new JObject
+                                {
+                                    ["category_name"] = clsLabel,
+                                    ["category_id"] = 0,
+                                    ["score"] = 0.99,
+                                    ["with_bbox"] = false
+                                })
+                            });
+                            var rotNode = new ImageRotateByClassification(
+                                2,
+                                properties: new Dictionary<string, object>
+                                {
+                                    ["rotate90_labels"] = new List<string> { "90" },
+                                    ["rotate180_labels"] = new List<string> { "180" },
+                                    ["rotate270_labels"] = new List<string> { "270" },
+                                    ["rotate_affine_img"] = true
+                                });
+                            rotNode.ExtraInputsIn.Add(new ModuleChannel(new List<ModuleImage>(), clsResults, null));
+                            var rotated = rotNode.Process(cropped.ImageList, cropped.ResultList);
+                            try
+                            {
+                                Require(rotated.ImageList.Count == 1, "旋转后图像数量错误");
+                                var rotatedDet = (JObject)rotated.ResultList[0]["sample_results"][0];
+                                Require(rotatedDet["with_angle"]?.Value<bool>() == true, "旋转后丢失 with_angle=true");
+                                int boxCount = ((JArray)rotatedDet["bbox"]).Count;
+                                Require(rotDeg == 0 ? (boxCount == 4 || boxCount == 5) : boxCount == 5, "旋转后 bbox 维度异常: " + boxCount);
+
+                                var result = Output(rotated.ImageList, rotated.ResultList);
+                                Require(result["metadata"].Value<bool>("is_rotated"), "ReturnJson 丢失旋转标志");
+                                var box = (JArray)result["bbox"];
+                                Near(box[0].Value<double>(), cx, 0.05);
+                                Near(box[1].Value<double>(), cy, 0.05);
+                                var actualCorners = Corners(box);
+                                foreach (var expected in Corners(new JArray(cx, cy, rw, rh, rAngle)))
+                                {
+                                    double distance = double.MaxValue;
+                                    foreach (var actual in actualCorners)
+                                        distance = Math.Min(distance, Math.Sqrt(Math.Pow(actual.X - expected.X, 2) + Math.Pow(actual.Y - expected.Y, 2)));
+                                    Require(distance < 0.05, $"旋转{rotDeg}度后顶点偏移 {distance}");
+                                }
+                                CheckStructured(result);
+                            }
+                            finally
+                            {
+                                foreach (var img in rotated.ImageList)
+                                {
+                                    if (!cropped.ImageList.Contains(img)) img.ImageObject.Dispose();
+                                }
+                            }
+                        }
+                        finally { foreach (var crop in cropped.ImageList) crop.ImageObject.Dispose(); }
+                    });
+                }
+
+                check("RBoxCorrection->ReturnJson 四元旋转框一致性", () =>
+                {
+                    double cx = 100.0, cy = 75.0, rw = 60.0, rh = 24.0, rAngle = Math.PI / 6.0;
+                    var state = new TransformationState(200, 150, affine2x3: new double[] { 0, 1, 0, -1, 0, 200 });
+                    var rotatedInput = new List<ModuleImage> { new ModuleImage(image, image, state, 0) };
+                    var entry = new JObject
+                    {
+                        ["type"] = "local",
+                        ["index"] = 0,
+                        ["origin_index"] = 0,
+                        ["transform"] = JObject.FromObject(state.ToDict()),
+                        ["sample_results"] = new JArray(Detection(new JArray(cx, cy, rw, rh), true, rAngle))
+                    };
+                    var corrNode = new RBoxCorrection(2);
+                    var corrected = corrNode.Process(rotatedInput, new JArray(entry));
+                    try
+                    {
+                        var corrDet = (JObject)corrected.ResultList[0]["sample_results"][0];
+                        Require(corrDet["with_angle"]?.Value<bool>() == true, "RBoxCorrection 后丢失 with_angle=true");
+                        Require(((JArray)corrDet["bbox"]).Count == 5, "RBoxCorrection 后 bbox 应为 5 元");
+                        var result = Output(corrected.ImageList, corrected.ResultList);
+                        Require(result["metadata"].Value<bool>("is_rotated"), "RBoxCorrection->ReturnJson 丢失旋转标志");
+                        CheckStructured(result);
+                    }
+                    finally
+                    {
+                        foreach (var img in corrected.ImageList)
+                        {
+                            if (!rotatedInput.Contains(img)) img.ImageObject.Dispose();
+                        }
+                    }
+                });
             }
             return failures == 0 ? 0 : 1;
         }
