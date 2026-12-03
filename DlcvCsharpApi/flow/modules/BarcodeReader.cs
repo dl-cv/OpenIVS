@@ -80,6 +80,30 @@ namespace DlcvModules
                 {
                     var view = new ImageView(projected.Data, projected.Width, projected.Height, ImageFormat.Lum, checked((int)projected.Step()));
                     var candidates = ReadAtBothScales(reader, view);
+                    GC.KeepAlive(view);
+                    if (candidates.Count == 0 && attempt >= 5)
+                    {
+                        foreach (double scale in new[] { 0.35, 0.30 })
+                        using (var small = new Mat())
+                        {
+                            int nw = Math.Max(60, (int)Math.Round(projected.Width * scale));
+                            int nh = Math.Max(40, (int)Math.Round(projected.Height * scale));
+                            Cv2.Resize(projected, small, new Size(nw, nh), 0, 0, InterpolationFlags.Area);
+                            var smallView = new ImageView(small.Data, small.Width, small.Height, ImageFormat.Lum, checked((int)small.Step()));
+                            reader.TryDownscale = false;
+                            Barcode[] smallCodes = reader.From(smallView) ?? new Barcode[0];
+                            try
+                            {
+                                candidates = ToDetections(smallCodes);
+                            }
+                            finally
+                            {
+                                foreach (var code in smallCodes) code.Dispose();
+                            }
+                            GC.KeepAlive(smallView);
+                            if (candidates.Count > 0) break;
+                        }
+                    }
                     var found = new JArray();
                     var seen = new HashSet<Tuple<string, string>>();
                     foreach (JObject candidate in candidates)
@@ -201,9 +225,20 @@ namespace DlcvModules
                             view = new ImageView(enhanced.Data, enhanced.Width, enhanced.Height, ImageFormat.Lum, checked((int)enhanced.Step()));
                             detections = ReadAtBothScales(reader, view);
                         }
+                        bool preferDpmFirst = detections.Count == 0 && enhance && allowsDpm && allowsLinear &&
+                            Math.Min(gray.Width, gray.Height) >= 64 &&
+                            gray.Width * 4 >= gray.Height * 3 && gray.Width * 3 <= gray.Height * 4;
+                        if (preferDpmFirst)
+                        {
+                            byte[] grayBytes = new byte[checked(gray.Width * gray.Height)];
+                            Marshal.Copy(gray.Data, grayBytes, 0, grayBytes.Length);
+                            var dpmResult = DpmDataMatrixEnhancer.EnhanceAndDecode(grayBytes, gray.Width, gray.Height);
+                            if (!string.IsNullOrEmpty(dpmResult.DecodedText))
+                                detections.Add(ToDpmDetection(dpmResult.DecodedText, gray.Width, gray.Height, dpmResult));
+                        }
                         if (detections.Count == 0 && enhance && allowsLinear)
                             detections = ReadLinear(reader, gray, rotate, linearNames);
-                        if (detections.Count == 0 && enhance && allowsDpm)
+                        if (detections.Count == 0 && enhance && allowsDpm && !preferDpmFirst)
                         {
                             byte[] grayBytes = new byte[checked(gray.Width * gray.Height)];
                             Marshal.Copy(gray.Data, grayBytes, 0, grayBytes.Length);

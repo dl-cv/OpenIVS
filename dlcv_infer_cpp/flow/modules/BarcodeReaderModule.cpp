@@ -150,42 +150,46 @@ bool SameBarcodeRegion(const Json& first, const Json& second) {
     return cv::intersectConvexConvex(firstPoints, secondPoints, intersection) >= area * 0.8;
 }
 
-Json ReadAtBothScales(BarcodeApi& api, const void* view, void* options) {
+Json ReadBarcodesOnce(BarcodeApi& api, const void* view, void* options, bool downscale) {
     Json detections = Json::array();
-    for (bool downscale : {false, true}) {
-        const size_t originalCount = detections.size();
-        api.ReaderOptions_setTryDownscale(options, downscale);
-        BarcodeApi::Owned codes(api.ReadBarcodes(view, options), api.Barcodes_delete);
-        api.Check(codes.get());
-        for (int j = 0; j < api.Barcodes_size(codes.get()); ++j) {
-            const auto* code = api.Barcodes_at(codes.get(), j);
-            api.Check(code);
-            const auto pos = api.Barcode_position(code);
-            const std::array<BarcodePoint, 4> points = {pos.topLeft, pos.topRight, pos.bottomRight, pos.bottomLeft};
-            int x = points[0].x, y = points[0].y, xmax = x, ymax = y;
-            double area = 0;
-            Json line = Json::array();
-            for (size_t k = 0; k < 4; ++k) {
-                const auto& p = points[k]; const auto& next = points[(k + 1) % 4];
-                x = std::min(x, p.x); y = std::min(y, p.y);
-                xmax = std::max(xmax, p.x); ymax = std::max(ymax, p.y);
-                area += static_cast<double>(p.x) * next.y - static_cast<double>(p.y) * next.x;
-                line.push_back(Json::array({p.x, p.y}));
-            }
-            line.push_back(line[0]);
-            Json candidate{{"category_id", 0}, {"category_name", api.Text(api.Barcode_text(code))}, {"score", 1.0},
-                {"bbox", Json::array({x, y, xmax - x, ymax - y})}, {"area", std::abs(area) / 2},
-                {"with_bbox", true}, {"with_angle", false}, {"angle", -100}, {"with_mask", false},
-                {"extra_info", {{"barcode_format", api.Text(api.BarcodeFormatToString(api.Barcode_format(code)))}, {"polyline", line}}}};
-            // 同区域的缩放误码优先保留原分辨率结果，其他区域的有效码仍须补齐。
-            bool overlapsOriginal = false;
-            if (downscale) {
-                for (size_t k = 0; k < originalCount; ++k) {
-                    if (SameBarcodeRegion(detections[k], candidate)) { overlapsOriginal = true; break; }
-                }
-            }
-            if (!overlapsOriginal) detections.push_back(std::move(candidate));
+    api.ReaderOptions_setTryDownscale(options, downscale);
+    BarcodeApi::Owned codes(api.ReadBarcodes(view, options), api.Barcodes_delete);
+    api.Check(codes.get());
+    for (int j = 0; j < api.Barcodes_size(codes.get()); ++j) {
+        const auto* code = api.Barcodes_at(codes.get(), j);
+        api.Check(code);
+        const auto pos = api.Barcode_position(code);
+        const std::array<BarcodePoint, 4> points = {pos.topLeft, pos.topRight, pos.bottomRight, pos.bottomLeft};
+        int x = points[0].x, y = points[0].y, xmax = x, ymax = y;
+        double area = 0;
+        Json line = Json::array();
+        for (size_t k = 0; k < 4; ++k) {
+            const auto& p = points[k]; const auto& next = points[(k + 1) % 4];
+            x = std::min(x, p.x); y = std::min(y, p.y);
+            xmax = std::max(xmax, p.x); ymax = std::max(ymax, p.y);
+            area += static_cast<double>(p.x) * next.y - static_cast<double>(p.y) * next.x;
+            line.push_back(Json::array({p.x, p.y}));
         }
+        line.push_back(line[0]);
+        detections.push_back(Json{{"category_id", 0}, {"category_name", api.Text(api.Barcode_text(code))}, {"score", 1.0},
+            {"bbox", Json::array({x, y, xmax - x, ymax - y})}, {"area", std::abs(area) / 2},
+            {"with_bbox", true}, {"with_angle", false}, {"angle", -100}, {"with_mask", false},
+            {"extra_info", {{"barcode_format", api.Text(api.BarcodeFormatToString(api.Barcode_format(code)))}, {"polyline", line}}}});
+    }
+    return detections;
+}
+
+Json ReadAtBothScales(BarcodeApi& api, const void* view, void* options) {
+    Json detections = ReadBarcodesOnce(api, view, options, false);
+    const size_t originalCount = detections.size();
+    Json downscaled = ReadBarcodesOnce(api, view, options, true);
+    for (auto& candidate : downscaled) {
+        // 同区域的缩放误码优先保留原分辨率结果，其他区域的有效码仍须补齐。
+        bool overlapsOriginal = false;
+        for (size_t k = 0; k < originalCount; ++k) {
+            if (SameBarcodeRegion(detections[k], candidate)) { overlapsOriginal = true; break; }
+        }
+        if (!overlapsOriginal) detections.push_back(std::move(candidate));
     }
     return detections;
 }
@@ -193,17 +197,33 @@ Json ReadAtBothScales(BarcodeApi& api, const void* view, void* options) {
 Json ReadLinear(BarcodeApi& api, void* options, const cv::Mat& gray, bool rotate, const std::set<std::string>& linearNames) {
     const auto start = std::chrono::steady_clock::now();
     std::vector<int> angles = !rotate ? std::vector<int>{0} : gray.rows > gray.cols ? std::vector<int>{90, 270, 0, 180} : std::vector<int>{0, 180, 90, 270};
-    const char* modes[] = {"central-p35", "central-p50", "upper-p35", "smooth-white2", "upper-white3"};
+    const char* modes[] = {
+        "central-p35", "central-p50", "upper-p35", "smooth-white2", "upper-white3",
+        "full-p35-w2", "full-p50-w3", "lower-p50-w3", "upper-p50-w3"
+    };
     for (int angle : angles) {
         cv::Mat source;
         if (angle) cv::rotate(gray, source, angle == 90 ? cv::ROTATE_90_CLOCKWISE : angle == 180 ? cv::ROTATE_180 : cv::ROTATE_90_COUNTERCLOCKWISE);
         else source = gray;
-        for (int attempt = 0; attempt < 5; ++attempt) {
+        for (int attempt = 0; attempt < 9; ++attempt) {
             auto projected = barcode::Enhance(source, attempt);
             BarcodeApi::Owned view(api.ImageView_new(projected.data, projected.cols, projected.rows, 0x01000000,
                 static_cast<int>(projected.step), 0), api.ImageView_delete);
             api.Check(view.get());
             auto candidates = ReadAtBothScales(api, view.get(), options);
+            if (candidates.empty() && attempt >= 5) {
+                for (double scale : {0.35, 0.30}) {
+                    int nw = std::max(60, static_cast<int>(std::llround(projected.cols * scale)));
+                    int nh = std::max(40, static_cast<int>(std::llround(projected.rows * scale)));
+                    cv::Mat smallImg;
+                    cv::resize(projected, smallImg, cv::Size(nw, nh), 0, 0, cv::INTER_AREA);
+                    BarcodeApi::Owned smallView(api.ImageView_new(smallImg.data, smallImg.cols, smallImg.rows, 0x01000000,
+                        static_cast<int>(smallImg.step), 0), api.ImageView_delete);
+                    api.Check(smallView.get());
+                    candidates = ReadBarcodesOnce(api, smallView.get(), options, false);
+                    if (!candidates.empty()) break;
+                }
+            }
             Json found = Json::array();
             std::set<std::pair<std::string, std::string>> seen;
             for (auto& candidate : candidates) {
@@ -282,9 +302,7 @@ public:
                 api.Check(retryView.get());
                 detections = ReadAtBothScales(api, retryView.get(), options.get());
             }
-            if (detections.empty() && enhance && allowsLinear)
-                detections = ReadLinear(api, options.get(), gray, rotate, linearNames);
-            if (detections.empty() && enhance && allowsDpm) {
+            auto runDpm = [&]() {
                 const auto dpmResult = dpm::Enhance(gray, [&](const cv::Mat& source) {
                     BarcodeApi::Owned dpmOptions(api.ReaderOptions_new(), api.ReaderOptions_delete);
                     api.Check(dpmOptions.get());
@@ -316,7 +334,14 @@ public:
                             {"dpm_decode_mode", dpmResult.mode}, {"dpm_enhance_ms", dpmResult.enhanceMs},
                             {"dpm_total_ms", dpmResult.totalMs}}}});
                 }
-            }
+            };
+            const bool preferDpmFirst = detections.empty() && enhance && allowsDpm && allowsLinear &&
+                std::min(gray.cols, gray.rows) >= 64 &&
+                gray.cols * 4 >= gray.rows * 3 && gray.cols * 3 <= gray.rows * 4;
+            if (preferDpmFirst) runDpm();
+            if (detections.empty() && enhance && allowsLinear)
+                detections = ReadLinear(api, options.get(), gray, rotate, linearNames);
+            if (detections.empty() && enhance && allowsDpm && !preferDpmFirst) runDpm();
             auto entry = images[i].ToMeta();
             entry["type"] = "local"; entry["index"] = i; entry["sample_results"] = std::move(detections);
             results.push_back(std::move(entry));
