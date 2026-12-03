@@ -130,6 +130,8 @@ struct CompiledNodePlan final {
     Json RawProperties = Json::object();
     Json BaseProperties = Json::object();
     bool IsModelNode = false;
+    bool MultiInputEnabled = false;
+    int MaxInputPairIdx = -1;
     Json ModelMetaTemplate = Json::object();
     ModuleRegistry::Factory Factory;
     std::vector<CompiledChannelBinding> ChannelInputs;

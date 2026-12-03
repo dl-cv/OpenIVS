@@ -58,6 +58,7 @@ namespace DlcvModules
 		public Dictionary<string, object> BaseProperties;
 		public Type ModuleType;
 		public bool IsModelNode;
+		public bool MultiInputEnabled;
 		public string ModelPath;
 		public string ModelPathOriginal;
 		public string ModelName;
@@ -312,6 +313,9 @@ namespace DlcvModules
 					nodeIndexById[nodeId] = i;
 				}
 
+				bool multiInputEnabled = props.TryGetValue("multi_input", out object miv) && miv != null
+					&& (miv is bool mb ? mb : string.Equals(miv.ToString(), "true", StringComparison.OrdinalIgnoreCase));
+
 				compiledNodes[i] = new CompiledNodePlan
 				{
 					Index = i,
@@ -322,6 +326,7 @@ namespace DlcvModules
 					BaseProperties = props,
 					ModuleType = ModuleRegistry.Get(type),
 					IsModelNode = !string.IsNullOrEmpty(type) && type.StartsWith("model/", StringComparison.OrdinalIgnoreCase),
+					MultiInputEnabled = multiInputEnabled,
 					ModelPath = modelPath,
 					ModelPathOriginal = modelPathOriginal,
 					ModelName = modelName,
@@ -360,6 +365,7 @@ namespace DlcvModules
 				var inMetaList = inputPortsPerNode[i];
 				if (inMetaList != null)
 				{
+					bool singleImageMultiLane = IsSingleImageMultiLaneModel(compiledNodes[i].Type, inMetaList);
 					for (int ii = 0; ii < inMetaList.Count; ii++)
 					{
 						var inp = inMetaList[ii];
@@ -382,7 +388,9 @@ namespace DlcvModules
 						}
 						else
 						{
-							int pairIdx = ii / 2;
+							int pairIdx = (singleImageMultiLane && string.Equals(dtype, "image_chan", StringComparison.OrdinalIgnoreCase))
+								? ii
+								: (ii / 2);
 							int srcOutPairIdx = src.Item2 / 2;
 							if (string.Equals(dtype, "image_chan", StringComparison.OrdinalIgnoreCase))
 							{
@@ -552,7 +560,9 @@ namespace DlcvModules
 				if (mainResults == null) mainResults = new JArray();
 				if (mainTemplates == null) mainTemplates = new List<SimpleTemplate>();
 
-				if (extraPairs != null)
+				bool runMultiLaneModel = node.IsModelNode && (node.MultiInputEnabled || node.MaxInputPairIdx > 0);
+				module.ExtraInputsIn.Clear();
+				if (!runMultiLaneModel && extraPairs != null)
 				{
 					for (int ei = 0; ei < extraPairs.Length; ei++)
 					{
@@ -591,10 +601,44 @@ namespace DlcvModules
 
 				// 执行当前节点
 				ModuleIO io = null;
+				List<ModuleChannel> extraLanes = null;
 				long nodeStart = Stopwatch.GetTimestamp();
 				try
 				{
-					io = module.Process(mainImages, mainResults);
+					if (runMultiLaneModel)
+					{
+						int laneEnd = Math.Max(Math.Max(node.MaxInputPairIdx, 0), node.MultiInputEnabled ? 1 : 0);
+						extraLanes = new List<ModuleChannel>(laneEnd);
+						for (int lane = 0; lane <= laneEnd; lane++)
+						{
+							List<ModuleImage> laneImgs;
+							JArray laneRes;
+							List<SimpleTemplate> laneTpls;
+							if (lane == 0)
+							{
+								laneImgs = mainImages;
+								laneRes = mainResults;
+								laneTpls = mainTemplates;
+							}
+							else
+							{
+								var laneCh = (extraPairs != null && (lane - 1) < extraPairs.Length) ? extraPairs[lane - 1] : null;
+								laneImgs = laneCh?.ImageList ?? new List<ModuleImage>();
+								laneRes = laneCh?.ResultList ?? new JArray();
+								laneTpls = laneCh?.TemplateList ?? new List<SimpleTemplate>();
+							}
+							module.MainTemplateList = laneTpls;
+							ModuleIO laneIo = laneImgs.Count > 0
+								? module.Process(laneImgs, laneRes)
+								: new ModuleIO(laneImgs, laneRes, laneTpls);
+							if (lane == 0) io = laneIo;
+							else extraLanes.Add(new ModuleChannel(laneIo.ImageList, laneIo.ResultList, laneIo.TemplateList));
+						}
+					}
+					else
+					{
+						io = module.Process(mainImages, mainResults);
+					}
 				}
 				finally
 				{
@@ -609,7 +653,14 @@ namespace DlcvModules
 				var nodeOut = session.NodeOutputs[i];
 				nodeOut.Main = new ModuleChannel(io.ImageList, io.ResultList, io.TemplateList);
 				nodeOut.Extra.Clear();
-				if (module.ExtraOutputs != null && module.ExtraOutputs.Count > 0)
+				if (runMultiLaneModel)
+				{
+					if (extraLanes != null && extraLanes.Count > 0)
+					{
+						nodeOut.Extra.AddRange(extraLanes);
+					}
+				}
+				else if (module.ExtraOutputs != null && module.ExtraOutputs.Count > 0)
 				{
 					nodeOut.Extra.AddRange(module.ExtraOutputs);
 				}
@@ -764,8 +815,37 @@ namespace DlcvModules
 			return report;
 		}
 
+		private static readonly HashSet<string> SingleImageMultiLaneModelTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+		{
+			"model/det",
+			"model/rotated_bbox",
+			"model/instance_seg",
+			"model/semantic_seg",
+		};
+
+		private static bool IsSingleImageMultiLaneModel(string nodeType, List<Dictionary<string, object>> inMetaList)
+		{
+			string trimmed = nodeType != null ? nodeType.Trim() : "";
+			if (!SingleImageMultiLaneModelTypes.Contains(trimmed)) return false;
+			if (inMetaList == null) return true;
+			for (int i = 0; i < inMetaList.Count; i++)
+			{
+				var p = inMetaList[i];
+				if (p == null) continue;
+				string pt = p.TryGetValue("type", out object ptv) && ptv != null ? ptv.ToString().Trim() : "";
+				if (string.Equals(pt, "result_chan", StringComparison.OrdinalIgnoreCase)
+					|| string.Equals(pt, "list", StringComparison.OrdinalIgnoreCase))
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+
 		private static int SafeToInt(object v, int dv)
 		{
+			if (v == null || v == DBNull.Value) return dv;
+			if (v is JValue jv && jv.Type == JTokenType.Null) return dv;
 			try { return Convert.ToInt32(v); } catch { return dv; }
 		}
 

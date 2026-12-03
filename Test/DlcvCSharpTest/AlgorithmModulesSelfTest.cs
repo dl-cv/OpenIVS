@@ -54,6 +54,13 @@ namespace DlcvCSharpTest
             check("无效类别分数框判 NG", TestInvalidDetections);
             check("无效属性、索引与变换显式拒绝", TestInvalidInputs);
             check("标准图像结果端口及 return_json", TestGraph);
+            check("模型模块多路稀疏路由与单路多输出对齐", TestMultiLaneModelRouting);
+            if (File.Exists(@"Y:\测试模型\引脚定位-目标检测_PLUS_s.dvt")
+                && File.Exists(@"Y:\测试模型\引脚定位-目标检测.jpg")
+                && File.Exists(@"Y:\测试模型\AOI-1.jpg"))
+            {
+                check("真实 DVT 模型双路推理与单路逐路一致", TestRealDvtTwoLaneModel);
+            }
             Console.WriteLine("算法节点自测失败数: " + failures);
             return failures == 0 ? 0 : 1;
         }
@@ -901,6 +908,109 @@ namespace DlcvCSharpTest
                         }
                     }
                 }
+            }
+        }
+
+        private static void TestMultiLaneModelRouting()
+        {
+            // 使用 GraphExecutor.Compile 验证单图多路模型稀疏路由与双输入成对映射
+            var graphNodes = JArray.Parse(@"[
+                {'id':1,'order':1,'type':'input/frontend_image','outputs':[{'type':'image_chan','links':[0,1,2]}]},
+                {'id':2,'order':2,'type':'input/build_results','properties':{'category_name':'L1','bbox_x':2,'bbox_y':2,'bbox_w':10,'bbox_h':10},'inputs':[{'type':'image_chan','link':1}],'outputs':[{'type':'image_chan','links':[11]},{'type':'result_chan','links':[]}]},
+                {'id':3,'order':2,'type':'input/build_results','properties':{'category_name':'L3','bbox_x':4,'bbox_y':4,'bbox_w':12,'bbox_h':12},'inputs':[{'type':'image_chan','link':2}],'outputs':[{'type':'image_chan','links':[12]},{'type':'result_chan','links':[]}]},
+                {'id':4,'order':3,'type':'model/det','properties':{'model_path':'mock.dvt','multi_input':true},
+                    'inputs':[{'name':'image','type':'image_chan','link':11},{'name':'image_2','type':'image_chan','link':null},{'name':'image_3','type':'image_chan','link':12}],
+                    'outputs':[{'name':'image','type':'image_chan','links':[]},{'name':'results','type':'result_chan','links':[]},{'name':'image_2','type':'image_chan','links':[]},{'name':'results_2','type':'result_chan','links':[]},{'name':'image_3','type':'image_chan','links':[]},{'name':'results_3','type':'result_chan','links':[]}]}
+            ]").ToObject<List<Dictionary<string, object>>>();
+
+            var plan = GraphExecutor.Compile(graphNodes);
+            var detPlan = plan.Nodes.First(n => n.NodeId == 4);
+            Require(detPlan.MultiInputEnabled && detPlan.MaxInputPairIdx == 2, "model/det 应启用多路且 MaxInputPairIdx=2");
+            var detPairs = detPlan.ChannelInputs.Select(c => c.InputPairIdx).ToList();
+            Require(detPairs.Count == 2 && detPairs.Contains(0) && !detPairs.Contains(1) && detPairs.Contains(2),
+                "model/det 稀疏 null 连线应编译为 InputPairIdx=0 与 2，绝不串取 0 号连线");
+
+            graphNodes[3]["type"] = "model/cls";
+            graphNodes[3]["inputs"] = JArray.Parse("[{'name':'image','type':'image_chan','link':11},{'name':'results','type':'result_chan','link':null},{'name':'image_2','type':'image_chan','link':12},{'name':'results_2','type':'result_chan','links':[],'link':null}]");
+            var clsPlan = GraphExecutor.Compile(graphNodes).Nodes.First(n => n.NodeId == 4);
+            var clsPairs = clsPlan.ChannelInputs.Select(c => c.InputPairIdx).ToList();
+            Require(clsPairs.Count == 2 && clsPairs.Contains(0) && clsPairs.Contains(1),
+                "model/cls 双输入应按 ii/2 编译为 InputPairIdx=0 和 1");
+        }
+
+        private static void TestRealDvtTwoLaneModel()
+        {
+            string modelPath = @"Y:\测试模型\引脚定位-目标检测_PLUS_s.dvt";
+            string imgAPath = @"Y:\测试模型\引脚定位-目标检测.jpg";
+            string imgBPath = @"Y:\测试模型\AOI-1.jpg";
+            using (var matA = Cv2.ImRead(imgAPath, ImreadModes.Color))
+            using (var matB = Cv2.ImRead(imgBPath, ImreadModes.Color))
+            using (var sdkModel = new dlcv_infer_csharp.Model(modelPath, 0))
+            {
+                Require(!matA.Empty() && !matB.Empty(), "真实测试图加载失败");
+                Cv2.CvtColor(matA, matA, ColorConversionCodes.BGR2RGB);
+                Cv2.CvtColor(matB, matB, ColorConversionCodes.BGR2RGB);
+
+                // 单路基线
+                Func<Mat, JArray> runSingle = (mat) =>
+                {
+                    var nodes = JArray.Parse(@"[
+                        {'id':1,'order':1,'type':'input/frontend_image','outputs':[{'type':'image_chan','links':[1]}]},
+                        {'id':2,'order':2,'type':'model/det','properties':{'model_path':null,'threshold':0.5,'iou_threshold':0.2},'inputs':[{'name':'image','type':'image_chan','link':1}],'outputs':[{'name':'image','type':'image_chan','links':[2]},{'name':'results','type':'result_chan','links':[3]}]},
+                        {'id':3,'order':3,'type':'output/return_json','inputs':[{'name':'image','type':'image_chan','link':2},{'name':'results','type':'result_chan','link':3}]}
+                    ]");
+                    nodes[1]["properties"]["model_path"] = modelPath;
+                    var ctx = new DlcvModules.ExecutionContext();
+                    ctx.Set("frontend_image_mat", mat);
+                    var flows = new Dictionary<int, dlcv_infer_csharp.Model> { [sdkModel.modelIndex] = sdkModel };
+                    nodes[1]["properties"]["model_index"] = sdkModel.modelIndex;
+                    ctx.Set("flow_models", flows);
+                    new GraphExecutor(nodes.ToObject<List<Dictionary<string, object>>>(), ctx).Run();
+                    var payload = JObject.FromObject(ctx.Get<Dictionary<string, object>>("frontend_json")["last"]);
+                    return (JArray)payload["by_image"][0]["results"];
+                };
+
+                var baseA = runSingle(matA);
+                var baseB = runSingle(matB);
+                Require(baseA.Count > 0 && baseB.Count > 0, "单路 DVT 基线应检出目标");
+
+                // 单模型 2 路推理（图内直接将两张图各自通过 input/image path 送入同一 model/det 节点并经两路输出到两个 return_json）
+                var nodes2 = JArray.Parse(@"[
+                    {'id':1,'order':1,'type':'input/image','properties':{'path':null},'outputs':[{'type':'image_chan','links':[1]}]},
+                    {'id':2,'order':1,'type':'input/image','properties':{'path':null},'outputs':[{'type':'image_chan','links':[2]}]},
+                    {'id':3,'order':2,'type':'model/det','properties':{'model_path':null,'threshold':0.5,'iou_threshold':0.2,'multi_input':true},
+                        'inputs':[{'name':'image','type':'image_chan','link':1},{'name':'image_2','type':'image_chan','link':2}],
+                        'outputs':[{'name':'image','type':'image_chan','links':[3]},{'name':'results','type':'result_chan','links':[4]},{'name':'image_2','type':'image_chan','links':[5]},{'name':'results_2','type':'result_chan','links':[6]}]},
+                    {'id':4,'order':3,'type':'output/return_json','inputs':[{'name':'image','type':'image_chan','link':3},{'name':'results','type':'result_chan','link':4}]},
+                    {'id':5,'order':3,'type':'output/return_json','inputs':[{'name':'image','type':'image_chan','link':5},{'name':'results','type':'result_chan','link':6}]}
+                ]");
+                nodes2[0]["properties"]["path"] = imgAPath;
+                nodes2[1]["properties"]["path"] = imgBPath;
+                nodes2[2]["properties"]["model_path"] = modelPath;
+                nodes2[2]["properties"]["model_index"] = sdkModel.modelIndex;
+                var ctx2 = new DlcvModules.ExecutionContext();
+                ctx2.Set("flow_models", new Dictionary<int, dlcv_infer_csharp.Model> { [sdkModel.modelIndex] = sdkModel });
+                new GraphExecutor(nodes2.ToObject<List<Dictionary<string, object>>>(), ctx2).Run();
+                var byNode = ctx2.Get<Dictionary<string, object>>("frontend_json_by_node");
+                var lane1Res = (JArray)JObject.FromObject(byNode["4"])["by_image"][0]["results"];
+                var lane2Res = (JArray)JObject.FromObject(byNode["5"])["by_image"][0]["results"];
+                Require(lane1Res.Count == baseA.Count && lane2Res.Count == baseB.Count, "C# 双路 DVT 推理每路检出数量应与单路完全一致");
+                Action<JArray, JArray, string> assertDetEqual = (actual, expected, laneLabel) =>
+                {
+                    for (int k = 0; k < expected.Count; k++)
+                    {
+                        Require(string.Equals(actual[k].Value<string>("category_name"), expected[k].Value<string>("category_name"), StringComparison.Ordinal),
+                            laneLabel + " 检出类别名与单路一致");
+                        var ba = (JArray)actual[k]["bbox"];
+                        var be = (JArray)expected[k]["bbox"];
+                        for (int b = 0; b < be.Count; b++)
+                        {
+                            Require(Math.Abs(ba[b].Value<double>() - be[b].Value<double>()) < 1e-3, laneLabel + " 检出 bbox 与单路一致");
+                        }
+                    }
+                };
+                assertDetEqual(lane1Res, baseA, "Lane1");
+                assertDetEqual(lane2Res, baseB, "Lane2");
             }
         }
 

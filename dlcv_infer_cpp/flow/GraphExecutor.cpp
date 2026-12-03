@@ -234,6 +234,23 @@ static Json ExtractEffectivePropOverrides(const Json& inferParams) {
     return out;
 }
 
+static bool IsSingleImageMultiLaneModel(const std::string& nodeType, const std::vector<Json>& inMetaList) {
+    auto toLowerCopy = [](std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    const std::string t = toLowerCopy(nodeType);
+    if (t != "model/det" && t != "model/rotated_bbox" && t != "model/instance_seg" && t != "model/semantic_seg") {
+        return false;
+    }
+    for (const auto& p : inMetaList) {
+        if (!p.is_object()) continue;
+        const std::string pt = p.contains("type") && p.at("type").is_string() ? toLowerCopy(p.at("type").get<std::string>()) : "";
+        if (pt == "result_chan" || pt == "list") return false;
+    }
+    return true;
+}
+
 std::shared_ptr<const CompiledGraphPlan> GraphExecutor::Compile(const std::vector<Json>& nodes) {
     auto plan = std::make_shared<CompiledGraphPlan>();
 
@@ -267,7 +284,7 @@ std::shared_ptr<const CompiledGraphPlan> GraphExecutor::Compile(const std::vecto
         np.Order = ReadNodeOrder(node);
         np.Type = node.contains("type") ? SafeToString(node.at("type"), "") : "";
         np.Title = node.contains("title") ? SafeToString(node.at("title"), "") : "";
-        np.IsModelNode = (np.Type.rfind("model/", 0) == 0);
+        np.IsModelNode = (ToLower(np.Type).rfind("model/", 0) == 0);
 
         try {
             if (node.contains("properties") && node.at("properties").is_object()) {
@@ -276,6 +293,14 @@ std::shared_ptr<const CompiledGraphPlan> GraphExecutor::Compile(const std::vecto
         } catch (...) { np.RawProperties = Json::object(); }
         np.BaseProperties = np.RawProperties;
         try { NormalizeBboxProperties(np.BaseProperties); } catch (...) {}
+        try {
+            if (np.BaseProperties.is_object() && np.BaseProperties.contains("multi_input")) {
+                const auto& mv = np.BaseProperties.at("multi_input");
+                if (mv.is_boolean()) np.MultiInputEnabled = mv.get<bool>();
+                else if (mv.is_string()) np.MultiInputEnabled = (ToLower(mv.get<std::string>()) == "true");
+                else if (mv.is_number_integer()) np.MultiInputEnabled = (mv.get<int>() != 0);
+            }
+        } catch (...) {}
 
         np.Factory = np.Type.empty() ? ModuleRegistry::Factory() : ModuleRegistry::Get(np.Type);
 
@@ -355,6 +380,7 @@ std::shared_ptr<const CompiledGraphPlan> GraphExecutor::Compile(const std::vecto
         if (!node.contains("inputs")) continue;
 
         const auto inMetaList = AsArrayOfObjects(node.at("inputs"));
+        const bool singleImageMultiLane = IsSingleImageMultiLaneModel(np.Type, inMetaList);
         int lastExtraPairIdx = -1;
         int currentExtraSlotIdx = -1;
 
@@ -385,21 +411,27 @@ std::shared_ptr<const CompiledGraphPlan> GraphExecutor::Compile(const std::vecto
                 continue;
             }
 
-            const int pairIdx = ii / 2;
-            int extraSlotIdx = -1;
-            if (pairIdx > 0) {
-                if (pairIdx != lastExtraPairIdx) {
-                    lastExtraPairIdx = pairIdx;
-                    currentExtraSlotIdx = np.NumExtraPairs++;
-                }
-                extraSlotIdx = currentExtraSlotIdx;
-            }
-
             int chKind = -1;
             if (dtypeLower == "image_chan") chKind = 0;
             else if (dtypeLower == "result_chan") chKind = 1;
             else if (dtypeLower == "template_chan" || dtypeLower == "template") chKind = 2;
             if (chKind < 0) continue;
+
+            const int pairIdx = (singleImageMultiLane && dtypeLower == "image_chan") ? ii : (ii / 2);
+            if (pairIdx > np.MaxInputPairIdx) np.MaxInputPairIdx = pairIdx;
+            int extraSlotIdx = -1;
+            if (pairIdx > 0) {
+                if (np.IsModelNode) {
+                    extraSlotIdx = pairIdx - 1;
+                    np.NumExtraPairs = (std::max)(np.NumExtraPairs, pairIdx);
+                } else {
+                    if (pairIdx != lastExtraPairIdx) {
+                        lastExtraPairIdx = pairIdx;
+                        currentExtraSlotIdx = np.NumExtraPairs++;
+                    }
+                    extraSlotIdx = currentExtraSlotIdx;
+                }
+            }
 
             CompiledChannelBinding cb;
             cb.PairIdx = pairIdx;
@@ -547,8 +579,14 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
             }
         }
 
-        module->ExtraInputsIn = std::move(extraChannels);
-        module->MainTemplateList = std::move(mainCh.TemplateList);
+        const bool runMultiLaneModel = np.IsModelNode && (np.MultiInputEnabled || np.MaxInputPairIdx > 0);
+        if (!runMultiLaneModel) {
+            module->ExtraInputsIn = std::move(extraChannels);
+            module->MainTemplateList = std::move(mainCh.TemplateList);
+        } else {
+            module->ExtraInputsIn.clear();
+            module->MainTemplateList.clear();
+        }
 
         module->ScalarInputsByIndex.clear();
         module->ScalarInputsByName.clear();
@@ -567,7 +605,31 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
         ctx->Set<std::uint64_t>("__graph_current_output_mask", np.OutputMask);
 
         const auto nodeStart = std::chrono::steady_clock::now();
-        ModuleIO io = module->ProcessOwned(mainCh.ImageList, std::move(mainCh.ResultList));
+        ModuleIO io;
+        std::vector<ModuleChannel> extraLanes;
+        if (runMultiLaneModel) {
+            const int laneEnd = (std::max)((std::max)(np.MaxInputPairIdx, 0), np.MultiInputEnabled ? 1 : 0);
+            extraLanes.reserve(static_cast<size_t>(laneEnd));
+            for (int lane = 0; lane <= laneEnd; lane++) {
+                ModuleChannel laneCh;
+                if (lane == 0) {
+                    laneCh = std::move(mainCh);
+                } else if (lane - 1 < static_cast<int>(extraChannels.size())) {
+                    laneCh = std::move(extraChannels[static_cast<size_t>(lane - 1)]);
+                }
+                module->MainTemplateList = laneCh.TemplateList;
+                ModuleIO laneIo = !laneCh.ImageList.empty()
+                    ? module->ProcessOwned(laneCh.ImageList, std::move(laneCh.ResultList))
+                    : ModuleIO(std::move(laneCh.ImageList), std::move(laneCh.ResultList), std::move(laneCh.TemplateList));
+                if (lane == 0) {
+                    io = std::move(laneIo);
+                } else {
+                    extraLanes.emplace_back(std::move(laneIo.ImageList), std::move(laneIo.ResultList), std::move(laneIo.TemplateList));
+                }
+            }
+        } else {
+            io = module->ProcessOwned(mainCh.ImageList, std::move(mainCh.ResultList));
+        }
         const auto nodeEnd = std::chrono::steady_clock::now();
         const double elapsedMs = std::chrono::duration<double, std::milli>(nodeEnd - nodeStart).count();
 
@@ -580,7 +642,7 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
 
         NodeExecOutput nodeOut;
         nodeOut.Main = ModuleChannel(std::move(io.ImageList), std::move(io.ResultList), std::move(io.TemplateList));
-        nodeOut.Extra = std::move(module->ExtraOutputs);
+        nodeOut.Extra = runMultiLaneModel ? std::move(extraLanes) : std::move(module->ExtraOutputs);
         nodeExecOutputs[i] = std::move(nodeOut);
         nodeExecuted[i] = true;
 
