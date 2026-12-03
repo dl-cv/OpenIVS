@@ -84,7 +84,7 @@ private:
     std::vector<ModelPoolLease> _acquiredModelLeases;
     std::shared_ptr<const ModelBinaryStore> _modelBinaryStore;
     std::shared_ptr<const CompiledGraphPlan> _compiledPlan;
-    std::unique_ptr<SessionPool> _sessionPool;
+    std::shared_ptr<SessionPool> _sessionPool;
     // 共享流程恢复期间暂存父索引所属的加载器，不拥有其生命周期。
     DllLoader* _preferredDllLoader = nullptr;
 

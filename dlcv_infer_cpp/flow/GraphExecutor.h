@@ -127,6 +127,7 @@ struct CompiledNodePlan final {
     int Order = 0;
     std::string Type;
     std::string Title;
+    Json RawProperties = Json::object();
     Json BaseProperties = Json::object();
     bool IsModelNode = false;
     Json ModelMetaTemplate = Json::object();
@@ -145,6 +146,7 @@ struct CompiledGraphPlan final {
 struct GraphExecutionSession final {
     std::vector<std::unique_ptr<BaseModule>> Modules;
     bool HasCustomInferParams = false;
+    bool PropertiesDirty = false;
     Json LastInferParams = Json::object();
     std::vector<GraphExecutor::NodeTiming> LastNodeTimings;
     std::vector<GraphExecutor::UnregisteredNodeInfo> LastUnregisteredNodes;

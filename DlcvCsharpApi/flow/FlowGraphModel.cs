@@ -42,7 +42,8 @@ namespace DlcvModules
         private JObject _registrationPipeline = new JObject();
         private Dictionary<int, FlowModelSource> _modelSources = new Dictionary<int, FlowModelSource>();
         private CompiledGraphPlan _compiledPlan;
-        private readonly ConcurrentBag<GraphExecutionSession> _sessionPool = new ConcurrentBag<GraphExecutionSession>();
+        private ConcurrentBag<GraphExecutionSession> _sessionPool = new ConcurrentBag<GraphExecutionSession>();
+        private readonly object _stateLock = new object();
 
         public bool IsLoaded { get { return _loaded; } }
 
@@ -115,13 +116,13 @@ namespace DlcvModules
             int code;
             try
             {
-                var plan = GraphExecutor.Compile(_nodes);
+                var plan = GraphExecutor.Compile(nodes);
                 var session = new GraphExecutionSession(plan);
                 var ctx = CreateExecutionContext();
                 ctx.Set("device_id", deviceId);
                 SetModelSources(ctx);
                 report = GraphExecutor.LoadModels(plan, session, ctx, out Dictionary<int, Model> loadedByNode);
-                _loadedModelsByNode = loadedByNode;
+                var loadedModelsByNode = loadedByNode ?? new Dictionary<int, Model>();
                 try
                 {
                     var loadedMeta = ctx.Get<List<Dictionary<string, object>>>("loaded_model_meta", null);
@@ -141,13 +142,24 @@ namespace DlcvModules
                 code = report != null && report["code"] != null ? (int)report["code"] : 1;
                 if (code == 0)
                 {
-                    _compiledPlan = plan;
                     session.Reset();
-                    _sessionPool.Add(session);
+                    var pool = new ConcurrentBag<GraphExecutionSession>();
+                    pool.Add(session);
+                    lock (_stateLock)
+                    {
+                        _loadedModelsByNode = loadedModelsByNode;
+                        _compiledPlan = plan;
+                        _sessionPool = pool;
+                        _loaded = true;
+                    }
                 }
                 else
                 {
                     session.Reset();
+                    lock (_stateLock)
+                    {
+                        _loadedModelsByNode = loadedModelsByNode;
+                    }
                     string simpleMessage = null;
                     JToken modelsToken = report != null ? report["models"] : null;
                     var models = modelsToken as JArray;
@@ -205,8 +217,11 @@ namespace DlcvModules
                 ReleaseLoadedModels();
                 throw;
             }
-            _loaded = code == 0;
-            if (!_loaded) ReleaseLoadedModels();
+            lock (_stateLock)
+            {
+                if (code != 0 || !_loaded) _loaded = false;
+            }
+            if (code != 0) ReleaseLoadedModels();
             return report;
         }
 
@@ -658,8 +673,25 @@ namespace DlcvModules
 
         private Tuple<JObject, IntPtr> InferInternalCore(List<Mat> images, JObject paramsJson, bool emitPoly)
         {
-            if (!_loaded) throw new InvalidOperationException("模型未加载");
             if (images == null || images.Count == 0) throw new ArgumentException("输入图像列表为空", nameof(images));
+
+            CompiledGraphPlan plan;
+            ConcurrentBag<GraphExecutionSession> pool;
+            int deviceId;
+            Dictionary<int, Model> boundModelsByIndex;
+            Dictionary<int, FlowModelSource> modelSources;
+            Dictionary<int, Model> loadedModelsByNode;
+            lock (_stateLock)
+            {
+                if (_disposed || !_loaded) throw new InvalidOperationException("模型未加载");
+                plan = _compiledPlan ?? (_compiledPlan = GraphExecutor.Compile(_nodes));
+                pool = _sessionPool;
+                deviceId = _deviceId;
+                boundModelsByIndex = _boundModelsByIndex;
+                modelSources = _modelSources;
+                loadedModelsByNode = _loadedModelsByNode;
+            }
+
             var flowInputBatch = new List<Mat>();
             var convertedToDispose = new List<Mat>();
             try
@@ -677,20 +709,24 @@ namespace DlcvModules
                     flowInputBatch.Add(img);
                 }
 
-                var ctx = CreateExecutionContext();
+                var ctx = new ExecutionContext();
+                if (boundModelsByIndex != null)
+                    ctx.Set("flow_models", boundModelsByIndex);
+                if (modelSources != null && modelSources.Count > 0)
+                    ctx.Set("flow_model_sources", modelSources);
+                if (loadedModelsByNode != null && loadedModelsByNode.Count > 0)
+                    ctx.Set("flow_loaded_models_by_node", loadedModelsByNode);
                 ctx.Set("frontend_image_mat", flowInputBatch.Count > 0 ? flowInputBatch[0] : null); // 兼容旧单图入口
                 ctx.Set("frontend_image_mats", flowInputBatch);
                 ctx.Set("frontend_image_mat_list", flowInputBatch);
                 ctx.Set("frontend_image_path", "");
-                ctx.Set("device_id", _deviceId);
+                ctx.Set("device_id", deviceId);
                 ctx.Set("return_json_emit_poly", emitPoly);
                 ctx.Set("infer_params", paramsJson ?? new JObject());
-                SetModelSources(ctx);
 
                 InferTiming.BeginFlowRequest();
                 long flowStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                var plan = _compiledPlan ?? (_compiledPlan = GraphExecutor.Compile(_nodes));
-                if (!_sessionPool.TryTake(out GraphExecutionSession session))
+                if (pool == null || !pool.TryTake(out GraphExecutionSession session))
                 {
                     session = new GraphExecutionSession(plan);
                 }
@@ -702,9 +738,14 @@ namespace DlcvModules
                 {
                     InferTiming.EndFlowRequest((System.Diagnostics.Stopwatch.GetTimestamp() - flowStart) * (1000.0 / System.Diagnostics.Stopwatch.Frequency));
                     session.Reset();
-                    if (!_disposed && _loaded && ReferenceEquals(_compiledPlan, plan))
+                    bool canReturn;
+                    lock (_stateLock)
                     {
-                        _sessionPool.Add(session);
+                        canReturn = !_disposed && _loaded && ReferenceEquals(_compiledPlan, plan) && ReferenceEquals(_sessionPool, pool);
+                    }
+                    if (canReturn && pool != null)
+                    {
+                        pool.Add(session);
                     }
                 }
 
@@ -924,21 +965,38 @@ namespace DlcvModules
 
         private void ReleaseLoadedModels()
         {
-            _loaded = false;
-            _compiledPlan = null;
-            while (_sessionPool.TryTake(out GraphExecutionSession session))
-            {
-                try { session.Reset(); } catch { }
-            }
-            Dictionary<int, Model> boundModels = _boundModelsByIndex;
-            Dictionary<int, FlowModelSource> modelSources = _modelSources;
-            Dictionary<int, Model> loadedModelsByNode = _loadedModelsByNode;
+            ConcurrentBag<GraphExecutionSession> oldPool;
+            Dictionary<int, Model> boundModels;
+            Dictionary<int, FlowModelSource> modelSources;
+            Dictionary<int, Model> loadedModelsByNode;
+            int deviceId;
 
-            // 释放调用开始后立即解除本地持有，不保留再次释放所需的状态。
-            _boundModelsByIndex = null;
-            _modelSources = new Dictionary<int, FlowModelSource>();
-            _loadedModelsByNode = new Dictionary<int, Model>();
-            _loadedModelMeta = new JArray();
+            lock (_stateLock)
+            {
+                _loaded = false;
+                _compiledPlan = null;
+                oldPool = _sessionPool;
+                _sessionPool = new ConcurrentBag<GraphExecutionSession>();
+
+                boundModels = _boundModelsByIndex;
+                modelSources = _modelSources;
+                loadedModelsByNode = _loadedModelsByNode;
+                deviceId = _deviceId;
+
+                // 释放调用开始后立即解除本地持有，不保留再次释放所需的状态。
+                _boundModelsByIndex = null;
+                _modelSources = new Dictionary<int, FlowModelSource>();
+                _loadedModelsByNode = new Dictionary<int, Model>();
+                _loadedModelMeta = new JArray();
+            }
+
+            if (oldPool != null)
+            {
+                while (oldPool.TryTake(out GraphExecutionSession session))
+                {
+                    try { session.Reset(); } catch { }
+                }
+            }
 
             if (boundModels != null)
             {
@@ -955,22 +1013,16 @@ namespace DlcvModules
                             Console.WriteLine("释放流程共享子模型失败: " + ex);
                     }
                 }
-                boundModels.Clear();
             }
 
             try
             {
-                BaseModelModule.ReleaseBinaryModels(modelSources, _deviceId, loadedModelsByNode);
+                BaseModelModule.ReleaseBinaryModels(modelSources, deviceId, loadedModelsByNode);
             }
             catch (Exception ex)
             {
                 if (Model.EnableConsoleLog)
                     Console.WriteLine("释放流程内存模型失败: " + ex);
-            }
-            finally
-            {
-                modelSources?.Clear();
-                loadedModelsByNode?.Clear();
             }
         }
 

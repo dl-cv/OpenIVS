@@ -1346,15 +1346,6 @@ private:
         this->ScalarOutputsByName["has_positive"] = hasPositive;
         return ModuleIO(std::move(mainImages), std::move(mainResults), Json::array());
     }
-
-private:
-    std::unordered_set<std::string> _keepSet;
-
-    void RefreshCachedProperties() {
-        const auto cats = ReadStringList(Properties, "categories");
-        _keepSet.clear();
-        _keepSet.insert(cats.begin(), cats.end());
-    }
 };
 
 /// post_process/text_replacement, features/text_replacement

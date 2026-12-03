@@ -739,7 +739,7 @@ Json FlowGraphModel::LoadFromRoot(
         }
 
         initSession->ResetPerRequest();
-        _sessionPool = std::make_unique<SessionPool>();
+        _sessionPool = std::make_shared<SessionPool>();
         _sessionPool->FreeSessions.push_back(std::move(initSession));
         _modelBinaryStore = std::move(modelBinaryStore);
         _loaded = true;
@@ -862,12 +862,12 @@ Json FlowGraphModel::InferInternal(const std::vector<cv::Mat>& images, const Jso
     ctx.Set<std::shared_ptr<const BoundModelMap>>("bound_models_by_index", _boundModelsByIndex);
 
     struct SessionGuard final {
-        SessionPool* Pool = nullptr;
+        std::shared_ptr<SessionPool> Pool;
         std::unique_ptr<GraphExecutionSession> Session;
         ~SessionGuard() {
             if (!Session) return;
             try { Session->ResetPerRequest(); } catch (...) {}
-            if (Pool != nullptr) {
+            if (Pool) {
                 try {
                     std::lock_guard<std::mutex> lk(Pool->Mu);
                     Pool->FreeSessions.push_back(std::move(Session));
@@ -878,8 +878,8 @@ Json FlowGraphModel::InferInternal(const std::vector<cv::Mat>& images, const Jso
 
     const auto plan = _compiledPlan ? _compiledPlan : GraphExecutor::Compile(_nodes);
     SessionGuard sessionGuard;
-    sessionGuard.Pool = _sessionPool.get();
-    if (sessionGuard.Pool != nullptr) {
+    sessionGuard.Pool = _sessionPool;
+    if (sessionGuard.Pool) {
         std::lock_guard<std::mutex> lk(sessionGuard.Pool->Mu);
         if (!sessionGuard.Pool->FreeSessions.empty()) {
             sessionGuard.Session = std::move(sessionGuard.Pool->FreeSessions.back());

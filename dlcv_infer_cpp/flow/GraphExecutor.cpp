@@ -271,9 +271,10 @@ std::shared_ptr<const CompiledGraphPlan> GraphExecutor::Compile(const std::vecto
 
         try {
             if (node.contains("properties") && node.at("properties").is_object()) {
-                np.BaseProperties = node.at("properties");
+                np.RawProperties = node.at("properties");
             }
-        } catch (...) { np.BaseProperties = Json::object(); }
+        } catch (...) { np.RawProperties = Json::object(); }
+        np.BaseProperties = np.RawProperties;
         try { NormalizeBboxProperties(np.BaseProperties); } catch (...) {}
 
         np.Factory = np.Type.empty() ? ModuleRegistry::Factory() : ModuleRegistry::Get(np.Type);
@@ -455,15 +456,16 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
     const Json inferParams = ctx->Get<Json>("infer_params", Json::object());
     Json effectiveOverrides = ExtractEffectivePropOverrides(inferParams);
     const bool hasOverrides = !effectiveOverrides.empty();
-    if (hasOverrides || session.HasCustomInferParams) {
-        const bool needRefresh = (!hasOverrides) || (effectiveOverrides != session.LastInferParams);
+    if (hasOverrides || session.HasCustomInferParams || session.PropertiesDirty) {
+        const bool needRefresh = session.PropertiesDirty || (!hasOverrides) || (effectiveOverrides != session.LastInferParams);
         if (needRefresh) {
+            session.PropertiesDirty = true;
             for (size_t i = 0; i < plan.Nodes.size(); i++) {
                 BaseModule* mod = session.Modules[i].get();
                 if (!mod) continue;
                 const CompiledNodePlan& np = plan.Nodes[i];
                 if (hasOverrides) {
-                    Json merged = np.BaseProperties;
+                    Json merged = np.RawProperties;
                     ApplyInferParamOverrides(merged, effectiveOverrides);
                     try { NormalizeBboxProperties(merged); } catch (...) {}
                     mod->Properties = std::move(merged);
@@ -474,6 +476,7 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
             }
             session.HasCustomInferParams = hasOverrides;
             session.LastInferParams = std::move(effectiveOverrides);
+            session.PropertiesDirty = false;
         }
     }
 
