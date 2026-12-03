@@ -931,6 +931,8 @@ namespace DlcvModules
     /// </summary>
     public class ResultFilter : BaseModule
     {
+        private readonly HashSet<string> _keepSet;
+
         static ResultFilter()
         {
             ModuleRegistry.Register("post_process/result_filter", typeof(ResultFilter));
@@ -940,6 +942,7 @@ namespace DlcvModules
         public ResultFilter(int nodeId, string title = null, Dictionary<string, object> properties = null, ExecutionContext context = null)
             : base(nodeId, title, properties, context)
         {
+            _keepSet = new HashSet<string>(ReadCategories(), StringComparer.OrdinalIgnoreCase);
         }
 
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
@@ -947,8 +950,7 @@ namespace DlcvModules
             var inImages = imageList ?? new List<ModuleImage>();
             var inResults = resultList ?? new JArray();
 
-            var categories = ReadCategories();
-            var keepSet = new HashSet<string>(categories, StringComparer.OrdinalIgnoreCase);
+            var keepSet = _keepSet;
 
             var mainImages = new List<ModuleImage>();
             var mainResults = new JArray();
@@ -1119,6 +1121,9 @@ namespace DlcvModules
     /// </summary>
     public class MultiCategoryFilter : BaseModule
     {
+        private readonly List<string> _categories;
+        private readonly Dictionary<string, int> _catLowerMap;
+
         static MultiCategoryFilter()
         {
             ModuleRegistry.Register("post_process/multi_category_filter", typeof(MultiCategoryFilter));
@@ -1128,13 +1133,17 @@ namespace DlcvModules
         public MultiCategoryFilter(int nodeId, string title = null, Dictionary<string, object> properties = null, ExecutionContext context = null)
             : base(nodeId, title, properties, context)
         {
+            _categories = ReadCategories();
+            _catLowerMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < _categories.Count; i++)
+                _catLowerMap[_categories[i].ToLowerInvariant()] = i;
         }
 
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
         {
             var inImages = imageList ?? new List<ModuleImage>();
             var inResults = resultList ?? new JArray();
-            var categories = ReadCategories();
+            var categories = _categories;
 
             if (categories.Count == 0)
             {
@@ -1180,9 +1189,7 @@ namespace DlcvModules
             var othersBucket = new List<Tuple<JObject, int?>>();
             var nonLocalOthers = new List<JObject>();
 
-            var catLowerMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < categories.Count; i++)
-                catLowerMap[categories[i].ToLowerInvariant()] = i;
+            var catLowerMap = _catLowerMap;
 
             foreach (var entryToken in inResults)
             {
@@ -3245,6 +3252,8 @@ namespace DlcvModules
     /// </summary>
     public class TextReplacement : BaseModule
     {
+        private readonly Dictionary<string, string> _mapping;
+
         static TextReplacement()
         {
             ModuleRegistry.Register("post_process/text_replacement", typeof(TextReplacement));
@@ -3254,6 +3263,7 @@ namespace DlcvModules
         public TextReplacement(int nodeId, string title = null, Dictionary<string, object> properties = null, ExecutionContext context = null)
             : base(nodeId, title, properties, context)
         {
+            _mapping = ReadMapping(Properties);
         }
 
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
@@ -3261,7 +3271,7 @@ namespace DlcvModules
             var images = imageList ?? new List<ModuleImage>();
             var results = resultList ?? new JArray();
 
-            var mapping = ReadMapping(Properties);
+            var mapping = _mapping;
             if (mapping == null || mapping.Count == 0)
             {
                 // 无有效映射，直接透传
@@ -4104,7 +4114,8 @@ namespace DlcvModules
     /// 模块名称：BBox 重叠去重
     /// 对齐 Python: post_process/bbox_iou_dedup
     /// - 仅处理 type == "local" 的条目
-    /// - 从 sample_results 提取 bbox=[x,y,w,h]，内部转换为 xyxy 后按分组与面积从大到小去重
+    /// - 从 sample_results 提取 bbox=[x,y,w,h]，内部转换为 xyxy 后按分组与保留策略（keep_strategy）排序去重
+    /// - keep_strategy 支持 large_area（默认，面积大优先）/ small_area（面积小优先）/ high_confidence（置信度高优先）
     /// - metric 支持 iou / ios；per_category 控制是否按类别分别去重
     /// - cross_model 默认 true：跨不同模型分支按原图指纹分组，并将 bbox 映射到原图坐标比较；false 时按 index/origin_index/transform 严格分组
     /// </summary>
@@ -4116,6 +4127,8 @@ namespace DlcvModules
             public int DetIndex;
             public double[] BBox;
             public double Area;
+            public bool HasScore;
+            public double Score;
         }
 
         static BBoxIoUDedup()
@@ -4136,6 +4149,7 @@ namespace DlcvModules
 
             string metric = NormalizeMetric(GetPropertyString("metric", "iou"));
             double threshold = Clamp01(GetPropertyDouble("iou_threshold", 0.5));
+            string keepStrategy = NormalizeKeepStrategy(GetPropertyString("keep_strategy", "large_area"));
             bool perCategory = GetPropertyBool("per_category", true);
             bool crossModel = GetPropertyBool("cross_model", true);
             var imageGroups = crossModel ? BuildImageGroupsByIndex(images) : new Dictionary<int, string>();
@@ -4204,12 +4218,15 @@ namespace DlcvModules
                         list = new List<Candidate>();
                         grouped[groupKey] = list;
                     }
+                    bool hasScore = TryExtractScore(det, out double score);
                     list.Add(new Candidate
                     {
                         EntryIndex = entryIdx,
                         DetIndex = detIdx,
                         BBox = bbox,
-                        Area = area
+                        Area = area,
+                        HasScore = hasScore,
+                        Score = score
                     });
                 }
             }
@@ -4220,8 +4237,24 @@ namespace DlcvModules
                 var items = kv.Value;
                 items.Sort((a, b) =>
                 {
-                    int cmpArea = b.Area.CompareTo(a.Area);
-                    if (cmpArea != 0) return cmpArea;
+                    int cmpPrimary;
+                    if (keepStrategy == "small_area")
+                    {
+                        cmpPrimary = a.Area.CompareTo(b.Area);
+                    }
+                    else if (keepStrategy == "high_confidence")
+                    {
+                        cmpPrimary = b.HasScore.CompareTo(a.HasScore);
+                        if (cmpPrimary == 0 && a.HasScore)
+                        {
+                            cmpPrimary = b.Score.CompareTo(a.Score);
+                        }
+                    }
+                    else
+                    {
+                        cmpPrimary = b.Area.CompareTo(a.Area);
+                    }
+                    if (cmpPrimary != 0) return cmpPrimary;
                     int cmpEntry = a.EntryIndex.CompareTo(b.EntryIndex);
                     if (cmpEntry != 0) return cmpEntry;
                     return a.DetIndex.CompareTo(b.DetIndex);
@@ -4740,6 +4773,46 @@ namespace DlcvModules
             string m = (metricRaw ?? "iou").Trim().ToLowerInvariant();
             if (m == "ios") return "ios";
             return "iou";
+        }
+
+        private static string NormalizeKeepStrategy(string strategyRaw)
+        {
+            string strategy = (strategyRaw ?? "large_area").Trim().ToLowerInvariant();
+            if (strategy == "small_area" || strategy == "high_confidence") return strategy;
+            return "large_area";
+        }
+
+        private static bool TryExtractScore(JObject det, out double score)
+        {
+            score = 0.0;
+            if (det == null) return false;
+            JToken token = det["score"];
+            if (token == null || token.Type == JTokenType.Null || token.Type == JTokenType.Boolean) return false;
+            if (token.Type == JTokenType.Integer || token.Type == JTokenType.Float)
+            {
+                score = token.Value<double>();
+            }
+            else if (token.Type == JTokenType.String)
+            {
+                if (!double.TryParse(
+                    token.Value<string>(),
+                    System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out score))
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                return false;
+            }
+            if (double.IsNaN(score) || double.IsInfinity(score))
+            {
+                score = 0.0;
+                return false;
+            }
+            return true;
         }
 
         private static double Clamp01(double v)

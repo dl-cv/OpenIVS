@@ -434,7 +434,7 @@ std::string  convertGbkToUtf8(const std::string& inputGbk);         // GBK → U
 ```cpp
 namespace dlcv_infer::image_input {
 
-// 将输入图像归一化为模型期望的通道数和位深（CV_8U）
+// 将输入图像转换为模型期望通道数和CV_8U
 // 调用层已负责 BGR→RGB 转换；此函数负责 1/3/4 通道的补齐或压缩。
 cv::Mat NormalizeInferInputImage(const cv::Mat& src, int expectedChannels);
 
@@ -598,6 +598,7 @@ auto nodes = dlcv_infer::Model::GetLastFlowNodeTimings();
 | `dlcv_infer_v.dll` | 未检测到 Sentinel、但检测到 Virbox 时加载；查找顺序为系统搜索路径，再到 `C:\dlcv\Lib\site-packages\dlcvpro_infer\dlcv_infer_v.dll` | 弹框 `需要先安装 dlcv_infer`，并抛出 `need install dlcv_infer first` |
 | 无加密狗 | `AutoDetectProvider()` 返回 `DogProvider::Unknown`；创建空 `DllLoader`，不 `LoadLibrary` 任何推理 DLL | 不弹框、不抛异常；加载模型时再报「未检测到授权」 |
 | `sntl_adminapi_windows_x64.dll` | `SNTLDllLoader` 先按系统搜索路径查找，再回退到 `C:\dlcv\bin\sntl_adminapi_windows_x64.dll` | 切换为空代理：`context_new/get` 返回 `SNTL_ADMIN_LM_NOT_FOUND`，`context_delete` 返回成功，`free` 为空函数 |
+| `libsntl_adminapi.so`（Linux） | 固定查找路径 `/usr/local/dlcv/lib/libsntl_adminapi.so` | 路径不存在时，Sentinel 加密狗检测返回空列表 |
 | `nvml.dll` | `Utils::GetGpuInfo()` 与 NVML 包装函数运行时 `LoadLibraryA("nvml.dll")` | `GetGpuInfo()` 返回错误 JSON；初始化失败时 `code=1`，取设备数失败时 `code=2` |
 
 ---
@@ -648,7 +649,7 @@ auto nodes = dlcv_infer::Model::GetLastFlowNodeTimings();
 
 ### 19.3 推理前图像规整
 
-`prepareInferInputBatch()` 会先从模型信息推断目标通道数，并用 `_expectedChCache` 缓存结果。当前入口会先统一位深到 `CV_8U`，再按模型输入做最小必要的通道规整：三通道模型会把单通道输入补成 `RGB`，单通道模型会把三/四通道输入压成灰度；接口不负责 `BGR/BGRA -> RGB` 颜色顺序整理，三通道颜色图仍由调用方先按 RGB 送入。
+`prepareInferInputBatch()` 会先从模型信息推断目标通道数，并用 `_expectedChCache` 缓存结果。DVS/Flow入口先保留16位灰度，让每个普通子模型按自身配置处理；流程汇总的第一个子模型信息不用于提前转换位深。普通模型信息顶层 `pipeline` 数组包含 `type="ImagePreprocess"` 时，`CV_16UC1` 输入保留原始像素、单通道和位深，经现有 JSON 输入字段 `dtype="uint16"` 送入 SDK，由模型保存的 `ImagePreprocess` 处理器映射为 8 位；文件读取需使用 `IMREAD_UNCHANGED`。其余输入先统一位深到 `CV_8U`，再按模型输入做最小必要的通道规整：三通道模型会把单通道输入补成 `RGB`，单通道模型会把三/四通道输入压成灰度；接口不负责 `BGR/BGRA -> RGB` 颜色顺序整理，三通道颜色图仍由调用方先按 RGB 送入。
 
 ### 19.4 推理、结果与计时
 

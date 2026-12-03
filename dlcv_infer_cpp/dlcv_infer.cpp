@@ -1088,7 +1088,7 @@ cv::Mat NormalizeInferInputImage(const cv::Mat& src, int expectedChannels) {
         return {};
     }
     // 应用层负责把 OpenCV 读盘得到的 BGR/BGRA 颜色图整理为 RGB；
-    // 接口层再按模型期望通道数补齐/压缩通道，并统一位深到 8U。
+    // 接口层按模型期望通道数补齐或压缩通道，并统一位深到 8U。
     return dlcv_infer::image_input::NormalizeInferInputImage(src, expectedChannels);
 }
 
@@ -2215,9 +2215,9 @@ namespace dlcv_infer {
         return convertWstringToUtf8(std::wstring(buffer.data(), length));
 #else
         std::error_code ec;
-        const fs::path absolutePath = fs::absolute(fs::path(path), ec);
+        const fs::path absolutePath = fs::absolute(fs::u8path(convertWstringToUtf8(path)), ec);
         if (ec) throw std::runtime_error("无法获取流程模型绝对路径");
-        return convertWstringToUtf8(absolutePath.wstring());
+        return absolutePath.u8string();
 #endif
     }
 
@@ -2949,6 +2949,23 @@ namespace dlcv_infer {
                 out.push_back(im);
                 continue;
             }
+            if (im.type() == CV_16UC1) {
+                if (_isFlowGraphMode) {
+                    out.push_back(im);
+                    continue;
+                }
+                std::lock_guard<std::mutex> lock(_modelInfoMutex);
+                const json info = getModelInfoLocked();
+                const auto pipeline = info.find("pipeline");
+                if (pipeline != info.end() && pipeline->is_array() &&
+                    std::any_of(pipeline->begin(), pipeline->end(), [](const json& step) {
+                        return step.is_object() && step.contains("type") &&
+                            step.at("type") == "ImagePreprocess";
+                    })) {
+                    out.push_back(im);
+                    continue;
+                }
+            }
             out.push_back(NormalizeInferInputImage(im, ec));
         }
         return out;
@@ -2980,6 +2997,9 @@ namespace dlcv_infer {
                 imageInfo["height"] = processImage.rows;
                 imageInfo["channels"] = processImage.channels();
                 imageInfo["image_ptr"] = reinterpret_cast<uint64_t>(processImage.data);
+                if (processImage.type() == CV_16UC1) {
+                    imageInfo["dtype"] = "uint16";
+                }
 
                 imageInfoList.push_back(imageInfo);
             }

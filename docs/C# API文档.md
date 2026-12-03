@@ -574,7 +574,7 @@ using (var model = ModelFactory.CreateFromIndex(existingIndex))
 ## 11. 图像预处理约定
 
 1. **调用层责任**：读取图像后，将 BGR/BGRA 转换为 RGB（`COLOR_BGR2RGB` / `COLOR_BGRA2RGB`）。
-2. **API 层责任**：按模型期望通道数（1 或 3）补齐或压缩通道，并统一位深到 `CV_8U`。
+2. **API 层责任**：DVS入口保留16位灰度，各普通子模型分别按自身配置处理；首个子模型的汇总信息不用于提前转换位深。普通模型信息顶层 `pipeline` 数组包含 `type="ImagePreprocess"` 时，`CV_16UC1` 原始灰度输入保留位深和单通道，通过现有 JSON 输入字段 `dtype="uint16"` 交给 SDK 中的模型 `ImagePreprocess` 处理器。其余输入按模型期望通道数（1 或 3）补齐或压缩通道，并统一位深到 `CV_8U`。
 3. **输入约束**：`Model` 的 `Infer`/`InferBatch` 接受 `OpenCvSharp.Mat`，空图像或转换失败时抛出异常。
 
 ---
@@ -711,7 +711,7 @@ using (var model = ModelFactory.CreateFromIndex(existingIndex))
 
 #### 输入与输出
 
-- 推理前会根据模型信息中解析出的输入通道数完成图像归一化：三通道模型统一转为 `RGB`，单通道模型统一转为灰度；输入若为 16 位、浮点或带符号整型深度，会先转换为 8 位深度。
+- 推理前会根据模型信息中解析出的输入通道数完成图像归一化：三通道模型统一转为 `RGB`，单通道模型统一转为灰度；含 `ImagePreprocess` 的模型保留16位无符号单通道原图；其他模型和其他输入继续使用原有8位转换。读取16位文件使用 `ImreadModes.Unchanged`，C#测试程序显示使用线性灰度映射，推理使用独立的原始矩阵。
 - `Infer()` 与 `InferBatch()` 统一返回 `Utils.CSharpResult`。
 - `Model.InferOneOutJson()` 返回单图 JSON 结果数组。
 - DVP 模式下可由 `polygon` 反算 `bbox` 和局部 `Mask`。

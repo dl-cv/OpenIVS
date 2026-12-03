@@ -1106,7 +1106,6 @@ namespace dlcv_infer_csharp
                 else if (_isDvsMode)
                 {
                     modelInfo = _dvsModel != null ? _dvsModel.GetCompatibleModelInfo() : null;
-                    modelInfo = PrepareDvsCacheInfo(modelInfo);
                 }
                 else if (_isRpcMode)
                 {
@@ -1128,7 +1127,8 @@ namespace dlcv_infer_csharp
 
                 if (modelInfo != null)
                 {
-                    UpdateModelMetaCache(modelInfo);
+                    modelInfo = ApplyOcrModelInfoFilter(modelInfo);
+                    UpdateModelMetaCache(_isDvsMode ? PrepareDvsCacheInfo(modelInfo) : modelInfo);
                 }
             }
             catch
@@ -1769,10 +1769,11 @@ namespace dlcv_infer_csharp
             }
         }
 
-        private static Mat PrepareInferImage(Mat src, int expectedChannels, List<Mat> disposables)
+        private static Mat PrepareInferImage(Mat src, int expectedChannels, List<Mat> disposables, bool preserveGray16)
         {
             if (src == null || src.Empty()) return src;
-            // 接口层统一位深，并按模型输入通道数做最小必要规整（例如 1->3 通道复制）。
+            // 非线性预处理需要原始灰度值，位深和通道由模型内处理器转换。
+            if (preserveGray16 && src.Type() == MatType.CV_16UC1) return src;
             Mat normalizedDepth = ConvertMatDepthTo8U(src, disposables);
             return ConvertMatChannels(normalizedDepth, expectedChannels, disposables);
         }
@@ -1785,7 +1786,16 @@ namespace dlcv_infer_csharp
             int ec = (expCh == 1 || expCh == 3) ? expCh : 3;
             var list = new List<Mat>(images.Count);
             foreach (var img in images)
-                list.Add(PrepareInferImage(img, ec, disposables));
+            {
+                bool preserveGray16 = false;
+                if (img != null && img.Type() == MatType.CV_16UC1)
+                {
+                    var pipeline = _cachedModelInfo?["pipeline"] as JArray;
+                    preserveGray16 = _isDvsMode || (pipeline != null && pipeline.Any(step =>
+                        step is JObject && (string)step["type"] == "ImagePreprocess"));
+                }
+                list.Add(PrepareInferImage(img, ec, disposables, preserveGray16));
+            }
             return list;
         }
 
@@ -1846,6 +1856,21 @@ namespace dlcv_infer_csharp
             return filteredInfo;
         }
 
+        private JObject ApplyOcrModelInfoFilter(JObject modelInfo)
+        {
+            if (modelInfo == null || !modelInfo.ContainsKey("model_info"))
+                return modelInfo;
+
+            var realModelInfo = modelInfo["model_info"] as JObject;
+            var taskTypeToken = realModelInfo != null ? realModelInfo["task_type"] : null;
+            string taskType = taskTypeToken != null ? taskTypeToken.Value<string>() : null;
+            if (taskType == "OCR")
+            {
+                modelInfo["model_info"] = FilterOcrModelInfo(realModelInfo);
+            }
+            return modelInfo;
+        }
+
         public JObject GetModelInfo()
         {
             EnsureExternalIndexReady();
@@ -1878,17 +1903,7 @@ namespace dlcv_infer_csharp
                 modelInfo = GetModelInfoDvt();
             }
             // 过滤OCR模型信息，移除不需要的字段
-            if (modelInfo != null && modelInfo.ContainsKey("model_info"))
-            {
-                var taskTypeToken = modelInfo["model_info"] != null ? modelInfo["model_info"]["task_type"] : null;
-                string task_type = taskTypeToken != null ? taskTypeToken.Value<string>() : null;
-                if (task_type == "OCR")
-                {
-                    JObject real_model_info = modelInfo["model_info"] as JObject;
-                    real_model_info = FilterOcrModelInfo(real_model_info);
-                    modelInfo["model_info"] = real_model_info;
-                }
-            }
+            modelInfo = ApplyOcrModelInfoFilter(modelInfo);
             UpdateModelMetaCache(_isDvsMode ? PrepareDvsCacheInfo(modelInfo) : modelInfo);
             return modelInfo;
         }
@@ -2246,6 +2261,8 @@ namespace dlcv_infer_csharp
                         ["channels"] = channels,
                         ["image_ptr"] = (ulong)processImage.Data.ToInt64()
                     };
+                    if (processImage.Type() == MatType.CV_16UC1)
+                        imageInfo["dtype"] = "uint16";
 
                     imageInfoList.Add(imageInfo);
                 }

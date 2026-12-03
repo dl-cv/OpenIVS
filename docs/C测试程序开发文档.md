@@ -85,6 +85,8 @@
 
 `ui-test --model <模型> --image <图片> --threshold 0.5 --device <设备> --result-view summary|json` 使用实际模型和主窗口推理逻辑。Windows 平台传入 `--output <系统临时目录中新建的JSON>`，记录通过状态、目标数和实际结果文本，随后保持正式消息循环 15 秒供隔离桌面采集完整窗口；JSON 视图复用“推理JSON”按钮逻辑。offscreen 平台仍使用 `--screenshot <系统临时目录中新建的PNG>` 保存客户区验证图，不将该图用于完整软件窗口交付。
 
+C Qt Demo 只调用正式 C ABI；C ABI 未提供流程判定读取接口，因此结果中 `inspection_supported=false`、`inspection_consistent=null`，不把该能力记为验证通过。
+
 ## 4. 构建与输出
 
 构建命令统一通过项目脚本执行：
@@ -188,6 +190,8 @@ dlcv_infer_c_demo.exe load-model <名称> <模型路径> --then benchmark <名�
 
 ## 8. 控制台模型池释放检查
 
+工程路径：`Test/dlcv_infer_c_test/dlcv_infer_c_test.vcxproj`（C++17 控制台 + OpenCV 4.x，仅调用 C ABI）。
+
 ```text
 Debug\dlcv_infer_c_test.exe --dvst-pool-release
 Debug\dlcv_infer_c_test.exe
@@ -195,4 +199,4 @@ Debug\dlcv_infer_c_test.exe
 
 `--dvst-pool-release` 使用源码中的流程模型与图片输入，检查 C API 加载、推理、释放、再次加载后的模型池数量。所有引用释放后模型池立即清空，活动模型存在时 `idleEntries` 仍为 `0`，不要求跨次加载保留模型。
 
-无参数执行完整 C 测试，包含普通及流程模型、并发调用、结果释放、全部模型释放同步与旧实例释放检查。运行时通过 `DLCV_TEST_CORE_DLL` 指定参照运行库，使用对应版本的运行环境。原 `--dvst-temp-dir` 检查已删除，不再以解包目录或跨归档内容缓存作为预期结果。
+无参数执行完整 C 测试，包含普通及流程模型、并发调用、结果释放、全部模型释放同步与旧实例释放检查；结果与期望一致时打印 `Test PASSED` 并返回 `0`，否则打印 `Test FAILED` 并返回 `1`。运行时通过 `DLCV_TEST_CORE_DLL` 指定参照运行库，使用对应版本的运行环境。原 `--dvst-temp-dir` 检查已删除，不再以解包目录或跨归档内容缓存作为预期结果。

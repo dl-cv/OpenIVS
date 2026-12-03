@@ -19,7 +19,7 @@ namespace flow {
 /// </summary>
 class FlowGraphModel final {
 public:
-    FlowGraphModel() = default;
+    DLCV_INFER_CPP_API FlowGraphModel();
     DLCV_INFER_CPP_API ~FlowGraphModel();
 
     FlowGraphModel(const FlowGraphModel&) = delete;
@@ -72,6 +72,8 @@ public:
     std::shared_ptr<dlcv_infer::Model> GetLoadedModelByIndex(int modelIndex) const;
 
 private:
+    struct SessionPool;
+
     std::vector<Json> _nodes;
     Json _root = Json::object();
     Json _loadedModelMeta = Json::array();
@@ -81,6 +83,8 @@ private:
     std::shared_ptr<BoundModelMap> _boundModelsByIndex;
     std::vector<ModelPoolLease> _acquiredModelLeases;
     std::shared_ptr<const ModelBinaryStore> _modelBinaryStore;
+    std::shared_ptr<const CompiledGraphPlan> _compiledPlan;
+    std::shared_ptr<SessionPool> _sessionPool;
     // 共享流程恢复期间暂存父索引所属的加载器，不拥有其生命周期。
     DllLoader* _preferredDllLoader = nullptr;
 

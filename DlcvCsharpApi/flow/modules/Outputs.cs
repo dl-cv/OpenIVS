@@ -182,6 +182,8 @@ namespace DlcvModules
     /// </summary>
     public class ReturnJson : BaseModule
     {
+        private readonly bool _propEmitPoly;
+
         static ReturnJson()
         {
             ModuleRegistry.Register("output/return_json", typeof(ReturnJson));
@@ -190,6 +192,7 @@ namespace DlcvModules
         public ReturnJson(int nodeId, string title = null, Dictionary<string, object> properties = null, ExecutionContext context = null)
             : base(nodeId, title, properties, context)
         {
+            _propEmitPoly = ReadBoolProperty("emit_poly", false) || ReadBoolProperty("return_poly", false);
         }
 
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
@@ -248,7 +251,7 @@ namespace DlcvModules
         {
             // 默认关闭 poly 输出，避免在批量汇总链路中放大 JSON 体积。
             // 仅在明确请求（节点属性或上下文开关）时输出 poly。
-            bool emitPoly = ReadBoolProperty("emit_poly", false) || ReadBoolProperty("return_poly", false);
+            bool emitPoly = _propEmitPoly;
             if (Context != null)
             {
                 emitPoly = emitPoly || Context.Get<bool>("return_json_emit_poly", false);
@@ -555,6 +558,17 @@ namespace DlcvModules
                 isAxisAlignedTransform = IsAxisAlignedTransform(geometryTransform);
             }
             var bboxLocal = detObj["bbox"] as JArray;
+            // 裁图等模块输出 [cx,cy,w,h] + angle；按水平框处理会把中心当左上角。
+            if (bboxLocal != null && bboxLocal.Count == 4 &&
+                detObj["with_angle"]?.Type == JTokenType.Boolean && detObj["with_angle"].Value<bool>())
+            {
+                var angleToken = detObj["angle"];
+                double angle = (angleToken?.Type == JTokenType.Float || angleToken?.Type == JTokenType.Integer)
+                    ? angleToken.Value<double>()
+                    : -100.0;
+                if (angle != -100.0)
+                    bboxLocal = new JArray(bboxLocal[0], bboxLocal[1], bboxLocal[2], bboxLocal[3], angle);
+            }
             bool isRot = bboxLocal != null && bboxLocal.Count == 5;
 
             if (isRot)

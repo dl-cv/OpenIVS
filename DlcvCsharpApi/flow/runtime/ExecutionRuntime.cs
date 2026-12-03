@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq.Expressions;
+using System.Reflection;
 
 namespace DlcvModules
 {
@@ -45,6 +48,8 @@ namespace DlcvModules
     public static class ModuleRegistry
     {
         private static readonly Dictionary<string, Type> _registry = new Dictionary<string, Type>(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<Type, Func<int, string, Dictionary<string, object>, ExecutionContext, BaseModule>> _ctorCache =
+            new ConcurrentDictionary<Type, Func<int, string, Dictionary<string, object>, ExecutionContext, BaseModule>>();
 
         public static void Register(string moduleType, Type moduleClass)
         {
@@ -58,6 +63,41 @@ namespace DlcvModules
             if (string.IsNullOrWhiteSpace(moduleType)) return null;
             _registry.TryGetValue(moduleType, out Type t);
             return t;
+        }
+
+        public static BaseModule CreateInstance(
+            Type moduleType,
+            int nodeId,
+            string title,
+            Dictionary<string, object> properties,
+            ExecutionContext context)
+        {
+            if (moduleType == null) throw new ArgumentNullException(nameof(moduleType));
+            var factory = _ctorCache.GetOrAdd(moduleType, BuildFactory);
+            return factory(nodeId, title, properties, context);
+        }
+
+        private static Func<int, string, Dictionary<string, object>, ExecutionContext, BaseModule> BuildFactory(Type moduleType)
+        {
+            ConstructorInfo ctor = moduleType.GetConstructor(
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                null,
+                new[] { typeof(int), typeof(string), typeof(Dictionary<string, object>), typeof(ExecutionContext) },
+                null);
+            if (ctor != null && typeof(BaseModule).IsAssignableFrom(moduleType))
+            {
+                ParameterExpression pNodeId = Expression.Parameter(typeof(int), "nodeId");
+                ParameterExpression pTitle = Expression.Parameter(typeof(string), "title");
+                ParameterExpression pProps = Expression.Parameter(typeof(Dictionary<string, object>), "properties");
+                ParameterExpression pContext = Expression.Parameter(typeof(ExecutionContext), "context");
+                UnaryExpression body = Expression.Convert(
+                    Expression.New(ctor, pNodeId, pTitle, pProps, pContext),
+                    typeof(BaseModule));
+                return Expression.Lambda<Func<int, string, Dictionary<string, object>, ExecutionContext, BaseModule>>(
+                    body, pNodeId, pTitle, pProps, pContext).Compile();
+            }
+            return (nodeId, title, properties, context) =>
+                (BaseModule)Activator.CreateInstance(moduleType, nodeId, title, properties, context);
         }
     }
 

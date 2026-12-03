@@ -28,7 +28,7 @@ OpenIVS 是一个基于 .NET 平台的工业视觉软件框架，提供了相机
 在使用 OpenIVS 前，需要安装以下软件：
 
 * **海康相机MVS**
-  - 版本：MVS_STD_4.4.0_240913.exe
+  - 版本：4.4.0 及以上版本
   - 下载地址：[https://www.hikrobotics.com/cn/machinevision/service/download/](https://www.hikrobotics.com/cn/machinevision/service/download/)
   - 用于相机连接和图像采集
 
@@ -44,9 +44,9 @@ OpenIVS 是一个基于 .NET 平台的工业视觉软件框架，提供了相机
 我们依赖的 MVS 的 DLL 路径是：C:\Program Files (x86)\MVS\Development\DotNet\win64\MvCameraControl.Net.dll
 
 * **Halcon**（可选）
-  - 版本：halcon-20.11.1.0-windows.exe
+  - 版本：20.11 及以上版本
   - 下载地址：[https://www.mvtec.com/downloads](https://www.mvtec.com/downloads)
-  - 如果需要使用Halcon接口进行图像处理，则需要安装
+  - 如果需要使用Halcon接口进行图像处理，则需要安装；`HalconToMatDemo` 默认引用 `C:\Program Files\MVTec\HALCON-20.11-Steady\bin\dotnet35\halcondotnet.dll`，使用其他版本需同步修改工程中的引用路径
 
 * **深度视觉AI平台**
   - 官方网站：[https://dlcv.com.cn](https://dlcv.com.cn)

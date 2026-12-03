@@ -543,18 +543,33 @@ static int GetCachedModelBatchLimit(const std::shared_ptr<dlcv_infer::Model>& mo
     return limit;
 }
 
-static int ResolveEffectiveBatchLimit(const std::shared_ptr<dlcv_infer::Model>& model, const Json& props) {
-    int cfg = 0;
-    try {
-        if (props.is_object() && props.contains("batch_size")) {
-            cfg = ReadIntLike(props.at("batch_size"), 0);
+int BaseModelModule::ResolveEffectiveBatchLimit() const {
+    if (_cachedModelBatchLimit <= 0) {
+        const auto model = LoadedModel();
+        if (model) {
+            _cachedModelBatchLimit = GetCachedModelBatchLimit(model);
         }
-    } catch (...) {
-        cfg = 0;
     }
-    const int modelLimit = GetCachedModelBatchLimit(model);
-    if (cfg <= 0) return modelLimit;
-    return std::max(1, std::min(modelLimit, cfg));
+    const int modelLimit = std::max(1, _cachedModelBatchLimit);
+    if (_configuredBatchSize <= 0) return modelLimit;
+    return std::max(1, std::min(modelLimit, _configuredBatchSize));
+}
+
+void DetModelModule::RefreshDetProperties(bool isClsModel) {
+    Json p = Json::object();
+    TryAddParam(p, this->Properties, "threshold");
+    // 分类未配置阈值时关闭 SDK 分数过滤，避免最高分类被模型内阈值清空。
+    if (isClsModel && !p.contains("threshold")) p["threshold"] = 0.0;
+    TryAddParam(p, this->Properties, "iou_threshold");
+    TryAddParam(p, this->Properties, "top_k");
+    TryAddParam(p, this->Properties, "with_mask");
+    TryAddParam(p, this->Properties, "return_polygon");
+    TryAddParam(p, this->Properties, "epsilon");
+    TryAddParam(p, this->Properties, "batch_size");
+    _includeMask = p.value("with_mask", true);
+    _baseInferParams = std::move(p);
+    _cachedInferParams = Json::object();
+    _cachedInferParamsBatch = -1;
 }
 
 static double ReadScoreForSort(const Json& token) {
@@ -592,28 +607,24 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     const std::vector<ModuleImage>& images = imageList;
     std::vector<ModuleImage> outImages;
     Json outResults = Json::array();
+    if (images.empty()) {
+        return ModuleIO{ std::move(outImages), std::move(outResults) };
+    }
 
     LoadModel();
 
-    // 透传推理参数（与 C# 对齐）
-    Json p = Json::object();
-    TryAddParam(p, this->Properties, "threshold");
-    // 分类未配置阈值时关闭 SDK 分数过滤，避免最高分类被模型内阈值清空。
-    if (dynamic_cast<ClsModelModule*>(this) != nullptr && !p.contains("threshold")) p["threshold"] = 0.0;
-    TryAddParam(p, this->Properties, "iou_threshold");
-    TryAddParam(p, this->Properties, "top_k");
-    TryAddParam(p, this->Properties, "with_mask");
-    TryAddParam(p, this->Properties, "return_polygon");
-    TryAddParam(p, this->Properties, "epsilon");
-    TryAddParam(p, this->Properties, "batch_size");
-    const bool includeMask = p.value("with_mask", true);
+    const bool includeMask = _includeMask;
     // 入口 infer_params.with_mask 只控制最终返回格式，不能关闭流程内部 mask_rle。
     // 否则 mask_to_rbox 等后处理节点会拿不到分割 mask 并丢失结果。
     const bool emitMaskRle = includeMask;
     const bool emitMaskDerivedMeta = false;
 
-    const int effectiveBatch = ResolveEffectiveBatchLimit(LoadedModel(), this->Properties);
-    p["batch_size"] = effectiveBatch;
+    const int effectiveBatch = ResolveEffectiveBatchLimit();
+    if (_cachedInferParamsBatch != effectiveBatch) {
+        _cachedInferParams = _baseInferParams;
+        _cachedInferParams["batch_size"] = effectiveBatch;
+        _cachedInferParamsBatch = effectiveBatch;
+    }
 
     std::vector<cv::Mat> rgbInputs;
     std::vector<ModuleImage> wraps;
@@ -648,7 +659,7 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     }
 
     std::vector<Json> sampleByLocal(rgbInputs.size(), Json::array());
-    dlcv_infer::json paramsToPass = p.empty() ? dlcv_infer::json(nullptr) : dlcv_infer::json(p);
+    const dlcv_infer::json& paramsToPass = _cachedInferParams;
 
     // 2) 按桶面积从大到小执行 batch，并回填到 local 下标
     std::vector<std::string> bucketKeys;
@@ -763,7 +774,10 @@ static void EnsureBboxForAllSamples(std::vector<ModuleImage>& imagesOut, Json& r
 }
 
 ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, const Json& resultList) {
-    const bool useAffineImage = ReadBool("use_affine_img", true);
+    if (imageList.empty()) {
+        return ModuleIO{ {}, (resultList.is_array() && !resultList.empty()) ? resultList : Json::array() };
+    }
+    const bool useAffineImage = _useAffineImage;
     std::vector<ModuleImage> inferImages = imageList;
     if (useAffineImage) {
         for (auto& image : inferImages) {
@@ -772,7 +786,7 @@ ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     }
 
     ModuleIO baseIo = DetModelModule::Process(inferImages, resultList);
-    const int topK = std::max(0, ReadInt("top_k", 1));
+    const int topK = _topK;
     std::unordered_map<int, std::string> categoryByIndex;
     if (baseIo.ResultList.is_array()) {
         for (auto& token : baseIo.ResultList) {
@@ -830,7 +844,10 @@ ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, cons
 }
 
 ModuleIO OcrModelModule::Process(const std::vector<ModuleImage>& imageList, const Json& resultList) {
-    const bool useAffineImage = ReadBool("use_affine_img", true);
+    if (imageList.empty()) {
+        return ModuleIO{ {}, (resultList.is_array() && !resultList.empty()) ? resultList : Json::array() };
+    }
+    const bool useAffineImage = _useAffineImage;
     std::vector<ModuleImage> inferImages = imageList;
     if (useAffineImage) {
         for (auto& image : inferImages) {

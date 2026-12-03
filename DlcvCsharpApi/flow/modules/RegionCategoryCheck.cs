@@ -11,6 +11,12 @@ namespace DlcvModules
     /// </summary>
     public class RegionCategoryCheck : BaseModule
     {
+        private readonly List<Rule> _rules;
+        private readonly string _matchMode;
+        private readonly double _iouThreshold;
+        private readonly bool _generateVirtual;
+        private readonly bool _markOutside;
+
         static RegionCategoryCheck()
         {
             ModuleRegistry.Register("post_process/region_category_check", typeof(RegionCategoryCheck));
@@ -23,17 +29,22 @@ namespace DlcvModules
             ExecutionContext context = null)
             : base(nodeId, title, properties, context)
         {
+            _rules = ParseRules();
+            _matchMode = ReadStringProperty("match_mode", "center_in_region");
+            _iouThreshold = ReadDoubleProperty("iou_threshold", 0.3);
+            _generateVirtual = ReadBoolProperty("generate_virtual_box", true);
+            _markOutside = ReadBoolProperty("mark_outside_as_excess", true);
         }
 
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
         {
             var images = imageList ?? new List<ModuleImage>();
             var results = resultList ?? new JArray();
-            var rules = ParseRules();
-            string matchMode = ReadStringProperty("match_mode", "center_in_region");
-            double iouThreshold = ReadDoubleProperty("iou_threshold", 0.3);
-            bool generateVirtual = ReadBoolProperty("generate_virtual_box", true);
-            bool markOutside = ReadBoolProperty("mark_outside_as_excess", true);
+            var rules = _rules;
+            string matchMode = _matchMode;
+            double iouThreshold = _iouThreshold;
+            bool generateVirtual = _generateVirtual;
+            bool markOutside = _markOutside;
             bool allOk = true;
             var allReasons = new List<string>();
 
