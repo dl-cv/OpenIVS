@@ -931,6 +931,8 @@ namespace DlcvModules
     /// </summary>
     public class ResultFilter : BaseModule
     {
+        private readonly HashSet<string> _keepSet;
+
         static ResultFilter()
         {
             ModuleRegistry.Register("post_process/result_filter", typeof(ResultFilter));
@@ -940,6 +942,7 @@ namespace DlcvModules
         public ResultFilter(int nodeId, string title = null, Dictionary<string, object> properties = null, ExecutionContext context = null)
             : base(nodeId, title, properties, context)
         {
+            _keepSet = new HashSet<string>(ReadCategories(), StringComparer.OrdinalIgnoreCase);
         }
 
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
@@ -947,8 +950,7 @@ namespace DlcvModules
             var inImages = imageList ?? new List<ModuleImage>();
             var inResults = resultList ?? new JArray();
 
-            var categories = ReadCategories();
-            var keepSet = new HashSet<string>(categories, StringComparer.OrdinalIgnoreCase);
+            var keepSet = _keepSet;
 
             var mainImages = new List<ModuleImage>();
             var mainResults = new JArray();
@@ -1119,6 +1121,9 @@ namespace DlcvModules
     /// </summary>
     public class MultiCategoryFilter : BaseModule
     {
+        private readonly List<string> _categories;
+        private readonly Dictionary<string, int> _catLowerMap;
+
         static MultiCategoryFilter()
         {
             ModuleRegistry.Register("post_process/multi_category_filter", typeof(MultiCategoryFilter));
@@ -1128,13 +1133,17 @@ namespace DlcvModules
         public MultiCategoryFilter(int nodeId, string title = null, Dictionary<string, object> properties = null, ExecutionContext context = null)
             : base(nodeId, title, properties, context)
         {
+            _categories = ReadCategories();
+            _catLowerMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < _categories.Count; i++)
+                _catLowerMap[_categories[i].ToLowerInvariant()] = i;
         }
 
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
         {
             var inImages = imageList ?? new List<ModuleImage>();
             var inResults = resultList ?? new JArray();
-            var categories = ReadCategories();
+            var categories = _categories;
 
             if (categories.Count == 0)
             {
@@ -1180,9 +1189,7 @@ namespace DlcvModules
             var othersBucket = new List<Tuple<JObject, int?>>();
             var nonLocalOthers = new List<JObject>();
 
-            var catLowerMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < categories.Count; i++)
-                catLowerMap[categories[i].ToLowerInvariant()] = i;
+            var catLowerMap = _catLowerMap;
 
             foreach (var entryToken in inResults)
             {
@@ -3245,6 +3252,8 @@ namespace DlcvModules
     /// </summary>
     public class TextReplacement : BaseModule
     {
+        private readonly Dictionary<string, string> _mapping;
+
         static TextReplacement()
         {
             ModuleRegistry.Register("post_process/text_replacement", typeof(TextReplacement));
@@ -3254,6 +3263,7 @@ namespace DlcvModules
         public TextReplacement(int nodeId, string title = null, Dictionary<string, object> properties = null, ExecutionContext context = null)
             : base(nodeId, title, properties, context)
         {
+            _mapping = ReadMapping(Properties);
         }
 
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
@@ -3261,7 +3271,7 @@ namespace DlcvModules
             var images = imageList ?? new List<ModuleImage>();
             var results = resultList ?? new JArray();
 
-            var mapping = ReadMapping(Properties);
+            var mapping = _mapping;
             if (mapping == null || mapping.Count == 0)
             {
                 // 无有效映射，直接透传

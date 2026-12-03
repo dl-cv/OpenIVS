@@ -7,6 +7,7 @@
 #include <cmath>
 #include <climits>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -17,6 +18,11 @@
 
 namespace dlcv_infer {
 namespace flow {
+
+struct FlowGraphModel::SessionPool final {
+    std::mutex Mu;
+    std::vector<std::unique_ptr<GraphExecutionSession>> FreeSessions;
+};
 
 static std::string ReadAllTextUtf8(const std::string& path) {
     std::ifstream ifs(path, std::ios::binary);
@@ -482,9 +488,13 @@ static void ApplyFinalThresholdFilter(Json& flowRoot, const Json& paramsJson) {
     }
 }
 
+FlowGraphModel::FlowGraphModel() = default;
+
 void FlowGraphModel::ReleaseOwnedModelsNoexcept() {
+    _sessionPool.reset();
     try { _acquiredModelLeases.clear(); } catch (...) {}
     _boundModelsByIndex.reset();
+    _compiledPlan.reset();
     _modelBinaryStore.reset();
 }
 
@@ -508,6 +518,8 @@ FlowGraphModel::FlowGraphModel(FlowGraphModel&& other) noexcept {
     _boundModelsByIndex = std::move(other._boundModelsByIndex);
     _acquiredModelLeases = std::move(other._acquiredModelLeases);
     _modelBinaryStore = std::move(other._modelBinaryStore);
+    _compiledPlan = std::move(other._compiledPlan);
+    _sessionPool = std::move(other._sessionPool);
     _preferredDllLoader = other._preferredDllLoader;
 
     // moved-from：不再负责释放
@@ -519,6 +531,8 @@ FlowGraphModel::FlowGraphModel(FlowGraphModel&& other) noexcept {
     other._flowJsonPath.clear();
     other._boundModelsByIndex.reset();
     other._acquiredModelLeases.clear();
+    other._compiledPlan.reset();
+    other._sessionPool.reset();
     other._preferredDllLoader = nullptr;
 }
 
@@ -537,6 +551,8 @@ FlowGraphModel& FlowGraphModel::operator=(FlowGraphModel&& other) noexcept {
     _boundModelsByIndex = std::move(other._boundModelsByIndex);
     _acquiredModelLeases = std::move(other._acquiredModelLeases);
     _modelBinaryStore = std::move(other._modelBinaryStore);
+    _compiledPlan = std::move(other._compiledPlan);
+    _sessionPool = std::move(other._sessionPool);
     _preferredDllLoader = other._preferredDllLoader;
 
     other._nodes.clear();
@@ -547,6 +563,8 @@ FlowGraphModel& FlowGraphModel::operator=(FlowGraphModel&& other) noexcept {
     other._flowJsonPath.clear();
     other._boundModelsByIndex.reset();
     other._acquiredModelLeases.clear();
+    other._compiledPlan.reset();
+    other._sessionPool.reset();
     other._preferredDllLoader = nullptr;
 
     return *this;
@@ -638,8 +656,9 @@ Json FlowGraphModel::LoadFromRoot(
             ctx.Set<std::shared_ptr<const ModelBinaryStore>>(
                 "model_binary_store", modelBinaryStore);
         }
-        GraphExecutor exec(_nodes, &ctx);
-        Json report = exec.LoadModels();
+        _compiledPlan = GraphExecutor::Compile(_nodes);
+        auto initSession = GraphExecutor::CreateSession(*_compiledPlan);
+        Json report = GraphExecutor::LoadModels(*_compiledPlan, *initSession, &ctx);
         _loadedModelMeta = ctx.Get<Json>("loaded_model_meta", Json::array());
         if (!_loadedModelMeta.is_array()) {
             _loadedModelMeta = Json::array();
@@ -719,6 +738,9 @@ Json FlowGraphModel::LoadFromRoot(
             }
         }
 
+        initSession->ResetPerRequest();
+        _sessionPool = std::make_shared<SessionPool>();
+        _sessionPool->FreeSessions.push_back(std::move(initSession));
         _modelBinaryStore = std::move(modelBinaryStore);
         _loaded = true;
         return report;
@@ -839,16 +861,44 @@ Json FlowGraphModel::InferInternal(const std::vector<cv::Mat>& images, const Jso
     ctx.Set<double>("flow_dlcv_infer_ms_acc", 0.0);
     ctx.Set<std::shared_ptr<const BoundModelMap>>("bound_models_by_index", _boundModelsByIndex);
 
-    GraphExecutor exec(_nodes, &ctx);
+    struct SessionGuard final {
+        std::shared_ptr<SessionPool> Pool;
+        std::unique_ptr<GraphExecutionSession> Session;
+        ~SessionGuard() {
+            if (!Session) return;
+            try { Session->ResetPerRequest(); } catch (...) {}
+            if (Pool) {
+                try {
+                    std::lock_guard<std::mutex> lk(Pool->Mu);
+                    Pool->FreeSessions.push_back(std::move(Session));
+                } catch (...) {}
+            }
+        }
+    };
+
+    const auto plan = _compiledPlan ? _compiledPlan : GraphExecutor::Compile(_nodes);
+    SessionGuard sessionGuard;
+    sessionGuard.Pool = _sessionPool;
+    if (sessionGuard.Pool) {
+        std::lock_guard<std::mutex> lk(sessionGuard.Pool->Mu);
+        if (!sessionGuard.Pool->FreeSessions.empty()) {
+            sessionGuard.Session = std::move(sessionGuard.Pool->FreeSessions.back());
+            sessionGuard.Pool->FreeSessions.pop_back();
+        }
+    }
+    if (!sessionGuard.Session) {
+        sessionGuard.Session = GraphExecutor::CreateSession(*plan);
+    }
+
     const auto runStart = std::chrono::steady_clock::now();
-    (void)exec.Run();
+    (void)GraphExecutor::RunCompiled(*plan, *sessionGuard.Session, &ctx);
     const auto runEnd = std::chrono::steady_clock::now();
 
     const FlowBatchResult batch = AggregateFrontendResults(ctx, static_cast<int>(images.size()));
     Json root = batch.ToFlowRootJson();
     ApplyFinalThresholdFilter(root, paramsJson);
 
-    const std::vector<GraphExecutor::UnregisteredNodeInfo> unregistered = exec.GetLastUnregisteredNodes();
+    const std::vector<GraphExecutor::UnregisteredNodeInfo>& unregistered = sessionGuard.Session->LastUnregisteredNodes;
     if (!unregistered.empty()) {
         std::string msg = "以下节点模块未注册，已被跳过，请检查模型/流程 JSON 是否正确：";
         Json details = Json::array();
@@ -872,7 +922,7 @@ Json FlowGraphModel::InferInternal(const std::vector<cv::Mat>& images, const Jso
         root["message"] = "ok";
     }
 
-    const std::vector<GraphExecutor::NodeTiming> nodeTimings = exec.GetLastNodeTimings();
+    const std::vector<GraphExecutor::NodeTiming>& nodeTimings = sessionGuard.Session->LastNodeTimings;
     Json timing = Json::object();
     timing["flow_infer_ms"] = std::chrono::duration<double, std::milli>(runEnd - runStart).count();
 
