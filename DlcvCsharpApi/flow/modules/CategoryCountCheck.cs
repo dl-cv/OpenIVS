@@ -11,6 +11,8 @@ namespace DlcvModules
     /// </summary>
     public class CategoryCountCheck : BaseModule
     {
+        private readonly List<Rule> _rules;
+
         static CategoryCountCheck()
         {
             ModuleRegistry.Register("post_process/category_count_check", typeof(CategoryCountCheck));
@@ -23,13 +25,14 @@ namespace DlcvModules
             ExecutionContext context = null)
             : base(nodeId, title, properties, context)
         {
+            _rules = ParseRules();
         }
 
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
         {
             var images = imageList ?? new List<ModuleImage>();
             var results = resultList ?? new JArray();
-            var rules = ParseRules();
+            var rules = _rules;
             bool allOk = true;
             var allReasons = new List<string>();
 

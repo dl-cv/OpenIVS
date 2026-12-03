@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
@@ -19,6 +20,9 @@ struct NodePublicOutput final {
     Json TemplateList = Json::array();
     std::map<int, Json> ScalarsByIndex; // outputPortIndex -> value
 };
+
+struct CompiledGraphPlan;
+struct GraphExecutionSession;
 
 /// <summary>
 /// GraphExecutor：按 nodes[*].inputs/outputs 的 link 进行最小路由，
@@ -52,17 +56,33 @@ public:
     /// </summary>
     Json LoadModels();
 
-private:
-    struct NodeExecOutput final {
-        ModuleChannel Main;
-        std::vector<ModuleChannel> Extra;
-    };
+    /// <summary>
+    /// 一次性编译流程拓扑、排序顺序与静态路由表，避免每次推理重复排序与查表。
+    /// </summary>
+    static std::shared_ptr<const CompiledGraphPlan> Compile(const std::vector<Json>& nodes);
 
+    /// <summary>
+    /// 为已编译流程创建一套可复用的节点实例与每节点执行缓存。
+    /// </summary>
+    static std::unique_ptr<GraphExecutionSession> CreateSession(const CompiledGraphPlan& plan);
+
+    /// <summary>
+    /// 使用已加载/已缓存的模型与会话执行预加载并生成兼容 report。
+    /// </summary>
+    static Json LoadModels(const CompiledGraphPlan& plan, GraphExecutionSession& session, ExecutionContext* context);
+
+    /// <summary>
+    /// 使用预编译计划与复用会话执行一次推理；完成后内部不会自动 Reset，需由调用方调用 ResetPerRequest()。
+    /// </summary>
+    static std::unordered_map<int, NodePublicOutput> RunCompiled(
+        const CompiledGraphPlan& plan,
+        GraphExecutionSession& session,
+        ExecutionContext* context);
+
+private:
     std::vector<Json> _nodes;
     ExecutionContext* _context = nullptr;
 
-    std::unordered_map<int, NodeExecOutput> _nodeExecMap;     // nodeId -> exec outputs (main+extra)
-    std::unordered_map<int, NodePublicOutput> _publicOutputs; // nodeId -> image/result/template/scalars
     std::vector<NodeTiming> _lastNodeTimings;
     std::vector<UnregisteredNodeInfo> _lastUnregisteredNodes;
     std::vector<std::unique_ptr<BaseModule>> _modelLoadHolds;
@@ -74,13 +94,66 @@ private:
     static void NormalizeBboxProperties(Json& props);
     static std::unordered_map<int, std::pair<int, int>> BuildLinkSourceMap(const std::vector<Json>& nodesOrdered);
 
-    std::map<int, ModuleChannel> CollectInputPairs(
-        const Json& node,
-        const std::unordered_map<int, std::pair<int, int>>& linkToSource,
-        std::unordered_map<long long, int>* remainingConsumers);
-
     static bool IsScalarPortType(const std::string& tLower);
     static std::string ToLower(std::string s);
+};
+
+struct CompiledChannelBinding final {
+    int PairIdx = 0;
+    int ExtraSlotIdx = -1; // >=0 when PairIdx > 0
+    int ChannelKind = 0;   // 0=image_chan, 1=result_chan, 2=template_chan/template
+    int SrcNodeIdx = -1;
+    int SrcOutIdx = 0;
+    int SrcPairIdx = 0;
+    bool MoveNow = false;
+};
+
+struct CompiledScalarInBinding final {
+    int InputIdx = -1;
+    int SrcNodeIdx = -1;
+    int SrcOutIdx = 0;
+    std::string InName;
+};
+
+struct CompiledScalarOutMeta final {
+    int OutputIdx = -1;
+    std::string Name;
+    int Kind = 2; // 0=bool, 1=int, 2=string/scalar
+};
+
+struct CompiledNodePlan final {
+    int NodeIndex = 0;
+    int NodeId = 0;
+    int Order = 0;
+    std::string Type;
+    std::string Title;
+    Json BaseProperties = Json::object();
+    bool IsModelNode = false;
+    Json ModelMetaTemplate = Json::object();
+    ModuleRegistry::Factory Factory;
+    std::vector<CompiledChannelBinding> ChannelInputs;
+    int NumExtraPairs = 0;
+    std::vector<CompiledScalarInBinding> ScalarInputs;
+    std::vector<CompiledScalarOutMeta> ScalarOutputs;
+    std::uint64_t OutputMask = 0;
+};
+
+struct CompiledGraphPlan final {
+    std::vector<CompiledNodePlan> Nodes;
+};
+
+struct GraphExecutionSession final {
+    std::vector<std::unique_ptr<BaseModule>> Modules;
+    bool HasCustomInferParams = false;
+    Json LastInferParams = Json::object();
+    std::vector<GraphExecutor::NodeTiming> LastNodeTimings;
+    std::vector<GraphExecutor::UnregisteredNodeInfo> LastUnregisteredNodes;
+
+    void ResetPerRequest() {
+        for (auto& module : Modules) {
+            if (module) module->ResetPerRequestState();
+        }
+    }
 };
 
 } // namespace flow

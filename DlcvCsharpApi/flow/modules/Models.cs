@@ -18,6 +18,7 @@ namespace DlcvModules
 		protected string _modelPath;
 		protected int _modelIndex = -1;
 		protected int _deviceId;
+		protected int _configuredBatchSize;
 		protected Model _model;
 		protected JObject _modelInfo;
 		protected JArray _maxShape;
@@ -36,6 +37,14 @@ namespace DlcvModules
 				? ReadModelIndex(modelIndexValue)
 				: -1;
 			_deviceId = ReadInt("device_id", 0);
+			try
+			{
+				if (Properties != null && Properties.TryGetValue("batch_size", out object bv) && bv != null)
+				{
+					_configuredBatchSize = Convert.ToInt32(bv);
+				}
+			}
+			catch { _configuredBatchSize = 0; }
 			// 简化：初始化在首次推理时完成
 		}
 
@@ -218,17 +227,8 @@ namespace DlcvModules
 		protected int ResolveEffectiveBatchLimit()
 		{
 			int modelLimit = Math.Max(1, _maxBatchSize);
-			int cfg = 0;
-			try
-			{
-				if (Properties != null && Properties.TryGetValue("batch_size", out object bv) && bv != null)
-				{
-					cfg = Convert.ToInt32(bv);
-				}
-			}
-			catch { cfg = 0; }
-			if (cfg <= 0) return modelLimit;
-			return Math.Max(1, Math.Min(modelLimit, cfg));
+			if (_configuredBatchSize <= 0) return modelLimit;
+			return Math.Max(1, Math.Min(modelLimit, _configuredBatchSize));
 		}
 
 		internal static int ReadModelIndex(object value)
@@ -278,6 +278,11 @@ namespace DlcvModules
 	/// </summary>
 	public class DetModel : BaseModelModule
 	{
+		private readonly JObject _baseInferParams;
+		private JObject _cachedInferParams;
+		private int _cachedInferParamsBatch = -1;
+		private readonly object _inferParamsCacheLock = new object();
+
 		static DetModel()
 		{
 			ModuleRegistry.Register("model/det", typeof(DetModel));
@@ -286,6 +291,7 @@ namespace DlcvModules
 		public DetModel(int nodeId, string title = null, Dictionary<string, object> properties = null, ExecutionContext context = null)
 			: base(nodeId, title, properties, context)
 		{
+			_baseInferParams = BuildInferParams();
 		}
 
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
@@ -300,13 +306,22 @@ namespace DlcvModules
 			LoadModel();
 
 			// 入口阈值在最终结果层处理。
-			var p = BuildInferParams();
 			// 注意：with_mask 仅控制最终返回格式，不在这里传给子模型。
 			// 流程内部需要始终保留 mask_rle，否则 mask_to_rbox 等后处理节点会丢失结果。
 			// output/return_json 会根据 infer_params.with_mask 决定是否把 mask 暴露给前端/JSON。
-
 			int effectiveBatch = ResolveEffectiveBatchLimit();
-			p["batch_size"] = effectiveBatch;
+			JObject p;
+			lock (_inferParamsCacheLock)
+			{
+				if (_cachedInferParams == null || _cachedInferParamsBatch != effectiveBatch)
+				{
+					var built = _baseInferParams != null ? (JObject)_baseInferParams.DeepClone() : new JObject();
+					built["batch_size"] = effectiveBatch;
+					_cachedInferParams = built;
+					_cachedInferParamsBatch = effectiveBatch;
+				}
+				p = _cachedInferParams;
+			}
 
 			var rgbInputs = new List<Mat>();
 			var convertedRgbToDispose = new List<Mat>();
@@ -589,12 +604,19 @@ namespace DlcvModules
 
 	public class ClsModel : DetModel
 	{
+		private readonly bool _useAffineImg;
+		private readonly int _topK;
+
 		static ClsModel()
 		{
 			ModuleRegistry.Register("model/cls", typeof(ClsModel));
 		}
 		public ClsModel(int nodeId, string title = null, Dictionary<string, object> properties = null, ExecutionContext context = null)
-			: base(nodeId, title, properties, context) { }
+			: base(nodeId, title, properties, context)
+		{
+			_useAffineImg = ReadBoolProperty("use_affine_img", true);
+			_topK = Math.Max(0, ReadInt("top_k", 1));
+		}
 
 		public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
 		{
@@ -606,7 +628,7 @@ namespace DlcvModules
 			Dictionary<ModuleImage, ModuleImage> sourceByInferImage;
 			var inferImages = PrepareInferenceImages(
 				sourceImages,
-				ReadBoolProperty("use_affine_img", true),
+				_useAffineImg,
 				out sourceByInferImage);
 
 			var baseIo = base.Process(inferImages, resultList);
@@ -624,7 +646,7 @@ namespace DlcvModules
 					}
 				}
 			}
-			int topK = Math.Max(0, ReadInt("top_k", 1));
+			int topK = _topK;
 			var categoryByIndex = new Dictionary<int, string>();
 
 			int n = Math.Min(resultsOut.Count, imagesOut.Count);
@@ -766,12 +788,17 @@ namespace DlcvModules
 
 	public class OCRModel : DetModel
 	{
+		private readonly bool _useAffineImg;
+
 		static OCRModel()
 		{
 			ModuleRegistry.Register("model/ocr", typeof(OCRModel));
 		}
 		public OCRModel(int nodeId, string title = null, Dictionary<string, object> properties = null, ExecutionContext context = null)
-			: base(nodeId, title, properties, context) { }
+			: base(nodeId, title, properties, context)
+		{
+			_useAffineImg = ReadBoolProperty("use_affine_img", true);
+		}
 
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
         {
@@ -782,7 +809,7 @@ namespace DlcvModules
             }
             var inferImages = sourceImages;
             Dictionary<ModuleImage, ModuleImage> sourceByInferImage = null;
-            if (ReadBoolProperty("use_affine_img", true))
+            if (_useAffineImg)
             {
                 inferImages = new List<ModuleImage>(sourceImages.Count);
                 sourceByInferImage = new Dictionary<ModuleImage, ModuleImage>();

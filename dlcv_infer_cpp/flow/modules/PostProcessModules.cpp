@@ -86,20 +86,21 @@ DLCV_FLOW_REGISTER_MODULE("post_process/image_angle", ImageAngleModule);
 
 class CategoryBlockModule final : public BaseModule {
 public:
-    using BaseModule::BaseModule;
+    CategoryBlockModule(int nodeId,
+                        const std::string& title = std::string(),
+                        const Json& properties = Json::object(),
+                        ExecutionContext* context = nullptr)
+        : BaseModule(nodeId, title, properties, context) {
+        RefreshCachedProperties();
+    }
+
+    void OnPropertiesUpdated() override {
+        RefreshCachedProperties();
+    }
 
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
-        std::unordered_set<std::string> categories;
-        const auto values = Properties.find("categories");
-        if (values != Properties.end() && values->is_array()) {
-            for (const auto& value : *values) {
-                if (!value.is_string() && !value.is_number() && !value.is_boolean()) continue;
-                auto name = category_block::Normalize(category_block::PythonString(value));
-                if (!name.empty()) categories.insert(std::move(name));
-            }
-        }
         const Json results = resultList.is_array() ? resultList : Json::array();
-        if (categories.empty()) return ModuleIO(imageList, results);
+        if (_blockedCategories.empty()) return ModuleIO(imageList, results);
         Json output = Json::array();
         for (const auto& entry : results) {
             if (!entry.is_object() || !entry.contains("type") || entry.at("type") != "local" ||
@@ -109,7 +110,7 @@ public:
             }
             Json filtered = Json::array();
             for (const auto& detection : entry.at("sample_results")) {
-                if (!detection.is_object() || !categories.count(category_block::Normalize(
+                if (!detection.is_object() || !_blockedCategories.count(category_block::Normalize(
                     category_block::PythonString(detection.contains("category_name") ? detection.at("category_name") : Json("")))))
                     filtered.push_back(detection);
             }
@@ -118,6 +119,21 @@ public:
             output.push_back(std::move(copy));
         }
         return ModuleIO(imageList, std::move(output));
+    }
+
+private:
+    std::unordered_set<std::string> _blockedCategories;
+
+    void RefreshCachedProperties() {
+        _blockedCategories.clear();
+        const auto values = Properties.find("categories");
+        if (values != Properties.end() && values->is_array()) {
+            for (const auto& value : *values) {
+                if (!value.is_string() && !value.is_number() && !value.is_boolean()) continue;
+                auto name = category_block::Normalize(category_block::PythonString(value));
+                if (!name.empty()) _blockedCategories.insert(std::move(name));
+            }
+        }
     }
 };
 
@@ -515,15 +531,24 @@ private:
 /// post_process/result_filter, features/result_filter
 class ResultFilterModule final : public BaseModule {
 public:
-    using BaseModule::BaseModule;
+    ResultFilterModule(int nodeId,
+                       const std::string& title = std::string(),
+                       const Json& properties = Json::object(),
+                       ExecutionContext* context = nullptr)
+        : BaseModule(nodeId, title, properties, context) {
+        RefreshCachedProperties();
+    }
+
+    void OnPropertiesUpdated() override {
+        RefreshCachedProperties();
+    }
 
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
         const std::vector<ModuleImage>& inImages = imageList;
         const Json emptyResults = Json::array();
         const Json& inResults = resultList.is_array() ? resultList : emptyResults;
 
-        const auto cats = ReadStringList(Properties, "categories");
-        std::unordered_set<std::string> keepSet(cats.begin(), cats.end());
+        const auto& keepSet = _keepSet;
 
         std::vector<ModuleImage> mainImages;
         Json mainResults = Json::array();
@@ -602,6 +627,15 @@ public:
         this->ScalarOutputsByName["has_positive"] = hasPositive;
         return ModuleIO(std::move(mainImages), std::move(mainResults), Json::array());
     }
+
+private:
+    std::unordered_set<std::string> _keepSet;
+
+    void RefreshCachedProperties() {
+        const auto cats = ReadStringList(Properties, "categories");
+        _keepSet.clear();
+        _keepSet.insert(cats.begin(), cats.end());
+    }
 };
 
 /// post_process/multi_category_filter, features/multi_category_filter
@@ -609,12 +643,22 @@ public:
 /// 与 Python 侧 backend/multi_tasks/NewModules/multi_category_filter.py 行为保持一致。
 class MultiCategoryFilterModule final : public BaseModule {
 public:
-    using BaseModule::BaseModule;
+    MultiCategoryFilterModule(int nodeId,
+                              const std::string& title = std::string(),
+                              const Json& properties = Json::object(),
+                              ExecutionContext* context = nullptr)
+        : BaseModule(nodeId, title, properties, context) {
+        RefreshCachedProperties();
+    }
+
+    void OnPropertiesUpdated() override {
+        RefreshCachedProperties();
+    }
 
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
         const Json emptyResults = Json::array();
         const Json& inResults = resultList.is_array() ? resultList : emptyResults;
-        const auto categories = ReadCategories(Properties);
+        const auto& categories = _categories;
 
         if (categories.empty()) {
             ScalarOutputsByName["has_positive"] = false;
@@ -646,12 +690,7 @@ public:
         std::vector<std::pair<Json, int>> othersBucket;
         std::vector<Json> nonLocalOthers;
 
-        std::unordered_map<std::string, int> catLowerMap;
-        for (int i = 0; i < static_cast<int>(categories.size()); i++) {
-            std::string lower = categories[static_cast<size_t>(i)];
-            for (auto& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            catLowerMap[lower] = i;
-        }
+        const auto& catLowerMap = _catLowerMap;
 
         for (const auto& entry : inResults) {
             if (!entry.is_object()) continue;
@@ -734,6 +773,19 @@ public:
     }
 
 private:
+    std::vector<std::string> _categories;
+    std::unordered_map<std::string, int> _catLowerMap;
+
+    void RefreshCachedProperties() {
+        _categories = ReadCategories(Properties);
+        _catLowerMap.clear();
+        for (int i = 0; i < static_cast<int>(_categories.size()); i++) {
+            std::string lower = _categories[static_cast<size_t>(i)];
+            for (auto& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            _catLowerMap[lower] = i;
+        }
+    }
+
     static std::vector<std::string> ReadCategories(const Json& props) {
         std::vector<std::string> out;
         if (!props.is_object() || !props.contains("categories")) return out;
@@ -1294,41 +1346,38 @@ private:
         this->ScalarOutputsByName["has_positive"] = hasPositive;
         return ModuleIO(std::move(mainImages), std::move(mainResults), Json::array());
     }
+
+private:
+    std::unordered_set<std::string> _keepSet;
+
+    void RefreshCachedProperties() {
+        const auto cats = ReadStringList(Properties, "categories");
+        _keepSet.clear();
+        _keepSet.insert(cats.begin(), cats.end());
+    }
 };
 
 /// post_process/text_replacement, features/text_replacement
 class TextReplacementModule final : public BaseModule {
 public:
-    using BaseModule::BaseModule;
+    TextReplacementModule(int nodeId,
+                          const std::string& title = std::string(),
+                          const Json& properties = Json::object(),
+                          ExecutionContext* context = nullptr)
+        : BaseModule(nodeId, title, properties, context) {
+        RefreshCachedProperties();
+    }
+
+    void OnPropertiesUpdated() override {
+        RefreshCachedProperties();
+    }
 
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
         const std::vector<ModuleImage>& images = imageList;
         const Json emptyResults = Json::array();
         const Json& results = resultList.is_array() ? resultList : emptyResults;
 
-        std::unordered_map<std::string, std::string> mapping;
-        try {
-            if (Properties.is_object() && Properties.contains("mapping")) {
-                const Json& m = Properties.at("mapping");
-                if (m.is_object()) {
-                    for (auto it = m.begin(); it != m.end(); ++it) {
-                        mapping[it.key()] = it.value().is_string() ? it.value().get<std::string>() : it.value().dump();
-                    }
-                } else if (m.is_string()) {
-                    const std::string s = m.get<std::string>();
-                    try {
-                        Json jo = Json::parse(s);
-                        if (jo.is_object()) {
-                            for (auto it = jo.begin(); it != jo.end(); ++it) {
-                                mapping[it.key()] = it.value().is_string() ? it.value().get<std::string>() : it.value().dump();
-                            }
-                        }
-                    } catch (...) {}
-                }
-            }
-        } catch (...) {}
-
-        if (mapping.empty()) {
+        if (_mapping.empty()) {
             return ModuleIO(images, results, Json::array());
         }
 
@@ -1345,7 +1394,7 @@ public:
                 if (d.contains("category_name") && d.at("category_name").is_string()) {
                     std::string cat = d.at("category_name").get<std::string>();
                     std::string newCat = cat;
-                    for (const auto& kv : mapping) {
+                    for (const auto& kv : _mapping) {
                         newCat = ReplaceAll(newCat, kv.first, kv.second);
                     }
                     d["category_name"] = newCat;
@@ -1356,6 +1405,33 @@ public:
             outResults.push_back(entry);
         }
         return ModuleIO(images, outResults, Json::array());
+    }
+
+private:
+    std::unordered_map<std::string, std::string> _mapping;
+
+    void RefreshCachedProperties() {
+        _mapping.clear();
+        try {
+            if (Properties.is_object() && Properties.contains("mapping")) {
+                const Json& m = Properties.at("mapping");
+                if (m.is_object()) {
+                    for (auto it = m.begin(); it != m.end(); ++it) {
+                        _mapping[it.key()] = it.value().is_string() ? it.value().get<std::string>() : it.value().dump();
+                    }
+                } else if (m.is_string()) {
+                    const std::string s = m.get<std::string>();
+                    try {
+                        Json jo = Json::parse(s);
+                        if (jo.is_object()) {
+                            for (auto it = jo.begin(); it != jo.end(); ++it) {
+                                _mapping[it.key()] = it.value().is_string() ? it.value().get<std::string>() : it.value().dump();
+                            }
+                        }
+                    } catch (...) {}
+                }
+            }
+        } catch (...) {}
     }
 };
 
@@ -2962,7 +3038,17 @@ private:
 /// post_process/region_category_check
 class RegionCategoryCheckModule final : public BaseModule {
 public:
-    using BaseModule::BaseModule;
+    RegionCategoryCheckModule(int nodeId,
+                              const std::string& title = std::string(),
+                              const Json& properties = Json::object(),
+                              ExecutionContext* context = nullptr)
+        : BaseModule(nodeId, title, properties, context) {
+        RefreshCachedProperties();
+    }
+
+    void OnPropertiesUpdated() override {
+        RefreshCachedProperties();
+    }
 
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
         Json results = resultList.is_array() ? resultList : Json::array();
@@ -2983,6 +3069,20 @@ private:
         std::string Category;
         int Expect = 0;
     };
+
+    std::vector<Rule> _rules;
+    std::string _matchMode = "center_in_region";
+    double _iouThreshold = 0.3;
+    bool _generateVirtual = true;
+    bool _markOutside = true;
+
+    void RefreshCachedProperties() {
+        _rules = ParseRules();
+        _matchMode = ReadString("match_mode", "center_in_region");
+        _iouThreshold = ReadDouble("iou_threshold", 0.3);
+        _generateVirtual = ReadBool("generate_virtual_box", true);
+        _markOutside = ReadBool("mark_outside_as_excess", true);
+    }
 
     static double ParseNumber(const Json& value, double defaultValue) {
         try {
@@ -3087,11 +3187,11 @@ private:
     }
 
     ModuleIO ProcessCore(const std::vector<ModuleImage>& imageList, Json&& results) {
-        const std::vector<Rule> rules = ParseRules();
-        const std::string matchMode = ReadString("match_mode", "center_in_region");
-        const double iouThreshold = ReadDouble("iou_threshold", 0.3);
-        const bool generateVirtual = ReadBool("generate_virtual_box", true);
-        const bool markOutside = ReadBool("mark_outside_as_excess", true);
+        const std::vector<Rule>& rules = _rules;
+        const std::string& matchMode = _matchMode;
+        const double iouThreshold = _iouThreshold;
+        const bool generateVirtual = _generateVirtual;
+        const bool markOutside = _markOutside;
         bool allOk = true;
         std::vector<std::string> allReasons;
 
@@ -3201,7 +3301,17 @@ private:
 /// post_process/category_count_check
 class CategoryCountCheckModule final : public BaseModule {
 public:
-    using BaseModule::BaseModule;
+    CategoryCountCheckModule(int nodeId,
+                             const std::string& title = std::string(),
+                             const Json& properties = Json::object(),
+                             ExecutionContext* context = nullptr)
+        : BaseModule(nodeId, title, properties, context) {
+        RefreshCachedProperties();
+    }
+
+    void OnPropertiesUpdated() override {
+        RefreshCachedProperties();
+    }
 
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
         Json results = resultList.is_array() ? resultList : Json::array();
@@ -3219,6 +3329,12 @@ private:
         std::string Operator;
         int Expect = 0;
     };
+
+    std::vector<Rule> _rules;
+
+    void RefreshCachedProperties() {
+        _rules = ParseRules();
+    }
 
     static int ParseExpect(const Json& value) {
         try {
@@ -3297,7 +3413,7 @@ private:
     }
 
     ModuleIO ProcessCore(const std::vector<ModuleImage>& imageList, Json&& results) {
-        const std::vector<Rule> rules = ParseRules();
+        const std::vector<Rule>& rules = _rules;
         bool allOk = true;
         std::vector<std::string> allReasons;
         std::unordered_map<int, std::vector<size_t>> groups;

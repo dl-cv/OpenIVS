@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -40,6 +41,8 @@ namespace DlcvModules
         private Dictionary<int, Model> _loadedModelsByNode = new Dictionary<int, Model>();
         private JObject _registrationPipeline = new JObject();
         private Dictionary<int, FlowModelSource> _modelSources = new Dictionary<int, FlowModelSource>();
+        private CompiledGraphPlan _compiledPlan;
+        private readonly ConcurrentBag<GraphExecutionSession> _sessionPool = new ConcurrentBag<GraphExecutionSession>();
 
         public bool IsLoaded { get { return _loaded; } }
 
@@ -112,12 +115,13 @@ namespace DlcvModules
             int code;
             try
             {
+                var plan = GraphExecutor.Compile(_nodes);
+                var session = new GraphExecutionSession(plan);
                 var ctx = CreateExecutionContext();
                 ctx.Set("device_id", deviceId);
                 SetModelSources(ctx);
-                var exec = new GraphExecutor(_nodes, ctx);
-                _loadedModelsByNode = exec.LoadedModelsByNode;
-                report = exec.LoadModels();
+                report = GraphExecutor.LoadModels(plan, session, ctx, out Dictionary<int, Model> loadedByNode);
+                _loadedModelsByNode = loadedByNode;
                 try
                 {
                     var loadedMeta = ctx.Get<List<Dictionary<string, object>>>("loaded_model_meta", null);
@@ -135,8 +139,15 @@ namespace DlcvModules
                     _loadedModelMeta = new JArray();
                 }
                 code = report != null && report["code"] != null ? (int)report["code"] : 1;
-                if (code != 0)
+                if (code == 0)
                 {
+                    _compiledPlan = plan;
+                    session.Reset();
+                    _sessionPool.Add(session);
+                }
+                else
+                {
+                    session.Reset();
                     string simpleMessage = null;
                     JToken modelsToken = report != null ? report["models"] : null;
                     var models = modelsToken as JArray;
@@ -677,16 +688,24 @@ namespace DlcvModules
                 SetModelSources(ctx);
 
                 InferTiming.BeginFlowRequest();
-                var flowSw = System.Diagnostics.Stopwatch.StartNew();
+                long flowStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                var plan = _compiledPlan ?? (_compiledPlan = GraphExecutor.Compile(_nodes));
+                if (!_sessionPool.TryTake(out GraphExecutionSession session))
+                {
+                    session = new GraphExecutionSession(plan);
+                }
                 try
                 {
-                    var exec = new GraphExecutor(_nodes, ctx);
-                    var outputs = exec.Run();
+                    GraphExecutor.RunCompiled(plan, session, ctx, buildPublicOutputs: false);
                 }
                 finally
                 {
-                    flowSw.Stop();
-                    InferTiming.EndFlowRequest(flowSw.Elapsed.TotalMilliseconds);
+                    InferTiming.EndFlowRequest((System.Diagnostics.Stopwatch.GetTimestamp() - flowStart) * (1000.0 / System.Diagnostics.Stopwatch.Frequency));
+                    session.Reset();
+                    if (!_disposed && _loaded && ReferenceEquals(_compiledPlan, plan))
+                    {
+                        _sessionPool.Add(session);
+                    }
                 }
 
                 // 从 output/return_json 读取每张图结果
@@ -906,6 +925,11 @@ namespace DlcvModules
         private void ReleaseLoadedModels()
         {
             _loaded = false;
+            _compiledPlan = null;
+            while (_sessionPool.TryTake(out GraphExecutionSession session))
+            {
+                try { session.Reset(); } catch { }
+            }
             Dictionary<int, Model> boundModels = _boundModelsByIndex;
             Dictionary<int, FlowModelSource> modelSources = _modelSources;
             Dictionary<int, Model> loadedModelsByNode = _loadedModelsByNode;

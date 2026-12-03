@@ -176,8 +176,16 @@ protected:
     std::string _modelBufferKey;
     int _deviceId = 0;
     int _resolvedDeviceId = 0;
+    int _configuredBatchSize = 0;
+    mutable int _cachedModelBatchLimit = 0;
     std::shared_ptr<dlcv_infer::Model> _model;
     ModelPoolLease _modelLease;
+
+    void RefreshBaseProperties() {
+        _configuredBatchSize = ReadInt("batch_size", 0);
+    }
+
+    int ResolveEffectiveBatchLimit() const;
 
 public:
     BaseModelModule(int nodeId,
@@ -190,11 +198,15 @@ public:
         _modelBufferKey = ReadString("model_buffer_key", std::string());
         _deviceId = ReadInt("device_id", 0);
         _resolvedDeviceId = _deviceId;
+        RefreshBaseProperties();
     }
 
     ~BaseModelModule() = default;
 
     void LoadModel() override;
+    void OnPropertiesUpdated() override {
+        RefreshBaseProperties();
+    }
     const std::string& ModelPathUtf8() const { return _modelPathUtf8; }
     const std::string& ModelPoolKey() const { return _modelLease.Key(); }
     int ResolvedDeviceId() const { return _resolvedDeviceId; }
@@ -207,8 +219,29 @@ public:
 /// model/det：检测/旋转框检测/实例分割等均可通过参数配置；此处做通用直通调用。
 /// </summary>
 class DetModelModule : public BaseModelModule {
+protected:
+    Json _baseInferParams = Json::object();
+    bool _includeMask = true;
+    Json _cachedInferParams = Json::object();
+    int _cachedInferParamsBatch = -1;
+
+    virtual bool IsClsModel() const { return false; }
+    void RefreshDetProperties(bool isClsModel);
+
 public:
-    using BaseModelModule::BaseModelModule;
+    DetModelModule(int nodeId,
+                   const std::string& title = std::string(),
+                   const Json& properties = Json::object(),
+                   ExecutionContext* context = nullptr)
+        : BaseModelModule(nodeId, title, properties, context) {
+        RefreshDetProperties(false);
+    }
+
+    void OnPropertiesUpdated() override {
+        BaseModelModule::OnPropertiesUpdated();
+        RefreshDetProperties(IsClsModel());
+    }
+
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override;
 };
 
@@ -220,8 +253,31 @@ class SemanticSegModelModule : public DetModelModule { public: using DetModelMod
 /// 分类模型：复用 det 骨架，并确保 bbox 至少覆盖整图（对齐 C# ClsModel）。
 /// </summary>
 class ClsModelModule : public DetModelModule {
+private:
+    bool _useAffineImage = true;
+    int _topK = 1;
+
+    bool IsClsModel() const override { return true; }
+    void RefreshClsProperties() {
+        _useAffineImage = ReadBool("use_affine_img", true);
+        _topK = std::max(0, ReadInt("top_k", 1));
+    }
+
 public:
-    using DetModelModule::DetModelModule;
+    ClsModelModule(int nodeId,
+                   const std::string& title = std::string(),
+                   const Json& properties = Json::object(),
+                   ExecutionContext* context = nullptr)
+        : DetModelModule(nodeId, title, properties, context) {
+        RefreshDetProperties(true);
+        RefreshClsProperties();
+    }
+
+    void OnPropertiesUpdated() override {
+        DetModelModule::OnPropertiesUpdated();
+        RefreshClsProperties();
+    }
+
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override;
 };
 
@@ -229,8 +285,27 @@ public:
 /// OCR 模型：复用 det 骨架，并确保 bbox 至少覆盖整图（对齐 C# OCRModel）。
 /// </summary>
 class OcrModelModule : public DetModelModule {
+private:
+    bool _useAffineImage = true;
+
+    void RefreshOcrProperties() {
+        _useAffineImage = ReadBool("use_affine_img", true);
+    }
+
 public:
-    using DetModelModule::DetModelModule;
+    OcrModelModule(int nodeId,
+                   const std::string& title = std::string(),
+                   const Json& properties = Json::object(),
+                   ExecutionContext* context = nullptr)
+        : DetModelModule(nodeId, title, properties, context) {
+        RefreshOcrProperties();
+    }
+
+    void OnPropertiesUpdated() override {
+        DetModelModule::OnPropertiesUpdated();
+        RefreshOcrProperties();
+    }
+
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override;
 };
 

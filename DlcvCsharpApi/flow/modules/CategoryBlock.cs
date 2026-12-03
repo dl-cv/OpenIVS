@@ -12,13 +12,35 @@ namespace DlcvModules
     {
         private static readonly JObject UnicodeData = LoadUnicodeData();
 
+        private readonly HashSet<string> _blockedCategories;
+
         static CategoryBlock()
         {
             ModuleRegistry.Register("post_process/category_block", typeof(CategoryBlock));
         }
 
         public CategoryBlock(int nodeId, string title = null, Dictionary<string, object> properties = null, ExecutionContext context = null)
-            : base(nodeId, title, properties, context) { }
+            : base(nodeId, title, properties, context)
+        {
+            _blockedCategories = BuildBlockedCategories();
+        }
+
+        private HashSet<string> BuildBlockedCategories()
+        {
+            var categories = new HashSet<string>(StringComparer.Ordinal);
+            if (Properties != null && Properties.TryGetValue("categories", out object raw) && raw != null)
+            {
+                var values = raw as JArray ?? JToken.FromObject(raw) as JArray;
+                if (values != null) foreach (var value in values)
+                {
+                    if (value.Type != JTokenType.String && value.Type != JTokenType.Integer &&
+                        value.Type != JTokenType.Float && value.Type != JTokenType.Boolean) continue;
+                    string name = Normalize(PythonString(value));
+                    if (name.Length > 0) categories.Add(name);
+                }
+            }
+            return categories;
+        }
 
         private static JObject LoadUnicodeData()
         {
@@ -113,18 +135,7 @@ namespace DlcvModules
         {
             var images = imageList ?? new List<ModuleImage>();
             var results = resultList ?? new JArray();
-            var categories = new HashSet<string>(StringComparer.Ordinal);
-            if (Properties.TryGetValue("categories", out object raw) && raw != null)
-            {
-                var values = raw as JArray ?? JToken.FromObject(raw) as JArray;
-                if (values != null) foreach (var value in values)
-                {
-                    if (value.Type != JTokenType.String && value.Type != JTokenType.Integer &&
-                        value.Type != JTokenType.Float && value.Type != JTokenType.Boolean) continue;
-                    string name = Normalize(PythonString(value));
-                    if (name.Length > 0) categories.Add(name);
-                }
-            }
+            var categories = _blockedCategories;
             if (categories.Count == 0) return new ModuleIO(images, results);
             var output = new JArray();
             foreach (var token in results)

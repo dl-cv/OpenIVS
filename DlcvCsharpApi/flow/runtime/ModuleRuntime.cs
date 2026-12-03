@@ -280,6 +280,28 @@ namespace DlcvModules
             Context = context ?? new ExecutionContext();
         }
 
+        internal void BindExecutionContext(ExecutionContext context)
+        {
+            Context = context ?? new ExecutionContext();
+            ExtraInputsIn.Clear();
+            ExtraOutputs.Clear();
+            MainTemplateList = new List<SimpleTemplate>();
+            ScalarInputsByIndex.Clear();
+            ScalarInputsByName.Clear();
+            ScalarOutputsByName.Clear();
+        }
+
+        internal void ResetPerRequestState()
+        {
+            Context = null;
+            ExtraInputsIn.Clear();
+            ExtraOutputs.Clear();
+            MainTemplateList = new List<SimpleTemplate>();
+            ScalarInputsByIndex.Clear();
+            ScalarInputsByName.Clear();
+            ScalarOutputsByName.Clear();
+        }
+
         public virtual ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
         {
             // 缺省透传
