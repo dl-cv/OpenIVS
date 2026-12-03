@@ -217,9 +217,16 @@ namespace DlcvModules
 
         private void SetModelSources(ExecutionContext context)
         {
-            if (context != null && _modelSources.Count > 0)
+            if (context == null)
+                return;
+
+            if (_modelSources.Count > 0)
             {
                 context.Set("flow_model_sources", _modelSources);
+            }
+            if (_loadedModelsByNode != null && _loadedModelsByNode.Count > 0)
+            {
+                context.Set("flow_loaded_models_by_node", _loadedModelsByNode);
             }
         }
 

@@ -89,7 +89,7 @@ namespace DlcvModules
 
 				var moduleType = ModuleRegistry.Get(type);
 				if (moduleType == null) continue;
-				var module = (BaseModule)Activator.CreateInstance(moduleType, nodeId, title, props, _context);
+				var module = ModuleRegistry.CreateInstance(moduleType, nodeId, title, props, _context);
 
 				// 聚合当前节点输入（主对 + 额外对）
 				var inputPairs = CollectInputPairs(node, linkToSource);
@@ -269,7 +269,7 @@ namespace DlcvModules
 
 				var moduleType = ModuleRegistry.Get(type);
 				if (moduleType == null) continue;
-				var module = (BaseModule)Activator.CreateInstance(moduleType, nodeId, title, props, _context);
+				var module = ModuleRegistry.CreateInstance(moduleType, nodeId, title, props, _context);
 
 				var modelModule = module as BaseModelModule;
 				if (modelModule != null)

@@ -592,6 +592,9 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     const std::vector<ModuleImage>& images = imageList;
     std::vector<ModuleImage> outImages;
     Json outResults = Json::array();
+    if (images.empty()) {
+        return ModuleIO{ std::move(outImages), std::move(outResults) };
+    }
 
     LoadModel();
 
@@ -763,6 +766,9 @@ static void EnsureBboxForAllSamples(std::vector<ModuleImage>& imagesOut, Json& r
 }
 
 ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, const Json& resultList) {
+    if (imageList.empty()) {
+        return ModuleIO{ {}, (resultList.is_array() && !resultList.empty()) ? resultList : Json::array() };
+    }
     const bool useAffineImage = ReadBool("use_affine_img", true);
     std::vector<ModuleImage> inferImages = imageList;
     if (useAffineImage) {
@@ -830,6 +836,9 @@ ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, cons
 }
 
 ModuleIO OcrModelModule::Process(const std::vector<ModuleImage>& imageList, const Json& resultList) {
+    if (imageList.empty()) {
+        return ModuleIO{ {}, (resultList.is_array() && !resultList.empty()) ? resultList : Json::array() };
+    }
     const bool useAffineImage = ReadBool("use_affine_img", true);
     std::vector<ModuleImage> inferImages = imageList;
     if (useAffineImage) {
