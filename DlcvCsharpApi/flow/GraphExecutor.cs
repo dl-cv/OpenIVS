@@ -1,52 +1,197 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using Newtonsoft.Json.Linq;
 using dlcv_infer_csharp;
 
 namespace DlcvModules
 {
+	internal enum CompiledChannelKind : byte
+	{
+		Image = 0,
+		Result = 1,
+		Template = 2
+	}
+
+	internal enum CompiledScalarKind : byte
+	{
+		Bool = 0,
+		Int = 1,
+		String = 2
+	}
+
+	internal struct ChannelInputBinding
+	{
+		public int InputPairIdx;
+		public CompiledChannelKind Kind;
+		public int SrcNodeIndex;
+		public int SrcOutPairIdx;
+		public int SrcOutPairConsumerCount;
+	}
+
+	internal struct ScalarInputBinding
+	{
+		public int InputPortIdx;
+		public string InputName;
+		public int SrcNodeIndex;
+		public int SrcOutIdx;
+	}
+
+	internal struct ScalarOutputBinding
+	{
+		public int OutputPortIdx;
+		public string OutputName;
+		public CompiledScalarKind Kind;
+	}
+
+	internal sealed class CompiledNodePlan
+	{
+		public int Index;
+		public int NodeId;
+		public string Type;
+		public string Title;
+		public int Order;
+		public Dictionary<string, object> BaseProperties;
+		public Type ModuleType;
+		public bool IsModelNode;
+		public bool MultiInputEnabled;
+		public string ModelPath;
+		public string ModelPathOriginal;
+		public string ModelName;
+		public int MaxInputPairIdx;
+		public ChannelInputBinding[] ChannelInputs;
+		public ScalarInputBinding[] ScalarInputs;
+		public ScalarOutputBinding[] ScalarOutputs;
+	}
+
+	internal sealed class CompiledGraphPlan
+	{
+		public readonly CompiledNodePlan[] Nodes;
+
+		public CompiledGraphPlan(CompiledNodePlan[] nodes)
+		{
+			Nodes = nodes ?? Array.Empty<CompiledNodePlan>();
+		}
+	}
+
+	internal sealed class NodeExecOutput
+	{
+		public ModuleChannel Main;
+		public readonly List<ModuleChannel> Extra = new List<ModuleChannel>();
+	}
+
+	internal sealed class GraphExecutionSession
+	{
+		public readonly BaseModule[] Modules;
+		public readonly NodeExecOutput[] NodeOutputs;
+		public readonly Dictionary<int, object>[] NodeScalars;
+
+		public GraphExecutionSession(CompiledGraphPlan plan)
+		{
+			int count = plan != null && plan.Nodes != null ? plan.Nodes.Length : 0;
+			Modules = new BaseModule[count];
+			NodeOutputs = new NodeExecOutput[count];
+			NodeScalars = new Dictionary<int, object>[count];
+
+			if (plan == null || plan.Nodes == null) return;
+			for (int i = 0; i < count; i++)
+			{
+				var node = plan.Nodes[i];
+				NodeOutputs[i] = new NodeExecOutput();
+				if (node.ScalarOutputs != null && node.ScalarOutputs.Length > 0)
+				{
+					NodeScalars[i] = new Dictionary<int, object>(node.ScalarOutputs.Length);
+				}
+				if (node.ModuleType != null)
+				{
+					Modules[i] = ModuleRegistry.CreateInstance(
+						node.ModuleType,
+						node.NodeId,
+						node.Title,
+						node.BaseProperties,
+						null);
+				}
+			}
+		}
+
+		public void Reset()
+		{
+			for (int i = 0; i < Modules.Length; i++)
+			{
+				if (Modules[i] != null)
+				{
+					Modules[i].ResetPerRequestState();
+				}
+				var outSlot = NodeOutputs[i];
+				if (outSlot != null)
+				{
+					outSlot.Main = null;
+					outSlot.Extra.Clear();
+				}
+				if (NodeScalars[i] != null)
+				{
+					NodeScalars[i].Clear();
+				}
+			}
+		}
+	}
+
 	/// <summary>
 	/// GraphExecutor：支持按 nodes[*].inputs/outputs 的 link 进行最小路由，
 	/// 将多路输入聚合为主对+额外对（ExtraInputsIn），并将模块的 ExtraOutputs 与 outputs[*] 对齐。
 	/// </summary>
-		public class GraphExecutor
+	public class GraphExecutor
 	{
+		private static readonly double TimestampToMs = 1000.0 / Stopwatch.Frequency;
+		private static int _modulesRegistered = 0;
+		private static readonly object _moduleRegisterLock = new object();
+
 		private readonly List<Dictionary<string, object>> _nodes;
 		private readonly ExecutionContext _context;
-		internal Dictionary<int, Model> LoadedModelsByNode { get; } = new Dictionary<int, Model>();
-		private readonly Dictionary<int, Dictionary<string, object>> _outputs = new Dictionary<int, Dictionary<string, object>>();
-		private readonly Dictionary<int, NodeExecOutput> _nodeExecMap = new Dictionary<int, NodeExecOutput>();
+		private readonly CompiledGraphPlan _compiledPlan;
+		private GraphExecutionSession _session;
+		internal Dictionary<int, Model> LoadedModelsByNode { get; private set; } = new Dictionary<int, Model>();
 
-			public GraphExecutor(List<Dictionary<string, object>> nodes, ExecutionContext context = null)
+		internal static void EnsureModulesRegistered()
+		{
+			if (Volatile.Read(ref _modulesRegistered) != 0) return;
+			lock (_moduleRegisterLock)
+			{
+				if (_modulesRegistered != 0) return;
+				try
+				{
+					var asm = typeof(BaseModule).Assembly;
+					foreach (var t in asm.GetTypes())
+					{
+						if (t != null && t.IsClass && !t.IsAbstract && typeof(BaseModule).IsAssignableFrom(t))
+						{
+							RuntimeHelpers.RunClassConstructor(t.TypeHandle);
+						}
+					}
+				}
+				catch { }
+				Volatile.Write(ref _modulesRegistered, 1);
+			}
+		}
+
+		public GraphExecutor(List<Dictionary<string, object>> nodes, ExecutionContext context = null)
 		{
 			_nodes = nodes ?? new List<Dictionary<string, object>>();
 			_context = context ?? new ExecutionContext();
-
-			// 预热注册：强制触发所有 BaseModule 子类的静态构造以完成 ModuleRegistry.Register
-			try
-			{
-				var asm = typeof(BaseModule).Assembly;
-				foreach (var t in asm.GetTypes())
-				{
-					if (t != null && t.IsClass && !t.IsAbstract && typeof(BaseModule).IsAssignableFrom(t))
-					{
-						RuntimeHelpers.RunClassConstructor(t.TypeHandle);
-					}
-				}
-			}
-			catch { }
+			_compiledPlan = Compile(_nodes);
 		}
 
-			public Dictionary<int, Dictionary<string, object>> Run()
+		internal static CompiledGraphPlan Compile(List<Dictionary<string, object>> nodes)
 		{
-			var outputs = new Dictionary<int, Dictionary<string, object>>();
-			var graphSetupSw = System.Diagnostics.Stopwatch.StartNew();
+			EnsureModulesRegistered();
+			var sourceNodes = nodes ?? new List<Dictionary<string, object>>();
 
-			// 按 order 排序（若缺失则回退到 id），保证与前端配置顺序一致
-			var ordered = new List<Dictionary<string, object>>(_nodes);
+			// 按 order 排序（若缺失则回退到 id），加载期只排一次。
+			var ordered = new List<Dictionary<string, object>>(sourceNodes);
 			ordered.Sort((a, b) =>
 			{
 				int ao = a != null && a.TryGetValue("order", out object aov) ? SafeToInt(aov, int.MaxValue - 1) : int.MaxValue - 1;
@@ -57,118 +202,431 @@ namespace DlcvModules
 				return aid.CompareTo(bid);
 			});
 
-			// 预构建 linkId -> (srcNodeId, srcOutIdx)
-			var linkToSource = BuildLinkSourceMap(ordered);
-			graphSetupSw.Stop();
-			InferTiming.AddFlowNodeMs(-1, "graph/setup", "sort+link_map", graphSetupSw.Elapsed.TotalMilliseconds);
+			int count = ordered.Count;
+			var nodeIndexById = new Dictionary<int, int>(count);
+			var compiledNodes = new CompiledNodePlan[count];
 
-			for (int i = 0; i < ordered.Count; i++)
+			// 预构建 linkId -> (srcNodeIndex, srcOutIdx) 与输出对消费计数
+			var linkToSource = new Dictionary<int, Tuple<int, int>>();
+			var inputPortsPerNode = new List<Dictionary<string, object>>[count];
+
+			for (int i = 0; i < count; i++)
 			{
-				var nodeSetupSw = System.Diagnostics.Stopwatch.StartNew();
 				var node = ordered[i];
-				string type = node != null && node.TryGetValue("type", out object tv) ? (tv != null ? tv.ToString() : null) : null;
+				string type = node != null && node.TryGetValue("type", out object tv) && tv != null ? tv.ToString() : null;
 				int nodeId = node != null && node.TryGetValue("id", out object iv) ? SafeToInt(iv, i) : i;
-				string title = node != null && node.TryGetValue("title", out object tl) ? (tl != null ? tl.ToString() : null) : null;
+				string title = node != null && node.TryGetValue("title", out object tl) && tl != null ? tl.ToString() : null;
+				int order = node != null && node.TryGetValue("order", out object ov) ? SafeToInt(ov, int.MaxValue - 1) : int.MaxValue - 1;
+
 				Dictionary<string, object> props = null;
 				if (node != null && node.TryGetValue("properties", out object pv) && pv != null)
 				{
 					props = pv as Dictionary<string, object>;
-					if (props == null)
+					if (props == null && pv is JObject jo)
 					{
-						var jo = pv as JObject;
-						if (jo != null)
-						{
-							try { props = jo.ToObject<Dictionary<string, object>>(); } catch { props = null; }
-						}
+						try { props = jo.ToObject<Dictionary<string, object>>(); } catch { props = null; }
+					}
+					else if (props != null)
+					{
+						props = new Dictionary<string, object>(props, StringComparer.OrdinalIgnoreCase);
 					}
 				}
 				if (props == null) props = new Dictionary<string, object>();
-				
-				// 统一 bbox 属性：允许前端/旧配置用 XYXY 输入，C# 侧统一补齐为 XYWH（不删除原字段）
 				try { NormalizeBboxProperties(props); } catch { }
 
-				var moduleType = ModuleRegistry.Get(type);
-				if (moduleType == null) continue;
-				var module = ModuleRegistry.CreateInstance(moduleType, nodeId, title, props, _context);
-
-				// 聚合当前节点输入（主对 + 额外对）
-				var inputPairs = CollectInputPairs(node, linkToSource);
-				var mainImages = inputPairs.TryGetValue(0, out ModuleChannel mainCh) ? (mainCh.ImageList ?? new List<ModuleImage>()) : new List<ModuleImage>();
-				var mainResults = inputPairs.TryGetValue(0, out ModuleChannel mainCh2) ? (mainCh2.ResultList ?? new JArray()) : new JArray();
-				var mainTemplates = inputPairs.TryGetValue(0, out ModuleChannel mainCh3) ? (mainCh3.TemplateList ?? new List<SimpleTemplate>()) : new List<SimpleTemplate>();
-				bool isModelNode = !string.IsNullOrEmpty(type) && type.StartsWith("model/", StringComparison.OrdinalIgnoreCase);
-				bool multiInputEnabled = props.TryGetValue("multi_input", out object miv) && miv != null
-					&& (miv is bool mb ? mb : string.Equals(miv.ToString(), "true", StringComparison.OrdinalIgnoreCase));
-				int maxLane = 0;
-				foreach (var k in inputPairs.Keys) if (k > maxLane) maxLane = k;
-				bool runMultiLaneModel = isModelNode && (multiInputEnabled || maxLane > 0);
-				module.ExtraInputsIn.Clear();
-				if (!runMultiLaneModel)
-				{
-					foreach (var kv in inputPairs.OrderBy(k => k.Key))
-					{
-						if (kv.Key > 0) module.ExtraInputsIn.Add(kv.Value);
-					}
-				}
-				module.MainTemplateList = mainTemplates ?? new List<SimpleTemplate>();
-
-				// 标量输入注入（按索引与名称）。从来源节点 outputs[*].scalars 读取
-				var scalarInputsByIdx = new Dictionary<int, object>();
-				var scalarInputsByName = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+				string modelPath = null;
+				string modelPathOriginal = null;
+				string modelName = null;
 				try
 				{
-					if (node != null && node.TryGetValue("inputs", out object inv))
+					if (props.TryGetValue("model_path", out object mp) && mp != null) modelPath = mp.ToString();
+					if (props.TryGetValue("model_path_original", out object originalValue) && originalValue != null)
+						modelPathOriginal = originalValue.ToString();
+					if (props.TryGetValue("model_name", out object nameValue) && nameValue != null)
+						modelName = nameValue.ToString();
+				}
+				catch { }
+				if (string.IsNullOrWhiteSpace(modelPathOriginal)) modelPathOriginal = modelPath;
+				if (string.IsNullOrWhiteSpace(modelName) && !string.IsNullOrWhiteSpace(modelPathOriginal))
+				{
+					try { modelName = Path.GetFileName(modelPathOriginal); } catch { }
+				}
+
+				var scalarOutputs = new List<ScalarOutputBinding>();
+				if (node != null && node.TryGetValue("outputs", out object outv))
+				{
+					var outPorts = AsListOfDict(outv);
+					for (int oi = 0; oi < outPorts.Count; oi++)
 					{
-						var inMetaList = AsListOfDict(inv);
-						for (int ii = 0; ii < inMetaList.Count; ii++)
+						var o = outPorts[oi];
+						if (o == null) continue;
+						if (o.TryGetValue("links", out object lv) && lv != null)
 						{
-							var inp = inMetaList[ii];
-							if (inp == null) continue;
-							int linkId = inp.TryGetValue("link", out object lv) ? SafeToInt(lv, -1) : -1;
-							string dtype = inp.TryGetValue("type", out object tv2) && tv2 != null ? tv2.ToString() : null;
-							if (linkId < 0 || !linkToSource.TryGetValue(linkId, out Tuple<int, int> src2)) continue;
-							string kind = ClassifyPort(dtype);
-							if (kind == "scalar")
+							if (lv is List<object> lobj)
 							{
-								int srcNodeId2 = src2.Item1; int srcOutIdx2 = src2.Item2;
-								if (_outputs.TryGetValue(srcNodeId2, out Dictionary<string, object> dummy)) { }
-								if (outputs.TryGetValue(srcNodeId2, out Dictionary<string, object> srcOutMap))
+								foreach (var lidObj in lobj)
 								{
-									if (srcOutMap.TryGetValue("scalars", out object scon) && scon is Dictionary<int, object> smap)
+									int lid = SafeToInt(lidObj, -1);
+									if (lid >= 0 && !linkToSource.ContainsKey(lid))
 									{
-										if (smap.TryGetValue(srcOutIdx2, out object val))
-										{
-											scalarInputsByIdx[ii] = val;
-											string inName = inp.TryGetValue("name", out object nn) && nn != null ? nn.ToString() : null;
-											if (!string.IsNullOrEmpty(inName)) scalarInputsByName[inName] = val;
-										}
+										linkToSource[lid] = Tuple.Create(i, oi);
+									}
+								}
+							}
+							else if (lv is JArray jarr)
+							{
+								for (int jj = 0; jj < jarr.Count; jj++)
+								{
+									int lid = SafeToInt(jarr[jj], -1);
+									if (lid >= 0 && !linkToSource.ContainsKey(lid))
+									{
+										linkToSource[lid] = Tuple.Create(i, oi);
 									}
 								}
 							}
 						}
+
+						string otype = o.TryGetValue("type", out object otv) && otv != null ? otv.ToString().Trim().ToLowerInvariant() : null;
+						if (otype == "bool" || otype == "boolean" || otype == "int" || otype == "integer" || otype == "str" || otype == "string")
+						{
+							string oname = o.TryGetValue("name", out object nv) && nv != null ? nv.ToString() : null;
+							CompiledScalarKind skind = (otype == "bool" || otype == "boolean")
+								? CompiledScalarKind.Bool
+								: ((otype == "int" || otype == "integer") ? CompiledScalarKind.Int : CompiledScalarKind.String);
+							scalarOutputs.Add(new ScalarOutputBinding
+							{
+								OutputPortIdx = oi,
+								OutputName = oname,
+								Kind = skind
+							});
+						}
 					}
-				}//增加报错处理
-				catch (Exception ex) { Console.WriteLine($"Error in CollectInputPairs: {ex.Message}"); }
-				module.ScalarInputsByIndex = scalarInputsByIdx;
-				module.ScalarInputsByName = scalarInputsByName;
-				nodeSetupSw.Stop();
-				InferTiming.AddFlowNodeMs(nodeId, "graph/setup", title ?? type, nodeSetupSw.Elapsed.TotalMilliseconds);
+				}
+
+				if (node != null && node.TryGetValue("inputs", out object inv))
+				{
+					inputPortsPerNode[i] = AsListOfDict(inv);
+				}
+
+				if (!nodeIndexById.ContainsKey(nodeId))
+				{
+					nodeIndexById[nodeId] = i;
+				}
+
+				bool multiInputEnabled = props.TryGetValue("multi_input", out object miv) && miv != null
+					&& (miv is bool mb ? mb : string.Equals(miv.ToString(), "true", StringComparison.OrdinalIgnoreCase));
+
+				compiledNodes[i] = new CompiledNodePlan
+				{
+					Index = i,
+					NodeId = nodeId,
+					Type = type,
+					Title = title,
+					Order = order,
+					BaseProperties = props,
+					ModuleType = ModuleRegistry.Get(type),
+					IsModelNode = !string.IsNullOrEmpty(type) && type.StartsWith("model/", StringComparison.OrdinalIgnoreCase),
+					MultiInputEnabled = multiInputEnabled,
+					ModelPath = modelPath,
+					ModelPathOriginal = modelPathOriginal,
+					ModelName = modelName,
+					MaxInputPairIdx = -1,
+					ScalarOutputs = scalarOutputs.ToArray()
+				};
+			}
+
+			// 统计每个 (srcNodeIndex, srcOutPairIdx) 的下游消费次数，支持单消费者免拷贝共享 ImageList
+			var outPairConsumerCounts = new Dictionary<long, int>();
+			for (int i = 0; i < count; i++)
+			{
+				var inMetaList = inputPortsPerNode[i];
+				if (inMetaList == null) continue;
+				for (int ii = 0; ii < inMetaList.Count; ii++)
+				{
+					var inp = inMetaList[ii];
+					if (inp == null) continue;
+					string dtype = inp.TryGetValue("type", out object tv2) && tv2 != null ? tv2.ToString() : null;
+					if (ClassifyPort(dtype) == "scalar") continue;
+					int linkId = inp.TryGetValue("link", out object lv) ? SafeToInt(lv, -1) : -1;
+					if (linkId < 0 || !linkToSource.TryGetValue(linkId, out Tuple<int, int> src)) continue;
+					if (src.Item1 >= i) continue;
+					if (!string.Equals(dtype, "image_chan", StringComparison.OrdinalIgnoreCase)) continue;
+					long key = ((long)src.Item1 << 32) | (uint)(src.Item2 / 2);
+					outPairConsumerCounts.TryGetValue(key, out int c);
+					outPairConsumerCounts[key] = c + 1;
+				}
+			}
+
+			for (int i = 0; i < count; i++)
+			{
+				var chList = new List<ChannelInputBinding>();
+				var scList = new List<ScalarInputBinding>();
+				int maxPairIdx = -1;
+				var inMetaList = inputPortsPerNode[i];
+				if (inMetaList != null)
+				{
+					bool singleImageMultiLane = IsSingleImageMultiLaneModel(compiledNodes[i].Type, inMetaList);
+					for (int ii = 0; ii < inMetaList.Count; ii++)
+					{
+						var inp = inMetaList[ii];
+						if (inp == null) continue;
+						int linkId = inp.TryGetValue("link", out object lv) ? SafeToInt(lv, -1) : -1;
+						string dtype = inp.TryGetValue("type", out object tv2) && tv2 != null ? tv2.ToString() : null;
+						if (linkId < 0 || !linkToSource.TryGetValue(linkId, out Tuple<int, int> src)) continue;
+						if (src.Item1 >= i) continue;
+
+						if (ClassifyPort(dtype) == "scalar")
+						{
+							string inName = inp.TryGetValue("name", out object nn) && nn != null ? nn.ToString() : null;
+							scList.Add(new ScalarInputBinding
+							{
+								InputPortIdx = ii,
+								InputName = inName,
+								SrcNodeIndex = src.Item1,
+								SrcOutIdx = src.Item2
+							});
+						}
+						else
+						{
+							int pairIdx = (singleImageMultiLane && string.Equals(dtype, "image_chan", StringComparison.OrdinalIgnoreCase))
+								? ii
+								: (ii / 2);
+							int srcOutPairIdx = src.Item2 / 2;
+							if (string.Equals(dtype, "image_chan", StringComparison.OrdinalIgnoreCase))
+							{
+								long key = ((long)src.Item1 << 32) | (uint)srcOutPairIdx;
+								outPairConsumerCounts.TryGetValue(key, out int consumerCount);
+								chList.Add(new ChannelInputBinding
+								{
+									InputPairIdx = pairIdx,
+									Kind = CompiledChannelKind.Image,
+									SrcNodeIndex = src.Item1,
+									SrcOutPairIdx = srcOutPairIdx,
+									SrcOutPairConsumerCount = consumerCount
+								});
+								if (pairIdx > maxPairIdx) maxPairIdx = pairIdx;
+							}
+							else if (string.Equals(dtype, "result_chan", StringComparison.OrdinalIgnoreCase))
+							{
+								chList.Add(new ChannelInputBinding
+								{
+									InputPairIdx = pairIdx,
+									Kind = CompiledChannelKind.Result,
+									SrcNodeIndex = src.Item1,
+									SrcOutPairIdx = srcOutPairIdx,
+									SrcOutPairConsumerCount = 1
+								});
+								if (pairIdx > maxPairIdx) maxPairIdx = pairIdx;
+							}
+							else if (string.Equals(dtype, "template_chan", StringComparison.OrdinalIgnoreCase)
+								|| string.Equals(dtype, "template", StringComparison.OrdinalIgnoreCase))
+							{
+								chList.Add(new ChannelInputBinding
+								{
+									InputPairIdx = pairIdx,
+									Kind = CompiledChannelKind.Template,
+									SrcNodeIndex = src.Item1,
+									SrcOutPairIdx = srcOutPairIdx,
+									SrcOutPairConsumerCount = 1
+								});
+								if (pairIdx > maxPairIdx) maxPairIdx = pairIdx;
+							}
+						}
+					}
+				}
+
+				compiledNodes[i].MaxInputPairIdx = maxPairIdx;
+				compiledNodes[i].ChannelInputs = chList.ToArray();
+				compiledNodes[i].ScalarInputs = scList.ToArray();
+			}
+
+			return new CompiledGraphPlan(compiledNodes);
+		}
+
+		public Dictionary<int, Dictionary<string, object>> Run()
+		{
+			if (_session == null)
+			{
+				_session = new GraphExecutionSession(_compiledPlan);
+			}
+			try
+			{
+				return RunCompiled(_compiledPlan, _session, _context, buildPublicOutputs: true);
+			}
+			finally
+			{
+				_session.Reset();
+			}
+		}
+
+		internal static Dictionary<int, Dictionary<string, object>> RunCompiled(
+			CompiledGraphPlan plan,
+			GraphExecutionSession session,
+			ExecutionContext context,
+			bool buildPublicOutputs)
+		{
+			if (plan == null) throw new ArgumentNullException(nameof(plan));
+			if (session == null) throw new ArgumentNullException(nameof(session));
+
+			long setupStart = Stopwatch.GetTimestamp();
+			var outputs = buildPublicOutputs ? new Dictionary<int, Dictionary<string, object>>(plan.Nodes.Length) : null;
+			InferTiming.AddFlowNodeMs(-1, "graph/setup", "compiled_plan", (Stopwatch.GetTimestamp() - setupStart) * TimestampToMs);
+
+			var nodes = plan.Nodes;
+			for (int i = 0; i < nodes.Length; i++)
+			{
+				var node = nodes[i];
+				var module = session.Modules[i];
+				if (module == null) continue;
+
+				long nodeSetupStart = Stopwatch.GetTimestamp();
+				module.BindExecutionContext(context);
+
+				// 聚合并注入当前节点输入（主对 + 额外对）
+				List<ModuleImage> mainImages = null;
+				JArray mainResults = null;
+				List<SimpleTemplate> mainTemplates = null;
+				ModuleChannel[] extraPairs = null;
+
+				if (node.MaxInputPairIdx > 0)
+				{
+					extraPairs = new ModuleChannel[node.MaxInputPairIdx];
+				}
+
+				var chInputs = node.ChannelInputs;
+				for (int ci = 0; ci < chInputs.Length; ci++)
+				{
+					ref readonly var binding = ref chInputs[ci];
+					var srcOut = session.NodeOutputs[binding.SrcNodeIndex];
+					if (srcOut == null) continue;
+
+					ModuleChannel picked = null;
+					if (binding.SrcOutPairIdx == 0)
+					{
+						picked = srcOut.Main;
+					}
+					else
+					{
+						int ei = binding.SrcOutPairIdx - 1;
+						if (ei >= 0 && ei < srcOut.Extra.Count)
+						{
+							picked = srcOut.Extra[ei];
+						}
+					}
+					if (picked == null) continue;
+
+					if (binding.InputPairIdx == 0)
+					{
+						if (binding.Kind == CompiledChannelKind.Image)
+						{
+							var imgs = picked.ImageList ?? new List<ModuleImage>();
+							mainImages = binding.SrcOutPairConsumerCount <= 1 ? imgs : new List<ModuleImage>(imgs);
+						}
+						else if (binding.Kind == CompiledChannelKind.Result)
+						{
+							mainResults = picked.ResultList ?? new JArray();
+						}
+						else
+						{
+							mainTemplates = new List<SimpleTemplate>(picked.TemplateList ?? new List<SimpleTemplate>());
+						}
+					}
+					else if (extraPairs != null)
+					{
+						int slot = binding.InputPairIdx - 1;
+						var cur = extraPairs[slot];
+						var curImgs = cur != null ? cur.ImageList : null;
+						var curRes = cur != null ? cur.ResultList : null;
+						var curTpl = cur != null ? cur.TemplateList : null;
+
+						if (binding.Kind == CompiledChannelKind.Image)
+						{
+							var imgs = picked.ImageList ?? new List<ModuleImage>();
+							curImgs = binding.SrcOutPairConsumerCount <= 1 ? imgs : new List<ModuleImage>(imgs);
+						}
+						else if (binding.Kind == CompiledChannelKind.Result)
+						{
+							curRes = picked.ResultList ?? new JArray();
+						}
+						else
+						{
+							curTpl = new List<SimpleTemplate>(picked.TemplateList ?? new List<SimpleTemplate>());
+						}
+						extraPairs[slot] = new ModuleChannel(curImgs ?? new List<ModuleImage>(), curRes ?? new JArray(), curTpl);
+					}
+				}
+
+				if (mainImages == null) mainImages = new List<ModuleImage>();
+				if (mainResults == null) mainResults = new JArray();
+				if (mainTemplates == null) mainTemplates = new List<SimpleTemplate>();
+
+				bool runMultiLaneModel = node.IsModelNode && (node.MultiInputEnabled || node.MaxInputPairIdx > 0);
+				module.ExtraInputsIn.Clear();
+				if (!runMultiLaneModel && extraPairs != null)
+				{
+					for (int ei = 0; ei < extraPairs.Length; ei++)
+					{
+						if (extraPairs[ei] != null)
+						{
+							module.ExtraInputsIn.Add(extraPairs[ei]);
+						}
+					}
+				}
+				module.MainTemplateList = mainTemplates;
+
+				// 标量输入注入
+				var scInputs = node.ScalarInputs;
+				if (scInputs != null && scInputs.Length > 0)
+				{
+					for (int si = 0; si < scInputs.Length; si++)
+					{
+						ref readonly var sb = ref scInputs[si];
+						var srcScalars = session.NodeScalars[sb.SrcNodeIndex];
+						if (srcScalars != null && srcScalars.TryGetValue(sb.SrcOutIdx, out object val))
+						{
+							module.ScalarInputsByIndex[sb.InputPortIdx] = val;
+							if (!string.IsNullOrEmpty(sb.InputName))
+							{
+								module.ScalarInputsByName[sb.InputName] = val;
+							}
+						}
+					}
+				}
+
+				InferTiming.AddFlowNodeMs(
+					node.NodeId,
+					"graph/setup",
+					node.Title ?? node.Type,
+					(Stopwatch.GetTimestamp() - nodeSetupStart) * TimestampToMs);
 
 				// 执行当前节点
 				ModuleIO io = null;
-				var extraLanes = new List<ModuleChannel>();
-				var nodeSw = System.Diagnostics.Stopwatch.StartNew();
+				List<ModuleChannel> extraLanes = null;
+				long nodeStart = Stopwatch.GetTimestamp();
 				try
 				{
 					if (runMultiLaneModel)
 					{
-						int laneEnd = Math.Max(maxLane, multiInputEnabled ? 1 : 0);
+						int laneEnd = Math.Max(Math.Max(node.MaxInputPairIdx, 0), node.MultiInputEnabled ? 1 : 0);
+						extraLanes = new List<ModuleChannel>(laneEnd);
 						for (int lane = 0; lane <= laneEnd; lane++)
 						{
-							inputPairs.TryGetValue(lane, out ModuleChannel laneCh);
-							var laneImgs = laneCh?.ImageList ?? new List<ModuleImage>();
-							var laneRes = laneCh?.ResultList ?? new JArray();
-							var laneTpls = laneCh?.TemplateList ?? new List<SimpleTemplate>();
+							List<ModuleImage> laneImgs;
+							JArray laneRes;
+							List<SimpleTemplate> laneTpls;
+							if (lane == 0)
+							{
+								laneImgs = mainImages;
+								laneRes = mainResults;
+								laneTpls = mainTemplates;
+							}
+							else
+							{
+								var laneCh = (extraPairs != null && (lane - 1) < extraPairs.Length) ? extraPairs[lane - 1] : null;
+								laneImgs = laneCh?.ImageList ?? new List<ModuleImage>();
+								laneRes = laneCh?.ResultList ?? new JArray();
+								laneTpls = laneCh?.TemplateList ?? new List<SimpleTemplate>();
+							}
 							module.MainTemplateList = laneTpls;
 							ModuleIO laneIo = laneImgs.Count > 0
 								? module.Process(laneImgs, laneRes)
@@ -184,73 +642,82 @@ namespace DlcvModules
 				}
 				finally
 				{
-					nodeSw.Stop();
-					InferTiming.AddFlowNodeMs(nodeId, type, title, nodeSw.Elapsed.TotalMilliseconds);
+					InferTiming.AddFlowNodeMs(
+						node.NodeId,
+						node.Type,
+						node.Title,
+						(Stopwatch.GetTimestamp() - nodeStart) * TimestampToMs);
 				}
 
-				var publishSw = System.Diagnostics.Stopwatch.StartNew();
-				// 保存该节点的全部输出通道
-				var nodeOut = new NodeExecOutput
+				long publishStart = Stopwatch.GetTimestamp();
+				var nodeOut = session.NodeOutputs[i];
+				nodeOut.Main = new ModuleChannel(io.ImageList, io.ResultList, io.TemplateList);
+				nodeOut.Extra.Clear();
+				if (runMultiLaneModel)
 				{
-					Main = new ModuleChannel(io.ImageList, io.ResultList, io.TemplateList),
-					Extra = runMultiLaneModel
-						? extraLanes
-						: new List<ModuleChannel>(module.ExtraOutputs ?? new List<ModuleChannel>())
-				};
-				_nodeExecMap[nodeId] = nodeOut;
-
-				// 对外暴露主通道（与原行为一致）
-				outputs[nodeId] = new Dictionary<string, object>
-				{
-					{ "image_list", io.ImageList ?? new List<ModuleImage>() },
-					{ "result_list", io.ResultList ?? new JArray() },
-					{ "template_list", io.TemplateList ?? new List<SimpleTemplate>() }
-				};
-
-				// 标量输出：依据节点 outputs 元信息，从 module.ScalarOutputsByName 取值并按索引写入
-				var scalarsByIdx = new Dictionary<int, object>();
-				try
-				{
-					var outPorts = node != null && node.TryGetValue("outputs", out object ov2) ? AsListOfDict(ov2) : null;
-					var scalarMap = module.ScalarOutputsByName ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-					if (outPorts != null)
+					if (extraLanes != null && extraLanes.Count > 0)
 					{
-						for (int oi = 0; oi < outPorts.Count; oi++)
-						{
-							var meta = outPorts[oi];
-							if (meta == null) continue;
-							string otype = meta.TryGetValue("type", out object tv3) && tv3 != null ? tv3.ToString().ToLower() : null;
-							if (otype == "bool" || otype == "boolean" || otype == "int" || otype == "integer" || otype == "str" || otype == "string")
-							{
-								string oname = meta.TryGetValue("name", out object nv) && nv != null ? nv.ToString() : null;
-								object val = null;
-								if (!string.IsNullOrEmpty(oname) && scalarMap.TryGetValue(oname, out object v1)) val = v1;
-								else if (scalarMap.TryGetValue(oi.ToString(), out object v2)) val = v2;
-								// 类型规范化
-								if (otype == "bool" || otype == "boolean")
-								{
-									val = val is bool b ? b : (val != null ? Convert.ToBoolean(val) : false);
-								}
-								else if (otype == "int" || otype == "integer")
-								{
-									try { val = Convert.ToInt32(val); } catch { val = 0; }
-								}
-								else
-								{
-									val = val == null ? "" : val.ToString();
-								}
-								scalarsByIdx[oi] = val;
-							}
-						}
+						nodeOut.Extra.AddRange(extraLanes);
 					}
 				}
-				catch { }
-				if (scalarsByIdx.Count > 0)
+				else if (module.ExtraOutputs != null && module.ExtraOutputs.Count > 0)
 				{
-					outputs[nodeId]["scalars"] = scalarsByIdx;
+					nodeOut.Extra.AddRange(module.ExtraOutputs);
 				}
-				publishSw.Stop();
-				InferTiming.AddFlowNodeMs(nodeId, "graph/publish", title ?? type, publishSw.Elapsed.TotalMilliseconds);
+
+				Dictionary<int, object> scalarsByIdx = null;
+				var scOutputs = node.ScalarOutputs;
+				if (scOutputs != null && scOutputs.Length > 0)
+				{
+					scalarsByIdx = session.NodeScalars[i];
+					scalarsByIdx.Clear();
+					var scalarMap = module.ScalarOutputsByName;
+					for (int oi = 0; oi < scOutputs.Length; oi++)
+					{
+						ref readonly var so = ref scOutputs[oi];
+						object val = null;
+						if (scalarMap != null)
+						{
+							if (!string.IsNullOrEmpty(so.OutputName) && scalarMap.TryGetValue(so.OutputName, out object v1)) val = v1;
+							else if (scalarMap.TryGetValue(so.OutputPortIdx.ToString(), out object v2)) val = v2;
+						}
+						if (so.Kind == CompiledScalarKind.Bool)
+						{
+							try { val = val is bool b ? b : (val != null ? Convert.ToBoolean(val) : false); }
+							catch { val = false; }
+						}
+						else if (so.Kind == CompiledScalarKind.Int)
+						{
+							try { val = Convert.ToInt32(val); } catch { val = 0; }
+						}
+						else
+						{
+							val = val == null ? "" : val.ToString();
+						}
+						scalarsByIdx[so.OutputPortIdx] = val;
+					}
+				}
+
+				if (buildPublicOutputs)
+				{
+					var pub = new Dictionary<string, object>
+					{
+						{ "image_list", io.ImageList ?? new List<ModuleImage>() },
+						{ "result_list", io.ResultList ?? new JArray() },
+						{ "template_list", io.TemplateList ?? new List<SimpleTemplate>() }
+					};
+					if (scalarsByIdx != null && scalarsByIdx.Count > 0)
+					{
+						pub["scalars"] = new Dictionary<int, object>(scalarsByIdx);
+					}
+					outputs[node.NodeId] = pub;
+				}
+
+				InferTiming.AddFlowNodeMs(
+					node.NodeId,
+					"graph/publish",
+					node.Title ?? node.Type,
+					(Stopwatch.GetTimestamp() - publishStart) * TimestampToMs);
 			}
 
 			return outputs;
@@ -258,82 +725,53 @@ namespace DlcvModules
 
 		public JObject LoadModels()
 		{
-			LoadedModelsByNode.Clear();
+			if (_session == null)
+			{
+				_session = new GraphExecutionSession(_compiledPlan);
+			}
+			Dictionary<int, Model> loaded;
+			var report = LoadModels(_compiledPlan, _session, _context, out loaded);
+			LoadedModelsByNode = loaded;
+			return report;
+		}
+
+		internal static JObject LoadModels(
+			CompiledGraphPlan plan,
+			GraphExecutionSession session,
+			ExecutionContext context,
+			out Dictionary<int, Model> loadedModelsByNode)
+		{
+			loadedModelsByNode = new Dictionary<int, Model>();
 			var report = new JObject();
 			var items = new JArray();
 			var loadedMeta = new List<Dictionary<string, object>>();
 			int failCount = 0;
 
-			var ordered = new List<Dictionary<string, object>>(_nodes);
-			ordered.Sort((a, b) =>
+			var nodes = plan != null ? plan.Nodes : Array.Empty<CompiledNodePlan>();
+			for (int i = 0; i < nodes.Length; i++)
 			{
-				int ao = a != null && a.TryGetValue("order", out object aov) ? SafeToInt(aov, int.MaxValue - 1) : int.MaxValue - 1;
-				int bo = b != null && b.TryGetValue("order", out object bov) ? SafeToInt(bov, int.MaxValue - 1) : int.MaxValue - 1;
-				if (ao != bo) return ao.CompareTo(bo);
-				int aid = a != null && a.TryGetValue("id", out object aidv) ? SafeToInt(aidv, 0) : 0;
-				int bid = b != null && b.TryGetValue("id", out object bidv) ? SafeToInt(bidv, 0) : 0;
-				return aid.CompareTo(bid);
-			});
-
-			for (int i = 0; i < ordered.Count; i++)
-			{
-				var node = ordered[i];
-				string type = node != null && node.TryGetValue("type", out object tv) ? (tv != null ? tv.ToString() : null) : null;
-				int nodeId = node != null && node.TryGetValue("id", out object iv) ? SafeToInt(iv, i) : i;
-				string title = node != null && node.TryGetValue("title", out object tl) ? (tl != null ? tl.ToString() : null) : null;
-				Dictionary<string, object> props = null;
-				if (node != null && node.TryGetValue("properties", out object pv) && pv != null)
-				{
-					props = pv as Dictionary<string, object>;
-					if (props == null)
-					{
-						var jo = pv as JObject;
-						if (jo != null)
-						{
-							try { props = jo.ToObject<Dictionary<string, object>>(); } catch { props = null; }
-						}
-					}
-				}
-				if (props == null) props = new Dictionary<string, object>();
-
-				var moduleType = ModuleRegistry.Get(type);
-				if (moduleType == null) continue;
-				var module = ModuleRegistry.CreateInstance(moduleType, nodeId, title, props, _context);
-
+				var node = nodes[i];
+				if (node.ModuleType == null) continue;
+				var module = session.Modules[i];
+				if (module == null) continue;
 				var modelModule = module as BaseModelModule;
-				if (modelModule != null)
-				{
-					string modelPath = null;
-					try { if (props != null && props.ContainsKey("model_path") && props["model_path"] != null) modelPath = props["model_path"].ToString(); } catch { }
-				var item = new JObject();
-				item["node_id"] = nodeId;
-				item["type"] = type ?? string.Empty;
-				item["title"] = title ?? string.Empty;
-				item["order"] = node != null && node.TryGetValue("order", out object orderValue)
-					? SafeToInt(orderValue, int.MaxValue - 1) : int.MaxValue - 1;
-				item["model_path"] = modelPath ?? string.Empty;
+				if (modelModule == null) continue;
 
-				string modelPathOriginal = null;
-				string modelName = null;
-				try
-				{
-					if (props.TryGetValue("model_path_original", out object originalValue) && originalValue != null)
-						modelPathOriginal = originalValue.ToString();
-					if (props.TryGetValue("model_name", out object nameValue) && nameValue != null)
-						modelName = nameValue.ToString();
-				}
-				catch { }
-				if (string.IsNullOrWhiteSpace(modelPathOriginal)) modelPathOriginal = modelPath;
-				if (string.IsNullOrWhiteSpace(modelName) && !string.IsNullOrWhiteSpace(modelPathOriginal))
-				{
-					try { modelName = Path.GetFileName(modelPathOriginal); } catch { }
-				}
-				item["model_path_original"] = modelPathOriginal ?? string.Empty;
-				item["model_name"] = modelName ?? string.Empty;
+				modelModule.BindExecutionContext(context);
+
+				var item = new JObject();
+				item["node_id"] = node.NodeId;
+				item["type"] = node.Type ?? string.Empty;
+				item["title"] = node.Title ?? string.Empty;
+				item["order"] = node.Order;
+				item["model_path"] = node.ModelPath ?? string.Empty;
+				item["model_path_original"] = node.ModelPathOriginal ?? string.Empty;
+				item["model_name"] = node.ModelName ?? string.Empty;
+
 				try
 				{
 					modelModule.LoadModel();
-					LoadedModelsByNode.Add(nodeId, modelModule.LoadedModel);
+					loadedModelsByNode[node.NodeId] = modelModule.LoadedModel;
 					item["model_index"] = modelModule.LoadedModel.modelIndex;
 					var modelInfo = modelModule.GetLoadedModelInfo();
 					if (modelInfo != null)
@@ -350,12 +788,12 @@ namespace DlcvModules
 					item["status_code"] = 0;
 					item["status_message"] = "ok";
 				}
-					catch (Exception ex)
-					{
-						failCount++;
-						item["status_code"] = 1;
-						item["status_message"] = ex.Message ?? string.Empty;
-						try { item["exception"] = ex.ToString(); } catch { }
+				catch (Exception ex)
+				{
+					failCount++;
+					item["status_code"] = 1;
+					item["status_message"] = ex.Message ?? string.Empty;
+					try { item["exception"] = ex.ToString(); } catch { }
 				}
 				items.Add(item);
 				try
@@ -364,15 +802,44 @@ namespace DlcvModules
 					if (metaItem != null) loadedMeta.Add(metaItem);
 				}
 				catch { }
-				}
 			}
 
-			_context.Set("loaded_model_meta", loadedMeta);
+			if (context != null)
+			{
+				context.Set("loaded_model_meta", loadedMeta);
+			}
 
 			report["code"] = failCount == 0 ? 0 : 1;
 			report["message"] = failCount == 0 ? "all models loaded" : ("models loaded with " + failCount + " error(s)");
 			report["models"] = items;
 			return report;
+		}
+
+		private static readonly HashSet<string> SingleImageMultiLaneModelTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+		{
+			"model/det",
+			"model/rotated_bbox",
+			"model/instance_seg",
+			"model/semantic_seg",
+		};
+
+		private static bool IsSingleImageMultiLaneModel(string nodeType, List<Dictionary<string, object>> inMetaList)
+		{
+			string trimmed = nodeType != null ? nodeType.Trim() : "";
+			if (!SingleImageMultiLaneModelTypes.Contains(trimmed)) return false;
+			if (inMetaList == null) return true;
+			for (int i = 0; i < inMetaList.Count; i++)
+			{
+				var p = inMetaList[i];
+				if (p == null) continue;
+				string pt = p.TryGetValue("type", out object ptv) && ptv != null ? ptv.ToString().Trim() : "";
+				if (string.Equals(pt, "result_chan", StringComparison.OrdinalIgnoreCase)
+					|| string.Equals(pt, "list", StringComparison.OrdinalIgnoreCase))
+				{
+					return false;
+				}
+			}
+			return true;
 		}
 
 		private static int SafeToInt(object v, int dv)
@@ -435,148 +902,6 @@ namespace DlcvModules
 			}
 			return list;
 		}
-
-		private class NodeExecOutput
-		{
-			public ModuleChannel Main;
-			public List<ModuleChannel> Extra;
-		}
-
-        private Dictionary<int, Tuple<int, int>> BuildLinkSourceMap(List<Dictionary<string, object>> nodes)
-        {
-            var map = new Dictionary<int, Tuple<int, int>>(); // linkId -> (srcNodeId, srcOutIdx)
-            foreach (var n in nodes)
-            {
-                if (n == null) continue;
-                int nid = n.TryGetValue("id", out object iv) ? SafeToInt(iv, -1) : -1;
-                if (nid < 0) continue;
-                if (!n.TryGetValue("outputs", out object ov)) continue;
-                var outPorts = AsListOfDict(ov);
-                if (outPorts == null || outPorts.Count == 0) continue;
-                for (int oi = 0; oi < outPorts.Count; oi++)
-                {
-                    var o = outPorts[oi];
-                    if (o == null) continue;
-                    if (!o.TryGetValue("links", out object lv) || lv == null) continue;
-                    if (lv is List<object> lobj)
-                    {
-                        foreach (var lidObj in lobj)
-                        {
-                            int lid = SafeToInt(lidObj, -1);
-                            if (lid >= 0 && !map.ContainsKey(lid)) map[lid] = Tuple.Create(nid, oi);
-                        }
-                    }
-                    else
-                    {
-                        var jarr = lv as JArray;
-                        if (jarr != null)
-                        {
-                            for (int jj = 0; jj < jarr.Count; jj++)
-                            {
-                                int lid = SafeToInt(jarr[jj], -1);
-                                if (lid >= 0 && !map.ContainsKey(lid)) map[lid] = Tuple.Create(nid, oi);
-                            }
-                        }
-                    }
-                }
-            }
-            return map;
-        }
-
-        private static readonly HashSet<string> SingleImageMultiLaneModelTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "model/det",
-            "model/rotated_bbox",
-            "model/instance_seg",
-            "model/semantic_seg",
-        };
-
-        private static bool IsSingleImageMultiLaneModel(Dictionary<string, object> node, List<Dictionary<string, object>> inMetaList)
-        {
-            string nodeType = node != null && node.TryGetValue("type", out object tv) && tv != null ? tv.ToString().Trim() : "";
-            if (!SingleImageMultiLaneModelTypes.Contains(nodeType)) return false;
-            if (inMetaList == null) return true;
-            for (int i = 0; i < inMetaList.Count; i++)
-            {
-                var p = inMetaList[i];
-                if (p == null) continue;
-                string pt = p.TryGetValue("type", out object ptv) && ptv != null ? ptv.ToString().Trim() : "";
-                if (string.Equals(pt, "result_chan", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(pt, "list", StringComparison.OrdinalIgnoreCase))
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        private Dictionary<int, ModuleChannel> CollectInputPairs(Dictionary<string, object> node, Dictionary<int, Tuple<int, int>> linkToSource)
-        {
-            var pairs = new Dictionary<int, ModuleChannel>();
-            if (node == null) return pairs;
-            if (!node.TryGetValue("inputs", out object iv))
-            {
-                return pairs;
-            }
-            var inMetaList = AsListOfDict(iv);
-            if (inMetaList == null || inMetaList.Count == 0) return pairs;
-            bool singleImageMultiLane = IsSingleImageMultiLaneModel(node, inMetaList);
-            for (int ii = 0; ii < inMetaList.Count; ii++)
-            {
-                var inp = inMetaList[ii];
-                if (inp == null) continue;
-                int linkId = inp.TryGetValue("link", out object lv) ? SafeToInt(lv, -1) : -1;
-                string dtype = inp.TryGetValue("type", out object tv) && tv != null ? tv.ToString() : null;
-                if (string.Equals(ClassifyPort(dtype), "scalar", StringComparison.OrdinalIgnoreCase)) continue;
-                if (linkId < 0 || !linkToSource.TryGetValue(linkId, out Tuple<int, int> src)) continue;
-                int pairIdx = (singleImageMultiLane && string.Equals(dtype, "image_chan", StringComparison.OrdinalIgnoreCase))
-                    ? ii
-                    : (ii / 2);
-                if (!pairs.TryGetValue(pairIdx, out ModuleChannel ch))
-                {
-                    ch = new ModuleChannel(new List<ModuleImage>(), new JArray());
-                }
-                var srcNodeId = src.Item1; var srcOutIdx = src.Item2;
-                if (!_nodeExecMap.TryGetValue(srcNodeId, out NodeExecOutput srcOut))
-                {
-                    // 源尚未执行：忽略（拓扑排序一般保证源在前）
-                    continue;
-                }
-                ModuleChannel picked = null;
-                int srcPairIdx = srcOutIdx / 2;
-                if (srcPairIdx == 0)
-                {
-                    picked = srcOut.Main;
-                }
-                else
-                {
-                    int ei = srcPairIdx - 1;
-                    if (srcOut.Extra != null && ei >= 0 && ei < srcOut.Extra.Count)
-                    {
-                        picked = srcOut.Extra[ei];
-                    }
-                }
-                if (picked == null) continue;
-                if (string.Equals(dtype, "image_chan", StringComparison.OrdinalIgnoreCase))
-                {
-                    // 覆盖为来自源的整个列表
-                    ch = new ModuleChannel(new List<ModuleImage>(picked.ImageList ?? new List<ModuleImage>()), ch.ResultList ?? new JArray(), ch.TemplateList ?? new List<SimpleTemplate>());
-                }
-                else if (string.Equals(dtype, "result_chan", StringComparison.OrdinalIgnoreCase))
-                {
-                    // 结果通道仅做路由，直接复用引用避免高频 JToken 逐项拷贝。
-                    ch = new ModuleChannel(ch.ImageList ?? new List<ModuleImage>(), picked.ResultList ?? new JArray(), ch.TemplateList ?? new List<SimpleTemplate>());
-                }
-                else if (string.Equals(dtype, "template_chan", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(dtype, "template", StringComparison.OrdinalIgnoreCase))
-                {
-                    var tlist = new List<SimpleTemplate>(picked.TemplateList ?? new List<SimpleTemplate>());
-                    ch = new ModuleChannel(ch.ImageList ?? new List<ModuleImage>(), ch.ResultList ?? new JArray(), tlist);
-                }
-                pairs[pairIdx] = ch;
-            }
-            return pairs;
-        }
 
 		private static string ClassifyPort(string dtype)
 		{

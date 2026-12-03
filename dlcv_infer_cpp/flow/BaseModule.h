@@ -54,6 +54,31 @@ public:
     virtual void LoadModel() {}
 
     /// <summary>
+    /// 属性被运行时覆盖后刷新模块缓存的属性解析结果。
+    /// </summary>
+    virtual void OnPropertiesUpdated() {}
+
+    /// <summary>
+    /// 绑定本次请求的执行上下文，供缓存节点跨请求复用。
+    /// </summary>
+    void BindExecutionContext(ExecutionContext* context) {
+        Context = context;
+    }
+
+    /// <summary>
+    /// 清理单次请求期间产生的输入/输出通道与上下文指针，保留已加载模型与属性缓存。
+    /// </summary>
+    void ResetPerRequestState() {
+        ExtraInputsIn.clear();
+        ExtraOutputs.clear();
+        MainTemplateList = Json::array();
+        ScalarInputsByIndex.clear();
+        ScalarInputsByName.clear();
+        ScalarOutputsByName.clear();
+        Context = nullptr;
+    }
+
+    /// <summary>
     /// 默认透传：不修改图像与结果，模板输出为空数组。
     /// </summary>
     virtual ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) {
