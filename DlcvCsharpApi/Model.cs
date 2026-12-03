@@ -1106,7 +1106,6 @@ namespace dlcv_infer_csharp
                 else if (_isDvsMode)
                 {
                     modelInfo = _dvsModel != null ? _dvsModel.GetCompatibleModelInfo() : null;
-                    modelInfo = PrepareDvsCacheInfo(modelInfo);
                 }
                 else if (_isRpcMode)
                 {
@@ -1128,7 +1127,8 @@ namespace dlcv_infer_csharp
 
                 if (modelInfo != null)
                 {
-                    UpdateModelMetaCache(modelInfo);
+                    modelInfo = ApplyOcrModelInfoFilter(modelInfo);
+                    UpdateModelMetaCache(_isDvsMode ? PrepareDvsCacheInfo(modelInfo) : modelInfo);
                 }
             }
             catch
@@ -1856,6 +1856,21 @@ namespace dlcv_infer_csharp
             return filteredInfo;
         }
 
+        private JObject ApplyOcrModelInfoFilter(JObject modelInfo)
+        {
+            if (modelInfo == null || !modelInfo.ContainsKey("model_info"))
+                return modelInfo;
+
+            var realModelInfo = modelInfo["model_info"] as JObject;
+            var taskTypeToken = realModelInfo != null ? realModelInfo["task_type"] : null;
+            string taskType = taskTypeToken != null ? taskTypeToken.Value<string>() : null;
+            if (taskType == "OCR")
+            {
+                modelInfo["model_info"] = FilterOcrModelInfo(realModelInfo);
+            }
+            return modelInfo;
+        }
+
         public JObject GetModelInfo()
         {
             EnsureExternalIndexReady();
@@ -1888,17 +1903,7 @@ namespace dlcv_infer_csharp
                 modelInfo = GetModelInfoDvt();
             }
             // 过滤OCR模型信息，移除不需要的字段
-            if (modelInfo != null && modelInfo.ContainsKey("model_info"))
-            {
-                var taskTypeToken = modelInfo["model_info"] != null ? modelInfo["model_info"]["task_type"] : null;
-                string task_type = taskTypeToken != null ? taskTypeToken.Value<string>() : null;
-                if (task_type == "OCR")
-                {
-                    JObject real_model_info = modelInfo["model_info"] as JObject;
-                    real_model_info = FilterOcrModelInfo(real_model_info);
-                    modelInfo["model_info"] = real_model_info;
-                }
-            }
+            modelInfo = ApplyOcrModelInfoFilter(modelInfo);
             UpdateModelMetaCache(_isDvsMode ? PrepareDvsCacheInfo(modelInfo) : modelInfo);
             return modelInfo;
         }

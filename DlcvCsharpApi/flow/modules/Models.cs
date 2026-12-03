@@ -80,29 +80,32 @@ namespace DlcvModules
 					if (boundModels == null || !boundModels.TryGetValue(_modelIndex, out _model) || _model == null ||
 						_model.modelIndex != _modelIndex)
 						throw new InvalidOperationException("流程模型索引未加载: " + _modelIndex);
-					// 共享子模型必须完成绑定，不能把绑定异常当作缺少可选元信息。
-					_modelInfo = _model.GetCachedModelInfo() ?? _model.GetModelInfo();
 				}
 				else
 				{
-					FlowModelSource modelSource = null;
-					var sources = Context != null
-						? Context.Get<Dictionary<int, FlowModelSource>>("flow_model_sources", null) : null;
-					if (sources != null && (!sources.TryGetValue(NodeId, out modelSource) || modelSource == null))
-						throw new InvalidOperationException("流程模型节点缺少内存数据: " + NodeId);
-
-					string normalizedPath = modelSource == null ? NormalizeModelPath(_modelPath) : null;
-					string cacheKey = modelSource != null
-						? BuildBinaryCacheKey(modelSource.CacheKey, deviceId)
-						: (normalizedPath ?? "") + "|" + deviceId + "|" + rpcMode;
-					lock (_modelCacheLock)
+					var loadedModelsByNode = Context != null
+						? Context.Get<Dictionary<int, Model>>("flow_loaded_models_by_node", null) : null;
+					if (loadedModelsByNode == null || !loadedModelsByNode.TryGetValue(NodeId, out _model) || _model == null)
 					{
-						if (!_modelCache.TryGetValue(cacheKey, out _model) || _model == null)
+						FlowModelSource modelSource = null;
+						var sources = Context != null
+							? Context.Get<Dictionary<int, FlowModelSource>>("flow_model_sources", null) : null;
+						if (sources != null && (!sources.TryGetValue(NodeId, out modelSource) || modelSource == null))
+							throw new InvalidOperationException("流程模型节点缺少内存数据: " + NodeId);
+
+						string normalizedPath = modelSource == null ? NormalizeModelPath(_modelPath) : null;
+						string cacheKey = modelSource != null
+							? BuildBinaryCacheKey(modelSource.CacheKey, deviceId)
+							: (normalizedPath ?? "") + "|" + deviceId + "|" + rpcMode;
+						lock (_modelCacheLock)
 						{
-							_model = modelSource != null
-								? new Model(modelSource.Data, modelSource.ModelName, deviceId)
-								: new Model(normalizedPath ?? _modelPath, deviceId, rpcMode, true);
-							_modelCache[cacheKey] = _model;
+							if (!_modelCache.TryGetValue(cacheKey, out _model) || _model == null)
+							{
+								_model = modelSource != null
+									? new Model(modelSource.Data, modelSource.ModelName, deviceId)
+									: new Model(normalizedPath ?? _modelPath, deviceId, rpcMode, true);
+								_modelCache[cacheKey] = _model;
+							}
 						}
 					}
 				}
@@ -184,31 +187,15 @@ namespace DlcvModules
 		protected void SyncModelMeta()
 		{
 			if (_model == null) return;
-			// 只在首次获取时做 DeepClone，避免每次推理重复复制大对象（OCR 的 model_info 可能包含字符集，DeepClone 很慢）
-			if (_modelInfo == null)
-			{
-				try
-				{
-					_modelInfo = _model.GetCachedModelInfo();
-					if (_modelInfo == null)
-					{
-						_modelInfo = _model.GetModelInfo();
-					}
-				}
-				catch { }
-			}
-
-			if (_maxShape == null)
-			{
-				try { _maxShape = _model.GetCachedMaxShape(); } catch { _maxShape = null; }
-			}
 			if (_maxBatchSize <= 0)
 			{
 				try { _maxBatchSize = _model.GetMaxBatchSize(); } catch { _maxBatchSize = 1; }
 			}
+		}
 
-			// loaded_model_meta 仅在 LoadModels() 加载阶段被 FlowGraphModel 读取，推理阶段无需重复写入
-			// 跳过此处可避免每次推理创建 Dictionary/JObject 的开销，同时消除 OCR 大 model_info 的引用压力
+		protected static JArray CloneResultList(JArray resultList)
+		{
+			return resultList != null && resultList.Count > 0 ? (JArray)resultList.DeepClone() : new JArray();
 		}
 
 		/// <summary>
@@ -217,6 +204,14 @@ namespace DlcvModules
 		public JObject GetLoadedModelInfo()
 		{
 			LoadModel();
+			if (_model != null && _modelInfo == null)
+			{
+				try
+				{
+					_modelInfo = _model.GetCachedModelInfo() ?? _model.GetModelInfo();
+				}
+				catch { }
+			}
 			return _modelInfo != null ? (JObject)_modelInfo.DeepClone() : null;
 		}
 
@@ -298,6 +293,10 @@ namespace DlcvModules
 			var images = imageList ?? new List<ModuleImage>();
 			var outImages = new List<ModuleImage>();
 			var outResults = new JArray();
+			if (images.Count == 0)
+			{
+				return new ModuleIO(outImages, outResults);
+			}
 			LoadModel();
 
 			// 入口阈值在最终结果层处理。
@@ -600,6 +599,10 @@ namespace DlcvModules
 		public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
 		{
 			var sourceImages = imageList ?? new List<ModuleImage>();
+			if (sourceImages.Count == 0)
+			{
+				return new ModuleIO(new List<ModuleImage>(), CloneResultList(resultList));
+			}
 			Dictionary<ModuleImage, ModuleImage> sourceByInferImage;
 			var inferImages = PrepareInferenceImages(
 				sourceImages,
@@ -773,6 +776,10 @@ namespace DlcvModules
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
         {
             var sourceImages = imageList ?? new List<ModuleImage>();
+            if (sourceImages.Count == 0)
+            {
+                return new ModuleIO(new List<ModuleImage>(), CloneResultList(resultList));
+            }
             var inferImages = sourceImages;
             Dictionary<ModuleImage, ModuleImage> sourceByInferImage = null;
             if (ReadBoolProperty("use_affine_img", true))
