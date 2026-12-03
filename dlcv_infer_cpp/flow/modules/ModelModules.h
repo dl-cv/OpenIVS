@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -211,15 +210,6 @@ class DetModelModule : public BaseModelModule {
 public:
     using BaseModelModule::BaseModelModule;
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override;
-
-protected:
-    using LaneFinalizeFn = std::function<ModuleIO(std::vector<ModuleImage>, Json, const Json&)>;
-    ModuleIO ProcessSingleLane(const std::vector<ModuleImage>& imageList, const Json& resultList);
-    ModuleIO RunMultiLane(
-        const std::vector<ModuleImage>& imageList,
-        const Json& resultList,
-        bool swapAffineImage = false,
-        const LaneFinalizeFn& finalizeLane = LaneFinalizeFn());
 };
 
 class RotatedBBoxModelModule : public DetModelModule { public: using DetModelModule::DetModelModule; };

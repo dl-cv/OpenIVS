@@ -933,16 +933,6 @@ namespace DlcvCSharpTest
                 var pairs = (Dictionary<int, ModuleChannel>)collectMethod.Invoke(exec, new object[] { detNode, new Dictionary<int, Tuple<int, int>> { { 0, Tuple.Create(1, 0) }, { 11, Tuple.Create(2, 0) }, { 12, Tuple.Create(3, 0) } } });
                 Require(pairs.ContainsKey(0) && !pairs.ContainsKey(1) && pairs.ContainsKey(2), "model/det 稀疏 null 连线应映射为 pairIdx=0 和 pairIdx=2，绝不串取 0 号连线");
 
-                // 离线验证 ClsModel 仅提供 AffineImage 时（ImageObject 为空）在 multi_input 下不跳过，并按路独立叠写
-                var emptyBaseA = new Mat();
-                var affineA = new Mat(24, 24, MatType.CV_8UC3, new Scalar(10, 20, 30));
-                var wrapAffine = new ModuleImage(emptyBaseA, new Mat(24, 24, MatType.CV_8UC3), new DlcvModules.TransformationState(24, 24), 0) { AffineImage = affineA };
-                var prepareFn = typeof(ClsModel).GetMethod("PrepareInferenceImages", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
-                var prepArgs = new object[] { new List<ModuleImage> { wrapAffine }, true, null };
-                var prepared = (List<ModuleImage>)prepareFn.Invoke(null, prepArgs);
-                Require(prepared.Count == 1 && !prepared[0].ImageObject.Empty(), "ClsModel AffineImage 替换应在空图过滤前完成");
-
-                // 验证 ClsModel/OCRModel 双输入端口仍按 ii/2 映射到 0 与 1
                 detNode["type"] = "model/cls";
                 detNode["inputs"] = JArray.Parse("[{'name':'image','type':'image_chan','link':11},{'name':'results','type':'result_chan','link':null},{'name':'image_2','type':'image_chan','link':12},{'name':'results_2','type':'result_chan','link':null}]");
                 var clsPairs = (Dictionary<int, ModuleChannel>)collectMethod.Invoke(exec, new object[] { detNode, new Dictionary<int, Tuple<int, int>> { { 0, Tuple.Create(1, 0) }, { 11, Tuple.Create(2, 0) }, { 12, Tuple.Create(3, 0) } } });

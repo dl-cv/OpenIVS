@@ -96,18 +96,20 @@ namespace DlcvModules
 				var mainImages = inputPairs.TryGetValue(0, out ModuleChannel mainCh) ? (mainCh.ImageList ?? new List<ModuleImage>()) : new List<ModuleImage>();
 				var mainResults = inputPairs.TryGetValue(0, out ModuleChannel mainCh2) ? (mainCh2.ResultList ?? new JArray()) : new JArray();
 				var mainTemplates = inputPairs.TryGetValue(0, out ModuleChannel mainCh3) ? (mainCh3.TemplateList ?? new List<SimpleTemplate>()) : new List<SimpleTemplate>();
-				var extraChannels = new List<ModuleChannel>();
-				var extraPairIndices = new List<int>();
-				foreach (var kv in inputPairs.OrderBy(k=>k.Key))
-				{
-					if (kv.Key <= 0) continue;
-					extraChannels.Add(kv.Value);
-					extraPairIndices.Add(kv.Key);
-				}
+				bool isModelNode = !string.IsNullOrEmpty(type) && type.StartsWith("model/", StringComparison.OrdinalIgnoreCase);
+				bool multiInputEnabled = props.TryGetValue("multi_input", out object miv) && miv != null
+					&& (miv is bool mb ? mb : string.Equals(miv.ToString(), "true", StringComparison.OrdinalIgnoreCase));
+				int maxLane = 0;
+				foreach (var k in inputPairs.Keys) if (k > maxLane) maxLane = k;
+				bool runMultiLaneModel = isModelNode && (multiInputEnabled || maxLane > 0);
 				module.ExtraInputsIn.Clear();
-				module.ExtraInputsIn.AddRange(extraChannels);
-				module.ExtraInputPairIndices.Clear();
-				module.ExtraInputPairIndices.AddRange(extraPairIndices);
+				if (!runMultiLaneModel)
+				{
+					foreach (var kv in inputPairs.OrderBy(k => k.Key))
+					{
+						if (kv.Key > 0) module.ExtraInputsIn.Add(kv.Value);
+					}
+				}
 				module.MainTemplateList = mainTemplates ?? new List<SimpleTemplate>();
 
 				// 标量输入注入（按索引与名称）。从来源节点 outputs[*].scalars 读取
@@ -154,10 +156,31 @@ namespace DlcvModules
 
 				// 执行当前节点
 				ModuleIO io = null;
+				var extraLanes = new List<ModuleChannel>();
 				var nodeSw = System.Diagnostics.Stopwatch.StartNew();
 				try
 				{
-					io = module.Process(mainImages, mainResults);
+					if (runMultiLaneModel)
+					{
+						int laneEnd = Math.Max(maxLane, multiInputEnabled ? 1 : 0);
+						for (int lane = 0; lane <= laneEnd; lane++)
+						{
+							inputPairs.TryGetValue(lane, out ModuleChannel laneCh);
+							var laneImgs = laneCh?.ImageList ?? new List<ModuleImage>();
+							var laneRes = laneCh?.ResultList ?? new JArray();
+							var laneTpls = laneCh?.TemplateList ?? new List<SimpleTemplate>();
+							module.MainTemplateList = laneTpls;
+							ModuleIO laneIo = laneImgs.Count > 0
+								? module.Process(laneImgs, laneRes)
+								: new ModuleIO(laneImgs, laneRes, laneTpls);
+							if (lane == 0) io = laneIo;
+							else extraLanes.Add(new ModuleChannel(laneIo.ImageList, laneIo.ResultList, laneIo.TemplateList));
+						}
+					}
+					else
+					{
+						io = module.Process(mainImages, mainResults);
+					}
 				}
 				finally
 				{
@@ -170,7 +193,9 @@ namespace DlcvModules
 				var nodeOut = new NodeExecOutput
 				{
 					Main = new ModuleChannel(io.ImageList, io.ResultList, io.TemplateList),
-					Extra = new List<ModuleChannel>(module.ExtraOutputs ?? new List<ModuleChannel>())
+					Extra = runMultiLaneModel
+						? extraLanes
+						: new List<ModuleChannel>(module.ExtraOutputs ?? new List<ModuleChannel>())
 				};
 				_nodeExecMap[nodeId] = nodeOut;
 

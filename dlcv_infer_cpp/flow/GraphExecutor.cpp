@@ -445,21 +445,36 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::Run() {
 
         // 聚合输入（主对 + 额外对）
         auto inputPairs = CollectInputPairs(node, linkToSource, &remainingConsumers);
-        ModuleChannel mainCh;
-        auto itMain = inputPairs.find(0);
-        if (itMain != inputPairs.end()) mainCh = std::move(itMain->second);
-
-        std::vector<ModuleChannel> extraChannels;
-        std::vector<int> extraPairIndices;
-        for (auto& kv : inputPairs) {
-            if (kv.first <= 0) continue;
-            extraChannels.push_back(std::move(kv.second));
-            extraPairIndices.push_back(kv.first);
+        bool multiInputEnabled = false;
+        try {
+            if (props.is_object() && props.contains("multi_input")) {
+                const auto& mv = props.at("multi_input");
+                if (mv.is_boolean()) multiInputEnabled = mv.get<bool>();
+                else if (mv.is_string()) multiInputEnabled = (ToLower(mv.get<std::string>()) == "true");
+                else if (mv.is_number_integer()) multiInputEnabled = (mv.get<int>() != 0);
+            }
+        } catch (...) {}
+        int maxLane = 0;
+        for (const auto& kv : inputPairs) {
+            if (kv.first > maxLane) maxLane = kv.first;
         }
+        const bool runMultiLaneModel = (ToLower(type).rfind("model/", 0) == 0) && (multiInputEnabled || maxLane > 0);
 
-        module->ExtraInputsIn = std::move(extraChannels);
-        module->ExtraInputPairIndices = std::move(extraPairIndices);
-        module->MainTemplateList = std::move(mainCh.TemplateList);
+        ModuleChannel mainCh;
+        module->ExtraInputsIn.clear();
+        module->MainTemplateList.clear();
+        if (!runMultiLaneModel) {
+            auto itMain = inputPairs.find(0);
+            if (itMain != inputPairs.end()) mainCh = std::move(itMain->second);
+
+            std::vector<ModuleChannel> extraChannels;
+            for (auto& kv : inputPairs) {
+                if (kv.first <= 0) continue;
+                extraChannels.push_back(std::move(kv.second));
+            }
+            module->ExtraInputsIn = std::move(extraChannels);
+            module->MainTemplateList = std::move(mainCh.TemplateList);
+        }
 
         // 标量输入注入（按索引与名称）
         std::map<int, Json> scalarInputsByIdx;
@@ -517,7 +532,27 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::Run() {
 
         // 执行当前节点并记录节点耗时（用于压测模块耗时统计）
         const auto nodeStart = std::chrono::steady_clock::now();
-        ModuleIO io = module->ProcessOwned(mainCh.ImageList, std::move(mainCh.ResultList));
+        ModuleIO io;
+        std::vector<ModuleChannel> extraLanes;
+        if (runMultiLaneModel) {
+            const int laneEnd = (std::max)(maxLane, multiInputEnabled ? 1 : 0);
+            for (int lane = 0; lane <= laneEnd; lane++) {
+                ModuleChannel laneCh;
+                auto itLane = inputPairs.find(lane);
+                if (itLane != inputPairs.end()) laneCh = std::move(itLane->second);
+                module->MainTemplateList = laneCh.TemplateList;
+                ModuleIO laneIo = !laneCh.ImageList.empty()
+                    ? module->ProcessOwned(laneCh.ImageList, std::move(laneCh.ResultList))
+                    : ModuleIO(std::move(laneCh.ImageList), std::move(laneCh.ResultList), std::move(laneCh.TemplateList));
+                if (lane == 0) {
+                    io = std::move(laneIo);
+                } else {
+                    extraLanes.emplace_back(std::move(laneIo.ImageList), std::move(laneIo.ResultList), std::move(laneIo.TemplateList));
+                }
+            }
+        } else {
+            io = module->ProcessOwned(mainCh.ImageList, std::move(mainCh.ResultList));
+        }
         const auto nodeEnd = std::chrono::steady_clock::now();
         const double elapsedMs = std::chrono::duration<double, std::milli>(nodeEnd - nodeStart).count();
         NodeTiming timing;
@@ -530,7 +565,7 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::Run() {
         // 保存该节点的全部输出通道（供后续路由）
         NodeExecOutput nodeOut;
         nodeOut.Main = ModuleChannel(std::move(io.ImageList), std::move(io.ResultList), std::move(io.TemplateList));
-        nodeOut.Extra = std::move(module->ExtraOutputs);
+        nodeOut.Extra = runMultiLaneModel ? std::move(extraLanes) : std::move(module->ExtraOutputs);
         _nodeExecMap[nodeId] = std::move(nodeOut);
 
         // 对外暴露主通道（与 C# 一致）
