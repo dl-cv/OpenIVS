@@ -62,6 +62,48 @@ public static class DpmDataMatrixEnhancer
         return pts;
     }
 
+    private static (float X, float Y)[] TrimCoreBox(
+        int[] coreLabels, int bestLabel, int w, int h, (float X, float Y)[] ordered)
+    {
+        float d01 = DpmMathF.Sqrt((ordered[1].X - ordered[0].X) * (ordered[1].X - ordered[0].X) + (ordered[1].Y - ordered[0].Y) * (ordered[1].Y - ordered[0].Y));
+        float d03 = DpmMathF.Sqrt((ordered[3].X - ordered[0].X) * (ordered[3].X - ordered[0].X) + (ordered[3].Y - ordered[0].Y) * (ordered[3].Y - ordered[0].Y));
+        int wBox = Math.Max(64, (int)DpmMathF.Round(d01));
+        int hBox = Math.Max(64, (int)DpmMathF.Round(d03));
+        float[] ordSrc = { ordered[0].X, ordered[0].Y, ordered[1].X, ordered[1].Y, ordered[2].X, ordered[2].Y, ordered[3].X, ordered[3].Y };
+        float[] ordDst = { 0f, 0f, wBox, 0f, wBox, hBox, 0f, hBox };
+        Span<double> hMat = stackalloc double[9];
+        Span<double> hInv = stackalloc double[9];
+        if (!FastVisionOps.SolveHomography4Pts(ordSrc, ordDst, hMat) || !FastVisionOps.Invert3x3(hMat, hInv))
+            return ordered;
+        float[] coreF = new float[w * h];
+        for (int i = 0; i < coreLabels.Length; i++)
+            if (coreLabels[i] == bestLabel) coreF[i] = 1f;
+        float[] maskW = FastVisionOps.WarpPerspectiveF32(coreF, w, h, hMat, wBox, hBox);
+        int r0 = -1, r1 = -1, c0 = -1, c1 = -1;
+        for (int r = 0; r < hBox; r++)
+        {
+            int cnt = 0, off = r * wBox;
+            for (int c = 0; c < wBox; c++) if (maskW[off + c] >= 0.5f) cnt++;
+            if (cnt >= wBox * 0.45f) { if (r0 < 0) r0 = r; r1 = r + 1; }
+        }
+        for (int c = 0; c < wBox; c++)
+        {
+            int cnt = 0;
+            for (int r = 0; r < hBox; r++) if (maskW[r * wBox + c] >= 0.5f) cnt++;
+            if (cnt >= hBox * 0.45f) { if (c0 < 0) c0 = c; c1 = c + 1; }
+        }
+        if (r0 >= 0 && c0 >= 0 && (r1 - r0) >= hBox * 0.5f && (c1 - c0) >= wBox * 0.5f)
+        {
+            float[] boxPts = { c0, r0, c1, r0, c1, r1, c0, r1 };
+            float[] imgPts = new float[8];
+            FastVisionOps.PerspectiveTransformPts(boxPts, hInv, imgPts);
+            return new (float X, float Y)[] {
+                (imgPts[0], imgPts[1]), (imgPts[2], imgPts[3]), (imgPts[4], imgPts[5]), (imgPts[6], imgPts[7])
+            };
+        }
+        return ordered;
+    }
+
     /// <summary>
     /// 用 ZXing-C++ 解码增强后的纯 DataMatrix 图像。
     /// </summary>
@@ -103,37 +145,51 @@ public static class DpmDataMatrixEnhancer
         double ticksToMs = 1000.0 / freq;
         long t0 = Stopwatch.GetTimestamp();
 
-        // 三边静区 60 分位估计基底金属亮度，抗局部阴影与角落暗区
-        int qzW = Math.Max(1, (int)(w * 0.90));
+        // 四边静区 60 分位估计基底金属亮度，抗局部阴影与角落暗区
+        if (grayRoi == null || w < 4 || h < 4)
+        {
+            byte[] blank = grayRoi != null ? (byte[])grayRoi.Clone() : new byte[0];
+            double ms0 = (Stopwatch.GetTimestamp() - t0) * ticksToMs;
+            return new DpmEnhancementResult
+            {
+                EnhancedGray = blank, EnhancedWidth = w, EnhancedHeight = h,
+                MatrixSize = 32, PixelsPerModule = 0f, NyquistSufficient = false,
+                DecodedText = null, DecodeMode = "no_core_found",
+                S1EnvelopeMs = ms0, S2DogMs = 0, S3ClockLockMs = 0,
+                S4OsdEccMs = 0, EnhanceTotalMs = ms0, S5ZxingMs = 0, EndToEndMs = ms0
+            };
+        }
+
+        const int pad = 16;
+        byte bgPad = (byte)DpmMath.Clamp((int)DpmMathF.Round(FastVisionOps.ComputePercentileU8(grayRoi, 0.75)), 0, 255);
+        int origW = w, origH = h;
+        int pw = origW + 2 * pad, ph = origH + 2 * pad;
+        byte[] imC = new byte[pw * ph];
+        for (int i = 0; i < imC.Length; i++) imC[i] = bgPad;
+        for (int y = 0; y < origH; y++)
+            Buffer.BlockCopy(grayRoi, y * origW, imC, (y + pad) * pw + pad, origW);
+        w = pw;
+        h = ph;
+
         int qzH = Math.Min(8, h);
-        int lftW = Math.Min(8, w);
-        byte[] qzSample = new byte[2 * qzW * qzH + lftW * h];
+        int qzW = Math.Min(8, w);
+        byte[] qzSample = new byte[2 * w * qzH + 2 * qzW * h];
         int qzPos = 0;
         for (int y = 0; y < qzH; y++)
         {
-            Buffer.BlockCopy(grayRoi, y * w, qzSample, qzPos, qzW);
-            qzPos += qzW;
-            Buffer.BlockCopy(grayRoi, (h - qzH + y) * w, qzSample, qzPos, qzW);
-            qzPos += qzW;
+            Buffer.BlockCopy(imC, y * w, qzSample, qzPos, w);
+            qzPos += w;
+            Buffer.BlockCopy(imC, (h - qzH + y) * w, qzSample, qzPos, w);
+            qzPos += w;
         }
         for (int y = 0; y < h; y++)
         {
-            Buffer.BlockCopy(grayRoi, y * w, qzSample, qzPos, lftW);
-            qzPos += lftW;
+            Buffer.BlockCopy(imC, y * w, qzSample, qzPos, qzW);
+            qzPos += qzW;
+            Buffer.BlockCopy(imC, y * w + (w - qzW), qzSample, qzPos, qzW);
+            qzPos += qzW;
         }
         float qzMed = FastVisionOps.ComputePercentileU8(qzSample, 0.60);
-        byte qzFill = (byte)DpmMath.Clamp((int)DpmMathF.Round(qzMed), 0, 255);
-
-        byte[] imC = (byte[])grayRoi.Clone();
-        if (w >= 195)
-        {
-            int xCut = (int)(w * 0.95);
-            for (int y = 0; y < h; y++)
-            {
-                int rOff = y * w;
-                for (int x = xCut; x < w; x++) imC[rOff + x] = qzFill;
-            }
-        }
 
         // S1: 1/4 尺度快速形态学上包络参考 + 双级高光修复 + 5x5 正脉冲星点脱敏
         float p88 = FastVisionOps.ComputePercentileU8(imC, 0.88);
@@ -149,7 +205,7 @@ public static class DpmDataMatrixEnhancer
         float[] bgPre = FastVisionOps.ResizeBilinearF32(blurQ4, wQ4, hQ4, w, h);
 
         byte[] candGlare = new byte[w * h];
-        int xGlintMax = (int)(w * 0.94);
+        int xGlintMax = w - 6;
         for (int y = 6; y < h - 6; y++)
         {
             int rOff = y * w;
@@ -255,11 +311,11 @@ public static class DpmDataMatrixEnhancer
         var (coreLabels, coreComps) = FastVisionOps.ConnectedComponents8(coreCand, w, h, collectBoundary: true);
         if (coreComps.Count == 0)
         {
-            byte[] blank = new byte[w * h];
+            byte[] blank = new byte[origW * origH];
             Buffer.BlockCopy(grayRoi, 0, blank, 0, blank.Length);
             return new DpmEnhancementResult
             {
-                EnhancedGray = blank, EnhancedWidth = w, EnhancedHeight = h,
+                EnhancedGray = blank, EnhancedWidth = origW, EnhancedHeight = origH,
                 MatrixSize = 32, PixelsPerModule = 0f, NyquistSufficient = false,
                 DecodedText = null, DecodeMode = "no_core_found",
                 S1EnvelopeMs = (tS1 - t0) * ticksToMs, S2DogMs = 0, S3ClockLockMs = 0,
@@ -302,6 +358,7 @@ public static class DpmDataMatrixEnhancer
             if (d > maxDiff) { maxDiff = d; idxBl = i; }
         }
         (float X, float Y)[] ordered = { box[idxTl], box[idxTr], box[idxBr], box[idxBl] };
+        ordered = TrimCoreBox(coreLabels, bestCore.Label, w, h, ordered);
 
         float d01 = DpmMathF.Sqrt((ordered[1].X - ordered[0].X) * (ordered[1].X - ordered[0].X) + (ordered[1].Y - ordered[0].Y) * (ordered[1].Y - ordered[0].Y));
         float d03 = DpmMathF.Sqrt((ordered[3].X - ordered[0].X) * (ordered[3].X - ordered[0].X) + (ordered[3].Y - ordered[0].Y) * (ordered[3].Y - ordered[0].Y));
@@ -315,8 +372,8 @@ public static class DpmDataMatrixEnhancer
         float[] uTmp = FastVisionOps.WarpPerspectiveF32(posU, w, h, hTmp, wTmp, wTmp);
 
         int sw0 = Math.Max(5, wTmp / 10);
-        int bestK90 = 0;
-        double bestLScore = double.NegativeInfinity;
+        double[] kScores = new double[4];
+        int[] kOrder = { 0, 1, 2, 3 };
         for (int k = 0; k < 4; k++)
         {
             float[] rot = FastVisionOps.Rot90Ccw(uTmp, wTmp, k);
@@ -346,17 +403,10 @@ public static class DpmDataMatrixEnhancer
                 for (int r = 0; r < wTmp; r++) s += rot[r * wTmp + c];
                 if (s / wTmp > maxRight) maxRight = s / wTmp;
             }
-            double score = maxBot + maxLeft - maxTop - maxRight;
-            if (score > bestLScore) { bestLScore = score; bestK90 = k; }
+            kScores[k] = maxBot + maxLeft - maxTop - maxRight;
         }
+        Array.Sort(kOrder, (a, b) => kScores[b].CompareTo(kScores[a]));
 
-        float[] cornersOuter = new float[8];
-        for (int i = 0; i < 4; i++)
-        {
-            var pt = ordered[(i + bestK90) % 4];
-            cornersOuter[2 * i] = pt.X;
-            cornersOuter[2 * i + 1] = pt.Y;
-        }
         float modPx = span / 32.0f;
 
         float[] u1Clk = FastVisionOps.GaussianBlurF32(u, w, h, 0.17 * modPx);
@@ -375,22 +425,62 @@ public static class DpmDataMatrixEnhancer
         }
         long tS2 = Stopwatch.GetTimestamp();
 
-        // S3: 正交 8-DOF 亚像素时钟边锁定
+        // S3: 正交 8-DOF 亚像素时钟边相位锁定（按粗方向得分依次检验时钟质量，强信号走快速路径）
+        double bestClkQ = double.NegativeInfinity;
+        float[] dstRaw = null;
+        double[] hm1Arr = new double[9];
+        float[] pr1 = null;
+        float[] v1 = null;
         Span<double> hAsym = stackalloc double[9];
-        FastVisionOps.SolveHomography4Pts(SrcAsym, cornersOuter, hAsym);
+        Span<double> hm1Cand = stackalloc double[9];
+        float[] cornersOuter = new float[8];
         float[] cInit = new float[8];
-        FastVisionOps.PerspectiveTransformPts(SrcCorners, hAsym, cInit);
-        float[] dstRaw = FastVisionOps.OptimizeClock8Dof(filtClk, h, w, 32, cInit, modPx);
+        foreach (int k in kOrder)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                var pt = ordered[(i + k) % 4];
+                cornersOuter[2 * i] = pt.X;
+                cornersOuter[2 * i + 1] = pt.Y;
+            }
+            FastVisionOps.SolveHomography4Pts(SrcAsym, cornersOuter, hAsym);
+            FastVisionOps.PerspectiveTransformPts(SrcCorners, hAsym, cInit);
+            float[] dstK = FastVisionOps.OptimizeClock8Dof(filtClk, h, w, 32, cInit, modPx);
+            FastVisionOps.SolveHomography4Pts(SrcOb1, dstK, hm1Cand);
+            float[] pr1K = new float[32 * 32 * 2];
+            FastVisionOps.PerspectiveTransformPts(GridPts32, hm1Cand, pr1K);
+            float[] v1K = FastVisionOps.RemapGrid32(fd1, w, h, pr1K);
+
+            double leftM = 0, botM = 0, taEven = 0, taOdd = 0, raEven = 0, raOdd = 0, mv = 0, mh = 0;
+            for (int idx32 = 0; idx32 < 32; idx32++)
+            {
+                leftM += v1K[idx32 * 32];
+                botM += v1K[31 * 32 + idx32];
+                mv += v1K[idx32 * 32 + 16];
+                mh += v1K[15 * 32 + idx32];
+                if ((idx32 & 1) == 0) { taEven += v1K[idx32]; raEven += v1K[idx32 * 32 + 31]; }
+                else { taOdd += v1K[idx32]; raOdd += v1K[idx32 * 32 + 31]; }
+            }
+            leftM /= 32.0; botM /= 32.0; mv /= 32.0; mh /= 32.0;
+            double ta = (taEven - taOdd) / 16.0;
+            double ra = (raOdd - raEven) / 16.0;
+            double clkQ = leftM + botM + ta + ra + 0.5 * (mv + mh);
+            if (dstRaw == null || clkQ > bestClkQ)
+            {
+                bestClkQ = clkQ;
+                dstRaw = dstK;
+                hm1Cand.CopyTo(hm1Arr);
+                pr1 = pr1K;
+                v1 = v1K;
+            }
+            if (ta > 0.55 && ra > 0.55 && leftM > 0.60 && botM > 0.60)
+                break;
+        }
+        Span<double> hm1 = hm1Arr;
         long tS3 = Stopwatch.GetTimestamp();
 
         // S4: 惰性多带宽评估 + 二元域 GF(2) OSD 软判决恢复
-        Span<double> hm1 = stackalloc double[9];
-        FastVisionOps.SolveHomography4Pts(SrcOb1, dstRaw, hm1);
-        float[] pr1 = new float[32 * 32 * 2];
-        FastVisionOps.PerspectiveTransformPts(GridPts32, hm1, pr1);
-
         float[] hetGrid1 = FastVisionOps.RemapGrid32(hetMap, w, h, pr1);
-        float[] v1 = FastVisionOps.RemapGrid32(fd1, w, h, pr1);
 
         float[] glareGrid1 = FastVisionOps.RemapGrid32(glareMap, w, h, pr1);
         float[] wH1 = new float[784];

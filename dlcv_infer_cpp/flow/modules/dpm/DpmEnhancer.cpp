@@ -15,60 +15,107 @@ const std::vector<float> SrcOb1={-.08f,-.04f,31.04f,.02f,31.f,31.04f,-.10f,31.05
 const std::vector<float> SrcOb2={-.03f,0,30.98f,.01f,31.10f,31.09f,-.11f,31.15f};
 const std::vector<float> DstRect={21,21,207,21,207,207,21,207};
 const std::vector<float> GridPts32=[] { std::vector<float> p; for(int r=0;r<32;++r) for(int c=0;c<32;++c) {p.push_back(float(c));p.push_back(float(r));} return p; }();
+
+std::vector<vision::Point> TrimCoreBox(
+    const std::vector<int>& coreLabels, int bestLabel, int w, int h, const std::vector<vision::Point>& ordered)
+{
+    float d01 = std::sqrt((ordered[1].X - ordered[0].X) * (ordered[1].X - ordered[0].X) + (ordered[1].Y - ordered[0].Y) * (ordered[1].Y - ordered[0].Y));
+    float d03 = std::sqrt((ordered[3].X - ordered[0].X) * (ordered[3].X - ordered[0].X) + (ordered[3].Y - ordered[0].Y) * (ordered[3].Y - ordered[0].Y));
+    int wBox = std::max(64, (int)std::nearbyint(d01));
+    int hBox = std::max(64, (int)std::nearbyint(d03));
+    std::vector<float> ordSrc = { ordered[0].X, ordered[0].Y, ordered[1].X, ordered[1].Y, ordered[2].X, ordered[2].Y, ordered[3].X, ordered[3].Y };
+    std::vector<float> ordDst = { 0.f, 0.f, float(wBox), 0.f, float(wBox), float(hBox), 0.f, float(hBox) };
+    std::vector<double> hMat(9), hInv(9);
+    if (!vision::SolveHomography4Pts(ordSrc, ordDst, hMat) || !vision::Invert3x3(hMat, hInv))
+        return ordered;
+    std::vector<float> coreF(w * h, 0.f);
+    for (int i = 0; i < int(coreLabels.size()); i++)
+        if (coreLabels[i] == bestLabel) coreF[i] = 1.f;
+    std::vector<float> maskW = vision::WarpPerspectiveF32(coreF, w, h, hMat, wBox, hBox);
+    int r0 = -1, r1 = -1, c0 = -1, c1 = -1;
+    for (int r = 0; r < hBox; r++)
+    {
+        int cnt = 0, off = r * wBox;
+        for (int c = 0; c < wBox; c++) if (maskW[off + c] >= 0.5f) cnt++;
+        if (cnt >= wBox * 0.45f) { if (r0 < 0) r0 = r; r1 = r + 1; }
+    }
+    for (int c = 0; c < wBox; c++)
+    {
+        int cnt = 0;
+        for (int r = 0; r < hBox; r++) if (maskW[r * wBox + c] >= 0.5f) cnt++;
+        if (cnt >= hBox * 0.45f) { if (c0 < 0) c0 = c; c1 = c + 1; }
+    }
+    if (r0 >= 0 && c0 >= 0 && (r1 - r0) >= hBox * 0.5f && (c1 - c0) >= wBox * 0.5f)
+    {
+        std::vector<float> boxPts = { float(c0), float(r0), float(c1), float(r0), float(c1), float(r1), float(c0), float(r1) };
+        std::vector<float> imgPts(8);
+        vision::PerspectiveTransformPts(boxPts, hInv, imgPts);
+        return {
+            {imgPts[0], imgPts[1]}, {imgPts[2], imgPts[3]}, {imgPts[4], imgPts[5]}, {imgPts[6], imgPts[7]}
+        };
+    }
+    return ordered;
+}
 }
 EnhancementResult Enhance(const cv::Mat& gray, const std::function<std::string(const cv::Mat&)>& decode) {
     if(gray.empty() || gray.type()!=CV_8UC1) throw std::invalid_argument("DPM requires a non-empty uint8 gray image");
-    const int w=gray.cols,h=gray.rows,upscaleModulePx=8,quietZonePx=32;
+    int w=gray.cols,h=gray.rows;
+    const int upscaleModulePx=8,quietZonePx=32;
     std::vector<uint8_t> grayRoi(w*h);
     for(int y=0;y<h;++y) std::copy_n(gray.ptr<uint8_t>(y),w,grayRoi.begin()+y*w);
     auto t0=Clock::now();
-        // 三边静区 60 分位估计基底金属亮度，抗局部阴影与角落暗区
-        int qzW = std::max(1, (int)(w * 0.90));
-        int qzH = std::min(8, h);
-        int lftW = std::min(8, w);
-        std::vector<uint8_t> qzSample(2 * qzW * qzH + lftW * h);
-        int qzPos = 0;
-        for (int y = 0; y < qzH; y++)
-        {
-            std::copy_n(grayRoi.begin() + y * w, qzW, qzSample.begin() + qzPos);
-            qzPos += qzW;
-            std::copy_n(grayRoi.begin() + (h - qzH + y) * w, qzW, qzSample.begin() + qzPos);
-            qzPos += qzW;
-        }
-        for (int y = 0; y < h; y++)
-        {
-            std::copy_n(grayRoi.begin() + y * w, lftW, qzSample.begin() + qzPos);
-            qzPos += lftW;
-        }
-        float qzMed = vision::ComputePercentileU8(qzSample, 0.60);
-        uint8_t qzFill = (uint8_t)std::clamp((int)std::nearbyint(qzMed), 0, 255);
+    if (w < 4 || h < 4) {
+        EnhancementResult result;
+        result.image = gray.clone(); result.mode = "no_core_found";
+        result.s1Ms = result.enhanceMs = result.totalMs = elapsed(t0, Clock::now());
+        return result;
+    }
+    const int pad = 16;
+    uint8_t bgPad = (uint8_t)std::clamp((int)std::nearbyint(vision::ComputePercentileU8(grayRoi, 0.75)), 0, 255);
+    int origW = w, origH = h;
+    int pw = origW + 2 * pad, ph = origH + 2 * pad;
+    std::vector<uint8_t> imC(pw * ph, bgPad);
+    for (int y = 0; y < origH; y++)
+        std::copy_n(grayRoi.begin() + y * origW, origW, imC.begin() + (y + pad) * pw + pad);
+    w = pw;
+    h = ph;
 
-        std::vector<uint8_t> imC = grayRoi;
-        if (w >= 195)
-        {
-            int xCut = (int)(w * 0.95);
-            for (int y = 0; y < h; y++)
-            {
-                int rOff = y * w;
-                for (int x = xCut; x < w; x++) imC[rOff + x] = qzFill;
-            }
-        }
+    // 四边静区 60 分位估计基底金属亮度，抗局部阴影与角落暗区
+    int qzH = std::min(8, h);
+    int qzW = std::min(8, w);
+    std::vector<uint8_t> qzSample(2 * w * qzH + 2 * qzW * h);
+    int qzPos = 0;
+    for (int y = 0; y < qzH; y++)
+    {
+        std::copy_n(imC.begin() + y * w, w, qzSample.begin() + qzPos);
+        qzPos += w;
+        std::copy_n(imC.begin() + (h - qzH + y) * w, w, qzSample.begin() + qzPos);
+        qzPos += w;
+    }
+    for (int y = 0; y < h; y++)
+    {
+        std::copy_n(imC.begin() + y * w, qzW, qzSample.begin() + qzPos);
+        qzPos += qzW;
+        std::copy_n(imC.begin() + y * w + (w - qzW), qzW, qzSample.begin() + qzPos);
+        qzPos += qzW;
+    }
+    float qzMed = vision::ComputePercentileU8(qzSample, 0.60);
 
-        // S1: 1/4 尺度快速形态学上包络参考 + 双级高光修复 + 5x5 正脉冲星点脱敏
-        float p88 = vision::ComputePercentileU8(imC, 0.88);
-        float capPre = std::max(qzMed + 22.0f, p88);
-        std::vector<float> imCapPre(w * h);
-        for (int i = 0; i < int(imC.size()); i++)
-            imCapPre[i] = imC[i] < capPre ? imC[i] : capPre;
+    // S1: 1/4 尺度快速形态学上包络参考 + 双级高光修复 + 5x5 正脉冲星点脱敏
+    float p88 = vision::ComputePercentileU8(imC, 0.88);
+    float capPre = std::max(qzMed + 22.0f, p88);
+    std::vector<float> imCapPre(w * h);
+    for (int i = 0; i < int(imC.size()); i++)
+        imCapPre[i] = imC[i] < capPre ? imC[i] : capPre;
 
-        int wQ4 = std::max(16, w / 4), hQ4 = std::max(16, h / 4);
-        std::vector<float> imQ4 = vision::ResizeAreaF32(imCapPre, w, h, wQ4, hQ4);
-        std::vector<float> closeQ4 = vision::MorphCloseEllipseF32(imQ4, wQ4, hQ4, 17);
-        std::vector<float> blurQ4 = vision::GaussianBlurF32(closeQ4, wQ4, hQ4, 14.0);
-        std::vector<float> bgPre = vision::ResizeBilinearF32(blurQ4, wQ4, hQ4, w, h);
+    int wQ4 = std::max(16, w / 4), hQ4 = std::max(16, h / 4);
+    std::vector<float> imQ4 = vision::ResizeAreaF32(imCapPre, w, h, wQ4, hQ4);
+    std::vector<float> closeQ4 = vision::MorphCloseEllipseF32(imQ4, wQ4, hQ4, 17);
+    std::vector<float> blurQ4 = vision::GaussianBlurF32(closeQ4, wQ4, hQ4, 14.0);
+    std::vector<float> bgPre = vision::ResizeBilinearF32(blurQ4, wQ4, hQ4, w, h);
 
-        std::vector<uint8_t> candGlare(w * h);
-        int xGlintMax = (int)(w * 0.94);
+    std::vector<uint8_t> candGlare(w * h);
+    int xGlintMax = w - 6;
         for (int y = 6; y < h - 6; y++)
         {
             int rOff = y * w;
@@ -214,6 +261,7 @@ EnhancementResult Enhance(const cv::Mat& gray, const std::function<std::string(c
             if (d > maxDiff) { maxDiff = d; idxBl = i; }
         }
         std::vector<vision::Point> ordered = { box[idxTl], box[idxTr], box[idxBr], box[idxBl] };
+        ordered = TrimCoreBox(coreLabels, bestCore.Label, w, h, ordered);
 
         float d01 = std::sqrt((ordered[1].X - ordered[0].X) * (ordered[1].X - ordered[0].X) + (ordered[1].Y - ordered[0].Y) * (ordered[1].Y - ordered[0].Y));
         float d03 = std::sqrt((ordered[3].X - ordered[0].X) * (ordered[3].X - ordered[0].X) + (ordered[3].Y - ordered[0].Y) * (ordered[3].Y - ordered[0].Y));
@@ -227,8 +275,8 @@ EnhancementResult Enhance(const cv::Mat& gray, const std::function<std::string(c
         std::vector<float> uTmp = vision::WarpPerspectiveF32(posU, w, h, hTmp, wTmp, wTmp);
 
         int sw0 = std::max(5, wTmp / 10);
-        int bestK90 = 0;
-        double bestLScore = -INFINITY;
+        double kScores[4];
+        std::vector<int> kOrder = { 0, 1, 2, 3 };
         for (int k = 0; k < 4; k++)
         {
             std::vector<float> rot = vision::Rot90Ccw(uTmp, wTmp, k);
@@ -258,17 +306,10 @@ EnhancementResult Enhance(const cv::Mat& gray, const std::function<std::string(c
                 for (int r = 0; r < wTmp; r++) s += rot[r * wTmp + c];
                 if (s / wTmp > maxRight) maxRight = s / wTmp;
             }
-            double score = maxBot + maxLeft - maxTop - maxRight;
-            if (score > bestLScore) { bestLScore = score; bestK90 = k; }
+            kScores[k] = maxBot + maxLeft - maxTop - maxRight;
         }
+        std::sort(kOrder.begin(), kOrder.end(), [&](int a, int b) { return kScores[a] > kScores[b]; });
 
-        std::vector<float> cornersOuter(8);
-        for (int i = 0; i < 4; i++)
-        {
-            auto pt = ordered[(i + bestK90) % 4];
-            cornersOuter[2 * i] = pt.X;
-            cornersOuter[2 * i + 1] = pt.Y;
-        }
         float modPx = span / 32.0f;
 
         std::vector<float> u1Clk = vision::GaussianBlurF32(u, w, h, 0.17 * modPx);
@@ -287,22 +328,58 @@ EnhancementResult Enhance(const cv::Mat& gray, const std::function<std::string(c
         }
         auto tS2 = Clock::now();
 
-        // S3: 正交 8-DOF 亚像素时钟边锁定
+        // S3: 正交 8-DOF 亚像素时钟边相位锁定（按粗方向得分依次检验时钟质量，强信号走快速路径）
+        double bestClkQ = -INFINITY;
+        std::vector<float> dstRaw;
+        std::vector<double> hm1(9), hm1Cand(9);
+        std::vector<float> pr1, v1;
         std::vector<double> hAsym(9);
-        vision::SolveHomography4Pts(SrcAsym, cornersOuter, hAsym);
-        std::vector<float> cInit(8);
-        vision::PerspectiveTransformPts(SrcCorners, hAsym, cInit);
-        std::vector<float> dstRaw = vision::OptimizeClock8Dof(filtClk, h, w, 32, cInit, modPx);
+        std::vector<float> cornersOuter(8), cInit(8);
+        for (int k : kOrder)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                auto pt = ordered[(i + k) % 4];
+                cornersOuter[2 * i] = pt.X;
+                cornersOuter[2 * i + 1] = pt.Y;
+            }
+            vision::SolveHomography4Pts(SrcAsym, cornersOuter, hAsym);
+            vision::PerspectiveTransformPts(SrcCorners, hAsym, cInit);
+            std::vector<float> dstK = vision::OptimizeClock8Dof(filtClk, h, w, 32, cInit, modPx);
+            vision::SolveHomography4Pts(SrcOb1, dstK, hm1Cand);
+            std::vector<float> pr1K(32 * 32 * 2);
+            vision::PerspectiveTransformPts(GridPts32, hm1Cand, pr1K);
+            std::vector<float> v1K = vision::RemapGrid32(fd1, w, h, pr1K);
+
+            double leftM = 0, botM = 0, taEven = 0, taOdd = 0, raEven = 0, raOdd = 0, mv = 0, mh = 0;
+            for (int idx32 = 0; idx32 < 32; idx32++)
+            {
+                leftM += v1K[idx32 * 32];
+                botM += v1K[31 * 32 + idx32];
+                mv += v1K[idx32 * 32 + 16];
+                mh += v1K[15 * 32 + idx32];
+                if ((idx32 & 1) == 0) { taEven += v1K[idx32]; raEven += v1K[idx32 * 32 + 31]; }
+                else { taOdd += v1K[idx32]; raOdd += v1K[idx32 * 32 + 31]; }
+            }
+            leftM /= 32.0; botM /= 32.0; mv /= 32.0; mh /= 32.0;
+            double ta = (taEven - taOdd) / 16.0;
+            double ra = (raOdd - raEven) / 16.0;
+            double clkQ = leftM + botM + ta + ra + 0.5 * (mv + mh);
+            if (dstRaw.empty() || clkQ > bestClkQ)
+            {
+                bestClkQ = clkQ;
+                dstRaw = std::move(dstK);
+                hm1 = hm1Cand;
+                pr1 = std::move(pr1K);
+                v1 = std::move(v1K);
+            }
+            if (ta > 0.55 && ra > 0.55 && leftM > 0.60 && botM > 0.60)
+                break;
+        }
         auto tS3 = Clock::now();
 
         // S4: 惰性多带宽评估 + 二元域 GF(2) OSD 软判决恢复
-        std::vector<double> hm1(9);
-        vision::SolveHomography4Pts(SrcOb1, dstRaw, hm1);
-        std::vector<float> pr1(32 * 32 * 2);
-        vision::PerspectiveTransformPts(GridPts32, hm1, pr1);
-
         std::vector<float> hetGrid1 = vision::RemapGrid32(hetMap, w, h, pr1);
-        std::vector<float> v1 = vision::RemapGrid32(fd1, w, h, pr1);
 
         std::vector<float> glareGrid1 = vision::RemapGrid32(glareMap, w, h, pr1);
         std::vector<float> wH1(784);

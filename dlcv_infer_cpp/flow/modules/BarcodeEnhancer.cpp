@@ -27,12 +27,19 @@ double Energy(const cv::Mat& clipped, double shear, std::vector<float>& acc) {
 }
 
 cv::Mat Enhance(const cv::Mat& gray, int attempt) {
-    int w = gray.cols, h = gray.rows;
-    bool upper = attempt == 2 || attempt == 4, softer = attempt == 3;
-    int y0 = static_cast<int>(h * (upper ? .05 : softer ? .18 : .22));
-    int y1 = std::min(h, std::max(y0 + 1, static_cast<int>(h * (upper ? .55 : softer ? .80 : .78))));
+    cv::Mat work = gray;
+    if (attempt >= 5 && gray.cols > 360) {
+        cv::resize(gray, work, cv::Size(260, std::max(16, static_cast<int>(std::llround(gray.rows * 260.0 / gray.cols)))), 0, 0, cv::INTER_AREA);
+    }
+    int w = work.cols, h = work.rows;
+    bool isExt = attempt >= 5;
+    double topRatio = attempt == 2 || attempt == 4 || attempt == 8 ? .05 : (attempt == 3 ? .18 : (attempt == 5 || attempt == 6 ? .05 : (attempt == 7 ? .45 : .22)));
+    double botRatio = attempt == 2 || attempt == 4 || attempt == 8 ? .55 : (attempt == 3 ? .80 : (isExt ? .95 : .78));
+    bool softer = attempt == 3;
+    int y0 = static_cast<int>(h * topRatio);
+    int y1 = std::min(h, std::max(y0 + 1, static_cast<int>(h * botRatio)));
     int bh = y1 - y0, uw = w * 2;
-    cv::Mat band = gray(cv::Rect(0, y0, w, bh)), clipped;
+    cv::Mat band = work(cv::Rect(0, y0, w, bh)), clipped;
     cv::min(band, 200, clipped);
     std::vector<float> acc(w);
     double best = 0, score = -1;
@@ -49,7 +56,8 @@ cv::Mat Enhance(const cv::Mat& gray, int attempt) {
     cv::resize(band, up, cv::Size(uw, bh), 0, 0, cv::INTER_CUBIC);
     std::vector<int> shifts(bh);
     for (int y = 0; y < bh; ++y) shifts[y] = RoundEven((y - (bh - 1)*.5) * (best * 2 / bh));
-    int k = RoundEven((attempt == 1 ? .50 : softer ? .45 : .35) * (bh - 1));
+    double pct = attempt == 1 || attempt >= 6 ? .50 : (softer ? .45 : .35);
+    int k = RoundEven(pct * (bh - 1));
     std::vector<uint8_t> column(bh);
     cv::Mat profile(1, uw, CV_32FC1), smooth, blur;
     for (int x = 0; x < uw; ++x) {
@@ -65,18 +73,23 @@ cv::Mat Enhance(const cv::Mat& gray, int attempt) {
     std::sort(sorted.begin(), sorted.end());
     float low = sorted[static_cast<int>(.10 * (uw - 1))];
     float span = std::max(sorted[static_cast<int>(.90 * (uw - 1))] - low, 1.f);
-    cv::Mat output(268, uw + 160, CV_8UC1, cv::Scalar(255));
     const float thresholds[] = {.18f, .22f, .26f, .30f, .34f};
     const float softThresholds[] = {.22f, .28f, .34f, .40f, .46f};
-    for (int index = 0; index < 5; ++index) {
-        float threshold = low + (softer ? softThresholds[index] : thresholds[index]) * span;
-        for (int y = 24 + index*44; y < 68 + index*44; ++y) {
+    const float extThresholds[] = {.18f, .26f, .34f, .42f, .50f, .58f};
+    int nBands = isExt ? 6 : 5;
+    int bandH = isExt ? 36 : 44;
+    cv::Mat output(nBands * bandH + 48, uw + 160, CV_8UC1, cv::Scalar(255));
+    for (int index = 0; index < nBands; ++index) {
+        float tr = isExt ? extThresholds[index] : (softer ? softThresholds[index] : thresholds[index]);
+        float threshold = low + tr * span;
+        for (int y = 24 + index * bandH; y < 24 + (index + 1) * bandH; ++y) {
             auto* row = output.ptr<uint8_t>(y) + 80;
             for (int x = 0; x < uw; ++x) row[x] = sharp[x] >= threshold ? 255 : 0;
         }
     }
-    if (attempt >= 3)
-        cv::dilate(output, output, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(attempt == 3 ? 2 : 3, 1)));
+    int whiteExpand = attempt == 3 || attempt == 5 ? 2 : (attempt == 4 || attempt >= 6 ? 3 : 1);
+    if (whiteExpand > 1)
+        cv::dilate(output, output, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(whiteExpand, 1)));
     return output;
 }
 } } }
