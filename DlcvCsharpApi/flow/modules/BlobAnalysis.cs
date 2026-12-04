@@ -97,7 +97,8 @@ namespace DlcvModules
                                 {
                                     ["category_id"] = 0, ["category_name"] = category, ["score"] = 1.0, ["with_score"] = false,
                                     ["bbox"] = new JArray(b.x, b.y, b.w, b.h), ["area"] = b.area,
-                                    ["centroid"] = new JArray(b.cx, b.cy), ["mask_rle"] = MaskRleUtils.MatToMaskInfo(mask)
+                                    ["centroid"] = new JArray(b.cx, b.cy), ["mask_rle"] = MaskRleUtils.MatToMaskInfo(mask),
+                                    ["extra_info"] = new JObject { ["with_score"] = false }
                                 });
                             }
                         }

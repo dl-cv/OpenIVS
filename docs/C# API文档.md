@@ -45,13 +45,11 @@ public partial class Utils
         public float Angle { get; set; }              // 旋转角度（弧度），-100 表示无效
 
         public JObject ExtraInfo { get; set; }        // 通用扩展信息（统计、polyline、业务扩展）
-        public bool WithScore { get; set; }           // 是否显示置信度（默认 true）
 
         public CSharpObjectResult(
             int categoryId, string categoryName, float score, float area,
             List<double> bbox, bool withMask, Mat mask,
-            bool withBbox = false, bool withAngle = false, float angle = -100, JObject extraInfo = null,
-            bool withScore = true);
+            bool withBbox = false, bool withAngle = false, float angle = -100, JObject extraInfo = null);
 
     }
 }
@@ -61,7 +59,6 @@ public partial class Utils
 - `Area` 和 JSON `area` 保留 SDK 已返回的数值，包含 `0`，不因 mask 缩放而重算。仅在 `area` 缺失或为 `null` 且有有效 mask 时，按输出 mask 的非零像素数补充；无有效 mask 时，结构化结果默认 `0`，普通模型 JSON 在字段缺失时使用 bbox 宽乘高，字段为 `null` 时保留 `null`。
 - `Bbox` 长度约定：水平框 ≥4（`x,y,w,h`），旋转框 ≥4（`cx,cy,w,h`，`angle` 单独字段）。
 - `Angle` 有效值范围：`> -99.0f` 视为有效；`-100.0f` 视为无效。
-- `WithScore`：默认 `true`；传统规则算法（如 `pre_process/blob_analysis`）输出 `with_score=false` 时为 `false`，可视化标签与 `ToString()` 不展示置信度。
 - `Mask` 为空时（`Mask == null || Mask.Empty()`），`WithMask` 应为 `false`。
 - DVST/DVSO 水平框输出的 `Mask` / `mask_rle` 相对于原图 `Bbox`，方向与原图一致；局部旋转、翻转在输出时还原。mask 栅格尺寸可与框不同，显示时按框缩放；无变换、纯平移及正向轴缩放保留原 RLE。`with_mask=false` 不生成对外 mask 或 poly。
 - 统计与业务扩展均通过 `ExtraInfo` 读取，完整字段语义见 [结果标准](模块、流程与模型推理标准文档.md) 3.3.1。

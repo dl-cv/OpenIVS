@@ -416,10 +416,12 @@ void ImageViewerWidget::drawResults(QPainter& painter, QString& statusText, bool
     painter.setFont(labelFont);
     const QFontMetricsF metrics(labelFont);
 
-    auto buildLabelText = [&](const QString& categoryName, double score, bool withScore) {
+    auto buildLabelText = [&](const QString& categoryName, double score, const dlcv_infer::json& extraInfo) {
         if (labelDisplayMode_ == LabelTextMode::None) {
             return QString();
         }
+        const bool withScore = !(extraInfo.is_object() && extraInfo.contains("with_score") &&
+            extraInfo.at("with_score").is_boolean() && !extraInfo.at("with_score").get<bool>());
         if (labelDisplayMode_ == LabelTextMode::CategoryOnly || !withScore) {
             return categoryName;
         }
@@ -490,7 +492,7 @@ void ImageViewerWidget::drawResults(QPainter& painter, QString& statusText, bool
         pen.setWidthF(borderWidth);
         painter.setPen(pen);
         const bool hasBbox = obj.withBbox && obj.bbox.size() >= 4;
-        const QString label = buildLabelText(categoryName, obj.score, obj.withScore);
+        const QString label = buildLabelText(categoryName, obj.score, obj.extraInfo);
 
         if (!hasBbox) {
             if (obj.withMask && !obj.mask.empty()) {

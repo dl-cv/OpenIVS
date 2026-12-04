@@ -3789,7 +3789,7 @@ int RunBlobAnalysisSelfTest() {
         check(run(diag, { {"threshold_mode", "manual"}, {"connectivity", 8}, {"min_area", 1} }).size() == 1, "8连通错误");
         check(run(diag, { {"threshold_mode", "manual"}, {"connectivity", 4}, {"min_area", 1} }).size() == 2, "4连通错误");
 
-        // 4. 孔洞填补/保留与 RETR_CCOMP 轮廓
+        // 4. 孔洞填补/保留与 mask_rle 透传
         cv::Mat ring = cv::Mat::zeros(50, 50, CV_8UC1);
         cv::rectangle(ring, cv::Rect(10, 10, 30, 30), cv::Scalar(255), -1);
         cv::rectangle(ring, cv::Rect(20, 20, 10, 10), cv::Scalar(0), -1);
@@ -3801,9 +3801,11 @@ int RunBlobAnalysisSelfTest() {
         const auto payloads = ctx.Get<std::vector<FlowFrontendByNodePayload>>("frontend_payloads_by_node", {});
         check(payloads.size() == 1 && payloads[0].Payload.ByImage.size() == 1, "应产生 frontend payload");
         const auto& outItem = payloads[0].Payload.ByImage[0].Results[0];
-        check(outItem.Extra.at("with_score") == false && outItem.Poly.size() == 2, "RETR_CCOMP 轮廓错误");
+        cv::Mat decoded = MaskInfoToMat(outItem.MaskRle);
+        check(outItem.Extra.at("with_score") == false && outItem.Extra.at("extra_info").at("with_score") == false &&
+              decoded.at<unsigned char>(15, 15) == 0 && decoded.at<unsigned char>(2, 2) == 255, "mask_rle 孔洞或 with_score 错误");
 
-        // 5. 过滤排序、非法参数与 ObjectResult::withScore
+        // 5. 过滤排序与非法参数校验
         cv::Mat f = cv::Mat::zeros(60, 60, CV_8UC1);
         cv::rectangle(f, cv::Rect(2, 2, 4, 4), cv::Scalar(255), -1);
         cv::rectangle(f, cv::Rect(20, 2, 6, 6), cv::Scalar(255), -1);
@@ -3816,8 +3818,6 @@ int RunBlobAnalysisSelfTest() {
             try { run(f, bad); } catch (const std::exception&) { threw = true; }
             check(threw, "非法参数未拒绝");
         }
-        check(dlcv_infer::ObjectResult(0, "s", 1.0f, 1.0f, {0,0,1,1}, false, cv::Mat()).withScore == true &&
-              dlcv_infer::ObjectResult(0, "s", 1.0f, 1.0f, {0,0,1,1}, false, cv::Mat(), true, false, -100.0f, nullptr, false).withScore == false, "withScore 错误");
 
         PrintUtf8Line("斑点分析自测通过");
         return 0;

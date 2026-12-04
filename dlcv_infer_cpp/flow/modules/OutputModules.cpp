@@ -399,43 +399,6 @@ static Json MaskArrayToMaskInfo(const Json& maskArray) {
     return MatToMaskInfo(mask);
 }
 
-static Json BuildMaskPolyWithHoles(const Json& maskInfo, const Json& bboxLocal, const std::vector<double>& T_c2o) {
-    if (!maskInfo.is_object() || maskInfo.empty()) return Json::array();
-    cv::Mat localMask = MaskInfoToMat(maskInfo);
-    if (localMask.empty()) return Json::array();
-
-    double x0 = 0.0, y0 = 0.0, bw = localMask.cols, bh = localMask.rows;
-    if (bboxLocal.is_array() && bboxLocal.size() >= 4) {
-        try { x0 = bboxLocal.at(0).get<double>(); y0 = bboxLocal.at(1).get<double>(); bw = bboxLocal.at(2).get<double>(); bh = bboxLocal.at(3).get<double>(); }
-        catch (...) { x0 = 0.0; y0 = 0.0; bw = localMask.cols; bh = localMask.rows; }
-    }
-    int tgtW = std::max(1, static_cast<int>(std::llround(bw))), tgtH = std::max(1, static_cast<int>(std::llround(bh)));
-    cv::Mat src = localMask;
-    if (localMask.cols != tgtW || localMask.rows != tgtH) {
-        cv::Mat f, r;
-        localMask.convertTo(f, CV_32FC1);
-        cv::resize(f, r, cv::Size(tgtW, tgtH), 0.0, 0.0, cv::INTER_LINEAR);
-        cv::compare(r, cv::Scalar(127.0), src, cv::CMP_GT);
-    }
-
-    std::vector<std::vector<cv::Point>> contours;
-    cv::findContours(src, contours, cv::RETR_CCOMP, cv::CHAIN_APPROX_SIMPLE);
-    Json polys = Json::array();
-    for (const auto& cnt : contours) {
-        if (cnt.size() < 3 || cv::contourArea(cnt) < 4.0) continue;
-        std::vector<cv::Point> approx;
-        cv::approxPolyDP(cnt, approx, 1.5, true);
-        if (approx.size() < 3) continue;
-        std::vector<cv::Point2f> lpts;
-        lpts.reserve(approx.size());
-        for (const auto& pt : approx) lpts.emplace_back(static_cast<float>(x0 + pt.x), static_cast<float>(y0 + pt.y));
-        Json ring = Json::array();
-        for (const auto& gp : TransformPoints2x3(T_c2o, lpts)) ring.push_back(Json::array({ gp.x, gp.y }));
-        if (ring.size() >= 3) polys.push_back(std::move(ring));
-    }
-    return polys;
-}
-
 static void AppendOutResultItemTyped(
     const Json& d,
     const std::vector<double>& T_c2o,
@@ -473,10 +436,8 @@ static void AppendOutResultItemTyped(
     }
     const auto& geometryTransform = polygonTransform.empty() ? T_c2o : polygonTransform;
 
-    Json bboxLocal;
-    bool isRot = false;
     if (d.contains("bbox") && d.at("bbox").is_array()) {
-        bboxLocal = d.at("bbox");
+        Json bboxLocal = d.at("bbox");
         if (bboxLocal.size() == 4 && d.value("with_angle", false)) {
             double angle = -100.0;
             try {
@@ -490,7 +451,7 @@ static void AppendOutResultItemTyped(
                 bboxLocal = Json::array({ bboxLocal.at(0), bboxLocal.at(1), bboxLocal.at(2), bboxLocal.at(3), angle });
             }
         }
-        isRot = (bboxLocal.size() == 5);
+        const bool isRot = (bboxLocal.size() == 5);
         if (isRot) {
             Json rboxG = RBoxLocalToGlobal(bboxLocal, geometryTransform);
             if (!rboxG.is_null()) {
@@ -506,18 +467,11 @@ static void AppendOutResultItemTyped(
         }
     }
 
-    Json maskInfo;
     if (d.contains("mask_rle") && d.at("mask_rle").is_object()) {
-        maskInfo = d.at("mask_rle");
+        item.MaskRle = d.at("mask_rle");
     } else if (d.contains("mask_array") && !d.at("mask_array").is_null()) {
-        maskInfo = MaskArrayToMaskInfo(d.at("mask_array"));
-    }
-
-    if (maskInfo.is_object() && !maskInfo.empty()) {
-        item.MaskRle = maskInfo;
-        if (includePolygon && !withScore && !isRot) {
-            item.Poly = BuildMaskPolyWithHoles(maskInfo, bboxLocal, T_c2o);
-        }
+        const Json maskInfo = MaskArrayToMaskInfo(d.at("mask_array"));
+        if (maskInfo.is_object() && !maskInfo.empty()) item.MaskRle = maskInfo;
     } else if (includePolygon && polygonOnly) {
         const auto polygon = ReadResultPolygon(d);
         if (!polygon.empty()) item.Poly.push_back(MapResultPolygon(polygon, geometryTransform));
@@ -526,7 +480,11 @@ static void AppendOutResultItemTyped(
     if (d.contains("area")) {
         item.Extra["area"] = d.at("area");
     }
-    const Json extraInfo = MapExtraInfoToGlobal(d, T_c2o);
+    Json extraInfo = MapExtraInfoToGlobal(d, T_c2o);
+    if (!withScore) {
+        if (!extraInfo.is_object()) extraInfo = Json::object();
+        if (!extraInfo.contains("with_score")) extraInfo["with_score"] = false;
+    }
     if (extraInfo.is_object() && !extraInfo.empty()) {
         item.Extra["extra_info"] = extraInfo;
     }

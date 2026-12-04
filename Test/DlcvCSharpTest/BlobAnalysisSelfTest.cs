@@ -21,9 +21,9 @@ namespace DlcvCSharpTest
             check("注册与默认亮斑输出", TestBasicAndUniform);
             check("暗目标与手动/自适应阈值", TestModesAndPolarity);
             check("形态学开闭运算与连通性", TestMorphAndConnectivity);
-            check("孔洞填补保留与 CComp 轮廓", TestHolesAndCComp);
+            check("孔洞填补保留与 mask_rle 透传", TestHolesAndMaskRle);
             check("面积过滤排序截断与参数校验", TestFilterSortAndValidation);
-            check("完整流程图端口路由与 WithScore", TestEndToEndFlow);
+            check("完整流程图端口路由与 extra_info", TestEndToEndFlow);
 
             Console.WriteLine(failures == 0 ? "斑点分析节点自测通过" : "斑点分析节点自测失败: " + failures);
             return failures == 0 ? 0 : 1;
@@ -109,7 +109,7 @@ namespace DlcvCSharpTest
             }
         }
 
-        private static void TestHolesAndCComp()
+        private static void TestHolesAndMaskRle()
         {
             using (var ring = new Mat(50, 50, MatType.CV_8UC1, Scalar.Black))
             {
@@ -122,11 +122,15 @@ namespace DlcvCSharpTest
                 Require((io.ResultList[0]["sample_results"] as JArray)[0].Value<int>("area") == 800, "retain 面积应为 800");
 
                 var ctx = new ExecutionContext();
-                ctx.Set("return_json_emit_poly", true);
                 new ReturnJson(3, "输出", null, ctx).Process(io.ImageList, io.ResultList);
                 var byImg = (ctx.Get<Dictionary<string, object>>("frontend_json")["last"] as Dictionary<string, object>)["by_image"] as List<Dictionary<string, object>>;
                 var res = (byImg[0]["results"] as List<Dictionary<string, object>>)[0];
-                Require((bool)res["with_score"] == false && (res["poly"] as List<object>).Count == 2, "RETR_CCOMP 应保留 2 个轮廓环");
+                var extra = res["extra_info"] as JObject;
+                Require((bool)res["with_score"] == false && extra != null && extra.Value<bool>("with_score") == false, "应透传 with_score=false");
+                using (var m = MaskRleUtils.MaskInfoToMat(res["mask_rle"] as JToken))
+                {
+                    Require(m.At<byte>(15, 15) == 0 && m.At<byte>(2, 2) == 255, "mask_rle 应完整保留内部孔洞");
+                }
             }
         }
 
@@ -171,12 +175,10 @@ namespace DlcvCSharpTest
                 Require(Convert.ToInt32((outputs[2]["scalars"] as Dictionary<int, object>)[3]) == 1, "GraphExecutor count 应为 1");
 
                 var item = (JObject.FromObject(ctx.Get<Dictionary<string, object>>("frontend_json")["last"])["by_image"][0]["results"][0]) as JObject;
-                Require(item.Value<bool>("with_score") == false && item.Value<string>("category_name") == "气泡", "Flow 输出字段错误");
+                Require(item.Value<bool>("with_score") == false && item["extra_info"].Value<bool>("with_score") == false && item.Value<string>("category_name") == "气泡", "Flow 输出字段错误");
                 using (var mask = MaskRleUtils.MaskInfoToMat(item["mask_rle"]))
                 {
                     Require(mask.At<byte>(12, 12) == 0 && mask.At<byte>(2, 2) == 255, "孔洞 RLE 还原错误");
-                    var obj = new Utils.CSharpObjectResult(0, "气泡", 1f, 512, new List<double> { 10, 10, 24, 24 }, true, mask, true, false, -100, null, false);
-                    Require(!obj.ToString().Contains("Score:"), "WithScore=false 不应输出 Score");
                 }
             }
         }

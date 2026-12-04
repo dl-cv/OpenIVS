@@ -537,14 +537,17 @@ namespace DlcvModules
             bool includeMask,
             List<Dictionary<string, object>> outResults)
         {
-            var item = new Dictionary<string, object>(11)
+            var item = new Dictionary<string, object>(9)
             {
                 ["category_id"] = detObj["category_id"]?.Value<int>() ?? 0,
                 ["category_name"] = detObj["category_name"]?.ToString(),
                 ["score"] = detObj["score"]?.Value<double>() ?? 0.0
             };
 
-            if (detObj["area"] != null) item["area"] = detObj["area"];
+            if (detObj["area"] != null)
+            {
+                item["area"] = detObj["area"];
+            }
 
             bool withScore = true;
             if (detObj["with_score"]?.Type == JTokenType.Boolean)
@@ -612,7 +615,7 @@ namespace DlcvModules
                 item["mask_rle"] = !isRot && item.TryGetValue("bbox", out object globalBox)
                     ? MapMaskToOriginal(maskInfo, bboxLocal, tC2O, (List<int>)globalBox)
                     : maskInfo;
-                if (emitPoly && TryBuildMaskPoly(maskInfo, bboxLocal, tC2O, !withScore, out List<object> poly))
+                if (emitPoly && TryBuildMaskPoly(maskInfo, bboxLocal, tC2O, out List<object> poly))
                 {
                     item["poly"] = poly;
                 }
@@ -624,22 +627,25 @@ namespace DlcvModules
             }
 
             var extraInfoSource = detObj["extra_info"] as JObject;
-            if (extraInfoSource != null && extraInfoSource.HasValues)
+            JObject extraInfoOut = extraInfoSource != null && extraInfoSource.HasValues
+                ? (JObject)extraInfoSource.DeepClone()
+                : null;
+            if (extraInfoOut != null)
             {
-                var localPolyline = Utils.GetExtraInfoPolyline(extraInfoSource);
+                var localPolyline = Utils.GetExtraInfoPolyline(extraInfoOut);
                 if (TryMapLocalPolyline(localPolyline, tC2O, out List<Point2d> polylineOut))
                 {
-                    var extraInfoOut = (JObject)extraInfoSource.DeepClone();
                     Utils.SetExtraInfoPolyline(extraInfoOut, polylineOut);
-                    if (extraInfoOut.HasValues)
-                    {
-                        item["extra_info"] = extraInfoOut;
-                    }
                 }
-                else
-                {
-                    item["extra_info"] = extraInfoSource;
-                }
+            }
+            if (!withScore)
+            {
+                if (extraInfoOut == null) extraInfoOut = new JObject();
+                if (extraInfoOut["with_score"] == null) extraInfoOut["with_score"] = false;
+            }
+            if (extraInfoOut != null && extraInfoOut.HasValues)
+            {
+                item["extra_info"] = extraInfoOut;
             }
 
             outResults.Add(item);
@@ -786,7 +792,7 @@ namespace DlcvModules
             }
         }
 
-        private static bool TryBuildMaskPoly(JToken maskInfo, JArray bboxLocal, double[] t, bool includeHoles, out List<object> poly)
+        private static bool TryBuildMaskPoly(JToken maskInfo, JArray bboxLocal, double[] t, out List<object> poly)
         {
             poly = null;
             if (maskInfo == null || t == null || t.Length < 6) return false;
@@ -797,47 +803,20 @@ namespace DlcvModules
                 {
                     if (localMask == null || localMask.Empty()) return false;
 
-                    double x0 = 0.0, y0 = 0.0, bw = localMask.Width, bh = localMask.Height;
+                    double x0 = 0.0;
+                    double y0 = 0.0;
                     if (bboxLocal != null && bboxLocal.Count >= 4)
                     {
-                        try { x0 = bboxLocal[0].Value<double>(); y0 = bboxLocal[1].Value<double>(); bw = bboxLocal[2].Value<double>(); bh = bboxLocal[3].Value<double>(); }
-                        catch { x0 = 0.0; y0 = 0.0; bw = localMask.Width; bh = localMask.Height; }
-                    }
-
-                    if (includeHoles)
-                    {
-                        int tgtW = Math.Max(1, (int)Math.Round(bw)), tgtH = Math.Max(1, (int)Math.Round(bh));
-                        Mat src = localMask, resized = null;
                         try
                         {
-                            if (localMask.Width != tgtW || localMask.Height != tgtH)
-                            {
-                                using (var f = new Mat()) using (var r = new Mat())
-                                {
-                                    localMask.ConvertTo(f, MatType.CV_32FC1);
-                                    Cv2.Resize(f, r, new Size(tgtW, tgtH), 0, 0, InterpolationFlags.Linear);
-                                    resized = new Mat();
-                                    Cv2.Compare(r, Scalar.All(127.0), resized, CmpType.GT);
-                                    src = resized;
-                                }
-                            }
-                            Cv2.FindContours(src, out Point[][] contours, out HierarchyIndex[] _, RetrievalModes.CComp, ContourApproximationModes.ApproxSimple);
-                            var polys = new List<object>();
-                            foreach (var cnt in contours ?? Array.Empty<Point[]>())
-                            {
-                                if (cnt == null || cnt.Length < 3 || Cv2.ContourArea(cnt) < 4.0) continue;
-                                var approx = Cv2.ApproxPolyDP(cnt, 1.5, true);
-                                if (approx == null || approx.Length < 3) continue;
-                                var ring = new List<List<float>>(approx.Length);
-                                foreach (var pt in approx)
-                                    ring.Add(new List<float> { (float)(t[0] * (x0 + pt.X) + t[1] * (y0 + pt.Y) + t[2]), (float)(t[3] * (x0 + pt.X) + t[4] * (y0 + pt.Y) + t[5]) });
-                                polys.Add(ring);
-                            }
-                            if (polys.Count == 0) return false;
-                            poly = polys;
-                            return true;
+                            x0 = bboxLocal[0].Value<double>();
+                            y0 = bboxLocal[1].Value<double>();
                         }
-                        finally { resized?.Dispose(); }
+                        catch
+                        {
+                            x0 = 0.0;
+                            y0 = 0.0;
+                        }
                     }
 
                     using (var nz = new Mat())

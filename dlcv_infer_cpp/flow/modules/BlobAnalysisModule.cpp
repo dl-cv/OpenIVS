@@ -208,7 +208,8 @@ public:
                 samples.push_back({
                     {"category_id", 0}, {"category_name", cat}, {"score", 1.0}, {"with_score", false},
                     {"bbox", Json::array({ b.x, b.y, b.w, b.h })}, {"area", b.area},
-                    {"centroid", Json::array({ b.cx, b.cy })}, {"mask_rle", MatToMaskInfo(mask)}
+                    {"centroid", Json::array({ b.cx, b.cy })}, {"mask_rle", MatToMaskInfo(mask)},
+                    {"extra_info", {{"with_score", false}}}
                 });
             }
             totalCount += static_cast<int>(samples.size());

@@ -40,13 +40,12 @@ struct ObjectResult {
     bool withAngle;               // 是否含旋转角度
     float angle;                  // 旋转角度（弧度），-100 表示无效
     json extraInfo;               // 通用扩展信息（统计、折线、业务扩展）
-    bool withScore;               // 是否显示置信度（默认 true）
 
 
     ObjectResult(int categoryId, const std::string& categoryName, float score,
                  float area, const std::vector<double>& bbox, bool withMask,
                  const cv::Mat& mask, bool withBbox = true, bool withAngle = false,
-                 float angle = -100.0f, json extra = nullptr, bool withScore = true);
+                 float angle = -100.0f, json extra = nullptr);
 };
 
 struct SampleResult {
@@ -74,7 +73,6 @@ struct FlowNodeTiming {
 - `categoryName` 内部存储为 GBK 编码，便于 Windows UI 直接显示。
 - `bbox` 长度规则：水平框 ≥4（`x,y,w,h`），旋转框 ≥4（`cx,cy,w,h`，`angle` 单独字段）。
 - `angle` 有效值范围：`> -99.0f` 视为有效；`-100.0f` 视为无效。
-- `withScore`：默认 `true`；`pre_process/blob_analysis` 等规则算法输出 `with_score=false` 时为 `false`，界面不显示置信度。
 
 `ObjectResult` 是公开 C++ 包装结果，不是底层 DLL 的内部镜像。统计、折线及业务扩展统一保存在 `extraInfo`（没有扩展时可为 JSON `null`），不提供专用统计成员或接收统计参数的构造重载。调用方更新构造调用，并从 `extraInfo` 读取统计键；JSON 与结构化转换均保留键缺失、`null`、数值 `0` 和其他扩展，不补默认统计值。完整语义见 [结果标准](模块、流程与模型推理标准文档.md) 3.3.1。
 
