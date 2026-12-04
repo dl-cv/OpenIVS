@@ -72,6 +72,10 @@
       <Project>{73D82DBE-59D3-46F9-A8B3-87E13EB220EC}</Project>
       <Name>DlcvCsharpApi</Name>
     </ProjectReference>
+    <ProjectReference Include="..\..\ImageViewer\ImageViewer.csproj">
+      <Project>{E11DDCC6-84D1-4CAF-9534-2266651E7787}</Project>
+      <Name>ImageViewer</Name>
+    </ProjectReference>
     <ProjectReference Include="..\..\DlcvDemo\DlcvDemo.csproj">
       <Project>{948F3CAC-2D10-4B59-947C-8D00C7B9198A}</Project>
       <Name>DlcvDemo</Name>
@@ -106,6 +110,7 @@
     <Compile Include="CategoryBlockSelfTest.cs" />
     <Compile Include="ImageAngleSelfTest.cs" />
     <Compile Include="ReturnJsonRBoxSelfTest.cs" />
+    <Compile Include="ImageViewerSelfTest.cs" />
     <Compile Include="RegionMaskSelfTest.cs" />
     <Compile Include="MaskAreaSelfTest.cs" />
     <Compile Include="DvsTempArtifactMonitor.cs" />
