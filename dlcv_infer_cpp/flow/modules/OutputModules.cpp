@@ -416,18 +416,6 @@ static void AppendOutResultItemTyped(
         item.Metadata = d.at("metadata");
     }
 
-    bool withScore = true;
-    if (d.contains("with_score") && d.at("with_score").is_boolean()) {
-        withScore = d.at("with_score").get<bool>();
-        item.Extra["with_score"] = withScore;
-    }
-    if (d.contains("centroid") && d.at("centroid").is_array() && d.at("centroid").size() >= 2) {
-        try {
-            const auto pts = TransformPoints2x3(T_c2o, { cv::Point2f(d.at("centroid").at(0).get<float>(), d.at("centroid").at(1).get<float>()) });
-            if (!pts.empty()) item.Extra["centroid"] = Json::array({ pts[0].x, pts[0].y });
-        } catch (...) {}
-    }
-
     const bool polygonOnly = HasResultPolygon(d) && !HasResultMask(d);
     std::vector<double> polygonTransform;
     if (polygonOnly && polygonEntry && polygonEntry->contains("transform")) {
@@ -480,11 +468,7 @@ static void AppendOutResultItemTyped(
     if (d.contains("area")) {
         item.Extra["area"] = d.at("area");
     }
-    Json extraInfo = MapExtraInfoToGlobal(d, T_c2o);
-    if (!withScore) {
-        if (!extraInfo.is_object()) extraInfo = Json::object();
-        if (!extraInfo.contains("with_score")) extraInfo["with_score"] = false;
-    }
+    const Json extraInfo = MapExtraInfoToGlobal(d, T_c2o);
     if (extraInfo.is_object() && !extraInfo.empty()) {
         item.Extra["extra_info"] = extraInfo;
     }

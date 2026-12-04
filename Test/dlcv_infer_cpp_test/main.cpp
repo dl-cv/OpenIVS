@@ -3802,7 +3802,7 @@ int RunBlobAnalysisSelfTest() {
         check(payloads.size() == 1 && payloads[0].Payload.ByImage.size() == 1, "应产生 frontend payload");
         const auto& outItem = payloads[0].Payload.ByImage[0].Results[0];
         cv::Mat decoded = MaskInfoToMat(outItem.MaskRle);
-        check(outItem.Extra.at("with_score") == false && outItem.Extra.at("extra_info").at("with_score") == false &&
+        check(outItem.Extra.at("extra_info").at("with_score") == false &&
               decoded.at<unsigned char>(15, 15) == 0 && decoded.at<unsigned char>(2, 2) == 255, "mask_rle 孔洞或 with_score 错误");
 
         // 5. 过滤排序与非法参数校验

@@ -549,22 +549,6 @@ namespace DlcvModules
                 item["area"] = detObj["area"];
             }
 
-            bool withScore = true;
-            if (detObj["with_score"]?.Type == JTokenType.Boolean)
-            {
-                withScore = detObj["with_score"].Value<bool>();
-                item["with_score"] = withScore;
-            }
-            if (detObj["centroid"] is JArray ca && ca.Count >= 2)
-            {
-                try
-                {
-                    double cx = ca[0].Value<double>(), cy = ca[1].Value<double>();
-                    item["centroid"] = new List<double> { tC2O[0] * cx + tC2O[1] * cy + tC2O[2], tC2O[3] * cx + tC2O[4] * cy + tC2O[5] };
-                }
-                catch { }
-            }
-
             var polygon = ResultFilterRegion.HasPolygon(detObj) && !ResultFilterRegion.HasMask(detObj)
                 ? ResultFilterRegion.ReadPolygon(detObj["polygon"]) : null;
             var geometryTransform = tC2O;
@@ -627,25 +611,22 @@ namespace DlcvModules
             }
 
             var extraInfoSource = detObj["extra_info"] as JObject;
-            JObject extraInfoOut = extraInfoSource != null && extraInfoSource.HasValues
-                ? (JObject)extraInfoSource.DeepClone()
-                : null;
-            if (extraInfoOut != null)
+            if (extraInfoSource != null && extraInfoSource.HasValues)
             {
-                var localPolyline = Utils.GetExtraInfoPolyline(extraInfoOut);
+                var localPolyline = Utils.GetExtraInfoPolyline(extraInfoSource);
                 if (TryMapLocalPolyline(localPolyline, tC2O, out List<Point2d> polylineOut))
                 {
+                    var extraInfoOut = (JObject)extraInfoSource.DeepClone();
                     Utils.SetExtraInfoPolyline(extraInfoOut, polylineOut);
+                    if (extraInfoOut.HasValues)
+                    {
+                        item["extra_info"] = extraInfoOut;
+                    }
                 }
-            }
-            if (!withScore)
-            {
-                if (extraInfoOut == null) extraInfoOut = new JObject();
-                if (extraInfoOut["with_score"] == null) extraInfoOut["with_score"] = false;
-            }
-            if (extraInfoOut != null && extraInfoOut.HasValues)
-            {
-                item["extra_info"] = extraInfoOut;
+                else
+                {
+                    item["extra_info"] = extraInfoSource;
+                }
             }
 
             outResults.Add(item);

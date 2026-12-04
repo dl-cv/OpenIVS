@@ -126,7 +126,7 @@ namespace DlcvCSharpTest
                 var byImg = (ctx.Get<Dictionary<string, object>>("frontend_json")["last"] as Dictionary<string, object>)["by_image"] as List<Dictionary<string, object>>;
                 var res = (byImg[0]["results"] as List<Dictionary<string, object>>)[0];
                 var extra = res["extra_info"] as JObject;
-                Require((bool)res["with_score"] == false && extra != null && extra.Value<bool>("with_score") == false, "应透传 with_score=false");
+                Require(extra != null && extra.Value<bool>("with_score") == false, "应透传 extra_info.with_score=false");
                 using (var m = MaskRleUtils.MaskInfoToMat(res["mask_rle"] as JToken))
                 {
                     Require(m.At<byte>(15, 15) == 0 && m.At<byte>(2, 2) == 255, "mask_rle 应完整保留内部孔洞");
@@ -175,7 +175,7 @@ namespace DlcvCSharpTest
                 Require(Convert.ToInt32((outputs[2]["scalars"] as Dictionary<int, object>)[3]) == 1, "GraphExecutor count 应为 1");
 
                 var item = (JObject.FromObject(ctx.Get<Dictionary<string, object>>("frontend_json")["last"])["by_image"][0]["results"][0]) as JObject;
-                Require(item.Value<bool>("with_score") == false && item["extra_info"].Value<bool>("with_score") == false && item.Value<string>("category_name") == "气泡", "Flow 输出字段错误");
+                Require(item["extra_info"] != null && item["extra_info"].Value<bool>("with_score") == false && item.Value<string>("category_name") == "气泡", "Flow 输出字段错误");
                 using (var mask = MaskRleUtils.MaskInfoToMat(item["mask_rle"]))
                 {
                     Require(mask.At<byte>(12, 12) == 0 && mask.At<byte>(2, 2) == 255, "孔洞 RLE 还原错误");
