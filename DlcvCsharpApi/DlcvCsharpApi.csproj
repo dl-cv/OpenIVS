@@ -79,6 +79,7 @@
     <Compile Include="flow\modules\dpm\Ecc200BinaryOsdDecoder.cs" />
     <Compile Include="flow\modules\dpm\FastVisionOps.cs" />
     <Compile Include="flow\modules\CircularRegion.cs" />
+    <Compile Include="flow\modules\BlobAnalysis.cs" />
     <Compile Include="DllLoader.cs" />
     <Compile Include="Model.cs" />
     <Compile Include="DataTypes.cs" />

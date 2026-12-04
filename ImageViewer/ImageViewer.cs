@@ -516,9 +516,7 @@ namespace DLCV
                         // 无框结果（分类、OCR 等）：标签画在图像内部（左上角），与 C++ 测试程序一致
                         if (LabelDisplayMode != LabelTextMode.None)
                         {
-                            string label = LabelDisplayMode == LabelTextMode.CategoryAndScore
-                                ? $"{categoryName} {score:F2}"
-                                : $"{categoryName}";
+                            string label = FormatObjectLabel(categoryName, score, objResult.WithScore);
                             if (!string.IsNullOrEmpty(label))
                             {
                                 using (Font font = CreateLabelFont(fontSize))
@@ -606,9 +604,7 @@ namespace DLCV
                         // 绘制标签文本
                         if (LabelDisplayMode != LabelTextMode.None)
                         {
-                            string label = LabelDisplayMode == LabelTextMode.CategoryAndScore
-                                ? $"{categoryName} {score:F2}"
-                                : $"{categoryName}";
+                            string label = FormatObjectLabel(categoryName, score, objResult.WithScore);
                             using (Font font = CreateLabelFont(fontSize))
                             {
                                 SizeF textSize = e.Graphics.MeasureString(label, font);
@@ -658,9 +654,7 @@ namespace DLCV
                         // 绘制标签文本
                         if (LabelDisplayMode != LabelTextMode.None)
                         {
-                            string label = LabelDisplayMode == LabelTextMode.CategoryAndScore
-                                ? $"{categoryName} {score:F2}"
-                                : $"{categoryName}";
+                            string label = FormatObjectLabel(categoryName, score, objResult.WithScore);
                             using (Font font = CreateLabelFont(fontSize))
                             {
                                 SizeF textSize = e.Graphics.MeasureString(label, font);
@@ -973,6 +967,15 @@ namespace DLCV
                 CalculateMinScaleUnsafe();
                 AdjustImagePositionUnsafe();
             }
+        }
+
+        private string FormatObjectLabel(string categoryName, float score, bool withScore)
+        {
+            if (LabelDisplayMode == LabelTextMode.CategoryAndScore && withScore)
+            {
+                return $"{categoryName} {score:F2}";
+            }
+            return $"{categoryName}";
         }
 
         // 添加右键点击事件处理

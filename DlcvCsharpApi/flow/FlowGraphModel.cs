@@ -1677,10 +1677,11 @@ namespace DlcvModules
             }
 
             var extraInfo = entry["extra_info"] as JObject;
+            bool withScore = entry.Value<bool?>("with_score") ?? true;
 
             var obj = new Utils.CSharpObjectResult(
                 categoryId, categoryName, score, area, bbox,
-                withMask, mask, withBbox, withAngle, angle, extraInfo);
+                withMask, mask, withBbox, withAngle, angle, extraInfo, withScore);
             objects.Add(obj);
         }
 
@@ -1823,9 +1824,10 @@ namespace DlcvModules
                     }
                 }
 
+                bool withScore = so.Value<bool?>("with_score") ?? true;
                 var obj = new Utils.CSharpObjectResult(
                     categoryId, categoryName, score, area, bbox,
-                    withMask, mask, withBbox, withAngle, angle, extraInfo);
+                    withMask, mask, withBbox, withAngle, angle, extraInfo, withScore);
                 objects.Add(obj);
             }
         }

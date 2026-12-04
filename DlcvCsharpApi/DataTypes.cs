@@ -63,6 +63,11 @@ namespace dlcv_infer_csharp
             /// </summary>
             public JObject ExtraInfo { get; set; }
 
+            /// <summary>
+            /// 是否显示置信度（默认 true；规则算法如斑点分析为 false）
+            /// </summary>
+            public bool WithScore { get; set; }
+
             // <summary>
             // 是否有角度
             // </summary>
@@ -76,7 +81,8 @@ namespace dlcv_infer_csharp
 
             public CSharpObjectResult(int categoryId, string categoryName, float score, float area,
                 List<double> bbox, bool withMask, Mat mask,
-                bool withBbox = false, bool withAngle = false, float angle = -100, JObject extraInfo = null)
+                bool withBbox = false, bool withAngle = false, float angle = -100, JObject extraInfo = null,
+                bool withScore = true)
             {
                 CategoryId = categoryId;
                 CategoryName = categoryName;
@@ -86,6 +92,7 @@ namespace dlcv_infer_csharp
                 WithMask = withMask;
                 Mask = mask;
                 ExtraInfo = extraInfo;
+                WithScore = withScore;
                 Angle = angle;
                 WithBbox = withBbox;
                 WithAngle = withAngle;
@@ -95,7 +102,10 @@ namespace dlcv_infer_csharp
             {
                 StringBuilder sb = new StringBuilder();
                 sb.Append($"{CategoryName}, ");
-                sb.Append($"Score: {Score * 100:F1}, ");
+                if (WithScore)
+                {
+                    sb.Append($"Score: {Score * 100:F1}, ");
+                }
                 sb.Append($"Area: {Area:F1}, ");
                 if (WithAngle)
                 {

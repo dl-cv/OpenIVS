@@ -183,6 +183,8 @@ namespace DlcvModules
     public class ReturnJson : BaseModule
     {
         private readonly bool _propEmitPoly;
+        private readonly double _polyEpsilon;
+        private readonly double _minContourArea;
 
         static ReturnJson()
         {
@@ -193,6 +195,8 @@ namespace DlcvModules
             : base(nodeId, title, properties, context)
         {
             _propEmitPoly = ReadBoolProperty("emit_poly", false) || ReadBoolProperty("return_poly", false);
+            _polyEpsilon = ReadDoubleProperty("poly_epsilon", 1.5);
+            _minContourArea = ReadDoubleProperty("min_contour_area", 4.0);
         }
 
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
@@ -203,8 +207,8 @@ namespace DlcvModules
             bool includeMask = ShouldIncludeMask();
             bool emitPoly = includeMask && ShouldEmitPoly();
             List<Dictionary<string, object>> byImage = CanUseAlignedFastPath(images, results)
-                ? BuildByImageAligned(images, results, emitPoly, includeMask)
-                : BuildByImageMapped(images, results, emitPoly, includeMask);
+                ? BuildByImageAligned(images, results, emitPoly, includeMask, _polyEpsilon, _minContourArea)
+                : BuildByImageMapped(images, results, emitPoly, includeMask, _polyEpsilon, _minContourArea);
 
             var payload = new Dictionary<string, object> { { "by_image", byImage } };
             var okValues = new List<bool>();
@@ -295,6 +299,25 @@ namespace DlcvModules
             }
         }
 
+        private double ReadDoubleProperty(string key, double defaultValue)
+        {
+            if (Properties == null || string.IsNullOrWhiteSpace(key)) return defaultValue;
+            if (!Properties.TryGetValue(key, out object raw) || raw == null) return defaultValue;
+            try
+            {
+                if (raw is JValue token) raw = token.Value;
+                if (raw == null || raw is bool) return defaultValue;
+                double parsed = raw is string s
+                    ? double.Parse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture)
+                    : Convert.ToDouble(raw, System.Globalization.CultureInfo.InvariantCulture);
+                return double.IsNaN(parsed) || double.IsInfinity(parsed) ? defaultValue : parsed;
+            }
+            catch
+            {
+                return defaultValue;
+            }
+        }
+
         private static bool CanUseAlignedFastPath(List<ModuleImage> images, JArray results)
         {
             if (images == null || results == null) return false;
@@ -310,7 +333,13 @@ namespace DlcvModules
             return true;
         }
 
-        private static List<Dictionary<string, object>> BuildByImageAligned(List<ModuleImage> images, JArray results, bool emitPoly, bool includeMask)
+        private static List<Dictionary<string, object>> BuildByImageAligned(
+            List<ModuleImage> images,
+            JArray results,
+            bool emitPoly,
+            bool includeMask,
+            double polyEpsilon = 1.5,
+            double minContourArea = 4.0)
         {
             var byImage = new List<Dictionary<string, object>>(images != null ? images.Count : 0);
             if (images == null || results == null) return byImage;
@@ -322,13 +351,19 @@ namespace DlcvModules
 
                 var entry = results[i] as JObject;
                 var dets = entry != null ? entry["sample_results"] as JArray : null;
-                var outResults = BuildOutResults(wrap, dets, emitPoly, includeMask);
+                var outResults = BuildOutResults(wrap, dets, emitPoly, includeMask, polyEpsilon, minContourArea);
                 byImage.Add(BuildImageEntry(wrap, outResults, entry));
             }
             return byImage;
         }
 
-        private static List<Dictionary<string, object>> BuildByImageMapped(List<ModuleImage> images, JArray results, bool emitPoly, bool includeMask)
+        private static List<Dictionary<string, object>> BuildByImageMapped(
+            List<ModuleImage> images,
+            JArray results,
+            bool emitPoly,
+            bool includeMask,
+            double polyEpsilon = 1.5,
+            double minContourArea = 4.0)
         {
             var byImage = new List<Dictionary<string, object>>(images != null ? images.Count : 0);
             if (images == null || results == null) return byImage;
@@ -395,7 +430,7 @@ namespace DlcvModules
                     }
                 }
 
-                var outResults = BuildOutResults(wrap, dets, emitPoly, includeMask);
+                var outResults = BuildOutResults(wrap, dets, emitPoly, includeMask, polyEpsilon, minContourArea);
                 byImage.Add(BuildImageEntry(wrap, outResults, metadata));
             }
 
@@ -496,7 +531,13 @@ namespace DlcvModules
             return item;
         }
 
-        private static List<Dictionary<string, object>> BuildOutResults(ModuleImage wrap, JArray dets, bool emitPoly, bool includeMask)
+        private static List<Dictionary<string, object>> BuildOutResults(
+            ModuleImage wrap,
+            JArray dets,
+            bool emitPoly,
+            bool includeMask,
+            double polyEpsilon = 1.5,
+            double minContourArea = 4.0)
         {
             var outResults = new List<Dictionary<string, object>>(dets != null ? dets.Count : 0);
             if (wrap == null || dets == null || dets.Count == 0) return outResults;
@@ -507,13 +548,19 @@ namespace DlcvModules
             {
                 if (d is JObject detObj)
                 {
-                    AppendOutResult(detObj, tC2O, isAxisAlignedTransform, emitPoly, includeMask, outResults);
+                    AppendOutResult(detObj, tC2O, isAxisAlignedTransform, emitPoly, includeMask, polyEpsilon, minContourArea, outResults);
                 }
             }
             return outResults;
         }
 
-        private static List<Dictionary<string, object>> BuildOutResults(ModuleImage wrap, List<JObject> dets, bool emitPoly, bool includeMask)
+        private static List<Dictionary<string, object>> BuildOutResults(
+            ModuleImage wrap,
+            List<JObject> dets,
+            bool emitPoly,
+            bool includeMask,
+            double polyEpsilon = 1.5,
+            double minContourArea = 4.0)
         {
             var outResults = new List<Dictionary<string, object>>(dets != null ? dets.Count : 0);
             if (wrap == null || dets == null || dets.Count == 0) return outResults;
@@ -524,7 +571,7 @@ namespace DlcvModules
             {
                 var detObj = dets[i];
                 if (detObj == null) continue;
-                AppendOutResult(detObj, tC2O, isAxisAlignedTransform, emitPoly, includeMask, outResults);
+                AppendOutResult(detObj, tC2O, isAxisAlignedTransform, emitPoly, includeMask, polyEpsilon, minContourArea, outResults);
             }
             return outResults;
         }
@@ -535,9 +582,11 @@ namespace DlcvModules
             bool isAxisAlignedTransform,
             bool emitPoly,
             bool includeMask,
+            double polyEpsilon,
+            double minContourArea,
             List<Dictionary<string, object>> outResults)
         {
-            var item = new Dictionary<string, object>(9)
+            var item = new Dictionary<string, object>(11)
             {
                 ["category_id"] = detObj["category_id"]?.Value<int>() ?? 0,
                 ["category_name"] = detObj["category_name"]?.ToString(),
@@ -547,6 +596,26 @@ namespace DlcvModules
             if (detObj["area"] != null)
             {
                 item["area"] = detObj["area"];
+            }
+
+            bool withScore = true;
+            if (detObj["with_score"]?.Type == JTokenType.Boolean)
+            {
+                withScore = detObj["with_score"].Value<bool>();
+                item["with_score"] = withScore;
+            }
+
+            if (detObj["centroid"] is JArray centroidArr && centroidArr.Count >= 2)
+            {
+                try
+                {
+                    double cx = centroidArr[0].Value<double>();
+                    double cy = centroidArr[1].Value<double>();
+                    double gx = tC2O[0] * cx + tC2O[1] * cy + tC2O[2];
+                    double gy = tC2O[3] * cx + tC2O[4] * cy + tC2O[5];
+                    item["centroid"] = new List<double> { gx, gy };
+                }
+                catch { }
             }
 
             var polygon = ResultFilterRegion.HasPolygon(detObj) && !ResultFilterRegion.HasMask(detObj)
@@ -599,7 +668,8 @@ namespace DlcvModules
                 item["mask_rle"] = !isRot && item.TryGetValue("bbox", out object globalBox)
                     ? MapMaskToOriginal(maskInfo, bboxLocal, tC2O, (List<int>)globalBox)
                     : maskInfo;
-                if (emitPoly && TryBuildMaskPoly(maskInfo, bboxLocal, tC2O, out List<object> poly))
+                bool includeHoles = !withScore;
+                if (emitPoly && TryBuildMaskPoly(maskInfo, bboxLocal, tC2O, includeHoles, polyEpsilon, minContourArea, out List<object> poly))
                 {
                     item["poly"] = poly;
                 }
@@ -773,7 +843,14 @@ namespace DlcvModules
             }
         }
 
-        private static bool TryBuildMaskPoly(JToken maskInfo, JArray bboxLocal, double[] t, out List<object> poly)
+        private static bool TryBuildMaskPoly(
+            JToken maskInfo,
+            JArray bboxLocal,
+            double[] t,
+            bool includeHoles,
+            double polyEpsilon,
+            double minContourArea,
+            out List<object> poly)
         {
             poly = null;
             if (maskInfo == null || t == null || t.Length < 6) return false;
@@ -786,17 +863,84 @@ namespace DlcvModules
 
                     double x0 = 0.0;
                     double y0 = 0.0;
+                    double bw = localMask.Width;
+                    double bh = localMask.Height;
                     if (bboxLocal != null && bboxLocal.Count >= 4)
                     {
                         try
                         {
                             x0 = bboxLocal[0].Value<double>();
                             y0 = bboxLocal[1].Value<double>();
+                            bw = bboxLocal[2].Value<double>();
+                            bh = bboxLocal[3].Value<double>();
                         }
                         catch
                         {
                             x0 = 0.0;
                             y0 = 0.0;
+                            bw = localMask.Width;
+                            bh = localMask.Height;
+                        }
+                    }
+
+                    if (includeHoles)
+                    {
+                        int tgtW = Math.Max(1, (int)Math.Round(bw));
+                        int tgtH = Math.Max(1, (int)Math.Round(bh));
+                        Mat contourSource = localMask;
+                        Mat resizedBin = null;
+                        try
+                        {
+                            if (localMask.Width != tgtW || localMask.Height != tgtH)
+                            {
+                                using (var mFloat = new Mat())
+                                using (var mResized = new Mat())
+                                {
+                                    localMask.ConvertTo(mFloat, MatType.CV_32FC1);
+                                    Cv2.Resize(mFloat, mResized, new Size(tgtW, tgtH), 0, 0, InterpolationFlags.Linear);
+                                    resizedBin = new Mat();
+                                    Cv2.Compare(mResized, Scalar.All(127.0), resizedBin, CmpType.GT);
+                                    contourSource = resizedBin;
+                                }
+                            }
+
+                            Cv2.FindContours(
+                                contourSource,
+                                out Point[][] contours,
+                                out HierarchyIndex[] _,
+                                RetrievalModes.CComp,
+                                ContourApproximationModes.ApproxSimple);
+                            if (contours == null || contours.Length == 0) return false;
+
+                            var polys = new List<object>(contours.Length);
+                            for (int ci = 0; ci < contours.Length; ci++)
+                            {
+                                Point[] cnt = contours[ci];
+                                if (cnt == null || cnt.Length < 3) continue;
+                                double area = Cv2.ContourArea(cnt);
+                                if (area < minContourArea) continue;
+
+                                Point[] approx = Cv2.ApproxPolyDP(cnt, polyEpsilon, true);
+                                if (approx == null || approx.Length < 3) continue;
+
+                                var ring = new List<List<float>>(approx.Length);
+                                for (int pi = 0; pi < approx.Length; pi++)
+                                {
+                                    double cx = x0 + approx[pi].X;
+                                    double cy = y0 + approx[pi].Y;
+                                    float gx = (float)(t[0] * cx + t[1] * cy + t[2]);
+                                    float gy = (float)(t[3] * cx + t[4] * cy + t[5]);
+                                    ring.Add(new List<float> { gx, gy });
+                                }
+                                if (ring.Count >= 3) polys.Add(ring);
+                            }
+                            if (polys.Count == 0) return false;
+                            poly = polys;
+                            return true;
+                        }
+                        finally
+                        {
+                            resizedBin?.Dispose();
                         }
                     }
 

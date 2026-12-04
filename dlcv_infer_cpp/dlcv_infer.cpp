@@ -702,6 +702,9 @@ std::vector<dlcv_infer::ObjectResult> ConvertFlowResultListToObjects(const Json&
             itCachedName = categoryNameCache.emplace(categoryNameUtf8, categoryNameGbk).first;
         }
         const float score = static_cast<float>(ReadJsonNumber(entry.contains("score") ? entry.at("score") : Json(), 0.0));
+        const bool withScore = entry.contains("with_score") && entry.at("with_score").is_boolean()
+            ? entry.at("with_score").get<bool>()
+            : true;
 
         bool withBbox = false;
         bool withAngle = false;
@@ -726,7 +729,9 @@ std::vector<dlcv_infer::ObjectResult> ConvertFlowResultListToObjects(const Json&
             mask,
             withBbox,
             withAngle,
-            angle
+            angle,
+            nullptr,
+            withScore
         );
         if (entry.contains("extra_info") && !entry.at("extra_info").is_null() &&
             !entry.at("extra_info").is_object()) {
@@ -768,6 +773,12 @@ Json NormalizeFlowOneOutJson(const Json& flowResultList, bool emitMaskOutput) {
         out["category_id"] = entry.value("category_id", 0);
         out["category_name"] = entry.value("category_name", std::string());
         out["score"] = ReadJsonNumber(entry.contains("score") ? entry.at("score") : Json(), 0.0);
+        if (entry.contains("with_score") && entry.at("with_score").is_boolean()) {
+            out["with_score"] = entry.at("with_score").get<bool>();
+        }
+        if (entry.contains("centroid") && entry.at("centroid").is_array()) {
+            out["centroid"] = entry.at("centroid");
+        }
 
         bool withBbox = false;
         bool withAngle = false;

@@ -307,14 +307,15 @@ namespace dlcv_infer {
         bool withAngle;
         float angle;
         json extraInfo;
+        bool withScore;
 
         ObjectResult(int id, const std::string& name, float s, float a,
             const std::vector<double>& b, bool wm, const cv::Mat& m,
             bool wb = true, bool wa = false, float ang = -100.0f,
-            json extra = nullptr)
+            json extra = nullptr, bool ws = true)
             : categoryId(id), categoryName(name), score(s), area(a),
             bbox(b), withMask(wm), mask(m),
-            withBbox(wb), withAngle(wa), angle(ang), extraInfo(std::move(extra)) {
+            withBbox(wb), withAngle(wa), angle(ang), extraInfo(std::move(extra)), withScore(ws) {
             if (!extraInfo.is_null() && !extraInfo.is_object()) {
                 throw std::invalid_argument(std::string("extra_info 必须为对象或 null，实际类型为 ") + extraInfo.type_name());
             }
