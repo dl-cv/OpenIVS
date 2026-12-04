@@ -128,6 +128,11 @@ namespace DlcvCSharpTest
                     return ForegroundBackgroundStatisticsSelfTest.Run();
                 }
 
+                if (args != null && args.Length >= 1 && string.Equals(args[0], "blob-analysis-selftest", StringComparison.OrdinalIgnoreCase))
+                {
+                    return BlobAnalysisSelfTest.Run();
+                }
+
                 if (args != null && args.Length >= 1 && string.Equals(args[0], "flow-infer-params-selftest", StringComparison.OrdinalIgnoreCase))
                 {
                     return RunFlowInferParamsSelfTest();
@@ -1326,6 +1331,7 @@ namespace DlcvCSharpTest
                 new UnifiedTestCase("模型通道顺序", RunModelChannelOrderSelfTest),
                 new UnifiedTestCase("流程推理参数类型", RunFlowInferParamsSelfTest),
                 new UnifiedTestCase("前景背景均值与中值统计", ForegroundBackgroundStatisticsSelfTest.Run),
+                new UnifiedTestCase("斑点分析模块", BlobAnalysisSelfTest.Run),
                 new UnifiedTestCase("DVS 同名成员内容", DvsArchiveDuplicateSelfTest.Run),
                 new UnifiedTestCase("过小模型文件拒绝", RunUndersizedModelSelfTest),
                 new UnifiedTestCase("掩膜旋转框", RunMaskToRBoxSelfTest),

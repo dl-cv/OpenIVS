@@ -17,6 +17,7 @@
 #include <functional>
 #include <future>
 #include "flow/modules/BarcodeEnhancer.h"
+#include "flow/FlowPayloadTypes.h"
 #include <iomanip>
 #include <iostream>
 #include <iterator>
@@ -3737,6 +3738,95 @@ int RunForegroundBackgroundStatisticsSelfTest() {
     }
 }
 
+int RunBlobAnalysisSelfTest() {
+    using namespace dlcv_infer::flow;
+    try {
+        const auto blobFactory = ModuleRegistry::Get("pre_process/blob_analysis");
+        const auto retFactory = ModuleRegistry::Get("output/return_json");
+        if (!blobFactory || !retFactory) throw std::runtime_error("模块未注册");
+        auto check = [](bool cond, const std::string& msg) { if (!cond) throw std::runtime_error(msg); };
+        auto wrap = [](const cv::Mat& m) { return ModuleImage(m, m, TransformationState(m.cols, m.rows), 0); };
+        auto run = [&](const cv::Mat& m, const json& props) { return blobFactory(1, "斑点", props, nullptr)->Process({ wrap(m) }, json::array()).ResultList[0]["sample_results"]; };
+
+        // 1. 默认亮斑与纯色全黑
+        cv::Mat rgb, gray = cv::Mat::zeros(60, 60, CV_8UC1);
+        cv::rectangle(gray, cv::Rect(10, 10, 12, 12), cv::Scalar(220), -1);
+        cv::cvtColor(gray, rgb, cv::COLOR_GRAY2RGB);
+        auto mod = blobFactory(1, "斑点", json::object(), nullptr);
+        auto io = mod->Process({ wrap(rgb) }, json::array());
+        const auto& dets = io.ResultList[0]["sample_results"];
+        check(dets.size() == 1 && dets[0]["area"] == 144 && dets[0]["with_score"] == false && dets[0]["category_name"] == u8"斑点", "默认亮斑结果错误");
+        check(dets[0]["bbox"] == json::array({ 10, 10, 12, 12 }) && mod->ScalarOutputsByName.at("count") == 1 && mod->ExtraOutputs.size() == 1, "端口输出错误");
+
+        cv::Mat uniform(32, 32, CV_8UC3, cv::Scalar(120, 120, 120));
+        for (const std::string& m : { std::string("auto"), std::string("adaptive") }) check(run(uniform, { {"threshold_mode", m} }).empty(), "纯色图应为空");
+
+        // 2. 暗目标手动阈值 & 自适应渐变背景
+        cv::Mat dark(50, 50, CV_8UC1, cv::Scalar(200));
+        cv::rectangle(dark, cv::Rect(5, 8, 10, 10), cv::Scalar(40), -1);
+        check(run(dark, { {"polarity", "dark"}, {"threshold_mode", "manual"}, {"threshold", 100} })[0]["area"] == 100, "暗目标面积错误");
+
+        cv::Mat grad(80, 80, CV_8UC1);
+        for (int y = 0; y < 80; ++y) for (int x = 0; x < 80; ++x) grad.at<unsigned char>(y, x) = static_cast<unsigned char>(50 + x);
+        cv::rectangle(grad, cv::Rect(10, 10, 6, 6), cv::Scalar(105), -1);
+        cv::rectangle(grad, cv::Rect(55, 50, 6, 6), cv::Scalar(180), -1);
+        check(run(grad, { {"threshold_mode", "adaptive"}, {"adaptive_block_size", 20}, {"adaptive_offset", 15} }).size() == 2, "自适应阈值错误");
+
+        // 3. 形态学与连通性
+        cv::Mat m1 = cv::Mat::zeros(40, 40, CV_8UC1);
+        cv::rectangle(m1, cv::Rect(5, 5, 10, 10), cv::Scalar(255), -1);
+        m1.at<unsigned char>(30, 30) = 255;
+        check(run(m1, { {"threshold_mode", "manual"}, {"morph_mode", "open"}, {"morph_kernel_size", 2}, {"min_area", 1} }).size() == 1, "开运算错误");
+
+        cv::Mat m2 = cv::Mat::zeros(40, 40, CV_8UC1);
+        cv::rectangle(m2, cv::Rect(5, 5, 6, 6), cv::Scalar(255), -1);
+        cv::rectangle(m2, cv::Rect(12, 5, 6, 6), cv::Scalar(255), -1);
+        check(run(m2, { {"threshold_mode", "manual"}, {"morph_mode", "close"}, {"morph_kernel_size", 3}, {"min_area", 1} }).size() == 1, "闭运算错误");
+
+        cv::Mat diag = cv::Mat::zeros(20, 20, CV_8UC1);
+        cv::rectangle(diag, cv::Rect(2, 2, 3, 3), cv::Scalar(255), -1);
+        cv::rectangle(diag, cv::Rect(5, 5, 3, 3), cv::Scalar(255), -1);
+        check(run(diag, { {"threshold_mode", "manual"}, {"connectivity", 8}, {"min_area", 1} }).size() == 1, "8连通错误");
+        check(run(diag, { {"threshold_mode", "manual"}, {"connectivity", 4}, {"min_area", 1} }).size() == 2, "4连通错误");
+
+        // 4. 孔洞填补/保留与 mask_rle 透传
+        cv::Mat ring = cv::Mat::zeros(50, 50, CV_8UC1);
+        cv::rectangle(ring, cv::Rect(10, 10, 30, 30), cv::Scalar(255), -1);
+        cv::rectangle(ring, cv::Rect(20, 20, 10, 10), cv::Scalar(0), -1);
+        check(run(ring, { {"threshold_mode", "manual"}, {"hole_mode", "fill"} })[0]["area"] == 900, "fill 面积错误");
+        auto retainIo = blobFactory(2, "留洞", { {"threshold_mode", "manual"}, {"hole_mode", "retain"} }, nullptr)->Process({ wrap(ring) }, json::array());
+        check(retainIo.ResultList[0]["sample_results"][0]["area"] == 800, "retain 面积错误");
+        ExecutionContext ctx;
+        retFactory(3, "输出", json::object(), &ctx)->Process(retainIo.ImageList, retainIo.ResultList);
+        const auto payloads = ctx.Get<std::vector<FlowFrontendByNodePayload>>("frontend_payloads_by_node", {});
+        check(payloads.size() == 1 && payloads[0].Payload.ByImage.size() == 1, "应产生 frontend payload");
+        const auto& outItem = payloads[0].Payload.ByImage[0].Results[0];
+        cv::Mat decoded = MaskInfoToMat(outItem.MaskRle);
+        check(outItem.Extra.at("extra_info").at("with_score") == false &&
+              decoded.at<unsigned char>(15, 15) == 0 && decoded.at<unsigned char>(2, 2) == 255, "mask_rle 孔洞或 with_score 错误");
+
+        // 5. 过滤排序与非法参数校验
+        cv::Mat f = cv::Mat::zeros(60, 60, CV_8UC1);
+        cv::rectangle(f, cv::Rect(2, 2, 4, 4), cv::Scalar(255), -1);
+        cv::rectangle(f, cv::Rect(20, 2, 6, 6), cv::Scalar(255), -1);
+        cv::rectangle(f, cv::Rect(10, 30, 5, 5), cv::Scalar(255), -1);
+        cv::rectangle(f, cv::Rect(30, 30, 5, 5), cv::Scalar(255), -1);
+        auto sorted = run(f, { {"threshold_mode", "manual"}, {"min_area", 20}, {"max_area", 30}, {"max_results", 2} });
+        check(sorted.size() == 2 && sorted[0]["bbox"][0] == 10 && sorted[1]["bbox"][0] == 30, "排序截断错误");
+        for (const auto& bad : { json{{"polarity", "x"}}, json{{"connectivity", 6}}, json{{"min_area", -1}} }) {
+            bool threw = false;
+            try { run(f, bad); } catch (const std::exception&) { threw = true; }
+            check(threw, "非法参数未拒绝");
+        }
+
+        PrintUtf8Line("斑点分析自测通过");
+        return 0;
+    } catch (const std::exception& error) {
+        PrintUtf8Line(std::string("斑点分析自测失败：") + error.what());
+        return 1;
+    }
+}
+
 int RunObjectMeanParsingSelfTest() {
     auto fail = [](const std::string& message) -> int {
         PrintUtf8Line("目标扩展解析自测失败：" + message);
@@ -5984,6 +6074,10 @@ int wmain(int argc, wchar_t* argv[]) {
         return RunForegroundBackgroundStatisticsSelfTest();
     }
 
+    if (argc >= 2 && std::wstring(argv[1]) == L"blob-analysis-selftest") {
+        return RunBlobAnalysisSelfTest();
+    }
+
     if (argc >= 2 && std::wstring(argv[1]) == L"object-mean-parsing-selftest") {
         return RunObjectMeanParsingSelfTest();
     }
@@ -6051,6 +6145,7 @@ int wmain(int argc, wchar_t* argv[]) {
     std::cout << "  load-three-models <extractModelPath> <componentModelPath> <icModelPath>\n";
     std::cout << "  barcode-selftest <manifest.json> <flow.json> <output.json>\n";
     std::cout << "  foreground-background-statistics-selftest\n";
+    std::cout << "  blob-analysis-selftest\n";
     std::cout << "  object-mean-parsing-selftest\n";
     std::cout << "  dvsp-disabled-selftest\n";
     std::cout << "  free-all-modules-selftest <SentinelModelPath> <VirboxModelPath>\n";
