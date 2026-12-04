@@ -25,7 +25,7 @@ class CQtStatisticsDisplaySourceTest(unittest.TestCase):
     def test_format_displays_copied_extensions_without_numeric_defaults(self):
         body = window_section("QString MainWindow::formatResultText(", "std::vector<DisplayObjectResult> MainWindow::copyFirstSample(")
         self.assertIn("object.extraInfo.is_object()", body)
-        self.assertIn("QString::fromUtf8(object.extraInfo.dump().c_str())", body)
+        self.assertIn("QString::fromUtf8(object.extraInfo.dump(2).c_str())", body)
         self.assertIn('extra_info=%1', body)
         self.assertNotIn("object.withMean", body)
         self.assertNotIn("object.foregroundMean", body)

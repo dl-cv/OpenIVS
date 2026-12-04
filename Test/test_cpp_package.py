@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from build_script import build_cpp_package as build_package
+from build_script import setup_cpp
 from Test import test_install_target
 
 
@@ -131,7 +132,8 @@ class PackageMetadataTest(unittest.TestCase):
                 os.chdir(previous)
             metadata = setup.call_args.kwargs
             self.assertEqual(metadata["name"], "dlcvpro_infer_cpp")
-            self.assertEqual(metadata["version"], "2026.11.5.1a0")
+            self.assertEqual(metadata["version"], setup_cpp.version)
+            self.assertRegex(metadata["version"], r"^\d+(?:\.\d+){3}")
             for name in ("build", "dist", "dlcvpro_infer_csharp"):
                 self.assertTrue((root / name / "keep.txt").is_file())
 
