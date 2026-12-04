@@ -399,69 +399,38 @@ static Json MaskArrayToMaskInfo(const Json& maskArray) {
     return MatToMaskInfo(mask);
 }
 
-static Json BuildMaskPolyWithHoles(
-    const Json& maskInfo,
-    const Json& bboxLocal,
-    const std::vector<double>& T_c2o,
-    double polyEpsilon,
-    double minContourArea) {
+static Json BuildMaskPolyWithHoles(const Json& maskInfo, const Json& bboxLocal, const std::vector<double>& T_c2o) {
     if (!maskInfo.is_object() || maskInfo.empty()) return Json::array();
     cv::Mat localMask = MaskInfoToMat(maskInfo);
     if (localMask.empty()) return Json::array();
 
-    double x0 = 0.0;
-    double y0 = 0.0;
-    double bw = static_cast<double>(localMask.cols);
-    double bh = static_cast<double>(localMask.rows);
+    double x0 = 0.0, y0 = 0.0, bw = localMask.cols, bh = localMask.rows;
     if (bboxLocal.is_array() && bboxLocal.size() >= 4) {
-        try {
-            x0 = bboxLocal.at(0).get<double>();
-            y0 = bboxLocal.at(1).get<double>();
-            bw = bboxLocal.at(2).get<double>();
-            bh = bboxLocal.at(3).get<double>();
-        } catch (...) {
-            x0 = 0.0;
-            y0 = 0.0;
-            bw = static_cast<double>(localMask.cols);
-            bh = static_cast<double>(localMask.rows);
-        }
+        try { x0 = bboxLocal.at(0).get<double>(); y0 = bboxLocal.at(1).get<double>(); bw = bboxLocal.at(2).get<double>(); bh = bboxLocal.at(3).get<double>(); }
+        catch (...) { x0 = 0.0; y0 = 0.0; bw = localMask.cols; bh = localMask.rows; }
     }
-
-    const int tgtW = std::max(1, static_cast<int>(std::llround(bw)));
-    const int tgtH = std::max(1, static_cast<int>(std::llround(bh)));
-    cv::Mat contourSource = localMask;
+    int tgtW = std::max(1, static_cast<int>(std::llround(bw))), tgtH = std::max(1, static_cast<int>(std::llround(bh)));
+    cv::Mat src = localMask;
     if (localMask.cols != tgtW || localMask.rows != tgtH) {
-        cv::Mat mFloat;
-        cv::Mat mResized;
-        localMask.convertTo(mFloat, CV_32FC1);
-        cv::resize(mFloat, mResized, cv::Size(tgtW, tgtH), 0.0, 0.0, cv::INTER_LINEAR);
-        cv::compare(mResized, cv::Scalar(127.0), contourSource, cv::CMP_GT);
+        cv::Mat f, r;
+        localMask.convertTo(f, CV_32FC1);
+        cv::resize(f, r, cv::Size(tgtW, tgtH), 0.0, 0.0, cv::INTER_LINEAR);
+        cv::compare(r, cv::Scalar(127.0), src, cv::CMP_GT);
     }
 
     std::vector<std::vector<cv::Point>> contours;
-    cv::findContours(contourSource, contours, cv::RETR_CCOMP, cv::CHAIN_APPROX_SIMPLE);
-    if (contours.empty()) return Json::array();
-
+    cv::findContours(src, contours, cv::RETR_CCOMP, cv::CHAIN_APPROX_SIMPLE);
     Json polys = Json::array();
     for (const auto& cnt : contours) {
-        if (cnt.size() < 3) continue;
-        const double area = cv::contourArea(cnt);
-        if (area < minContourArea) continue;
-
+        if (cnt.size() < 3 || cv::contourArea(cnt) < 4.0) continue;
         std::vector<cv::Point> approx;
-        cv::approxPolyDP(cnt, approx, polyEpsilon, true);
+        cv::approxPolyDP(cnt, approx, 1.5, true);
         if (approx.size() < 3) continue;
-
-        std::vector<cv::Point2f> localPts;
-        localPts.reserve(approx.size());
-        for (const auto& pt : approx) {
-            localPts.emplace_back(static_cast<float>(x0 + pt.x), static_cast<float>(y0 + pt.y));
-        }
-        const std::vector<cv::Point2f> globalPts = TransformPoints2x3(T_c2o, localPts);
+        std::vector<cv::Point2f> lpts;
+        lpts.reserve(approx.size());
+        for (const auto& pt : approx) lpts.emplace_back(static_cast<float>(x0 + pt.x), static_cast<float>(y0 + pt.y));
         Json ring = Json::array();
-        for (const auto& gp : globalPts) {
-            ring.push_back(Json::array({ gp.x, gp.y }));
-        }
+        for (const auto& gp : TransformPoints2x3(T_c2o, lpts)) ring.push_back(Json::array({ gp.x, gp.y }));
         if (ring.size() >= 3) polys.push_back(std::move(ring));
     }
     return polys;
@@ -472,8 +441,6 @@ static void AppendOutResultItemTyped(
     const std::vector<double>& T_c2o,
     bool isAxisAlignedTransform,
     bool includePolygon,
-    double polyEpsilon,
-    double minContourArea,
     const Json* polygonEntry,
     std::vector<FlowResultItem>& outResults) {
     if (!d.is_object()) return;
@@ -491,15 +458,10 @@ static void AppendOutResultItemTyped(
         withScore = d.at("with_score").get<bool>();
         item.Extra["with_score"] = withScore;
     }
-
     if (d.contains("centroid") && d.at("centroid").is_array() && d.at("centroid").size() >= 2) {
         try {
-            const float cx = d.at("centroid").at(0).get<float>();
-            const float cy = d.at("centroid").at(1).get<float>();
-            const auto pts = TransformPoints2x3(T_c2o, { cv::Point2f(cx, cy) });
-            if (!pts.empty()) {
-                item.Extra["centroid"] = Json::array({ pts[0].x, pts[0].y });
-            }
+            const auto pts = TransformPoints2x3(T_c2o, { cv::Point2f(d.at("centroid").at(0).get<float>(), d.at("centroid").at(1).get<float>()) });
+            if (!pts.empty()) item.Extra["centroid"] = Json::array({ pts[0].x, pts[0].y });
         } catch (...) {}
     }
 
@@ -554,7 +516,7 @@ static void AppendOutResultItemTyped(
     if (maskInfo.is_object() && !maskInfo.empty()) {
         item.MaskRle = maskInfo;
         if (includePolygon && !withScore && !isRot) {
-            item.Poly = BuildMaskPolyWithHoles(maskInfo, bboxLocal, T_c2o, polyEpsilon, minContourArea);
+            item.Poly = BuildMaskPolyWithHoles(maskInfo, bboxLocal, T_c2o);
         }
     } else if (includePolygon && polygonOnly) {
         const auto polygon = ReadResultPolygon(d);
@@ -572,12 +534,7 @@ static void AppendOutResultItemTyped(
     outResults.push_back(std::move(item));
 }
 
-static std::vector<FlowResultItem> BuildOutResultItemsTyped(
-    const ModuleImage& wrap,
-    const Json& entry,
-    bool includePolygon,
-    double polyEpsilon,
-    double minContourArea) {
+static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& wrap, const Json& entry, bool includePolygon) {
     const auto& dets = entry.at("sample_results");
     std::vector<FlowResultItem> outResults;
     if (!dets.is_array() || dets.empty()) return outResults;
@@ -586,18 +543,13 @@ static std::vector<FlowResultItem> BuildOutResultItemsTyped(
     const bool isAxisAlignedTransform = IsAxisAlignedTransform(T_c2o);
     outResults.reserve(dets.size());
     for (const auto& d : dets) {
-        AppendOutResultItemTyped(d, T_c2o, isAxisAlignedTransform, includePolygon, polyEpsilon, minContourArea, &entry, outResults);
+        AppendOutResultItemTyped(d, T_c2o, isAxisAlignedTransform, includePolygon, &entry, outResults);
     }
     return outResults;
 }
 
-static std::vector<FlowResultItem> BuildOutResultItemsTyped(
-    const ModuleImage& wrap,
-    const std::vector<const Json*>& dets,
-    bool includePolygon,
-    double polyEpsilon,
-    double minContourArea,
-    const std::unordered_map<const Json*, const Json*>& polygonEntries) {
+static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& wrap, const std::vector<const Json*>& dets,
+    bool includePolygon, const std::unordered_map<const Json*, const Json*>& polygonEntries) {
     std::vector<FlowResultItem> outResults;
     if (dets.empty()) return outResults;
 
@@ -607,7 +559,7 @@ static std::vector<FlowResultItem> BuildOutResultItemsTyped(
     for (const Json* d : dets) {
         if (d == nullptr) continue;
         const auto entry = polygonEntries.find(d);
-        AppendOutResultItemTyped(*d, T_c2o, isAxisAlignedTransform, includePolygon, polyEpsilon, minContourArea,
+        AppendOutResultItemTyped(*d, T_c2o, isAxisAlignedTransform, includePolygon,
             entry == polygonEntries.end() ? nullptr : entry->second, outResults);
     }
     return outResults;
@@ -685,8 +637,6 @@ private:
         payload.ByImage.reserve(images.size());
         const Json inferParams = Context ? Context->Get<Json>("infer_params", Json::object()) : Json::object();
         const bool includePolygon = !inferParams.contains("with_mask") || inferParams.at("with_mask") != false;
-        const double polyEpsilon = ReadDouble("poly_epsilon", 1.5);
-        const double minContourArea = ReadDouble("min_contour_area", 4.0);
 
         if (CanUseAlignedFastPath(images, results)) {
             for (size_t i = 0; i < images.size(); i++) {
@@ -698,7 +648,7 @@ private:
                     if (entry.is_object()) {
                         ApplyInspectionStatus(ReadInspectionStatus(entry), byImageEntry);
                         if (entry.contains("sample_results") && entry.at("sample_results").is_array()) {
-                            byImageEntry.Results = BuildOutResultItemsTyped(wrap, entry, includePolygon, polyEpsilon, minContourArea);
+                            byImageEntry.Results = BuildOutResultItemsTyped(wrap, entry, includePolygon);
                         }
                     }
                 } catch (...) {}
@@ -788,7 +738,7 @@ private:
                 FlowByImageEntry byImageEntry;
                 InitializeByImageEntry(wrap, byImageEntry);
                 if (dets != nullptr) {
-                    byImageEntry.Results = BuildOutResultItemsTyped(wrap, *dets, includePolygon, polyEpsilon, minContourArea, polygonEntries);
+                    byImageEntry.Results = BuildOutResultItemsTyped(wrap, *dets, includePolygon, polygonEntries);
                 }
 
                 const FlowInspectionStatus* status = nullptr;

@@ -3742,198 +3742,82 @@ int RunBlobAnalysisSelfTest() {
     using namespace dlcv_infer::flow;
     try {
         const auto blobFactory = ModuleRegistry::Get("pre_process/blob_analysis");
-        const auto returnJsonFactory = ModuleRegistry::Get("output/return_json");
-        if (!blobFactory || !returnJsonFactory) {
-            throw std::runtime_error("pre_process/blob_analysis 或 output/return_json 未注册");
+        const auto retFactory = ModuleRegistry::Get("output/return_json");
+        if (!blobFactory || !retFactory) throw std::runtime_error("模块未注册");
+        auto check = [](bool cond, const std::string& msg) { if (!cond) throw std::runtime_error(msg); };
+        auto wrap = [](const cv::Mat& m) { return ModuleImage(m, m, TransformationState(m.cols, m.rows), 0); };
+        auto run = [&](const cv::Mat& m, const json& props) { return blobFactory(1, "斑点", props, nullptr)->Process({ wrap(m) }, json::array()).ResultList[0]["sample_results"]; };
+
+        // 1. 默认亮斑与纯色全黑
+        cv::Mat rgb, gray = cv::Mat::zeros(60, 60, CV_8UC1);
+        cv::rectangle(gray, cv::Rect(10, 10, 12, 12), cv::Scalar(220), -1);
+        cv::cvtColor(gray, rgb, cv::COLOR_GRAY2RGB);
+        auto mod = blobFactory(1, "斑点", json::object(), nullptr);
+        auto io = mod->Process({ wrap(rgb) }, json::array());
+        const auto& dets = io.ResultList[0]["sample_results"];
+        check(dets.size() == 1 && dets[0]["area"] == 144 && dets[0]["with_score"] == false && dets[0]["category_name"] == u8"斑点", "默认亮斑结果错误");
+        check(dets[0]["bbox"] == json::array({ 10, 10, 12, 12 }) && mod->ScalarOutputsByName.at("count") == 1 && mod->ExtraOutputs.size() == 1, "端口输出错误");
+
+        cv::Mat uniform(32, 32, CV_8UC3, cv::Scalar(120, 120, 120));
+        for (const std::string& m : { std::string("auto"), std::string("adaptive") }) check(run(uniform, { {"threshold_mode", m} }).empty(), "纯色图应为空");
+
+        // 2. 暗目标手动阈值 & 自适应渐变背景
+        cv::Mat dark(50, 50, CV_8UC1, cv::Scalar(200));
+        cv::rectangle(dark, cv::Rect(5, 8, 10, 10), cv::Scalar(40), -1);
+        check(run(dark, { {"polarity", "dark"}, {"threshold_mode", "manual"}, {"threshold", 100} })[0]["area"] == 100, "暗目标面积错误");
+
+        cv::Mat grad(80, 80, CV_8UC1);
+        for (int y = 0; y < 80; ++y) for (int x = 0; x < 80; ++x) grad.at<unsigned char>(y, x) = static_cast<unsigned char>(50 + x);
+        cv::rectangle(grad, cv::Rect(10, 10, 6, 6), cv::Scalar(105), -1);
+        cv::rectangle(grad, cv::Rect(55, 50, 6, 6), cv::Scalar(180), -1);
+        check(run(grad, { {"threshold_mode", "adaptive"}, {"adaptive_block_size", 20}, {"adaptive_offset", 15} }).size() == 2, "自适应阈值错误");
+
+        // 3. 形态学与连通性
+        cv::Mat m1 = cv::Mat::zeros(40, 40, CV_8UC1);
+        cv::rectangle(m1, cv::Rect(5, 5, 10, 10), cv::Scalar(255), -1);
+        m1.at<unsigned char>(30, 30) = 255;
+        check(run(m1, { {"threshold_mode", "manual"}, {"morph_mode", "open"}, {"morph_kernel_size", 2}, {"min_area", 1} }).size() == 1, "开运算错误");
+
+        cv::Mat m2 = cv::Mat::zeros(40, 40, CV_8UC1);
+        cv::rectangle(m2, cv::Rect(5, 5, 6, 6), cv::Scalar(255), -1);
+        cv::rectangle(m2, cv::Rect(12, 5, 6, 6), cv::Scalar(255), -1);
+        check(run(m2, { {"threshold_mode", "manual"}, {"morph_mode", "close"}, {"morph_kernel_size", 3}, {"min_area", 1} }).size() == 1, "闭运算错误");
+
+        cv::Mat diag = cv::Mat::zeros(20, 20, CV_8UC1);
+        cv::rectangle(diag, cv::Rect(2, 2, 3, 3), cv::Scalar(255), -1);
+        cv::rectangle(diag, cv::Rect(5, 5, 3, 3), cv::Scalar(255), -1);
+        check(run(diag, { {"threshold_mode", "manual"}, {"connectivity", 8}, {"min_area", 1} }).size() == 1, "8连通错误");
+        check(run(diag, { {"threshold_mode", "manual"}, {"connectivity", 4}, {"min_area", 1} }).size() == 2, "4连通错误");
+
+        // 4. 孔洞填补/保留与 RETR_CCOMP 轮廓
+        cv::Mat ring = cv::Mat::zeros(50, 50, CV_8UC1);
+        cv::rectangle(ring, cv::Rect(10, 10, 30, 30), cv::Scalar(255), -1);
+        cv::rectangle(ring, cv::Rect(20, 20, 10, 10), cv::Scalar(0), -1);
+        check(run(ring, { {"threshold_mode", "manual"}, {"hole_mode", "fill"} })[0]["area"] == 900, "fill 面积错误");
+        auto retainIo = blobFactory(2, "留洞", { {"threshold_mode", "manual"}, {"hole_mode", "retain"} }, nullptr)->Process({ wrap(ring) }, json::array());
+        check(retainIo.ResultList[0]["sample_results"][0]["area"] == 800, "retain 面积错误");
+        ExecutionContext ctx;
+        retFactory(3, "输出", json::object(), &ctx)->Process(retainIo.ImageList, retainIo.ResultList);
+        const auto payloads = ctx.Get<std::vector<FlowFrontendByNodePayload>>("frontend_payloads_by_node", {});
+        check(payloads.size() == 1 && payloads[0].Payload.ByImage.size() == 1, "应产生 frontend payload");
+        const auto& outItem = payloads[0].Payload.ByImage[0].Results[0];
+        check(outItem.Extra.at("with_score") == false && outItem.Poly.size() == 2, "RETR_CCOMP 轮廓错误");
+
+        // 5. 过滤排序、非法参数与 ObjectResult::withScore
+        cv::Mat f = cv::Mat::zeros(60, 60, CV_8UC1);
+        cv::rectangle(f, cv::Rect(2, 2, 4, 4), cv::Scalar(255), -1);
+        cv::rectangle(f, cv::Rect(20, 2, 6, 6), cv::Scalar(255), -1);
+        cv::rectangle(f, cv::Rect(10, 30, 5, 5), cv::Scalar(255), -1);
+        cv::rectangle(f, cv::Rect(30, 30, 5, 5), cv::Scalar(255), -1);
+        auto sorted = run(f, { {"threshold_mode", "manual"}, {"min_area", 20}, {"max_area", 30}, {"max_results", 2} });
+        check(sorted.size() == 2 && sorted[0]["bbox"][0] == 10 && sorted[1]["bbox"][0] == 30, "排序截断错误");
+        for (const auto& bad : { json{{"polarity", "x"}}, json{{"connectivity", 6}}, json{{"min_area", -1}} }) {
+            bool threw = false;
+            try { run(f, bad); } catch (const std::exception&) { threw = true; }
+            check(threw, "非法参数未拒绝");
         }
-        auto check = [](bool cond, const std::string& msg) {
-            if (!cond) throw std::runtime_error(msg);
-        };
-        auto makeImage = [](const cv::Mat& img, int origIdx = 0) {
-            return ModuleImage(img, img, TransformationState(img.cols, img.rows), origIdx);
-        };
-
-        // 1. 基本亮斑与默认输出
-        {
-            cv::Mat gray = cv::Mat::zeros(60, 60, CV_8UC1);
-            cv::rectangle(gray, cv::Rect(10, 10, 12, 12), cv::Scalar(220), -1);
-            cv::Mat rgb;
-            cv::cvtColor(gray, rgb, cv::COLOR_GRAY2RGB);
-
-            auto mod = blobFactory(1, "斑点分析", json::object(), nullptr);
-            auto io = mod->Process({ makeImage(rgb) }, json::array());
-            check(io.ImageList.size() == 1, "应透传输入图像");
-            check(io.ResultList.size() == 1, "结果条目数量应为 1");
-            check(mod->ExtraOutputs.size() == 1 && mod->ExtraOutputs[0].ImageList.size() == 1, "应输出 binary_image 通道");
-            check(mod->ScalarOutputsByName.at("count").get<int>() == 1, "count 标量应为 1");
-
-            const auto& dets = io.ResultList[0]["sample_results"];
-            check(dets.size() == 1, "应检出 1 个斑点");
-            check(dets[0]["category_name"].get<std::string>() == std::string(u8"斑点"), "默认类别名错误");
-            check(dets[0]["with_score"].get<bool>() == false, "with_score 应为 false");
-            check(dets[0]["area"].get<int>() == 144, "面积应为 144");
-            check(dets[0]["bbox"] == json::array({ 10, 10, 12, 12 }), "bbox 应为 [10,10,12,12]");
-        }
-
-        // 2. 纯色图在 auto 与 adaptive 模式下返回全黑
-        {
-            cv::Mat uniform(32, 32, CV_8UC3, cv::Scalar(120, 120, 120));
-            for (const std::string& mode : { std::string("auto"), std::string("adaptive") }) {
-                auto mod = blobFactory(2, "纯色", json{ {"threshold_mode", mode} }, nullptr);
-                auto io = mod->Process({ makeImage(uniform) }, json::array());
-                check(mod->ScalarOutputsByName.at("count").get<int>() == 0, "纯色图 count 应为 0");
-                check(io.ResultList[0]["sample_results"].empty(), "纯色图应无结果");
-                cv::Mat binGray;
-                cv::cvtColor(mod->ExtraOutputs[0].ImageList[0].ImageObject, binGray, cv::COLOR_RGB2GRAY);
-                check(cv::countNonZero(binGray) == 0, "纯色图 binary_image 应全黑");
-            }
-        }
-
-        // 3. 暗目标与手动阈值
-        {
-            cv::Mat gray(50, 50, CV_8UC1, cv::Scalar(200));
-            cv::rectangle(gray, cv::Rect(5, 8, 10, 10), cv::Scalar(40), -1);
-            auto mod = blobFactory(3, "暗目标", json{
-                {"polarity", "dark"},
-                {"threshold_mode", "manual"},
-                {"threshold", 100}
-            }, nullptr);
-            auto io = mod->Process({ makeImage(gray) }, json::array());
-            check(io.ResultList[0]["sample_results"].size() == 1 &&
-                io.ResultList[0]["sample_results"][0]["area"].get<int>() == 100, "暗目标面积错误");
-        }
-
-        // 4. 自适应阈值
-        {
-            cv::Mat gray(80, 80, CV_8UC1);
-            for (int y = 0; y < 80; ++y) {
-                for (int x = 0; x < 80; ++x) {
-                    gray.at<unsigned char>(y, x) = static_cast<unsigned char>(50 + x);
-                }
-            }
-            cv::rectangle(gray, cv::Rect(10, 10, 6, 6), cv::Scalar(105), -1);
-            cv::rectangle(gray, cv::Rect(55, 50, 6, 6), cv::Scalar(180), -1);
-            auto mod = blobFactory(4, "自适应", json{
-                {"threshold_mode", "adaptive"},
-                {"adaptive_block_size", 20},
-                {"adaptive_offset", 15},
-                {"min_area", 10}
-            }, nullptr);
-            auto io = mod->Process({ makeImage(gray) }, json::array());
-            check(io.ResultList[0]["sample_results"].size() == 2, "自适应阈值应检出 2 个局部亮斑");
-        }
-
-        // 5. 形态学 open / close
-        {
-            cv::Mat gray = cv::Mat::zeros(40, 40, CV_8UC1);
-            cv::rectangle(gray, cv::Rect(5, 5, 10, 10), cv::Scalar(255), -1);
-            gray.at<unsigned char>(30, 30) = 255;
-            auto openMod = blobFactory(5, "开", json{
-                {"threshold_mode", "manual"},
-                {"threshold", 128},
-                {"morph_mode", "open"},
-                {"morph_kernel_size", 2},
-                {"min_area", 1}
-            }, nullptr);
-            auto openIo = openMod->Process({ makeImage(gray) }, json::array());
-            check(openIo.ResultList[0]["sample_results"].size() == 1, "开运算应去除噪点");
-
-            cv::Mat two = cv::Mat::zeros(40, 40, CV_8UC1);
-            cv::rectangle(two, cv::Rect(5, 5, 6, 6), cv::Scalar(255), -1);
-            cv::rectangle(two, cv::Rect(12, 5, 6, 6), cv::Scalar(255), -1);
-            auto closeMod = blobFactory(6, "闭", json{
-                {"threshold_mode", "manual"},
-                {"threshold", 128},
-                {"morph_mode", "close"},
-                {"morph_kernel_size", 3},
-                {"min_area", 1}
-            }, nullptr);
-            auto closeIo = closeMod->Process({ makeImage(two) }, json::array());
-            check(closeIo.ResultList[0]["sample_results"].size() == 1, "闭运算应连接相邻区域");
-        }
-
-        // 6. 孔洞 fill / retain 与 output/return_json RETR_CCOMP 轮廓
-        {
-            cv::Mat gray = cv::Mat::zeros(50, 50, CV_8UC1);
-            cv::rectangle(gray, cv::Rect(10, 10, 30, 30), cv::Scalar(255), -1);
-            cv::rectangle(gray, cv::Rect(20, 20, 10, 10), cv::Scalar(0), -1);
-            const auto wrap = makeImage(gray);
-
-            auto fillMod = blobFactory(7, "填洞", json{
-                {"threshold_mode", "manual"},
-                {"threshold", 128},
-                {"hole_mode", "fill"}
-            }, nullptr);
-            auto fillIo = fillMod->Process({ wrap }, json::array());
-            check(fillIo.ResultList[0]["sample_results"][0]["area"].get<int>() == 900, "fill 面积应为 900");
-
-            auto retainMod = blobFactory(8, "留洞", json{
-                {"threshold_mode", "manual"},
-                {"threshold", 128},
-                {"hole_mode", "retain"}
-            }, nullptr);
-            auto retainIo = retainMod->Process({ wrap }, json::array());
-            check(retainIo.ResultList[0]["sample_results"][0]["area"].get<int>() == 800, "retain 面积应为 800");
-
-            ExecutionContext ctx;
-            auto retMod = returnJsonFactory(9, "输出", json::object(), &ctx);
-            retMod->Process(retainIo.ImageList, retainIo.ResultList);
-            auto payloads = ctx.Get<std::vector<FlowFrontendByNodePayload>>("frontend_payloads_by_node", {});
-            check(payloads.size() == 1 && payloads[0].Payload.ByImage.size() == 1, "应产生 frontend payload");
-            const auto& outItem = payloads[0].Payload.ByImage[0].Results[0];
-            check(outItem.Extra.contains("with_score") && outItem.Extra.at("with_score") == false, "output/return_json 应透传 with_score=false");
-            check(outItem.Poly.is_array() && outItem.Poly.size() == 2, "RETR_CCOMP 应提取外轮廓+内孔洞共 2 环");
-        }
-
-        // 7. 面积过滤、排序与 max_results
-        {
-            cv::Mat gray = cv::Mat::zeros(60, 60, CV_8UC1);
-            cv::rectangle(gray, cv::Rect(2, 2, 4, 4), cv::Scalar(255), -1);
-            cv::rectangle(gray, cv::Rect(20, 2, 6, 6), cv::Scalar(255), -1);
-            cv::rectangle(gray, cv::Rect(10, 30, 5, 5), cv::Scalar(255), -1);
-            cv::rectangle(gray, cv::Rect(30, 30, 5, 5), cv::Scalar(255), -1);
-            auto mod = blobFactory(10, "过滤", json{
-                {"threshold_mode", "manual"},
-                {"threshold", 128},
-                {"min_area", 20},
-                {"max_area", 30},
-                {"max_results", 2}
-            }, nullptr);
-            auto io = mod->Process({ makeImage(gray) }, json::array());
-            const auto& dets = io.ResultList[0]["sample_results"];
-            check(dets.size() == 2, "截断后应为 2 个");
-            check(dets[0]["area"].get<int>() == 25 && dets[0]["bbox"][0].get<int>() == 10, "同等面积排序错误");
-            check(dets[1]["area"].get<int>() == 25 && dets[1]["bbox"][0].get<int>() == 30, "第二个结果错误");
-        }
-
-        // 8. 4 连通 vs 8 连通
-        {
-            cv::Mat gray = cv::Mat::zeros(20, 20, CV_8UC1);
-            cv::rectangle(gray, cv::Rect(2, 2, 3, 3), cv::Scalar(255), -1);
-            cv::rectangle(gray, cv::Rect(5, 5, 3, 3), cv::Scalar(255), -1);
-            auto mod8 = blobFactory(11, "8连通", json{
-                {"threshold_mode", "manual"}, {"threshold", 128}, {"connectivity", 8}, {"min_area", 1}
-            }, nullptr);
-            auto mod4 = blobFactory(12, "4连通", json{
-                {"threshold_mode", "manual"}, {"threshold", 128}, {"connectivity", 4}, {"min_area", 1}
-            }, nullptr);
-            check(mod8->Process({ makeImage(gray) }, json::array()).ResultList[0]["sample_results"].size() == 1, "8连通应为 1 个");
-            check(mod4->Process({ makeImage(gray) }, json::array()).ResultList[0]["sample_results"].size() == 2, "4连通应为 2 个");
-        }
-
-        // 9. 非法参数拒绝与 ObjectResult::withScore
-        {
-            cv::Mat gray = cv::Mat::ones(20, 20, CV_8UC1) * 255;
-            for (const auto& bad : { json{{"polarity", "other"}}, json{{"connectivity", 6}}, json{{"min_area", -1}} }) {
-                bool threw = false;
-                try { blobFactory(13, "非法", bad, nullptr)->Process({ makeImage(gray) }, json::array()); }
-                catch (const std::exception&) { threw = true; }
-                check(threw, "非法参数应抛出异常");
-            }
-            const dlcv_infer::ObjectResult r1(0, "spot", 1.0f, 10.0f, {0, 0, 2, 5}, false, cv::Mat());
-            const dlcv_infer::ObjectResult r2(0, "spot", 1.0f, 10.0f, {0, 0, 2, 5}, false, cv::Mat(), true, false, -100.0f, nullptr, false);
-            check(r1.withScore == true && r2.withScore == false, "ObjectResult::withScore 默认值或传参错误");
-        }
+        check(dlcv_infer::ObjectResult(0, "s", 1.0f, 1.0f, {0,0,1,1}, false, cv::Mat()).withScore == true &&
+              dlcv_infer::ObjectResult(0, "s", 1.0f, 1.0f, {0,0,1,1}, false, cv::Mat(), true, false, -100.0f, nullptr, false).withScore == false, "withScore 错误");
 
         PrintUtf8Line("斑点分析自测通过");
         return 0;

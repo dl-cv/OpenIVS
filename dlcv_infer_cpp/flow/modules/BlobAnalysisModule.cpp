@@ -9,7 +9,6 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include <opencv2/imgproc.hpp>
@@ -18,330 +17,117 @@ namespace dlcv_infer {
 namespace flow {
 namespace {
 
-struct CandidateBlob {
-    int Area = 0;
-    int X1 = 0;
-    int Y1 = 0;
-    int Width = 0;
-    int Height = 0;
-    int LabelId = 0;
-    double Cx = 0.0;
-    double Cy = 0.0;
-};
+struct BlobItem { int area, x, y, w, h, id; double cx, cy; };
 
-std::string TrimString(const std::string& s) {
-    size_t start = 0;
-    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) {
-        ++start;
-    }
-    size_t end = s.size();
-    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) {
-        --end;
-    }
-    return s.substr(start, end - start);
+std::string Trim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
 }
 
-std::string ToLowerAscii(std::string s) {
-    for (char& ch : s) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    return s;
-}
-
-const Json* FindProperty(const Json& props, const char* key) {
-    if (!props.is_object() || !props.contains(key)) {
-        return nullptr;
-    }
-    return &props.at(key);
-}
-
-std::string JsonScalarToString(const Json& v) {
+std::string ScalarStr(const Json& v) {
     if (v.is_string()) return v.get<std::string>();
     if (v.is_number_integer()) return std::to_string(v.get<long long>());
     if (v.is_number_unsigned()) return std::to_string(v.get<unsigned long long>());
     if (v.is_number_float()) return std::to_string(v.get<double>());
-    if (v.is_boolean()) return v.get<bool>() ? "true" : "false";
     return v.dump();
 }
 
-std::string NormalizeEnum(
-    const Json& props,
-    const char* key,
-    const std::vector<std::string>& validValues,
-    const std::string& defaultValue) {
-    const Json* ptr = FindProperty(props, key);
-    if (ptr == nullptr || ptr->is_null()) {
-        return defaultValue;
-    }
-    std::string raw = ToLowerAscii(TrimString(JsonScalarToString(*ptr)));
-    if (raw.empty()) {
-        return defaultValue;
-    }
-    for (const auto& valid : validValues) {
-        if (raw == valid) {
-            return raw;
-        }
-    }
-    throw std::invalid_argument(std::string(key) + " 参数无效: " + ptr->dump());
+std::string EnumProp(const Json& props, const char* key, const std::vector<std::string>& valid, const std::string& def) {
+    if (!props.is_object() || !props.contains(key) || props.at(key).is_null()) return def;
+    std::string raw = Trim(ScalarStr(props.at(key)));
+    for (char& c : raw) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (raw.empty()) return def;
+    for (const auto& v : valid) if (raw == v) return raw;
+    throw std::invalid_argument(std::string(key) + " 参数无效: " + props.at(key).dump());
 }
 
-double ParseNonNegativeDouble(const Json& props, const char* key, double defaultValue) {
-    const Json* ptr = FindProperty(props, key);
-    if (ptr == nullptr || ptr->is_null()) {
-        return defaultValue;
-    }
-    if (ptr->is_boolean()) {
-        throw std::invalid_argument(std::string(key) + " 参数不能为布尔值");
-    }
-
-    double parsed = 0.0;
-    if (ptr->is_number()) {
-        parsed = ptr->get<double>();
-    } else if (ptr->is_string()) {
-        const std::string trimmed = TrimString(ptr->get<std::string>());
-        if (trimmed.empty()) {
-            return defaultValue;
-        }
-        try {
-            size_t pos = 0;
-            parsed = std::stod(trimmed, &pos);
-            if (pos != trimmed.size()) {
-                throw std::invalid_argument(std::string(key) + " 参数无效: " + ptr->dump());
-            }
-        } catch (...) {
-            throw std::invalid_argument(std::string(key) + " 参数无效: " + ptr->dump());
-        }
-    } else {
-        throw std::invalid_argument(std::string(key) + " 参数无效: " + ptr->dump());
-    }
-
-    if (!std::isfinite(parsed) || parsed < 0.0) {
-        throw std::invalid_argument(std::string(key) + " 必须为非负数: " + ptr->dump());
-    }
-    return parsed;
+double NonNegDouble(const Json& props, const char* key, double def) {
+    if (!props.is_object() || !props.contains(key) || props.at(key).is_null()) return def;
+    const auto& v = props.at(key);
+    if (v.is_boolean()) throw std::invalid_argument(std::string(key) + " 不能为布尔值");
+    double d = 0.0;
+    if (v.is_number()) d = v.get<double>();
+    else if (v.is_string()) {
+        std::string t = Trim(v.get<std::string>());
+        if (t.empty()) return def;
+        size_t pos = 0;
+        d = std::stod(t, &pos);
+        if (pos != t.size()) throw std::invalid_argument(std::string(key) + " 参数无效");
+    } else throw std::invalid_argument(std::string(key) + " 参数无效");
+    if (!std::isfinite(d) || d < 0.0) throw std::invalid_argument(std::string(key) + " 必须为非负数");
+    return d;
 }
 
-int ParseNonNegativeInt(const Json& props, const char* key, int defaultValue) {
-    const double parsed = ParseNonNegativeDouble(props, key, static_cast<double>(defaultValue));
-    const double rounded = std::round(parsed);
-    if (rounded <= 0.0) return 0;
-    if (rounded >= static_cast<double>(std::numeric_limits<int>::max())) {
-        return std::numeric_limits<int>::max();
-    }
-    return static_cast<int>(rounded);
+int NonNegInt(const Json& props, const char* key, int def) {
+    double r = std::round(NonNegDouble(props, key, static_cast<double>(def)));
+    return r <= 0.0 ? 0 : (r >= std::numeric_limits<int>::max() ? std::numeric_limits<int>::max() : static_cast<int>(r));
 }
 
-int NormalizeConnectivity(const Json& props, const char* key, int defaultValue) {
-    const Json* ptr = FindProperty(props, key);
-    if (ptr == nullptr || ptr->is_null()) {
-        return defaultValue;
-    }
-    if (ptr->is_boolean()) {
-        throw std::invalid_argument("connectivity 参数不能为布尔值");
-    }
-    int conn = 0;
-    if (ptr->is_number_integer()) {
-        conn = ptr->get<int>();
-    } else if (ptr->is_number()) {
-        const double d = ptr->get<double>();
-        if (!std::isfinite(d) || d != std::trunc(d)) {
-            throw std::invalid_argument(std::string("connectivity 必须为 4 或 8，实际为 ") + ptr->dump());
-        }
-        conn = static_cast<int>(d);
-    } else if (ptr->is_string()) {
-        const std::string trimmed = TrimString(ptr->get<std::string>());
-        if (trimmed.empty()) {
-            return defaultValue;
-        }
-        try {
-            size_t pos = 0;
-            const double d = std::stod(trimmed, &pos);
-            if (pos != trimmed.size() || !std::isfinite(d) || d != std::trunc(d)) {
-                throw std::invalid_argument(std::string("connectivity 必须为 4 或 8，实际为 ") + ptr->dump());
-            }
-            conn = static_cast<int>(d);
-        } catch (...) {
-            throw std::invalid_argument(std::string("connectivity 必须为 4 或 8，实际为 ") + ptr->dump());
-        }
-    } else {
-        throw std::invalid_argument(std::string("connectivity 必须为 4 或 8，实际为 ") + ptr->dump());
-    }
-
-    if (conn != 4 && conn != 8) {
-        throw std::invalid_argument(std::string("connectivity 必须为 4 或 8，实际为 ") + ptr->dump());
-    }
-    return conn;
+int ConnectivityProp(const Json& props) {
+    if (!props.is_object() || !props.contains("connectivity") || props.at("connectivity").is_null()) return 8;
+    const auto& v = props.at("connectivity");
+    if (v.is_boolean()) throw std::invalid_argument("connectivity 不能为布尔值");
+    double d = NonNegDouble(props, "connectivity", 8.0);
+    if (d != 4.0 && d != 8.0) throw std::invalid_argument("connectivity 必须为 4 或 8");
+    return static_cast<int>(d);
 }
 
-int NormalizeKernelSize(const Json& props) {
-    const int raw = ParseNonNegativeInt(props, "morph_kernel_size", 3);
-    if (raw <= 1) return 1;
-    return (raw % 2 == 1) ? raw : (raw + 1);
-}
-
-int NormalizeAdaptiveBlockSize(const Json& props) {
-    const int raw = ParseNonNegativeInt(props, "adaptive_block_size", 101);
-    const int clamped = std::max(3, std::min(501, raw));
-    if (clamped % 2 == 1) return clamped;
-    return std::min(501, clamped + 1);
-}
-
-std::string ReadCategoryName(const Json& props) {
-    const Json* ptr = FindProperty(props, "category_name");
-    if (ptr == nullptr || ptr->is_null()) {
-        return std::string(u8"斑点");
+cv::Mat ToGray(const cv::Mat& img) {
+    int ch = img.channels();
+    cv::Mat u8 = img;
+    if (img.depth() == CV_16U) {
+        cv::Mat cont = img.isContinuous() ? img : img.clone();
+        u8.create(img.rows, img.cols, CV_8UC(ch));
+        size_t total = static_cast<size_t>(img.rows) * img.cols * ch;
+        const auto* src = cont.ptr<std::uint16_t>();
+        auto* dst = u8.ptr<std::uint8_t>();
+        for (size_t i = 0; i < total; ++i) dst[i] = static_cast<std::uint8_t>(src[i] >> 8);
+    } else if (img.depth() != CV_8U) {
+        cv::Mat f;
+        img.convertTo(f, CV_32FC(ch));
+        cv::max(f, 0.0, f);
+        cv::min(f, 255.0, f);
+        f.convertTo(u8, CV_8UC(ch));
     }
-    const std::string text = TrimString(JsonScalarToString(*ptr));
-    return text.empty() ? std::string(u8"斑点") : text;
-}
-
-cv::Mat ConvertToGrayscale(const cv::Mat& image) {
-    const int channels = image.channels();
-    cv::Mat u8;
-    if (image.depth() == CV_8U) {
-        u8 = image;
-    } else if (image.depth() == CV_16U) {
-        cv::Mat cont = image.isContinuous() ? image : image.clone();
-        u8.create(image.rows, image.cols, CV_8UC(channels));
-        const size_t total = static_cast<size_t>(image.rows) * static_cast<size_t>(image.cols) * static_cast<size_t>(channels);
-        const auto* srcPtr = cont.ptr<std::uint16_t>();
-        auto* dstPtr = u8.ptr<std::uint8_t>();
-        for (size_t i = 0; i < total; ++i) {
-            dstPtr[i] = static_cast<std::uint8_t>(srcPtr[i] >> 8);
-        }
-    } else {
-        cv::Mat f32;
-        image.convertTo(f32, CV_32FC(channels));
-        cv::max(f32, 0.0, f32);
-        cv::min(f32, 255.0, f32);
-        f32.convertTo(u8, CV_8UC(channels));
-    }
-
-    if (channels == 1) {
-        return u8.clone();
-    }
+    if (ch == 1) return u8.clone();
     cv::Mat gray;
-    if (channels == 3) {
-        // Flow 内部三通道约定为 RGB
-        cv::cvtColor(u8, gray, cv::COLOR_RGB2GRAY);
-        return gray;
-    }
-    if (channels == 4) {
-        cv::cvtColor(u8, gray, cv::COLOR_RGBA2GRAY);
-        return gray;
-    }
-    throw std::invalid_argument("不支持的图像通道数: " + std::to_string(channels));
+    if (ch == 3 || ch == 4) { cv::cvtColor(u8, gray, ch == 3 ? cv::COLOR_RGB2GRAY : cv::COLOR_RGBA2GRAY); return gray; }
+    throw std::invalid_argument("不支持的图像通道数: " + std::to_string(ch));
 }
 
-cv::Mat BinarizeGrayscale(
-    const cv::Mat& gray,
-    const std::string& polarity,
-    const std::string& thresholdMode,
-    int thresholdValue,
-    int adaptiveBlockSize,
-    int adaptiveOffset) {
-    const int threshFlag = (polarity == "bright") ? cv::THRESH_BINARY : cv::THRESH_BINARY_INV;
-
-    if (thresholdMode == "auto") {
-        if (gray.empty()) return cv::Mat::zeros(gray.size(), CV_8UC1);
-        double minVal = 0.0;
-        double maxVal = 0.0;
-        cv::minMaxLoc(gray, &minVal, &maxVal);
-        if (minVal == maxVal) {
-            return cv::Mat::zeros(gray.size(), CV_8UC1);
-        }
-        cv::Mat binary;
-        cv::threshold(gray, binary, 0.0, 255.0, threshFlag | cv::THRESH_OTSU);
-        return binary;
-    }
-
-    if (thresholdMode == "adaptive") {
-        if (gray.empty()) return cv::Mat::zeros(gray.size(), CV_8UC1);
-        double minVal = 0.0;
-        double maxVal = 0.0;
-        cv::minMaxLoc(gray, &minVal, &maxVal);
-        if (minVal == maxVal) {
-            return cv::Mat::zeros(gray.size(), CV_8UC1);
-        }
-
-        const int blockSize = std::max(3, std::min(501, (adaptiveBlockSize % 2 == 1) ? adaptiveBlockSize : adaptiveBlockSize + 1));
-        const double offset = static_cast<double>(std::max(0, std::min(255, adaptiveOffset)));
-
-        cv::Mat grayF32;
-        gray.convertTo(grayF32, CV_32FC1);
-        cv::Mat localMean;
-        cv::boxFilter(
-            grayF32,
-            localMean,
-            CV_32F,
-            cv::Size(blockSize, blockSize),
-            cv::Point(-1, -1),
-            true,
-            cv::BORDER_REPLICATE);
-
-        cv::Mat diff = (polarity == "bright") ? (grayF32 - localMean) : (localMean - grayF32);
-        cv::Mat binary;
-        cv::compare(diff, cv::Scalar(offset), binary, cv::CMP_GT);
-        return binary;
-    }
-
-    const int clampedThresh = std::max(0, std::min(255, thresholdValue));
-    cv::Mat binary;
-    cv::threshold(gray, binary, static_cast<double>(clampedThresh), 255.0, threshFlag);
-    return binary;
-}
-
-cv::Mat ApplyMorphology(const cv::Mat& binary, const std::string& morphMode, int kernelSize) {
-    if (morphMode == "none" || kernelSize <= 1) {
-        return binary.clone();
-    }
-    cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(kernelSize, kernelSize));
+cv::Mat Binarize(const cv::Mat& gray, const std::string& polarity, const std::string& mode, int thresh, int blockSize, int offset) {
+    int flag = (polarity == "bright") ? cv::THRESH_BINARY : cv::THRESH_BINARY_INV;
     cv::Mat dst;
-    const int op = (morphMode == "open") ? cv::MORPH_OPEN : cv::MORPH_CLOSE;
-    cv::morphologyEx(binary, dst, op, kernel);
+    if (mode == "manual") { cv::threshold(gray, dst, std::max(0, std::min(255, thresh)), 255.0, flag); return dst; }
+    double minV = 0.0, maxV = 0.0;
+    if (!gray.empty()) cv::minMaxLoc(gray, &minV, &maxV);
+    if (gray.empty() || minV == maxV) return cv::Mat::zeros(gray.size(), CV_8UC1);
+    if (mode == "auto") { cv::threshold(gray, dst, 0.0, 255.0, flag | cv::THRESH_OTSU); return dst; }
+    cv::Mat f32, mean;
+    gray.convertTo(f32, CV_32FC1);
+    cv::boxFilter(f32, mean, CV_32F, cv::Size(blockSize, blockSize), cv::Point(-1, -1), true, cv::BORDER_REPLICATE);
+    cv::Mat diff = (polarity == "bright") ? (f32 - mean) : (mean - f32);
+    cv::compare(diff, cv::Scalar(static_cast<double>(std::max(0, std::min(255, offset)))), dst, cv::CMP_GT);
     return dst;
 }
 
-cv::Mat FillEnclosedHoles(const cv::Mat& binary, int fgConnectivity) {
-    const int h = binary.rows;
-    const int w = binary.cols;
-    const int bgConnectivity = (fgConnectivity == 8) ? 4 : 8;
-
-    cv::Mat paddedFg = cv::Mat::zeros(h + 2, w + 2, CV_8UC1);
-    cv::Mat fgCenter = paddedFg(cv::Rect(1, 1, w, h));
-    cv::compare(binary, cv::Scalar(0), fgCenter, cv::CMP_GT);
-
-    cv::Mat paddedBg;
-    cv::compare(paddedFg, cv::Scalar(0), paddedBg, cv::CMP_EQ);
-
-    cv::Mat bgLabels;
-    cv::connectedComponents(paddedBg, bgLabels, bgConnectivity, CV_32S);
-    const int outsideLabel = bgLabels.at<int>(0, 0);
-
-    cv::Mat bgCenterLabels = bgLabels(cv::Rect(1, 1, w, h));
-    cv::Mat filled;
-    cv::compare(bgCenterLabels, cv::Scalar(outsideLabel), filled, cv::CMP_NE);
-    return filled;
+cv::Mat FillHoles(const cv::Mat& bin, int fgConn) {
+    int h = bin.rows, w = bin.cols;
+    cv::Mat padFg = cv::Mat::zeros(h + 2, w + 2, CV_8UC1), padBg, labels, dst;
+    cv::compare(bin, cv::Scalar(0), padFg(cv::Rect(1, 1, w, h)), cv::CMP_GT);
+    cv::compare(padFg, cv::Scalar(0), padBg, cv::CMP_EQ);
+    cv::connectedComponents(padBg, labels, fgConn == 8 ? 4 : 8, CV_32S);
+    cv::compare(labels(cv::Rect(1, 1, w, h)), cv::Scalar(labels.at<int>(0, 0)), dst, cv::CMP_NE);
+    return dst;
 }
 
-Json BuildLocalEntry(
-    int index,
-    int originIndex,
-    const ModuleImage& wrap,
-    const Json& sampleResults) {
-    Json entry = Json::object();
-    entry["type"] = "local";
-    entry["index"] = index;
-    entry["origin_index"] = originIndex;
-    entry["sample_results"] = sampleResults;
-    entry["transform"] = wrap.TransformState.ToJson();
-    if (!wrap.UniqueId.empty()) {
-        entry["unique_id"] = wrap.UniqueId;
-    }
-    if (wrap.SlidingMeta.Valid) {
-        entry["sliding_meta"] = wrap.SlidingMeta.ToJson();
-    }
-    return entry;
+Json MakeEntry(int idx, int origIdx, const ModuleImage& wrap, const Json& samples) {
+    Json e = { {"type", "local"}, {"index", idx}, {"origin_index", origIdx}, {"sample_results", samples}, {"transform", wrap.TransformState.ToJson()} };
+    if (!wrap.UniqueId.empty()) e["unique_id"] = wrap.UniqueId;
+    if (wrap.SlidingMeta.Valid) e["sliding_meta"] = wrap.SlidingMeta.ToJson();
+    return e;
 }
 
 } // namespace
@@ -350,142 +136,88 @@ class BlobAnalysisModule final : public BaseModule {
 public:
     using BaseModule::BaseModule;
 
-    ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& /*resultList*/) override {
+    ModuleIO Process(const std::vector<ModuleImage>& images, const Json& /*resultList*/) override {
         ExtraOutputs.clear();
         ScalarOutputsByName.clear();
-
-        if (imageList.empty()) {
+        if (images.empty()) {
             ExtraOutputs.emplace_back(std::vector<ModuleImage>(), Json::array(), Json::array());
             ScalarOutputsByName["count"] = 0;
             return ModuleIO(std::vector<ModuleImage>(), Json::array(), Json::array());
         }
 
-        const std::string polarity = NormalizeEnum(Properties, "polarity", { "bright", "dark" }, "bright");
-        const std::string thresholdMode = NormalizeEnum(Properties, "threshold_mode", { "auto", "manual", "adaptive" }, "auto");
-        const int thresholdValue = ParseNonNegativeInt(Properties, "threshold", 128);
-        const int adaptiveBlockSize = NormalizeAdaptiveBlockSize(Properties);
-        const int adaptiveOffset = ParseNonNegativeInt(Properties, "adaptive_offset", 15);
-        const double minArea = ParseNonNegativeDouble(Properties, "min_area", 10.0);
-        const double maxArea = ParseNonNegativeDouble(Properties, "max_area", 100000000.0);
-        const std::string holeMode = NormalizeEnum(Properties, "hole_mode", { "fill", "retain" }, "fill");
-        const std::string morphMode = NormalizeEnum(Properties, "morph_mode", { "none", "open", "close" }, "none");
-        const int kernelSize = NormalizeKernelSize(Properties);
-        const int maxResults = ParseNonNegativeInt(Properties, "max_results", 0);
-        const int connectivity = NormalizeConnectivity(Properties, "connectivity", 8);
-        const std::string categoryName = ReadCategoryName(Properties);
+        const std::string polarity = EnumProp(Properties, "polarity", { "bright", "dark" }, "bright");
+        const std::string mode = EnumProp(Properties, "threshold_mode", { "auto", "manual", "adaptive" }, "auto");
+        const int thresh = NonNegInt(Properties, "threshold", 128);
+        int blockSize = std::max(3, std::min(501, NonNegInt(Properties, "adaptive_block_size", 101)));
+        if (blockSize % 2 == 0) blockSize = std::min(501, blockSize + 1);
+        const int offset = NonNegInt(Properties, "adaptive_offset", 15);
+        const double minArea = NonNegDouble(Properties, "min_area", 10.0), maxArea = NonNegDouble(Properties, "max_area", 100000000.0);
+        const std::string holeMode = EnumProp(Properties, "hole_mode", { "fill", "retain" }, "fill");
+        const std::string morphMode = EnumProp(Properties, "morph_mode", { "none", "open", "close" }, "none");
+        int kernel = NonNegInt(Properties, "morph_kernel_size", 3);
+        kernel = kernel <= 1 ? 1 : (kernel % 2 == 1 ? kernel : kernel + 1);
+        const int maxResults = NonNegInt(Properties, "max_results", 0);
+        const int conn = ConnectivityProp(Properties);
+        std::string cat = (Properties.is_object() && Properties.contains("category_name") && !Properties.at("category_name").is_null())
+            ? Trim(ScalarStr(Properties.at("category_name"))) : std::string();
+        if (cat.empty()) cat = std::string(u8"斑点");
 
         Json outResults = Json::array();
         std::vector<ModuleImage> binaryImages;
-        binaryImages.reserve(imageList.size());
+        binaryImages.reserve(images.size());
         int totalCount = 0;
 
-        for (size_t idx = 0; idx < imageList.size(); ++idx) {
-            const ModuleImage& wrap = imageList[idx];
-            const int origIdx = wrap.OriginalIndex;
-            const cv::Mat& img = wrap.ImageObject;
-
-            if (img.empty() || img.rows <= 0 || img.cols <= 0) {
-                cv::Mat emptyBin = cv::Mat::zeros(1, 1, CV_8UC3);
-                binaryImages.emplace_back(emptyBin, emptyBin, TransformationState(1, 1), origIdx);
-                outResults.push_back(BuildLocalEntry(static_cast<int>(idx), origIdx, wrap, Json::array()));
+        for (size_t idx = 0; idx < images.size(); ++idx) {
+            const ModuleImage& wrap = images[idx];
+            if (wrap.ImageObject.empty() || wrap.ImageObject.rows <= 0 || wrap.ImageObject.cols <= 0) {
+                cv::Mat empty = cv::Mat::zeros(1, 1, CV_8UC3);
+                binaryImages.emplace_back(empty, empty, TransformationState(1, 1), wrap.OriginalIndex);
+                outResults.push_back(MakeEntry(static_cast<int>(idx), wrap.OriginalIndex, wrap, Json::array()));
                 continue;
             }
 
-            const cv::Mat gray = ConvertToGrayscale(img);
-            const cv::Mat binarized = BinarizeGrayscale(
-                gray,
-                polarity,
-                thresholdMode,
-                thresholdValue,
-                adaptiveBlockSize,
-                adaptiveOffset);
-            const cv::Mat morphed = ApplyMorphology(binarized, morphMode, kernelSize);
-            cv::Mat binary;
-            if (holeMode == "fill") {
-                binary = FillEnclosedHoles(morphed, connectivity);
-            } else {
-                cv::compare(morphed, cv::Scalar(0), binary, cv::CMP_GT);
+            cv::Mat binary = Binarize(ToGray(wrap.ImageObject), polarity, mode, thresh, blockSize, offset);
+            if (morphMode != "none" && kernel > 1) {
+                cv::morphologyEx(binary, binary, morphMode == "open" ? cv::MORPH_OPEN : cv::MORPH_CLOSE,
+                    cv::getStructuringElement(cv::MORPH_RECT, cv::Size(kernel, kernel)));
             }
+            if (holeMode == "fill") binary = FillHoles(binary, conn);
+            else cv::compare(binary, cv::Scalar(0), binary, cv::CMP_GT);
 
-            cv::Mat binRgb;
+            cv::Mat binRgb, labels, stats, centroids;
             cv::cvtColor(binary, binRgb, cv::COLOR_GRAY2RGB);
-            binaryImages.emplace_back(binRgb, binRgb, TransformationState(binary.cols, binary.rows), origIdx);
+            binaryImages.emplace_back(binRgb, binRgb, TransformationState(binary.cols, binary.rows), wrap.OriginalIndex);
 
-            cv::Mat labels;
-            cv::Mat stats;
-            cv::Mat centroids;
-            const int numLabels = cv::connectedComponentsWithStats(
-                binary,
-                labels,
-                stats,
-                centroids,
-                connectivity,
-                CV_32S);
-
-            std::vector<CandidateBlob> candidates;
-            if (numLabels > 1) {
-                candidates.reserve(static_cast<size_t>(numLabels - 1));
+            int n = cv::connectedComponentsWithStats(binary, labels, stats, centroids, conn, CV_32S);
+            std::vector<BlobItem> cands;
+            for (int id = 1; id < n; ++id) {
+                int area = stats.at<int>(id, cv::CC_STAT_AREA);
+                int w = stats.at<int>(id, cv::CC_STAT_WIDTH), h = stats.at<int>(id, cv::CC_STAT_HEIGHT);
+                if (area <= 0 || w <= 0 || h <= 0 || area < minArea || area > maxArea) continue;
+                cands.push_back({ area, stats.at<int>(id, cv::CC_STAT_LEFT), stats.at<int>(id, cv::CC_STAT_TOP), w, h, id, centroids.at<double>(id, 0), centroids.at<double>(id, 1) });
             }
-            for (int labelId = 1; labelId < numLabels; ++labelId) {
-                const int area = stats.at<int>(labelId, cv::CC_STAT_AREA);
-                if (area <= 0 || static_cast<double>(area) < minArea || static_cast<double>(area) > maxArea) {
-                    continue;
-                }
-                const int x1 = stats.at<int>(labelId, cv::CC_STAT_LEFT);
-                const int y1 = stats.at<int>(labelId, cv::CC_STAT_TOP);
-                const int w = stats.at<int>(labelId, cv::CC_STAT_WIDTH);
-                const int h = stats.at<int>(labelId, cv::CC_STAT_HEIGHT);
-                if (w <= 0 || h <= 0) {
-                    continue;
-                }
-                CandidateBlob blob;
-                blob.Area = area;
-                blob.X1 = x1;
-                blob.Y1 = y1;
-                blob.Width = w;
-                blob.Height = h;
-                blob.LabelId = labelId;
-                blob.Cx = centroids.at<double>(labelId, 0);
-                blob.Cy = centroids.at<double>(labelId, 1);
-                candidates.push_back(blob);
-            }
-
-            // 按面积从大到小排序，同等面积按位置从上到下、从左到右保持确定性
-            std::sort(candidates.begin(), candidates.end(), [](const CandidateBlob& a, const CandidateBlob& b) {
-                if (a.Area != b.Area) return a.Area > b.Area;
-                if (a.Y1 != b.Y1) return a.Y1 < b.Y1;
-                return a.X1 < b.X1;
+            std::sort(cands.begin(), cands.end(), [](const BlobItem& a, const BlobItem& b) {
+                return a.area != b.area ? a.area > b.area : (a.y != b.y ? a.y < b.y : a.x < b.x);
             });
+            if (maxResults > 0 && cands.size() > static_cast<size_t>(maxResults)) cands.resize(static_cast<size_t>(maxResults));
 
-            if (maxResults > 0 && candidates.size() > static_cast<size_t>(maxResults)) {
-                candidates.resize(static_cast<size_t>(maxResults));
+            Json samples = Json::array();
+            for (const auto& b : cands) {
+                cv::Mat mask;
+                cv::compare(labels(cv::Rect(b.x, b.y, b.w, b.h)), cv::Scalar(b.id), mask, cv::CMP_EQ);
+                samples.push_back({
+                    {"category_id", 0}, {"category_name", cat}, {"score", 1.0}, {"with_score", false},
+                    {"bbox", Json::array({ b.x, b.y, b.w, b.h })}, {"area", b.area},
+                    {"centroid", Json::array({ b.cx, b.cy })}, {"mask_rle", MatToMaskInfo(mask)}
+                });
             }
-
-            Json sampleResults = Json::array();
-            for (const auto& blob : candidates) {
-                const cv::Mat labelRoi = labels(cv::Rect(blob.X1, blob.Y1, blob.Width, blob.Height));
-                cv::Mat localMask;
-                cv::compare(labelRoi, cv::Scalar(blob.LabelId), localMask, cv::CMP_EQ);
-
-                Json det = Json::object();
-                det["category_id"] = 0;
-                det["category_name"] = categoryName;
-                det["score"] = 1.0;
-                det["with_score"] = false;
-                det["bbox"] = Json::array({ blob.X1, blob.Y1, blob.Width, blob.Height });
-                det["area"] = blob.Area;
-                det["centroid"] = Json::array({ blob.Cx, blob.Cy });
-                det["mask_rle"] = MatToMaskInfo(localMask);
-                sampleResults.push_back(std::move(det));
-            }
-
-            totalCount += static_cast<int>(sampleResults.size());
-            outResults.push_back(BuildLocalEntry(static_cast<int>(idx), origIdx, wrap, sampleResults));
+            totalCount += static_cast<int>(samples.size());
+            outResults.push_back(MakeEntry(static_cast<int>(idx), wrap.OriginalIndex, wrap, samples));
         }
 
         ExtraOutputs.emplace_back(std::move(binaryImages), Json::array(), Json::array());
         ScalarOutputsByName["count"] = totalCount;
-        return ModuleIO(imageList, std::move(outResults), Json::array());
+        return ModuleIO(images, std::move(outResults), Json::array());
     }
 };
 
