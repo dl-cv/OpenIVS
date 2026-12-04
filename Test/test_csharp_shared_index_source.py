@@ -230,10 +230,10 @@ class CSharpSharedIndexSourceTest(unittest.TestCase):
         self.assertIn('session.CppModelIndex == index', command)
 
     def test_mixed_bridge_exposes_dvs_info_and_final_index_factory(self):
-        bridge = (ROOT / "Test" / "DlcvCSharpCppTest" / "Bridge" / "NativeModel.cpp").read_text(
+        bridge = (ROOT / "DlcvCSharpCppTest" / "Bridge" / "NativeModel.cpp").read_text(
             encoding="utf-8-sig"
         )
-        managed = (ROOT / "Test" / "DlcvCSharpCppTest" / "Bridge" / "CppModel.cpp").read_text(
+        managed = (ROOT / "DlcvCSharpCppTest" / "Bridge" / "CppModel.cpp").read_text(
             encoding="utf-8-sig"
         )
         command = (ROOT / "Test" / "DlcvCSharpCppTest" / "CommandLineTest.cs").read_text(

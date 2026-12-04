@@ -92,7 +92,10 @@ class StatisticsModuleSourceTest(unittest.TestCase):
         self.assertIn("item.ExtraInfo, threshold", cli)
         self.assertIn('extraInfo = item["extra_info"] as JObject;', cli)
         self.assertIn('["extra_info"] = new JArray(ExtraInfos)', cli)
-        self.assertIn("JToken.DeepEquals(left.ExtraInfos[i], right.ExtraInfos[i])", cli)
+        self.assertIn(
+            "JToken.DeepEquals(WithoutEnhancementTiming(left.ExtraInfos[i]), WithoutEnhancementTiming(right.ExtraInfos[i]))",
+            cli,
+        )
         for field in ("with_mean", "foreground_mean", "background_mean", "with_median", "foreground_median", "background_median"):
             self.assertNotIn('"' + field + '"', cli)
 
