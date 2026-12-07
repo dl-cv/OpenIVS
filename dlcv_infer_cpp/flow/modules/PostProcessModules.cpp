@@ -3486,6 +3486,172 @@ private:
     }
 };
 
+/// post_process/defect_check
+class DefectCheckModule final : public BaseModule {
+public:
+    using BaseModule::BaseModule;
+
+    ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
+        Json results = resultList.is_array() ? resultList : Json::array();
+        return ProcessCore(imageList, std::move(results));
+    }
+
+    ModuleIO ProcessOwned(const std::vector<ModuleImage>& imageList, Json&& resultList) override {
+        Json results = resultList.is_array() ? std::move(resultList) : Json::array();
+        return ProcessCore(imageList, std::move(results));
+    }
+
+private:
+    static int ReadNonNegativeInt(const Json& entry, const char* field) {
+        if (!entry.is_object() || !entry.contains(field)) return -1;
+        const Json& token = entry.at(field);
+        if (token.is_null() || token.is_boolean()) return -1;
+        try {
+            const int value = token.get<int>();
+            return value >= 0 ? value : -1;
+        } catch (...) {
+            return -1;
+        }
+    }
+
+    static int ResolveGroupKey(const Json& entry) {
+        const int originIndex = ReadNonNegativeInt(entry, "origin_index");
+        if (originIndex >= 0) return originIndex;
+        const int index = ReadNonNegativeInt(entry, "index");
+        return index >= 0 ? index : -1;
+    }
+
+    static void AddUnique(std::vector<std::string>& items, const std::string& value) {
+        if (!value.empty() && std::find(items.begin(), items.end(), value) == items.end()) {
+            items.push_back(value);
+        }
+    }
+
+    static int CountDetections(const Json& results, const std::vector<size_t>& indices) {
+        int total = 0;
+        for (size_t idx : indices) {
+            const Json& entry = results.at(idx);
+            if (!entry.contains("sample_results") || !entry.at("sample_results").is_array()) continue;
+            for (const auto& det : entry.at("sample_results")) {
+                if (det.is_object() && total < std::numeric_limits<int>::max()) {
+                    total++;
+                }
+            }
+        }
+        return total;
+    }
+
+    static std::vector<std::string> CollectExistingReasons(
+        const Json& results,
+        const std::vector<size_t>& indices,
+        bool& existingFailed) {
+        existingFailed = false;
+        std::vector<std::string> reasons;
+        for (size_t idx : indices) {
+            const Json& entry = results.at(idx);
+            if (entry.contains("ok") && entry.at("ok").is_boolean() && !entry.at("ok").get<bool>()) {
+                existingFailed = true;
+            }
+            if (!entry.contains("reason") || entry.at("reason").is_null()) continue;
+            const Json& rawReason = entry.at("reason");
+            if (rawReason.is_array()) {
+                for (const auto& item : rawReason) {
+                    if (item.is_null()) continue;
+                    AddUnique(reasons, item.is_string() ? item.get<std::string>() : item.dump());
+                }
+            } else {
+                AddUnique(reasons, rawReason.is_string() ? rawReason.get<std::string>() : rawReason.dump());
+            }
+        }
+        return reasons;
+    }
+
+    ModuleIO ProcessCore(const std::vector<ModuleImage>& imageList, Json&& results) {
+        std::unordered_map<int, std::vector<size_t>> groups;
+        std::vector<int> groupOrder;
+
+        for (size_t i = 0; i < results.size(); ++i) {
+            const Json& entry = results.at(i);
+            if (!entry.is_object() || entry.value("type", std::string()) != "local") continue;
+            const int key = ResolveGroupKey(entry);
+            auto it = groups.find(key);
+            if (it == groups.end()) {
+                groupOrder.push_back(key);
+                groups[key].push_back(i);
+            } else {
+                it->second.push_back(i);
+            }
+        }
+
+        for (size_t i = 0; i < imageList.size(); ++i) {
+            const ModuleImage& wrap = imageList[i];
+            const int originIndex = wrap.OriginalIndex >= 0 ? wrap.OriginalIndex : static_cast<int>(i);
+            if (groups.find(originIndex) != groups.end() || groups.find(static_cast<int>(i)) != groups.end()) {
+                continue;
+            }
+            Json emptyEntry = Json::object({
+                {"type", "local"},
+                {"index", static_cast<int>(i)},
+                {"origin_index", originIndex},
+                {"transform", wrap.TransformState.ToJson()},
+                {"sample_results", Json::array()},
+                {"ok", Json()},
+                {"reason", Json()}
+            });
+            const size_t newIndex = results.size();
+            results.push_back(std::move(emptyEntry));
+            groups[originIndex].push_back(newIndex);
+            groupOrder.push_back(originIndex);
+        }
+
+        bool allOk = true;
+        std::vector<std::string> allReasons;
+
+        for (int key : groupOrder) {
+            const std::vector<size_t>& indices = groups.at(key);
+            const int detCount = CountDetections(results, indices);
+            bool existingFailed = false;
+            std::vector<std::string> combinedReasons = CollectExistingReasons(results, indices, existingFailed);
+
+            const bool moduleOk = (detCount == 0);
+            const bool groupOk = moduleOk && !existingFailed;
+            if (!moduleOk) {
+                AddUnique(combinedReasons, "检测到 " + std::to_string(detCount) + " 个缺陷");
+            }
+
+            Json reasonJson = Json();
+            if (!combinedReasons.empty()) {
+                reasonJson = Json::array();
+                for (const std::string& item : combinedReasons) {
+                    reasonJson.push_back(item);
+                }
+            }
+
+            for (size_t idx : indices) {
+                Json& entry = results.at(idx);
+                entry["ok"] = groupOk;
+                entry["reason"] = reasonJson;
+            }
+
+            if (!groupOk) {
+                allOk = false;
+            }
+            for (const std::string& item : combinedReasons) {
+                AddUnique(allReasons, item);
+            }
+        }
+
+        ScalarOutputsByName["ok"] = allOk;
+        std::string reasonText;
+        for (size_t i = 0; i < allReasons.size(); ++i) {
+            if (i > 0) reasonText += "; ";
+            reasonText += allReasons[i];
+        }
+        ScalarOutputsByName["reason"] = reasonText;
+        return ModuleIO(imageList, std::move(results), Json::array());
+    }
+};
+
 /// post_process/count_results, features/count_results
 class CountResultsModule final : public BaseModule {
 public:
@@ -3582,6 +3748,7 @@ DLCV_FLOW_REGISTER_MODULE("post_process/result_filter_advanced", ResultFilterAdv
 DLCV_FLOW_REGISTER_MODULE("features/result_filter_advanced", ResultFilterAdvancedModule)
 DLCV_FLOW_REGISTER_MODULE("post_process/region_category_check", RegionCategoryCheckModule)
 DLCV_FLOW_REGISTER_MODULE("post_process/category_count_check", CategoryCountCheckModule)
+DLCV_FLOW_REGISTER_MODULE("post_process/defect_check", DefectCheckModule)
 DLCV_FLOW_REGISTER_MODULE("post_process/count_results", CountResultsModule)
 DLCV_FLOW_REGISTER_MODULE("features/count_results", CountResultsModule)
 DLCV_FLOW_REGISTER_MODULE("post_process/text_replacement", TextReplacementModule)

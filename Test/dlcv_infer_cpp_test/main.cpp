@@ -2733,6 +2733,270 @@ int RunCategoryCountCheckSelfTest() {
     return 0;
 }
 
+json BuildDefectCheckFlow(int total) {
+    json nodes = json::array({
+        json::object({
+            {"id", 1},
+            {"order", 1},
+            {"type", "input/frontend_image"},
+            {"outputs", json::array({
+                json::object({{"type", "image_chan"}, {"links", json::array()}}),
+                json::object({{"type", "result_chan"}, {"links", json::array()}})
+            })}
+        })
+    });
+
+    if (total <= 0) {
+        nodes[0]["outputs"][0]["links"].push_back(901);
+        nodes[0]["outputs"][1]["links"].push_back(902);
+    } else {
+        json mergeInputs = json::array();
+        for (int i = 0; i < total; ++i) {
+            const int imageInputLink = 100 + i * 2;
+            const int resultInputLink = imageInputLink + 1;
+            const int imageOutputLink = 200 + i * 2;
+            const int resultOutputLink = imageOutputLink + 1;
+            nodes[0]["outputs"][0]["links"].push_back(imageInputLink);
+            nodes[0]["outputs"][1]["links"].push_back(resultInputLink);
+            nodes.push_back(json::object({
+                {"id", 2 + i},
+                {"order", 2 + i},
+                {"type", "input/build_results"},
+                {"properties", json::object({
+                    {"category_id", 1},
+                    {"category_name", "缺陷"},
+                    {"score", 0.99},
+                    {"bbox_x", 10.0 + i * 30.0},
+                    {"bbox_y", 10.0},
+                    {"bbox_w", 20.0},
+                    {"bbox_h", 20.0}
+                })},
+                {"inputs", json::array({
+                    json::object({{"type", "image_chan"}, {"link", imageInputLink}}),
+                    json::object({{"type", "result_chan"}, {"link", resultInputLink}})
+                })},
+                {"outputs", json::array({
+                    json::object({{"type", "image_chan"}, {"links", json::array({imageOutputLink})}}),
+                    json::object({{"type", "result_chan"}, {"links", json::array({resultOutputLink})}})
+                })}
+            }));
+            mergeInputs.push_back(json::object({{"type", "image_chan"}, {"link", imageOutputLink}}));
+            mergeInputs.push_back(json::object({{"type", "result_chan"}, {"link", resultOutputLink}}));
+        }
+        nodes.push_back(json::object({
+            {"id", 100},
+            {"order", 100},
+            {"type", "post_process/merge_results"},
+            {"inputs", std::move(mergeInputs)},
+            {"outputs", json::array({
+                json::object({{"type", "image_chan"}, {"links", json::array({901})}}),
+                json::object({{"type", "result_chan"}, {"links", json::array({902})}})
+            })}
+        }));
+    }
+
+    nodes.push_back(json::object({
+        {"id", 101},
+        {"order", 101},
+        {"type", "post_process/defect_check"},
+        {"properties", json::object()},
+        {"inputs", json::array({
+            json::object({{"type", "image_chan"}, {"link", 901}}),
+            json::object({{"type", "result_chan"}, {"link", 902}})
+        })},
+        {"outputs", json::array({
+            json::object({{"type", "image_chan"}, {"links", json::array({301})}}),
+            json::object({{"type", "result_chan"}, {"links", json::array({302})}})
+        })}
+    }));
+    nodes.push_back(json::object({
+        {"id", 102},
+        {"order", 102},
+        {"type", "output/return_json"},
+        {"inputs", json::array({
+            json::object({{"type", "image_chan"}, {"link", 301}}),
+            json::object({{"type", "result_chan"}, {"link", 302}})
+        })},
+        {"outputs", json::array()}
+    }));
+    return json::object({{"nodes", std::move(nodes)}});
+}
+
+bool RunDefectCheckFlowCase(
+    int total,
+    bool expectedOk,
+    const std::string& expectedReason,
+    std::string& error) {
+    const std::string tempDir = BuildTempRectCorrectionDir();
+    const std::string flowPath = JoinPathA(tempDir, "defect_check.json");
+    {
+        std::ofstream ofs(flowPath, std::ios::binary);
+        if (!ofs) {
+            error = "cannot write temp flow file";
+            return false;
+        }
+        ofs << BuildDefectCheckFlow(total).dump(2);
+    }
+
+    try {
+        dlcv_infer::flow::FlowGraphModel model;
+        const json loadReport = model.Load(flowPath, 0);
+        if (!loadReport.is_object() || loadReport.value("code", 1) != 0) {
+            error = std::string("flow load failed: ") + loadReport.dump();
+            DeleteFileA(flowPath.c_str());
+            return false;
+        }
+
+        cv::Mat image(128, 128, CV_8UC3, cv::Scalar(16, 32, 48));
+        const json parsed = model.InferOneOutJson(image, json::object());
+        const std::string outJson = parsed.dump();
+        bool actualOk = true;
+        std::vector<std::string> reasons;
+        if (!ReadCategoryCheckStatus(parsed, 0, actualOk, reasons)) {
+            error = std::string("missing ok/reason in output json: ") + outJson;
+            DeleteFileA(flowPath.c_str());
+            return false;
+        }
+        if (actualOk != expectedOk) {
+            error = std::string("unexpected ok flag: ") + outJson;
+            DeleteFileA(flowPath.c_str());
+            return false;
+        }
+        if (!expectedReason.empty() &&
+            std::find(reasons.begin(), reasons.end(), expectedReason) == reasons.end()) {
+            error = std::string("missing expected reason: ") + expectedReason + " in " + outJson;
+            DeleteFileA(flowPath.c_str());
+            return false;
+        }
+        if (expectedReason.empty() && !reasons.empty()) {
+            error = std::string("unexpected reason when OK: ") + outJson;
+            DeleteFileA(flowPath.c_str());
+            return false;
+        }
+    } catch (const std::exception& ex) {
+        error = ex.what();
+        DeleteFileA(flowPath.c_str());
+        return false;
+    }
+
+    DeleteFileA(flowPath.c_str());
+    return true;
+}
+
+int RunDefectCheckSelfTest() {
+    auto fail = [](const std::string& message) -> int {
+        PrintUtf8Line("defect_check selftest failed: " + message);
+        return 1;
+    };
+
+    auto factory = dlcv_infer::flow::ModuleRegistry::Get("post_process/defect_check");
+    if (!factory) {
+        return fail("post_process/defect_check not registered");
+    }
+
+    // 1. 直接模块：0检出OK、有检出NG、同origin_index汇总、粘性ok=false、空结果补齐
+    cv::Mat img0(64, 64, CV_8UC3, cv::Scalar(0, 0, 0));
+    cv::Mat img1(64, 64, CV_8UC3, cv::Scalar(0, 0, 0));
+    std::vector<dlcv_infer::flow::ModuleImage> singleImg{
+        dlcv_infer::flow::ModuleImage(img0, img0, dlcv_infer::flow::TransformationState(64, 64), 0)
+    };
+    auto mod = factory(1, "", json::object(), nullptr);
+
+    auto ioOk = mod->Process(singleImg, json::array({
+        json::object({{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", json::array()}})
+    }));
+    if (ioOk.ResultList.at(0).at("ok").get<bool>() != true || !ioOk.ResultList.at(0).at("reason").is_null() ||
+        mod->ScalarOutputsByName.at("ok").get<bool>() != true ||
+        mod->ScalarOutputsByName.at("reason").get<std::string>() != "") {
+        return fail("empty detection should be OK with null reason");
+    }
+
+    auto ioNg = mod->Process(singleImg, json::array({
+        json::object({{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", json::array({
+            json::object({{"category_name", "划痕"}, {"score", 0.9}, {"bbox", {10, 10, 20, 20}}}),
+            json::object({{"category_name", "黑点"}, {"score", 0.8}, {"bbox", {30, 30, 40, 40}}})
+        })}})
+    }));
+    if (ioNg.ResultList.at(0).at("ok").get<bool>() != false ||
+        ioNg.ResultList.at(0).at("reason") != json::array({"检测到 2 个缺陷"}) ||
+        mod->ScalarOutputsByName.at("ok").get<bool>() != false ||
+        mod->ScalarOutputsByName.at("reason").get<std::string>() != "检测到 2 个缺陷") {
+        return fail("detections should produce NG with reason");
+    }
+
+    auto ioGrouped = mod->Process(singleImg, json::array({
+        json::object({{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", json::array()}}),
+        json::object({{"type", "local"}, {"index", 1}, {"origin_index", 0}, {"sample_results", json::array({
+            json::object({{"category_name", "污渍"}, {"score", 0.9}, {"bbox", {10, 10, 20, 20}}})
+        })}})
+    }));
+    if (ioGrouped.ResultList.at(0).at("ok").get<bool>() != false ||
+        ioGrouped.ResultList.at(1).at("ok").get<bool>() != false) {
+        return fail("grouped entries should share NG");
+    }
+
+    auto ioSticky = mod->Process(singleImg, json::array({
+        json::object({
+            {"type", "local"}, {"index", 0}, {"origin_index", 0},
+            {"sample_results", json::array()}, {"ok", false}, {"reason", json::array({"上游失败"})}
+        })
+    }));
+    if (ioSticky.ResultList.at(0).at("ok").get<bool>() != false ||
+        ioSticky.ResultList.at(0).at("reason") != json::array({"上游失败"}) ||
+        mod->ScalarOutputsByName.at("ok").get<bool>() != false ||
+        mod->ScalarOutputsByName.at("reason").get<std::string>() != "上游失败") {
+        return fail("sticky ok=false should be preserved");
+    }
+
+    auto ioStickyNg = mod->Process(singleImg, json::array({
+        json::object({
+            {"type", "local"}, {"index", 0}, {"origin_index", 0},
+            {"sample_results", json::array({json::object({{"category_name", "裂纹"}, {"score", 0.9}, {"bbox", {1, 1, 5, 5}}})})},
+            {"ok", false}, {"reason", json::array({"上游失败"})}
+        })
+    }));
+    if (ioStickyNg.ResultList.at(0).at("ok").get<bool>() != false ||
+        ioStickyNg.ResultList.at(0).at("reason") != json::array({"上游失败", "检测到 1 个缺陷"}) ||
+        mod->ScalarOutputsByName.at("reason").get<std::string>() != "上游失败; 检测到 1 个缺陷") {
+        return fail("sticky ok=false with defect should append reason");
+    }
+
+    auto ioMissing = mod->Process(singleImg, json::array());
+    if (ioMissing.ResultList.size() != 1 || ioMissing.ResultList.at(0).at("ok").get<bool>() != true) {
+        return fail("missing entry should be padded as OK");
+    }
+
+    auto ioEmptyAll = mod->Process({}, json::array());
+    if (!ioEmptyAll.ImageList.empty() || !ioEmptyAll.ResultList.empty() ||
+        mod->ScalarOutputsByName.at("ok").get<bool>() != true ||
+        mod->ScalarOutputsByName.at("reason").get<std::string>() != "") {
+        return fail("both empty inputs should return empty and scalar ok=true");
+    }
+
+    std::vector<dlcv_infer::flow::ModuleImage> twoImgs{
+        dlcv_infer::flow::ModuleImage(img0, img0, dlcv_infer::flow::TransformationState(64, 64), 0),
+        dlcv_infer::flow::ModuleImage(img1, img1, dlcv_infer::flow::TransformationState(64, 64), 1)
+    };
+    auto ioBatch = mod->Process(twoImgs, json::array({
+        json::object({{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", json::array({
+            json::object({{"category_name", "毛刺"}, {"score", 0.9}, {"bbox", {1, 1, 5, 5}}})
+        })}}),
+        json::object({{"type", "local"}, {"index", 1}, {"origin_index", 1}, {"sample_results", json::array()}})
+    }));
+    if (ioBatch.ResultList.at(0).at("ok").get<bool>() != false ||
+        ioBatch.ResultList.at(1).at("ok").get<bool>() != true) {
+        return fail("batch images should be evaluated independently");
+    }
+
+    // 2. 完整流程图端到端验证（0缺陷 OK / 2缺陷 NG）
+    std::string error;
+    if (!RunDefectCheckFlowCase(0, true, std::string(), error)) return fail(error);
+    if (!RunDefectCheckFlowCase(2, false, "检测到 2 个缺陷", error)) return fail(error);
+
+    PrintUtf8Line("defect_check selftest passed");
+    return 0;
+}
+
 json BuildImageGenerationExpandFlow(const std::string& saveDir,
                                     const std::string& suffix,
                                     const json& cropProperties,
@@ -5968,6 +6232,10 @@ int wmain(int argc, wchar_t* argv[]) {
 
     if (argc >= 2 && std::wstring(argv[1]) == L"category-count-check-selftest") {
         return RunCategoryCountCheckSelfTest();
+    }
+
+    if (argc >= 2 && std::wstring(argv[1]) == L"defect-check-selftest") {
+        return RunDefectCheckSelfTest();
     }
 
     if (argc >= 2 && std::wstring(argv[1]) == L"image-generation-expand-selftest") {

@@ -264,6 +264,11 @@ namespace DlcvCSharpTest
                     return RunCategoryCountCheckSelfTest();
                 }
 
+                if (args != null && args.Length >= 1 && string.Equals(args[0], "defect-check-selftest", StringComparison.OrdinalIgnoreCase))
+                {
+                    return DefectCheckSelfTest.Run();
+                }
+
                 if (args != null && args.Length >= 1 && string.Equals(args[0], "merge-results-shared-source-selftest", StringComparison.OrdinalIgnoreCase))
                 {
                     return RunMergeResultsSharedSourceSelfTest();
@@ -1343,6 +1348,7 @@ namespace DlcvCSharpTest
                 new UnifiedTestCase("检测框重复结果过滤", RunBBoxIoUDedupSelfTest),
                 new UnifiedTestCase("结果数量检查", RunCountResultsSelfTest),
                 new UnifiedTestCase("类别数量检查", RunCategoryCountCheckSelfTest),
+                new UnifiedTestCase("缺陷判定模块", DefectCheckSelfTest.Run),
                 new UnifiedTestCase("结果合并同源图复用", RunMergeResultsSharedSourceSelfTest),
                 new UnifiedTestCase("模板数量优先级", RunTemplateCountPrioritySelfTest),
                 new UnifiedTestCase("生成图扩展", RunImageGenerationExpandSelfTest),
