@@ -225,7 +225,33 @@ namespace DlcvCSharpTest
                 var ioRbox = RunCase(new JArray { rboxBody });
                 var detsRbox = (JArray)ioRbox.ResultList[0]["sample_results"];
                 Require(detsRbox.Count == 3, "旋转框 0 焊盘应生成 2 个旋转框焊盘");
-                Require(((JArray)detsRbox[1]["bbox"]).Count == 5 && detsRbox[1]["with_angle"].Value<bool>(), "旋转框输出格式错误");
+                var rbPadBb = (JArray)detsRbox[1]["bbox"];
+                Require(rbPadBb.Count == 5 && detsRbox[1]["with_angle"].Value<bool>(), "旋转框输出格式错误");
+                Require(rbPadBb[2].Value<double>() >= rbPadBb[3].Value<double>() &&
+                        rbPadBb[4].Value<double>() >= -Math.PI * 0.5 - 1e-6 &&
+                        rbPadBb[4].Value<double>() < Math.PI * 0.5, "旋转框未满足 le90 规范");
+
+                // 8b. 斜向单侧旋转框精确镜像保尺寸
+                var tiltRbBody = new JObject
+                {
+                    ["category_id"] = 1, ["category_name"] = "noumenon", ["score"] = 0.95,
+                    ["bbox"] = new JArray(100.0, 100.0, 36.0, 20.0, 0.55),
+                    ["with_bbox"] = true, ["with_angle"] = true, ["angle"] = 0.55, ["with_mask"] = false
+                };
+                var tiltRbPad = new JObject
+                {
+                    ["category_id"] = 2, ["category_name"] = "pad", ["score"] = 0.91,
+                    ["bbox"] = new JArray(120.0, 112.0, 24.0, 10.5, -0.95),
+                    ["with_bbox"] = true, ["with_angle"] = true, ["angle"] = -0.95, ["with_mask"] = false
+                };
+                var ioTiltRb = RunCase(new JArray { tiltRbBody, tiltRbPad });
+                var detsTiltRb = (JArray)ioTiltRb.ResultList[0]["sample_results"];
+                Require(detsTiltRb.Count == 3, "斜向单旋转框应生成镜像焊盘");
+                var genRb = (JArray)detsTiltRb[2]["bbox"];
+                Require(Math.Abs(genRb[2].Value<double>() - 24.0) <= 1e-4 &&
+                        Math.Abs(genRb[3].Value<double>() - 10.5) <= 1e-4 &&
+                        genRb[4].Value<double>() >= -Math.PI * 0.5 - 1e-6 &&
+                        genRb[4].Value<double>() < Math.PI * 0.5, "斜向单旋转框镜像未保持原尺寸或 le90 规范");
 
                 // 9. 多边形输入生成四点 polygon 输出
                 var polyBody = new JObject

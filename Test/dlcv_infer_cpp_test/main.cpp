@@ -3287,6 +3287,35 @@ int RunPadPostProcessSelfTest() {
     if (rboxDets.size() != 3 || rboxDets.at(1).at("bbox").size() != 5 || !rboxDets.at(1).value("with_angle", false)) {
         return fail("rbox output format invalid");
     }
+    if (rboxDets.at(1).at("bbox").at(2).get<double>() < rboxDets.at(1).at("bbox").at(3).get<double>() ||
+        rboxDets.at(1).at("bbox").at(4).get<double>() < -1.570797 ||
+        rboxDets.at(1).at("bbox").at(4).get<double>() >= 1.570797) {
+        return fail("rbox le90 normalization invalid");
+    }
+
+    auto ioTiltRb = runCase(
+        json::array({
+            json::object({
+                {"category_id", 1}, {"category_name", "noumenon"}, {"score", 0.95},
+                {"bbox", json::array({100.0, 100.0, 36.0, 20.0, 0.55})},
+                {"with_bbox", true}, {"with_angle", true}, {"angle", 0.55}, {"with_mask", false}
+            }),
+            json::object({
+                {"category_id", 2}, {"category_name", "pad"}, {"score", 0.91},
+                {"bbox", json::array({120.0, 112.0, 24.0, 10.5, -0.95})},
+                {"with_bbox", true}, {"with_angle", true}, {"angle", -0.95}, {"with_mask", false}
+            })
+        }),
+        "电容", json::object(), 200, 200);
+    const json& tiltRbDets = ioTiltRb.ResultList.at(0).at("sample_results");
+    if (tiltRbDets.size() != 3) return fail("tilted single rbox should add mirrored pad");
+    const json& genTiltRb = tiltRbDets.at(2).at("bbox");
+    if (std::abs(genTiltRb.at(2).get<double>() - 24.0) > 1e-4 ||
+        std::abs(genTiltRb.at(3).get<double>() - 10.5) > 1e-4 ||
+        genTiltRb.at(4).get<double>() < -1.570797 ||
+        genTiltRb.at(4).get<double>() >= 1.570797) {
+        return fail("tilted single rbox exact size or le90 invalid");
+    }
 
     auto ioPoly = runCase(
         json::array({

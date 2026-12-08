@@ -828,7 +828,10 @@ namespace DlcvModules
             double u0,
             double u1,
             double v0,
-            double v1)
+            double v1,
+            bool hasRboxOverride = false,
+            Point2d rboxCenter = default(Point2d),
+            double rboxAngleRad = 0.0)
         {
             double minX = quad[0].X, maxX = quad[0].X;
             double minY = quad[0].Y, maxY = quad[0].Y;
@@ -920,22 +923,40 @@ namespace DlcvModules
 
             if (useRbox)
             {
-                double cx = 0.0, cy = 0.0;
-                for (int i = 0; i < 4; i++)
+                double cx, cy;
+                if (hasRboxOverride)
                 {
-                    cx += quad[i].X;
-                    cy += quad[i].Y;
+                    cx = rboxCenter.X;
+                    cy = rboxCenter.Y;
                 }
-                cx *= 0.25;
-                cy *= 0.25;
+                else
+                {
+                    cx = 0.0;
+                    cy = 0.0;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        cx += quad[i].X;
+                        cy += quad[i].Y;
+                    }
+                    cx *= 0.25;
+                    cy *= 0.25;
+                }
                 if (hasImageSize)
                 {
                     cx = Math.Min(Math.Max(cx, 0.0), imgW);
                     cy = Math.Min(Math.Max(cy, 0.0), imgH);
                 }
-                double angRad = NormalizeAngleLe90Rad(Math.Atan2(uAxis.Y, uAxis.X));
                 double rw = Math.Max(1.0, uLen);
                 double rh = Math.Max(1.0, vLen);
+                double rawAng = hasRboxOverride ? rboxAngleRad : Math.Atan2(uAxis.Y, uAxis.X);
+                if (rw < rh)
+                {
+                    double tmp = rw;
+                    rw = rh;
+                    rh = tmp;
+                    rawAng += Math.PI * 0.5;
+                }
+                double angRad = NormalizeAngleLe90Rad(rawAng);
                 return new JObject
                 {
                     ["category_id"] = padCategoryId,
@@ -1244,11 +1265,51 @@ namespace DlcvModules
                     double padScore = SafeScore(refInfo.Pad.Det, 1.0);
                     if (padScore <= 0.0) padScore = 1.0;
 
+                    double outULen = Math.Abs(u1 - u0);
+                    double outVLen = Math.Max(1.0, Math.Abs(refInfo.VMax - refInfo.VMin));
+                    bool hasRboxOverride = false;
+                    Point2d rboxCenter = default(Point2d);
+                    double rboxAngleRad = 0.0;
+                    if (refUseRbox)
+                    {
+                        RotatedRect refRect = refInfo.Pad.Rect;
+                        double prw = Math.Max(1.0, (double)refRect.Size.Width);
+                        double prh = Math.Max(1.0, (double)refRect.Size.Height);
+                        double pangRad = refRect.Angle * Math.PI / 180.0;
+                        var relPc = new Point2d(refInfo.Pad.Center.X - body.Center.X, refInfo.Pad.Center.Y - body.Center.Y);
+                        double pcU = Dot(relPc, body.UAxis);
+                        double pcV = Dot(relPc, body.VAxis);
+                        double newU;
+                        if (body.PosPads.Count > 0)
+                        {
+                            double overlap = Math.Max(0.0, body.Length * 0.5 - refInfo.UMin);
+                            newU = -(pcU + overlap);
+                        }
+                        else
+                        {
+                            double overlap = Math.Max(0.0, body.Length * 0.5 - (-refInfo.UMax));
+                            newU = (-pcU) + overlap;
+                        }
+                        rboxCenter = new Point2d(
+                            body.Center.X + newU * body.UAxis.X + pcV * body.VAxis.X,
+                            body.Center.Y + newU * body.UAxis.Y + pcV * body.VAxis.Y);
+                        var refDir = new Point2d(Math.Cos(pangRad), Math.Sin(pangRad));
+                        double duDir = Dot(refDir, body.UAxis);
+                        double dvDir = Dot(refDir, body.VAxis);
+                        var reflDir = new Point2d(
+                            (-duDir) * body.UAxis.X + dvDir * body.VAxis.X,
+                            (-duDir) * body.UAxis.Y + dvDir * body.VAxis.Y);
+                        rboxAngleRad = Math.Atan2(reflDir.Y, reflDir.X);
+                        outULen = prw;
+                        outVLen = prh;
+                        hasRboxOverride = true;
+                    }
+
                     JObject newDet = BuildPadDetection(
                         quad,
                         body.UAxis,
-                        Math.Abs(u1 - u0),
-                        Math.Max(1.0, Math.Abs(refInfo.VMax - refInfo.VMin)),
+                        outULen,
+                        outVLen,
                         padCategory,
                         cid,
                         padScore,
@@ -1263,7 +1324,10 @@ namespace DlcvModules
                         u0,
                         u1,
                         refInfo.VMin,
-                        refInfo.VMax);
+                        refInfo.VMax,
+                        hasRboxOverride,
+                        rboxCenter,
+                        rboxAngleRad);
                     if (newDet != null) generated.Add(newDet);
                 }
                 else

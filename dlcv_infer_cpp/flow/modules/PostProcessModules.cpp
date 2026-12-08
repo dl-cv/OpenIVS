@@ -4452,7 +4452,10 @@ private:
         double u1,
         double v0,
         double v1,
-        Json& outDet
+        Json& outDet,
+        bool hasRboxOverride = false,
+        const cv::Point2d& rboxCenter = cv::Point2d(),
+        double rboxAngleRad = 0.0
     ) {
         double minX = quad[0].x, maxX = quad[0].x;
         double minY = quad[0].y, maxY = quad[0].y;
@@ -4529,19 +4532,29 @@ private:
 
         if (useRbox) {
             double cx = 0.0, cy = 0.0;
-            for (int i = 0; i < 4; i++) {
-                cx += quad[i].x;
-                cy += quad[i].y;
+            if (hasRboxOverride) {
+                cx = rboxCenter.x;
+                cy = rboxCenter.y;
+            } else {
+                for (int i = 0; i < 4; i++) {
+                    cx += quad[i].x;
+                    cy += quad[i].y;
+                }
+                cx *= 0.25;
+                cy *= 0.25;
             }
-            cx *= 0.25;
-            cy *= 0.25;
             if (hasImageSize) {
                 cx = std::min(std::max(cx, 0.0), static_cast<double>(imgW));
                 cy = std::min(std::max(cy, 0.0), static_cast<double>(imgH));
             }
-            const double angRad = NormalizeAngleLe90Rad(std::atan2(uAxis.y, uAxis.x));
-            const double rw = std::max(1.0, uLen);
-            const double rh = std::max(1.0, vLen);
+            double rw = std::max(1.0, uLen);
+            double rh = std::max(1.0, vLen);
+            double rawAng = hasRboxOverride ? rboxAngleRad : std::atan2(uAxis.y, uAxis.x);
+            if (rw < rh) {
+                std::swap(rw, rh);
+                rawAng += kPi * 0.5;
+            }
+            const double angRad = NormalizeAngleLe90Rad(rawAng);
             outDet = Json::object({
                 {"category_id", padCategoryId},
                 {"category_name", padCategory},
@@ -4806,12 +4819,44 @@ private:
                 double padScore = SafeScore(refInfo->pad.det, 1.0);
                 if (padScore <= 0.0) padScore = 1.0;
 
+                double outULen = std::abs(u1 - u0);
+                double outVLen = std::max(1.0, std::abs(refInfo->vMax - refInfo->vMin));
+                bool hasRboxOverride = false;
+                cv::Point2d rboxCenter;
+                double rboxAngleRad = 0.0;
+                if (refUseRbox) {
+                    const cv::RotatedRect& refRect = refInfo->pad.rect;
+                    const double prw = std::max(1.0, static_cast<double>(refRect.size.width));
+                    const double prh = std::max(1.0, static_cast<double>(refRect.size.height));
+                    const double pangRad = static_cast<double>(refRect.angle) * kPi / 180.0;
+                    const cv::Point2d relPc = refInfo->pad.center - body.center;
+                    const double pcU = Dot(relPc, body.uAxis);
+                    const double pcV = Dot(relPc, body.vAxis);
+                    double newU = 0.0;
+                    if (!body.posPads.empty()) {
+                        const double overlap = std::max(0.0, body.length * 0.5 - refInfo->uMin);
+                        newU = -(pcU + overlap);
+                    } else {
+                        const double overlap = std::max(0.0, body.length * 0.5 - (-refInfo->uMax));
+                        newU = (-pcU) + overlap;
+                    }
+                    rboxCenter = body.center + newU * body.uAxis + pcV * body.vAxis;
+                    const cv::Point2d refDir(std::cos(pangRad), std::sin(pangRad));
+                    const double duDir = Dot(refDir, body.uAxis);
+                    const double dvDir = Dot(refDir, body.vAxis);
+                    const cv::Point2d reflDir = (-duDir) * body.uAxis + dvDir * body.vAxis;
+                    rboxAngleRad = std::atan2(reflDir.y, reflDir.x);
+                    outULen = prw;
+                    outVLen = prh;
+                    hasRboxOverride = true;
+                }
+
                 Json newDet;
                 if (BuildPadDetection(
                     quad,
                     body.uAxis,
-                    std::abs(u1 - u0),
-                    std::max(1.0, std::abs(refInfo->vMax - refInfo->vMin)),
+                    outULen,
+                    outVLen,
                     padCategory,
                     cid,
                     padScore,
@@ -4827,7 +4872,10 @@ private:
                     u1,
                     refInfo->vMin,
                     refInfo->vMax,
-                    newDet)) {
+                    newDet,
+                    hasRboxOverride,
+                    rboxCenter,
+                    rboxAngleRad)) {
                     generated.push_back(std::move(newDet));
                 }
             } else {
