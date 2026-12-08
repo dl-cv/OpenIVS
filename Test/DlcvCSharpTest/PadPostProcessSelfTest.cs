@@ -310,7 +310,80 @@ namespace DlcvCSharpTest
                     Require(((JArray)ioTrans.ResultList[0]["sample_results"]).Count == 3, "transform 优先匹配电容应补全 2 个焊盘");
                 }
 
-                // 12. FlowGraphModel 端到端流程图执行
+                // 12. 浮点 bbox + ceil-floor 1:1 掩码贴合与重叠保宽
+                Func<string, double, double, double, double, int, int, int, int, JObject> makeFloatSubMask =
+                    (cat, bx1, by1, bx2, by2, fx0, fy0, fx1, fy1) =>
+                    {
+                        int mx1 = (int)Math.Floor(bx1);
+                        int my1 = (int)Math.Floor(by1);
+                        int mx2 = (int)Math.Ceiling(bx2);
+                        int my2 = (int)Math.Ceiling(by2);
+                        int mw = Math.Max(1, mx2 - mx1);
+                        int mh = Math.Max(1, my2 - my1);
+                        using (var subMask = new Mat(mh, mw, MatType.CV_8UC1, Scalar.Black))
+                        {
+                            Cv2.Rectangle(
+                                subMask,
+                                new Rect(fx0 - mx1, fy0 - my1, fx1 - fx0, fy1 - fy0),
+                                Scalar.All(255),
+                                -1);
+                            int area = Cv2.CountNonZero(subMask);
+                            return new JObject
+                            {
+                                ["category_id"] = cat == "noumenon" ? 1 : 2,
+                                ["category_name"] = cat,
+                                ["score"] = 0.9,
+                                ["area"] = area,
+                                ["bbox"] = new JArray(bx1, by1, bx2 - bx1, by2 - by1),
+                                ["with_bbox"] = true,
+                                ["with_angle"] = false,
+                                ["angle"] = -100.0,
+                                ["with_mask"] = true,
+                                ["mask_rle"] = MaskRleUtils.MatToMaskInfo(subMask)
+                            };
+                        }
+                    };
+
+                var ioFlushH = RunCase(
+                    new JArray
+                    {
+                        makeFloatSubMask("noumenon", 14.72, 15.99, 52.18, 37.14, 15, 16, 52, 37),
+                        makeFloatSubMask("pad", 5.59, 13.69, 15.23, 39.68, 6, 14, 15, 40)
+                    },
+                    "电容", null, 68, 60);
+                var detsFlushH = (JArray)ioFlushH.ResultList[0]["sample_results"];
+                Require(detsFlushH.Count == 3, "浮点水平单焊盘应补成3个");
+                var bbFlushH = (JArray)detsFlushH[2]["bbox"];
+                Require(Math.Abs(bbFlushH[0].Value<double>() - 52.0) <= 0.5 &&
+                        Math.Abs(bbFlushH[2].Value<double>() - 9.0) <= 0.5 &&
+                        Math.Abs(bbFlushH[3].Value<double>() - 26.0) <= 0.5, "浮点水平镜像焊盘位置或尺寸有误");
+
+                var ioFlushV = RunCase(
+                    new JArray
+                    {
+                        makeFloatSubMask("noumenon", 36.24, 10.62, 56.84, 48.37, 36, 11, 57, 48),
+                        makeFloatSubMask("pad", 33.15, 47.59, 60.18, 58.92, 33, 48, 60, 59)
+                    },
+                    "电容", null, 68, 67);
+                var detsFlushV = (JArray)ioFlushV.ResultList[0]["sample_results"];
+                var bbFlushV = (JArray)detsFlushV[2]["bbox"];
+                Require(Math.Abs(bbFlushV[1].Value<double>() - 0.0) <= 0.1 &&
+                        Math.Abs(bbFlushV[2].Value<double>() - 27.0) <= 0.1 &&
+                        Math.Abs(bbFlushV[3].Value<double>() - 11.0) <= 0.1, "浮点竖直镜像焊盘未紧贴主体或高度缩小");
+
+                var ioOverlap = RunCase(
+                    new JArray
+                    {
+                        makeFloatSubMask("noumenon", 40.0, 40.0, 80.0, 60.0, 40, 40, 80, 60),
+                        makeFloatSubMask("pad", 32.0, 38.0, 42.0, 62.0, 32, 38, 42, 62)
+                    },
+                    "电容", null, 120, 100);
+                var detsOverlap = (JArray)ioOverlap.ResultList[0]["sample_results"];
+                var bbOverlap = (JArray)detsOverlap[2]["bbox"];
+                Require(Math.Abs(bbOverlap[0].Value<double>() - 80.0) <= 0.1 &&
+                        Math.Abs(bbOverlap[2].Value<double>() - 10.0) <= 0.1, "重叠镜像焊盘未保持原宽度");
+
+                // 13. FlowGraphModel 端到端流程图执行
                 RunFlowGraphCase();
 
                 Console.WriteLine("PadPostProcess 自测全部通过");

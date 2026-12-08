@@ -4243,20 +4243,10 @@ private:
                 try {
                     cv::Mat decoded = MaskInfoToMat(det.at("mask_rle"));
                     if (!decoded.empty()) {
-                        cv::Mat work = decoded;
-                        const int tgtW = std::max(1, static_cast<int>(std::llround(bwRaw)));
-                        const int tgtH = std::max(1, static_cast<int>(std::llround(bhRaw)));
-                        if (decoded.cols != tgtW || decoded.rows != tgtH) {
-                            cv::Mat f32;
-                            cv::Mat resizedF32;
-                            decoded.convertTo(f32, CV_32FC1);
-                            cv::resize(f32, resizedF32, cv::Size(tgtW, tgtH), 0.0, 0.0, cv::INTER_LINEAR);
-                            cv::Mat bin;
-                            cv::threshold(resizedF32, bin, 153.0, 255.0, cv::THRESH_BINARY);
-                            bin.convertTo(work, CV_8UC1);
-                        }
+                        cv::Mat bin;
+                        cv::threshold(decoded, bin, 127.0, 255.0, cv::THRESH_BINARY);
                         std::vector<std::vector<cv::Point>> contours;
-                        cv::findContours(work, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
+                        cv::findContours(bin, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
                         if (!contours.empty()) {
                             size_t bestIdx = 0;
                             double bestArea = cv::contourArea(contours[0]);
@@ -4268,14 +4258,36 @@ private:
                                 }
                             }
                             if (!contours[bestIdx].empty()) {
+                                const int mw = std::max(1, decoded.cols);
+                                const int mh = std::max(1, decoded.rows);
+                                const double fx1 = std::floor(bx);
+                                const double fy1 = std::floor(by);
+                                const double cx2 = std::ceil(bx + bwRaw);
+                                const double cy2 = std::ceil(by + bhRaw);
+                                double ox = bx, oy = by, sx = bwRaw / mw, sy = bhRaw / mh;
+                                if (mw == std::max(1, static_cast<int>(cx2 - fx1)) &&
+                                    mh == std::max(1, static_cast<int>(cy2 - fy1))) {
+                                    ox = fx1;
+                                    oy = fy1;
+                                    sx = 1.0;
+                                    sy = 1.0;
+                                }
+
                                 std::vector<cv::Point2f> pts;
                                 pts.reserve(contours[bestIdx].size());
                                 for (const auto& p : contours[bestIdx]) {
-                                    pts.emplace_back(static_cast<float>(p.x + bx), static_cast<float>(p.y + by));
+                                    pts.emplace_back(
+                                        static_cast<float>(ox + (p.x + 0.5) * sx),
+                                        static_cast<float>(oy + (p.y + 0.5) * sy));
                                 }
                                 cv::RotatedRect rr = cv::minAreaRect(pts);
-                                if (rr.size.width > 0.0f && rr.size.height > 0.0f) {
-                                    rect = rr;
+                                const double rad = static_cast<double>(rr.angle) * kPi / 180.0;
+                                const double stepW = std::hypot(sx * std::cos(rad), sy * std::sin(rad));
+                                const double stepH = std::hypot(sx * std::sin(rad), sy * std::cos(rad));
+                                const float rwAdj = static_cast<float>(rr.size.width + stepW);
+                                const float rhAdj = static_cast<float>(rr.size.height + stepH);
+                                if (rwAdj > 0.0f && rhAdj > 0.0f) {
+                                    rect = cv::RotatedRect(rr.center, cv::Size2f(rwAdj, rhAdj), rr.angle);
                                     return true;
                                 }
                             }
@@ -4434,6 +4446,12 @@ private:
         bool hasImageSize,
         int imgW,
         int imgH,
+        const cv::Point2d& nc,
+        const cv::Point2d& vAxis,
+        double u0,
+        double u1,
+        double v0,
+        double v1,
         Json& outDet
     ) {
         double minX = quad[0].x, maxX = quad[0].x;
@@ -4462,29 +4480,49 @@ private:
         if (useMask) {
             const int bw = x2 - x1;
             const int bh = y2 - y1;
+            const double uLo = std::min(u0, u1);
+            const double uHi = std::max(u0, u1);
+            const double vLo = std::min(v0, v1);
+            const double vHi = std::max(v0, v1);
             cv::Mat mask = cv::Mat::zeros(bh, bw, CV_8UC1);
-            std::vector<cv::Point> poly(4);
-            for (int i = 0; i < 4; i++) {
-                poly[static_cast<size_t>(i)] = cv::Point(
-                    static_cast<int>(std::llround(quad[i].x - x1)),
-                    static_cast<int>(std::llround(quad[i].y - y1)));
+            int minRx = bw, maxRx = -1, minRy = bh, maxRy = -1;
+            for (int py = 0; py < bh; py++) {
+                const double dy = y1 + py + 0.5 - nc.y;
+                uchar* rowPtr = mask.ptr<uchar>(py);
+                for (int px = 0; px < bw; px++) {
+                    const double dx = x1 + px + 0.5 - nc.x;
+                    const double u = dx * uAxis.x + dy * uAxis.y;
+                    const double v = dx * vAxis.x + dy * vAxis.y;
+                    if (u >= uLo - 1e-9 && u <= uHi + 1e-9 && v >= vLo - 1e-9 && v <= vHi + 1e-9) {
+                        rowPtr[px] = 255;
+                        if (px < minRx) minRx = px;
+                        if (px > maxRx) maxRx = px;
+                        if (py < minRy) minRy = py;
+                        if (py > maxRy) maxRy = py;
+                    }
+                }
             }
-            cv::fillConvexPoly(mask, poly, cv::Scalar(255));
-            const int area = cv::countNonZero(mask);
+            if (maxRx < minRx || maxRy < minRy) return false;
+            const int tightW = maxRx - minRx + 1;
+            const int tightH = maxRy - minRy + 1;
+            cv::Mat tightMask = mask(cv::Rect(minRx, minRy, tightW, tightH)).clone();
+            const int area = cv::countNonZero(tightMask);
             if (area <= 0) return false;
 
+            const int outX1 = x1 + minRx;
+            const int outY1 = y1 + minRy;
             outDet = Json::object({
                 {"category_id", padCategoryId},
                 {"category_name", padCategory},
                 {"score", padScore},
                 {"area", area},
-                {"bbox", Json::array({static_cast<double>(x1), static_cast<double>(y1),
-                                      static_cast<double>(bw), static_cast<double>(bh)})},
+                {"bbox", Json::array({static_cast<double>(outX1), static_cast<double>(outY1),
+                                      static_cast<double>(tightW), static_cast<double>(tightH)})},
                 {"with_bbox", true},
                 {"with_angle", false},
                 {"angle", -100.0},
                 {"with_mask", true},
-                {"mask_rle", MatToMaskInfo(mask)}
+                {"mask_rle", MatToMaskInfo(tightMask)}
             });
             return true;
         }
@@ -4745,15 +4783,16 @@ private:
                 const bool refUseRbox = !refUseMask && (useRbox || IsRotatedBoxDet(refInfo->pad.det));
                 const bool refUsePolygon = !refUseMask && !refUseRbox && (usePolygon || HasValidPolygon(refInfo->pad.det));
 
+                const double padULen = std::max(1.0, refInfo->uMax - refInfo->uMin);
                 double u0 = 0.0, u1 = 0.0;
                 if (!body.posPads.empty()) {
                     const double innerMag = std::max(body.length * 0.5, refInfo->uMin);
-                    const double outerMag = std::max(innerMag + 1.0, refInfo->uMax);
+                    const double outerMag = innerMag + padULen;
                     u0 = -outerMag;
                     u1 = -innerMag;
                 } else {
                     const double innerMag = std::max(body.length * 0.5, -refInfo->uMax);
-                    const double outerMag = std::max(innerMag + 1.0, -refInfo->uMin);
+                    const double outerMag = innerMag + padULen;
                     u0 = innerMag;
                     u1 = outerMag;
                 }
@@ -4782,6 +4821,12 @@ private:
                     hasImageSize,
                     imgW,
                     imgH,
+                    body.center,
+                    body.vAxis,
+                    u0,
+                    u1,
+                    refInfo->vMin,
+                    refInfo->vMax,
                     newDet)) {
                     generated.push_back(std::move(newDet));
                 }
@@ -4816,6 +4861,12 @@ private:
                         hasImageSize,
                         imgW,
                         imgH,
+                        body.center,
+                        body.vAxis,
+                        u0,
+                        u1,
+                        -ph * 0.5,
+                        ph * 0.5,
                         newDet)) {
                         generated.push_back(std::move(newDet));
                     }

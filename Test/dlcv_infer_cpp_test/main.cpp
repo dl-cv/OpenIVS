@@ -3350,7 +3350,74 @@ int RunPadPostProcessSelfTest() {
         }
     }
 
-    // 9. FlowGraphModel 端到端流程图验证
+    // 9. 浮点 bbox + ceil-floor 1:1 掩码贴合与重叠保宽
+    {
+        auto makeFloatSubMask = [](const std::string& cat,
+                                   double bx1, double by1, double bx2, double by2,
+                                   int fx0, int fy0, int fx1, int fy1) -> json {
+            const int mx1 = static_cast<int>(std::floor(bx1));
+            const int my1 = static_cast<int>(std::floor(by1));
+            const int mx2 = static_cast<int>(std::ceil(bx2));
+            const int my2 = static_cast<int>(std::ceil(by2));
+            const int mw = std::max(1, mx2 - mx1);
+            const int mh = std::max(1, my2 - my1);
+            cv::Mat subMask = cv::Mat::zeros(mh, mw, CV_8UC1);
+            cv::rectangle(subMask, cv::Rect(fx0 - mx1, fy0 - my1, fx1 - fx0, fy1 - fy0), cv::Scalar(255), -1);
+            const int area = cv::countNonZero(subMask);
+            return json::object({
+                {"category_id", cat == "noumenon" ? 1 : 2},
+                {"category_name", cat},
+                {"score", 0.9},
+                {"area", area},
+                {"bbox", json::array({bx1, by1, bx2 - bx1, by2 - by1})},
+                {"with_bbox", true},
+                {"with_angle", false},
+                {"angle", -100.0},
+                {"with_mask", true},
+                {"mask_rle", dlcv_infer::flow::MatToMaskInfo(subMask)}
+            });
+        };
+
+        auto ioFlushH = runCase(
+            json::array({
+                makeFloatSubMask("noumenon", 14.72, 15.99, 52.18, 37.14, 15, 16, 52, 37),
+                makeFloatSubMask("pad", 5.59, 13.69, 15.23, 39.68, 6, 14, 15, 40)
+            }),
+            "电容", json::object(), 68, 60);
+        const json& bbFlushH = ioFlushH.ResultList.at(0).at("sample_results").at(2).at("bbox");
+        if (std::abs(bbFlushH.at(0).get<double>() - 52.0) > 0.5 ||
+            std::abs(bbFlushH.at(2).get<double>() - 9.0) > 0.5 ||
+            std::abs(bbFlushH.at(3).get<double>() - 26.0) > 0.5) {
+            return fail("float horizontal submask flush check failed");
+        }
+
+        auto ioFlushV = runCase(
+            json::array({
+                makeFloatSubMask("noumenon", 36.24, 10.62, 56.84, 48.37, 36, 11, 57, 48),
+                makeFloatSubMask("pad", 33.15, 47.59, 60.18, 58.92, 33, 48, 60, 59)
+            }),
+            "电容", json::object(), 68, 67);
+        const json& bbFlushV = ioFlushV.ResultList.at(0).at("sample_results").at(2).at("bbox");
+        if (std::abs(bbFlushV.at(1).get<double>() - 0.0) > 0.1 ||
+            std::abs(bbFlushV.at(2).get<double>() - 27.0) > 0.1 ||
+            std::abs(bbFlushV.at(3).get<double>() - 11.0) > 0.1) {
+            return fail("float vertical submask flush check failed");
+        }
+
+        auto ioOverlap = runCase(
+            json::array({
+                makeFloatSubMask("noumenon", 40.0, 40.0, 80.0, 60.0, 40, 40, 80, 60),
+                makeFloatSubMask("pad", 32.0, 38.0, 42.0, 62.0, 32, 38, 42, 62)
+            }),
+            "电容", json::object(), 120, 100);
+        const json& bbOverlap = ioOverlap.ResultList.at(0).at("sample_results").at(2).at("bbox");
+        if (std::abs(bbOverlap.at(0).get<double>() - 80.0) > 0.1 ||
+            std::abs(bbOverlap.at(2).get<double>() - 10.0) > 0.1) {
+            return fail("overlap mirror width preservation failed");
+        }
+    }
+
+    // 10. FlowGraphModel 端到端流程图验证
     const std::string tempDir = BuildTempRectCorrectionDir();
     const std::string flowPath = JoinPathA(tempDir, "pad_post_process_selftest.json");
     {

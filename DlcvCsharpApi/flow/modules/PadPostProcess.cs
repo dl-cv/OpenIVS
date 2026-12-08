@@ -600,28 +600,10 @@ namespace DlcvModules
                         {
                             if (!decoded.Empty())
                             {
-                                Mat work = decoded;
-                                Mat resized = null;
-                                try
+                                using (var bin = new Mat())
                                 {
-                                    int tgtW = Math.Max(1, (int)Math.Round(bwRaw));
-                                    int tgtH = Math.Max(1, (int)Math.Round(bhRaw));
-                                    if (decoded.Width != tgtW || decoded.Height != tgtH)
-                                    {
-                                        resized = new Mat();
-                                        using (var f32 = new Mat())
-                                        using (var resizedF32 = new Mat())
-                                        using (var bin = new Mat())
-                                        {
-                                            decoded.ConvertTo(f32, MatType.CV_32FC1);
-                                            Cv2.Resize(f32, resizedF32, new Size(tgtW, tgtH), 0, 0, InterpolationFlags.Linear);
-                                            Cv2.Threshold(resizedF32, bin, 153.0, 255.0, ThresholdTypes.Binary);
-                                            bin.ConvertTo(resized, MatType.CV_8UC1);
-                                        }
-                                        work = resized;
-                                    }
-
-                                    Cv2.FindContours(work, out Point[][] contours, out _, RetrievalModes.External, ContourApproximationModes.ApproxNone);
+                                    Cv2.Threshold(decoded, bin, 127.0, 255.0, ThresholdTypes.Binary);
+                                    Cv2.FindContours(bin, out Point[][] contours, out _, RetrievalModes.External, ContourApproximationModes.ApproxNone);
                                     if (contours != null && contours.Length > 0)
                                     {
                                         Point[] largest = contours[0];
@@ -637,23 +619,48 @@ namespace DlcvModules
                                         }
                                         if (largest.Length > 0)
                                         {
+                                            int mw = Math.Max(1, decoded.Width);
+                                            int mh = Math.Max(1, decoded.Height);
+                                            double fx1 = Math.Floor(bx);
+                                            double fy1 = Math.Floor(by);
+                                            double cx2 = Math.Ceiling(bx + bwRaw);
+                                            double cy2 = Math.Ceiling(by + bhRaw);
+                                            double ox, oy, sx, sy;
+                                            if (mw == Math.Max(1, (int)(cx2 - fx1)) && mh == Math.Max(1, (int)(cy2 - fy1)))
+                                            {
+                                                ox = fx1;
+                                                oy = fy1;
+                                                sx = 1.0;
+                                                sy = 1.0;
+                                            }
+                                            else
+                                            {
+                                                ox = bx;
+                                                oy = by;
+                                                sx = bwRaw / mw;
+                                                sy = bhRaw / mh;
+                                            }
+
                                             var pts = new Point2f[largest.Length];
                                             for (int i = 0; i < largest.Length; i++)
                                             {
-                                                pts[i] = new Point2f((float)(largest[i].X + bx), (float)(largest[i].Y + by));
+                                                pts[i] = new Point2f(
+                                                    (float)(ox + (largest[i].X + 0.5) * sx),
+                                                    (float)(oy + (largest[i].Y + 0.5) * sy));
                                             }
                                             RotatedRect rr = Cv2.MinAreaRect(pts);
-                                            if (rr.Size.Width > 0.0f && rr.Size.Height > 0.0f)
+                                            double rad = rr.Angle * Math.PI / 180.0;
+                                            double stepW = Math.Sqrt(Math.Pow(sx * Math.Cos(rad), 2.0) + Math.Pow(sy * Math.Sin(rad), 2.0));
+                                            double stepH = Math.Sqrt(Math.Pow(sx * Math.Sin(rad), 2.0) + Math.Pow(sy * Math.Cos(rad), 2.0));
+                                            float rwAdj = (float)(rr.Size.Width + stepW);
+                                            float rhAdj = (float)(rr.Size.Height + stepH);
+                                            if (rwAdj > 0.0f && rhAdj > 0.0f)
                                             {
-                                                rect = rr;
+                                                rect = new RotatedRect(rr.Center, new Size2f(rwAdj, rhAdj), rr.Angle);
                                                 return true;
                                             }
                                         }
                                     }
-                                }
-                                finally
-                                {
-                                    resized?.Dispose();
                                 }
                             }
                         }
@@ -815,7 +822,13 @@ namespace DlcvModules
             bool usePolygon,
             bool hasImageSize,
             int imgW,
-            int imgH)
+            int imgH,
+            Point2d nc,
+            Point2d vAxis,
+            double u0,
+            double u1,
+            double v0,
+            double v1)
         {
             double minX = quad[0].X, maxX = quad[0].X;
             double minY = quad[0].Y, maxY = quad[0].Y;
@@ -849,33 +862,59 @@ namespace DlcvModules
             {
                 int bw = x2 - x1;
                 int bh = y2 - y1;
+                double uLo = Math.Min(u0, u1);
+                double uHi = Math.Max(u0, u1);
+                double vLo = Math.Min(v0, v1);
+                double vHi = Math.Max(v0, v1);
                 using (var mask = new Mat(bh, bw, MatType.CV_8UC1, Scalar.Black))
                 {
-                    var poly = new Point[4];
-                    for (int i = 0; i < 4; i++)
+                    int minRx = bw, maxRx = -1, minRy = bh, maxRy = -1;
+                    var indexer = mask.GetGenericIndexer<byte>();
+                    for (int py = 0; py < bh; py++)
                     {
-                        poly[i] = new Point(
-                            (int)Math.Round(quad[i].X - x1, MidpointRounding.AwayFromZero),
-                            (int)Math.Round(quad[i].Y - y1, MidpointRounding.AwayFromZero));
+                        double dy = y1 + py + 0.5 - nc.Y;
+                        for (int px = 0; px < bw; px++)
+                        {
+                            double dx = x1 + px + 0.5 - nc.X;
+                            double u = dx * uAxis.X + dy * uAxis.Y;
+                            double v = dx * vAxis.X + dy * vAxis.Y;
+                            if (u >= uLo - 1e-9 && u <= uHi + 1e-9 && v >= vLo - 1e-9 && v <= vHi + 1e-9)
+                            {
+                                indexer[py, px] = 255;
+                                if (px < minRx) minRx = px;
+                                if (px > maxRx) maxRx = px;
+                                if (py < minRy) minRy = py;
+                                if (py > maxRy) maxRy = py;
+                            }
+                        }
                     }
-                    Cv2.FillConvexPoly(mask, poly, Scalar.All(255));
-                    int area = Cv2.CountNonZero(mask);
-                    if (area <= 0) return null;
 
-                    JObject maskRle = MaskRleUtils.MatToMaskInfo(mask);
-                    return new JObject
+                    if (maxRx < minRx || maxRy < minRy) return null;
+                    int tightW = maxRx - minRx + 1;
+                    int tightH = maxRy - minRy + 1;
+                    using (var roi = new Mat(mask, new Rect(minRx, minRy, tightW, tightH)))
+                    using (var tightMask = roi.Clone())
                     {
-                        ["category_id"] = padCategoryId,
-                        ["category_name"] = padCategory,
-                        ["score"] = padScore,
-                        ["area"] = area,
-                        ["bbox"] = new JArray((double)x1, (double)y1, (double)bw, (double)bh),
-                        ["with_bbox"] = true,
-                        ["with_angle"] = false,
-                        ["angle"] = -100.0,
-                        ["with_mask"] = true,
-                        ["mask_rle"] = maskRle
-                    };
+                        int area = Cv2.CountNonZero(tightMask);
+                        if (area <= 0) return null;
+
+                        int outX1 = x1 + minRx;
+                        int outY1 = y1 + minRy;
+                        JObject maskRle = MaskRleUtils.MatToMaskInfo(tightMask);
+                        return new JObject
+                        {
+                            ["category_id"] = padCategoryId,
+                            ["category_name"] = padCategory,
+                            ["score"] = padScore,
+                            ["area"] = area,
+                            ["bbox"] = new JArray((double)outX1, (double)outY1, (double)tightW, (double)tightH),
+                            ["with_bbox"] = true,
+                            ["with_angle"] = false,
+                            ["angle"] = -100.0,
+                            ["with_mask"] = true,
+                            ["mask_rle"] = maskRle
+                        };
+                    }
                 }
             }
 
@@ -1182,18 +1221,19 @@ namespace DlcvModules
                     bool refUseRbox = !refUseMask && (useRbox || IsRotatedBoxDet(refInfo.Pad.Det));
                     bool refUsePolygon = !refUseMask && !refUseRbox && (usePolygon || HasValidPolygon(refInfo.Pad.Det));
 
+                    double padULen = Math.Max(1.0, refInfo.UMax - refInfo.UMin);
                     double u0, u1;
                     if (body.PosPads.Count > 0)
                     {
                         double innerMag = Math.Max(body.Length * 0.5, refInfo.UMin);
-                        double outerMag = Math.Max(innerMag + 1.0, refInfo.UMax);
+                        double outerMag = innerMag + padULen;
                         u0 = -outerMag;
                         u1 = -innerMag;
                     }
                     else
                     {
                         double innerMag = Math.Max(body.Length * 0.5, -refInfo.UMax);
-                        double outerMag = Math.Max(innerMag + 1.0, -refInfo.UMin);
+                        double outerMag = innerMag + padULen;
                         u0 = innerMag;
                         u1 = outerMag;
                     }
@@ -1217,7 +1257,13 @@ namespace DlcvModules
                         refUsePolygon,
                         hasImageSize,
                         imgW,
-                        imgH);
+                        imgH,
+                        body.Center,
+                        body.VAxis,
+                        u0,
+                        u1,
+                        refInfo.VMin,
+                        refInfo.VMax);
                     if (newDet != null) generated.Add(newDet);
                 }
                 else
@@ -1251,7 +1297,13 @@ namespace DlcvModules
                             usePolygon,
                             hasImageSize,
                             imgW,
-                            imgH);
+                            imgH,
+                            body.Center,
+                            body.VAxis,
+                            u0,
+                            u1,
+                            -ph * 0.5,
+                            ph * 0.5);
                         if (newDet != null) generated.Add(newDet);
                     }
                 }
