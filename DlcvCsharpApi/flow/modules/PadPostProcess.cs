@@ -2,24 +2,13 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Linq;
-using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
-using OpenCvSharp;
 
 namespace DlcvModules
 {
     /// <summary>
     /// 模块名称：焊盘补全（post_process/pad_post_process）
     /// 对齐 Python: post_process/pad_post_process
-    ///
-    /// 行为：
-    /// - 针对分类结果为 target_categories（默认 ["电容", "电阻"]）的图像结果：
-    ///   - 统计每个元器件主体（默认 "noumenon"）最小外接矩形长轴两侧的焊盘（默认 "pad"）；
-    ///   - 两侧均有焊盘：保持不变；
-    ///   - 仅一侧有焊盘：沿主体长轴对称镜像补全对侧焊盘；
-    ///   - 两侧均无焊盘：按 height_ratio（默认 1.1）与 width_ratio（默认 0.29）生成两侧对称焊盘。
-    /// - 第二路分类结果通过 ExtraInputsIn[0].ResultList 读取（对应输入端口 cls_results）。
     /// </summary>
     public class PadPostProcess : BaseModule
     {
@@ -31,32 +20,23 @@ namespace DlcvModules
         private sealed class BodyInfo
         {
             public JObject Det;
-            public Point2d Center;
-            public double Length;
-            public double Height;
-            public Point2d UAxis;
-            public Point2d VAxis;
-            public readonly List<AttachedPadInfo> PosPads = new List<AttachedPadInfo>();
-            public readonly List<AttachedPadInfo> NegPads = new List<AttachedPadInfo>();
+            public double Cx, Cy, Len, Height, Ux, Uy, Vx, Vy;
+            public bool IsRbox;
+            public readonly List<PadProj> PosPads = new List<PadProj>();
+            public readonly List<PadProj> NegPads = new List<PadProj>();
         }
 
-        private sealed class PadCandidate
+        private sealed class PadItem
         {
             public JObject Det;
-            public RotatedRect Rect;
-            public Point2d[] BoxPts;
-            public Point2d Center;
-            public double Area;
-            public double Score;
+            public double Cx, Cy, W, H, Ang, Area, Score;
+            public bool IsRbox;
         }
 
-        private sealed class AttachedPadInfo
+        private sealed class PadProj
         {
-            public PadCandidate Pad;
-            public double UMin;
-            public double UMax;
-            public double VMin;
-            public double VMax;
+            public PadItem Pad;
+            public double PcU, PcV, UMin, UMax, VMin, VMax;
         }
 
         public PadPostProcess(
@@ -68,6 +48,32 @@ namespace DlcvModules
         {
         }
 
+        private static bool SafeDouble(JToken token, out double value)
+        {
+            value = 0.0;
+            if (token == null || token.Type == JTokenType.Null || token.Type == JTokenType.Boolean) return false;
+            try
+            {
+                double v = token.Value<double>();
+                if (double.IsNaN(v) || double.IsInfinity(v)) return false;
+                value = v;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static int SafeInt(JToken token, int def)
+        {
+            if (token == null || token.Type == JTokenType.Null || token.Type == JTokenType.Boolean) return def;
+            try { return Convert.ToInt32(token.Value<double>()); }
+            catch { return def; }
+        }
+
+        private static double SafeScore(JObject det, double def)
+        {
+            return det != null && SafeDouble(det["score"], out double v) ? v : def;
+        }
+
         private static HashSet<string> ParseTargetCategories(Dictionary<string, object> props)
         {
             var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -77,685 +83,190 @@ namespace DlcvModules
                 set.Add("电阻");
                 return set;
             }
-
-            if (raw == null)
+            if (raw == null) return set;
+            if (raw is string str)
             {
-                return set;
-            }
-
-            if (raw is string singleText)
-            {
-                string trimmed = singleText.Trim();
-                if (!string.IsNullOrEmpty(trimmed))
+                foreach (string s in str.Split(new[] { ',', ';', '，', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
                 {
-                    set.Add(trimmed);
+                    string t = s.Trim();
+                    if (t.Length > 0) set.Add(t);
                 }
                 return set;
             }
-
-            if (raw is JArray jArr)
+            if (raw is IEnumerable seq)
             {
-                foreach (JToken token in jArr)
+                foreach (object item in seq)
                 {
-                    if (token == null || token.Type == JTokenType.Null || token.Type == JTokenType.Boolean)
-                    {
-                        continue;
-                    }
-                    string text = token.ToString().Trim();
-                    if (!string.IsNullOrEmpty(text))
-                    {
-                        set.Add(text);
-                    }
-                }
-                return set;
-            }
-
-            if (raw is IEnumerable enumerable)
-            {
-                foreach (object item in enumerable)
-                {
-                    if (item == null || item is bool)
-                    {
-                        continue;
-                    }
-                    string text = Convert.ToString(item, CultureInfo.InvariantCulture)?.Trim();
-                    if (!string.IsNullOrEmpty(text))
-                    {
-                        set.Add(text);
-                    }
+                    string t = Convert.ToString(item, CultureInfo.InvariantCulture)?.Trim();
+                    if (!string.IsNullOrEmpty(t)) set.Add(t);
                 }
             }
-
             return set;
         }
 
-        private string ReadNonEmptyString(string key, string defaultValue)
+        private string ReadNonEmptyString(string key, string def)
         {
-            if (Properties != null && Properties.TryGetValue(key, out object raw) && raw is string s)
+            if (Properties != null && Properties.TryGetValue(key, out object raw) && raw != null)
             {
-                string trimmed = s.Trim();
-                if (!string.IsNullOrEmpty(trimmed))
+                string s = Convert.ToString(raw, CultureInfo.InvariantCulture)?.Trim();
+                if (!string.IsNullOrEmpty(s)) return s;
+            }
+            return def;
+        }
+
+        private double ReadPositiveDouble(string key, double def)
+        {
+            if (Properties != null && Properties.TryGetValue(key, out object raw) && raw != null && !(raw is bool))
+            {
+                try
                 {
-                    return trimmed;
+                    double v = Convert.ToDouble(raw, CultureInfo.InvariantCulture);
+                    if (!double.IsNaN(v) && !double.IsInfinity(v) && v > 0.0) return v;
                 }
+                catch { }
             }
-            return defaultValue;
+            return def;
         }
 
-        private double ReadPositiveDouble(string key, double defaultValue)
-        {
-            if (Properties == null || !Properties.TryGetValue(key, out object raw) || raw == null || raw is bool)
-            {
-                return defaultValue;
-            }
-            try
-            {
-                double val = Convert.ToDouble(raw, CultureInfo.InvariantCulture);
-                if (double.IsNaN(val) || double.IsInfinity(val) || val <= 0.0)
-                {
-                    return defaultValue;
-                }
-                return val;
-            }
-            catch
-            {
-                return defaultValue;
-            }
-        }
-
-        private static int SafeInt(JToken token, int defaultValue)
-        {
-            if (token == null || token.Type == JTokenType.Null || token.Type == JTokenType.Boolean)
-            {
-                return defaultValue;
-            }
-            try
-            {
-                return token.Value<int>();
-            }
-            catch
-            {
-                return defaultValue;
-            }
-        }
-
-        private static double SafeScore(JObject det, double defaultValue)
-        {
-            if (det == null) return defaultValue;
-            JToken token = det["score"];
-            if (token == null || token.Type == JTokenType.Null || token.Type == JTokenType.Boolean)
-            {
-                return defaultValue;
-            }
-            try
-            {
-                double val = token.Value<double>();
-                return (double.IsNaN(val) || double.IsInfinity(val)) ? defaultValue : val;
-            }
-            catch
-            {
-                return defaultValue;
-            }
-        }
-
-        private static bool SafeBool(JToken token, bool defaultValue)
-        {
-            if (token != null && token.Type == JTokenType.Boolean)
-            {
-                return token.Value<bool>();
-            }
-            return defaultValue;
-        }
-
-        private static string SafeString(JToken token)
-        {
-            if (token != null && token.Type == JTokenType.String)
-            {
-                return token.Value<string>()?.Trim();
-            }
-            return null;
-        }
-
-        private static bool IsFinite(double val)
-        {
-            return !double.IsNaN(val) && !double.IsInfinity(val);
-        }
-
-        private static bool SafeDouble(JToken token, out double value)
-        {
-            value = 0.0;
-            if (token == null || token.Type == JTokenType.Null || token.Type == JTokenType.Boolean)
-            {
-                return false;
-            }
-            if (token.Type != JTokenType.Float && token.Type != JTokenType.Integer && token.Type != JTokenType.String)
-            {
-                return false;
-            }
-            try
-            {
-                value = Convert.ToDouble(((JValue)token).Value, CultureInfo.InvariantCulture);
-                return IsFinite(value);
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        private static JToken CanonicalizeToken(JToken token)
-        {
-            if (token is JObject obj)
-            {
-                var ordered = new JObject();
-                foreach (JProperty prop in obj.Properties().OrderBy(p => p.Name, StringComparer.Ordinal))
-                {
-                    ordered.Add(new JProperty(prop.Name, CanonicalizeToken(prop.Value)));
-                }
-                return ordered;
-            }
-            if (token is JArray arr)
-            {
-                var copy = new JArray();
-                for (int i = 0; i < arr.Count; i++)
-                {
-                    copy.Add(CanonicalizeToken(arr[i]));
-                }
-                return copy;
-            }
-            if (token != null && (token.Type == JTokenType.Float || token.Type == JTokenType.Integer))
-            {
-                if (SafeDouble(token, out double num))
-                {
-                    return new JValue(Math.Round(num, 6, MidpointRounding.AwayFromZero));
-                }
-            }
-            return token?.DeepClone() ?? JValue.CreateNull();
-        }
-
-        private static string SerializeTransform(JToken transform)
-        {
-            if (!(transform is JObject)) return null;
-            return CanonicalizeToken(transform).ToString(Formatting.None);
-        }
-
-        private static string ExtractTop1CategoryName(JObject entry)
-        {
-            if (entry == null) return null;
-            JToken entryCat = entry["category_name"];
-            if (entryCat != null && entryCat.Type == JTokenType.String)
-            {
-                string text = entryCat.Value<string>()?.Trim();
-                if (!string.IsNullOrEmpty(text)) return text;
-            }
-
-            var dets = entry["sample_results"] as JArray;
-            if (dets == null || dets.Count == 0) return null;
-
-            string bestName = null;
-            double bestScore = double.NegativeInfinity;
-            for (int i = 0; i < dets.Count; i++)
-            {
-                if (!(dets[i] is JObject det)) continue;
-                JToken catToken = det["category_name"];
-                if (catToken == null || catToken.Type != JTokenType.String) continue;
-                string name = catToken.Value<string>()?.Trim();
-                if (string.IsNullOrEmpty(name)) continue;
-                double sc = SafeScore(det, 0.0);
-                if (bestName == null || sc > bestScore)
-                {
-                    bestScore = sc;
-                    bestName = name;
-                }
-            }
-            return bestName;
-        }
-
-        private static void BuildClsMaps(
-            JArray clsResults,
-            out Dictionary<int, string> indexMap,
-            out Dictionary<int, string> originMap,
-            out Dictionary<string, string> transformMap)
+        private static void BuildClsMaps(JArray clsResults, out Dictionary<int, string> indexMap, out Dictionary<int, string> originMap)
         {
             indexMap = new Dictionary<int, string>();
             originMap = new Dictionary<int, string>();
-            transformMap = new Dictionary<string, string>();
-            if (clsResults == null) return;
-
-            for (int i = 0; i < clsResults.Count; i++)
+            foreach (JToken t in clsResults)
             {
-                if (!(clsResults[i] is JObject entry)) continue;
-                if (!string.Equals(SafeString(entry["type"]), "local", StringComparison.OrdinalIgnoreCase))
+                if (!(t is JObject entry) || !(entry["sample_results"] is JArray sr) || sr.Count == 0) continue;
+                string bestLabel = null;
+                double bestScore = double.NegativeInfinity;
+                foreach (JToken itemToken in sr)
                 {
-                    continue;
+                    if (!(itemToken is JObject item)) continue;
+                    string name = item["category_name"]?.Value<string>()?.Trim();
+                    if (string.IsNullOrEmpty(name)) continue;
+                    double sc = SafeScore(item, 0.0);
+                    if (bestLabel == null || sc > bestScore) { bestScore = sc; bestLabel = name; }
                 }
-
-                string label = ExtractTop1CategoryName(entry);
-                if (string.IsNullOrEmpty(label)) continue;
-
+                if (bestLabel == null) continue;
                 int idx = SafeInt(entry["index"], -1);
-                if (idx >= 0 && !indexMap.ContainsKey(idx))
-                {
-                    indexMap[idx] = label;
-                }
-
                 int oidx = SafeInt(entry["origin_index"], -1);
-                if (oidx >= 0 && !originMap.ContainsKey(oidx))
-                {
-                    originMap[oidx] = label;
-                }
-
-                string sig = SerializeTransform(entry["transform"]);
-                if (!string.IsNullOrEmpty(sig) && !transformMap.ContainsKey(sig))
-                {
-                    transformMap[sig] = label;
-                }
+                if (idx >= 0) indexMap[idx] = bestLabel;
+                if (oidx >= 0 && !originMap.ContainsKey(oidx)) originMap[oidx] = bestLabel;
             }
         }
 
-        private static string ResolveClsLabel(
-            JObject entry,
-            Dictionary<int, string> indexMap,
-            Dictionary<int, string> originMap,
-            Dictionary<string, string> transformMap)
+        private static bool ResolveImageSize(JObject entry, List<ModuleImage> images, out int w, out int h)
         {
-            if (entry == null) return null;
-            string sig = SerializeTransform(entry["transform"]);
-            if (!string.IsNullOrEmpty(sig) && transformMap.TryGetValue(sig, out string byTransform))
+            w = 0; h = 0;
+            foreach (string key in new[] { "index", "origin_index" })
             {
-                return byTransform;
-            }
-
-            int idx = SafeInt(entry["index"], -1);
-            if (idx >= 0 && indexMap.TryGetValue(idx, out string byIdx)) return byIdx;
-
-            int oidx = SafeInt(entry["origin_index"], -1);
-            if (oidx >= 0 && originMap.TryGetValue(oidx, out string byOrigin)) return byOrigin;
-
-            return null;
-        }
-
-        private static bool ResolveImageSize(JObject entry, List<ModuleImage> images, out int width, out int height)
-        {
-            width = 0;
-            height = 0;
-            if (images == null || images.Count == 0 || entry == null) return false;
-
-            ModuleImage matched = null;
-            int idx = SafeInt(entry["index"], -1);
-            if (idx >= 0 && idx < images.Count)
-            {
-                matched = images[idx];
-            }
-            else
-            {
-                int oidx = SafeInt(entry["origin_index"], -1);
-                if (oidx >= 0)
+                int idx = SafeInt(entry[key], -1);
+                if (idx >= 0 && idx < images.Count && images[idx] != null)
                 {
-                    for (int i = 0; i < images.Count; i++)
+                    var mat = images[idx].ImageObject;
+                    if (mat != null && !mat.Empty() && mat.Width > 0 && mat.Height > 0)
                     {
-                        if (images[i] != null && images[i].OriginalIndex == oidx)
-                        {
-                            matched = images[i];
-                            break;
-                        }
-                    }
-                    if (matched == null && oidx < images.Count)
-                    {
-                        matched = images[oidx];
-                    }
-                }
-            }
-
-            if (matched == null || matched.ImageObject == null || matched.ImageObject.Empty())
-            {
-                return false;
-            }
-
-            width = matched.ImageObject.Width;
-            height = matched.ImageObject.Height;
-            return width > 0 && height > 0;
-        }
-
-        private static bool IsClassificationItem(
-            JObject det,
-            string bodyCategory,
-            string padCategory,
-            bool hasImageSize,
-            int imgW,
-            int imgH)
-        {
-            if (det == null) return false;
-            JToken catToken = det["category_name"];
-            if (catToken == null || catToken.Type != JTokenType.String) return false;
-            string cname = catToken.Value<string>()?.Trim();
-            if (string.IsNullOrEmpty(cname)) return false;
-
-            if (string.Equals(cname, bodyCategory, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(cname, padCategory, StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-
-            if (SafeBool(det["with_mask"], false)) return false;
-            if (det["mask_rle"] is JObject || (det["mask_array"] != null && det["mask_array"].Type != JTokenType.Null))
-            {
-                return false;
-            }
-            if ((det["polygon"] != null && det["polygon"].Type != JTokenType.Null) ||
-                (det["poly"] != null && det["poly"].Type != JTokenType.Null))
-            {
-                return false;
-            }
-
-            var bbox = det["bbox"] as JArray;
-            if (bbox == null || bbox.Count == 0)
-            {
-                return true;
-            }
-
-            if (hasImageSize && bbox.Count >= 4 && !SafeBool(det["with_angle"], false))
-            {
-                double ang = 0.0;
-                if (SafeDouble(bbox[0], out double x) &&
-                    SafeDouble(bbox[1], out double y) &&
-                    SafeDouble(bbox[2], out double w) &&
-                    SafeDouble(bbox[3], out double h) &&
-                    (bbox.Count < 5 || SafeDouble(bbox[4], out ang)))
-                {
-                    bool fullCenter = Math.Abs(x - imgW * 0.5) <= 2.0 && Math.Abs(y - imgH * 0.5) <= 2.0;
-                    bool fullOrigin = Math.Abs(x) <= 2.0 && Math.Abs(y) <= 2.0;
-                    if ((fullCenter || fullOrigin) &&
-                        Math.Abs(w - imgW) <= 2.0 &&
-                        Math.Abs(h - imgH) <= 2.0 &&
-                        Math.Abs(ang) <= 1e-3)
-                    {
+                        w = mat.Width; h = mat.Height;
                         return true;
                     }
                 }
             }
-
             return false;
         }
 
-        private static bool ShouldProcessEntry(
-            JObject entry,
-            HashSet<string> targetSet,
-            bool hasClsStream,
-            Dictionary<int, string> indexMap,
-            Dictionary<int, string> originMap,
-            Dictionary<string, string> transformMap,
-            string bodyCategory,
-            string padCategory,
-            bool hasImageSize,
-            int imgW,
-            int imgH)
+        private static bool ParseBox(JObject det, out double cx, out double cy, out double w, out double h, out double ang, out bool isRbox)
         {
-            if (targetSet == null || targetSet.Count == 0) return true;
-
-            if (hasClsStream)
+            cx = cy = w = h = ang = 0.0;
+            isRbox = false;
+            if (det == null || !(det["bbox"] is JArray bbox)) return false;
+            if (bbox.Count >= 5)
             {
-                string label = ResolveClsLabel(entry, indexMap, originMap, transformMap);
-                return !string.IsNullOrEmpty(label) && targetSet.Contains(label.Trim());
-            }
-
-            var dets = entry["sample_results"] as JArray;
-            if (dets == null) return true;
-
-            string bestClsLabel = null;
-            double bestClsScore = double.NegativeInfinity;
-            for (int i = 0; i < dets.Count; i++)
-            {
-                if (!(dets[i] is JObject det)) continue;
-                if (IsClassificationItem(det, bodyCategory, padCategory, hasImageSize, imgW, imgH))
+                if (SafeDouble(bbox[0], out cx) && SafeDouble(bbox[1], out cy) && SafeDouble(bbox[2], out w) &&
+                    SafeDouble(bbox[3], out h) && SafeDouble(bbox[4], out ang) && w > 0.0 && h > 0.0)
                 {
-                    double sc = SafeScore(det, 0.0);
-                    if (bestClsLabel == null || sc > bestClsScore)
+                    isRbox = true;
+                    return true;
+                }
+                return false;
+            }
+            if (bbox.Count == 4)
+            {
+                bool withAng = det["with_angle"]?.Type == JTokenType.Boolean && det["with_angle"].Value<bool>();
+                if (withAng && SafeDouble(det["angle"], out ang) && ang > -99.0)
+                {
+                    if (SafeDouble(bbox[0], out cx) && SafeDouble(bbox[1], out cy) &&
+                        SafeDouble(bbox[2], out w) && SafeDouble(bbox[3], out h) && w > 0.0 && h > 0.0)
                     {
-                        bestClsScore = sc;
-                        bestClsLabel = SafeString(det["category_name"]);
+                        isRbox = true;
+                        return true;
                     }
+                    return false;
                 }
-            }
-
-            if (!string.IsNullOrEmpty(bestClsLabel))
-            {
-                return targetSet.Contains(bestClsLabel);
-            }
-            return true;
-        }
-
-        private static bool TryExtractMinAreaRect(JObject det, out RotatedRect rect)
-        {
-            rect = default(RotatedRect);
-            if (det == null) return false;
-
-            var bbox = det["bbox"] as JArray;
-            if (bbox != null && bbox.Count >= 5)
-            {
-                if (SafeDouble(bbox[0], out double cx) &&
-                    SafeDouble(bbox[1], out double cy) &&
-                    SafeDouble(bbox[2], out double w) &&
-                    SafeDouble(bbox[3], out double h) &&
-                    SafeDouble(bbox[4], out double angRad) &&
-                    w > 0.0 && h > 0.0)
+                if (SafeDouble(bbox[0], out double bx) && SafeDouble(bbox[1], out double by) &&
+                    SafeDouble(bbox[2], out w) && SafeDouble(bbox[3], out h) && w > 0.0 && h > 0.0)
                 {
-                    rect = new RotatedRect(new Point2f((float)cx, (float)cy), new Size2f((float)w, (float)h), (float)(angRad * 180.0 / Math.PI));
+                    cx = bx + w * 0.5;
+                    cy = by + h * 0.5;
                     return true;
                 }
             }
-
-            bool withAngle = SafeBool(det["with_angle"], false);
-            if (bbox != null && bbox.Count == 4 && withAngle)
-            {
-                if (SafeDouble(bbox[0], out double cx) &&
-                    SafeDouble(bbox[1], out double cy) &&
-                    SafeDouble(bbox[2], out double w) &&
-                    SafeDouble(bbox[3], out double h) &&
-                    SafeDouble(det["angle"], out double angRad) &&
-                    w > 0.0 && h > 0.0 && angRad > -99.0)
-                {
-                    rect = new RotatedRect(new Point2f((float)cx, (float)cy), new Size2f((float)w, (float)h), (float)(angRad * 180.0 / Math.PI));
-                    return true;
-                }
-            }
-
-            if (bbox != null && bbox.Count == 4)
-            {
-                if (SafeDouble(bbox[0], out double bx) &&
-                    SafeDouble(bbox[1], out double by) &&
-                    SafeDouble(bbox[2], out double bw) &&
-                    SafeDouble(bbox[3], out double bh) &&
-                    bw > 0.0 && bh > 0.0)
-                {
-                    rect = new RotatedRect(new Point2f((float)(bx + bw * 0.5), (float)(by + bh * 0.5)), new Size2f((float)bw, (float)bh), 0.0f);
-                    return true;
-                }
-            }
-
             return false;
         }
 
-        private static void CanonicalAxes(
-            RotatedRect rect,
-            out Point2d center,
-            out double length,
-            out double height,
-            out Point2d uAxis,
-            out Point2d vAxis)
+        private static JObject BuildRboxDet(
+            string padCategory, int cid, double score,
+            double cx, double cy, double rw, double rh, double rawAng,
+            bool hasSize, int imgW, int imgH)
         {
-            double ang = rect.Angle * Math.PI / 180.0;
-            var axW = new Point2d(Math.Cos(ang), Math.Sin(ang));
-            var axH = new Point2d(-Math.Sin(ang), Math.Cos(ang));
-
-            double w = rect.Size.Width;
-            double h = rect.Size.Height;
-            if (w >= h)
+            if (hasSize)
             {
-                length = w;
-                height = h;
-                uAxis = axW;
-                vAxis = axH;
+                cx = Math.Min(Math.Max(cx, 0.0), imgW);
+                cy = Math.Min(Math.Max(cy, 0.0), imgH);
             }
-            else
+            rw = Math.Max(1.0, rw);
+            rh = Math.Max(1.0, rh);
+            if (rw < rh) { double t = rw; rw = rh; rh = t; rawAng += Math.PI * 0.5; }
+            double ang = (rawAng + Math.PI * 0.5) % Math.PI;
+            if (ang < 0.0) ang += Math.PI;
+            ang -= Math.PI * 0.5;
+            return new JObject
             {
-                length = h;
-                height = w;
-                uAxis = axH;
-                vAxis = new Point2d(-axW.X, -axW.Y);
-            }
-
-            if (uAxis.X < -1e-6 || (Math.Abs(uAxis.X) <= 1e-6 && uAxis.Y < 0.0))
-            {
-                uAxis = new Point2d(-uAxis.X, -uAxis.Y);
-                vAxis = new Point2d(-vAxis.X, -vAxis.Y);
-            }
-
-            center = new Point2d(rect.Center.X, rect.Center.Y);
-            length = Math.Max(1e-3, length);
-            height = Math.Max(1e-3, height);
-        }
-
-        private static double Dot(Point2d a, Point2d b) => a.X * b.X + a.Y * b.Y;
-
-        private static bool IsRotatedBoxDet(JObject det)
-        {
-            if (det == null) return false;
-            var bbox = det["bbox"] as JArray;
-            if (bbox != null && bbox.Count >= 5) return true;
-            return SafeBool(det["with_angle"], false) &&
-                   SafeDouble(det["angle"], out double ang) &&
-                   ang > -99.0;
-        }
-
-        private static double NormalizeAngleLe90Rad(double angRad)
-        {
-            double x = (angRad + Math.PI * 0.5) % Math.PI;
-            if (x < 0.0) x += Math.PI;
-            return x - Math.PI * 0.5;
-        }
-
-        private static Point2d[] MakeQuadFromUv(
-            Point2d center,
-            Point2d uAxis,
-            Point2d vAxis,
-            double u0,
-            double u1,
-            double v0,
-            double v1)
-        {
-            return new[]
-            {
-                new Point2d(center.X + u0 * uAxis.X + v0 * vAxis.X, center.Y + u0 * uAxis.Y + v0 * vAxis.Y),
-                new Point2d(center.X + u1 * uAxis.X + v0 * vAxis.X, center.Y + u1 * uAxis.Y + v0 * vAxis.Y),
-                new Point2d(center.X + u1 * uAxis.X + v1 * vAxis.X, center.Y + u1 * uAxis.Y + v1 * vAxis.Y),
-                new Point2d(center.X + u0 * uAxis.X + v1 * vAxis.X, center.Y + u0 * uAxis.Y + v1 * vAxis.Y)
+                ["category_id"] = cid,
+                ["category_name"] = padCategory,
+                ["score"] = score,
+                ["area"] = rw * rh,
+                ["bbox"] = new JArray(cx, cy, rw, rh, ang),
+                ["with_bbox"] = true,
+                ["with_angle"] = true,
+                ["angle"] = ang,
+                ["with_mask"] = false
             };
         }
 
-        private static JObject BuildPadDetection(
-            Point2d[] quad,
-            Point2d uAxis,
-            double uLen,
-            double vLen,
-            string padCategory,
-            int padCategoryId,
-            double padScore,
-            bool useRbox,
-            bool hasImageSize,
-            int imgW,
-            int imgH,
-            bool hasRboxOverride = false,
-            Point2d rboxCenter = default(Point2d),
-            double rboxAngleRad = 0.0)
+        private static JObject BuildBboxDet(
+            string padCategory, int cid, double score,
+            double ncx, double ncy, double ux, double uy, double vx, double vy,
+            double u0, double u1, double v0, double v1,
+            bool hasSize, int imgW, int imgH)
         {
-            double minX = quad[0].X, maxX = quad[0].X;
-            double minY = quad[0].Y, maxY = quad[0].Y;
-            for (int i = 1; i < 4; i++)
+            double cu = (u0 + u1) * 0.5, cv = (v0 + v1) * 0.5;
+            double hu = Math.Abs(u1 - u0) * 0.5, hv = Math.Abs(v1 - v0) * 0.5;
+            double cx = ncx + cu * ux + cv * vx, cy = ncy + cu * uy + cv * vy;
+            double hx = hu * Math.Abs(ux) + hv * Math.Abs(vx), hy = hu * Math.Abs(uy) + hv * Math.Abs(vy);
+            int x1 = (int)Math.Floor(cx - hx), y1 = (int)Math.Floor(cy - hy);
+            int x2 = (int)Math.Ceiling(cx + hx), y2 = (int)Math.Ceiling(cy + hy);
+            if (hasSize)
             {
-                if (quad[i].X < minX) minX = quad[i].X;
-                if (quad[i].X > maxX) maxX = quad[i].X;
-                if (quad[i].Y < minY) minY = quad[i].Y;
-                if (quad[i].Y > maxY) maxY = quad[i].Y;
+                x1 = Math.Max(0, x1); y1 = Math.Max(0, y1);
+                x2 = Math.Min(imgW, x2); y2 = Math.Min(imgH, y2);
             }
-
-            int x1 = (int)Math.Floor(minX);
-            int y1 = (int)Math.Floor(minY);
-            int x2 = (int)Math.Ceiling(maxX);
-            int y2 = (int)Math.Ceiling(maxY);
-
-            if (hasImageSize)
-            {
-                x1 = Math.Max(0, x1);
-                y1 = Math.Max(0, y1);
-                x2 = Math.Min(imgW, x2);
-                y2 = Math.Min(imgH, y2);
-            }
-
-            if (x2 <= x1 || y2 <= y1)
-            {
-                return null;
-            }
-
-            if (useRbox)
-            {
-                double cx, cy;
-                if (hasRboxOverride)
-                {
-                    cx = rboxCenter.X;
-                    cy = rboxCenter.Y;
-                }
-                else
-                {
-                    cx = 0.0;
-                    cy = 0.0;
-                    for (int i = 0; i < 4; i++)
-                    {
-                        cx += quad[i].X;
-                        cy += quad[i].Y;
-                    }
-                    cx *= 0.25;
-                    cy *= 0.25;
-                }
-                if (hasImageSize)
-                {
-                    cx = Math.Min(Math.Max(cx, 0.0), imgW);
-                    cy = Math.Min(Math.Max(cy, 0.0), imgH);
-                }
-                double rw = Math.Max(1.0, uLen);
-                double rh = Math.Max(1.0, vLen);
-                double rawAng = hasRboxOverride ? rboxAngleRad : Math.Atan2(uAxis.Y, uAxis.X);
-                if (rw < rh)
-                {
-                    double tmp = rw;
-                    rw = rh;
-                    rh = tmp;
-                    rawAng += Math.PI * 0.5;
-                }
-                double angRad = NormalizeAngleLe90Rad(rawAng);
-                return new JObject
-                {
-                    ["category_id"] = padCategoryId,
-                    ["category_name"] = padCategory,
-                    ["score"] = padScore,
-                    ["area"] = rw * rh,
-                    ["bbox"] = new JArray(cx, cy, rw, rh, angRad),
-                    ["with_bbox"] = true,
-                    ["with_angle"] = true,
-                    ["angle"] = angRad,
-                    ["with_mask"] = false
-                };
-            }
-
-            double boxW = x2 - x1;
-            double boxH = y2 - y1;
+            if (x2 <= x1 || y2 <= y1) return null;
+            double bw = x2 - x1, bh = y2 - y1;
             return new JObject
             {
-                ["category_id"] = padCategoryId,
+                ["category_id"] = cid,
                 ["category_name"] = padCategory,
-                ["score"] = padScore,
-                ["area"] = boxW * boxH,
-                ["bbox"] = new JArray((double)x1, (double)y1, boxW, boxH),
+                ["score"] = score,
+                ["area"] = bw * bh,
+                ["bbox"] = new JArray((double)x1, (double)y1, bw, bh),
                 ["with_bbox"] = true,
                 ["with_angle"] = false,
                 ["angle"] = -100.0,
@@ -764,338 +275,178 @@ namespace DlcvModules
         }
 
         private static JArray ProcessSampleResults(
-            JArray dets,
-            string bodyCategory,
-            string padCategory,
-            double heightRatio,
-            double widthRatio,
-            bool hasImageSize,
-            int imgW,
-            int imgH,
-            out bool changed)
+            JArray dets, string bodyCategory, string padCategory,
+            double heightRatio, double widthRatio, bool hasSize, int imgW, int imgH, out bool changed)
         {
             changed = false;
             var bodies = new List<BodyInfo>();
-            var pads = new List<PadCandidate>();
+            var pads = new List<PadItem>();
+            int? fallbackCid = null;
 
-            for (int i = 0; i < dets.Count; i++)
+            foreach (JToken t in dets)
             {
-                if (!(dets[i] is JObject det)) continue;
-                string cname = SafeString(det["category_name"]);
+                if (!(t is JObject det) || !ParseBox(det, out double cx, out double cy, out double w, out double h, out double ang, out bool isRbox))
+                    continue;
+                string cname = det["category_name"]?.Value<string>()?.Trim();
                 if (string.IsNullOrEmpty(cname)) continue;
-
                 if (string.Equals(cname, bodyCategory, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (TryExtractMinAreaRect(det, out RotatedRect rect))
+                    double c = Math.Cos(ang), s = Math.Sin(ang);
+                    double len = w >= h ? w : h, ht = w >= h ? h : w;
+                    double ux = w >= h ? c : -s, uy = w >= h ? s : c;
+                    if (ux < -1e-6 || (Math.Abs(ux) <= 1e-6 && uy < 0.0)) { ux = -ux; uy = -uy; }
+                    bodies.Add(new BodyInfo
                     {
-                        CanonicalAxes(rect, out Point2d nc, out double nLen, out double nHeight, out Point2d uAxis, out Point2d vAxis);
-                        bodies.Add(new BodyInfo
-                        {
-                            Det = det,
-                            Center = nc,
-                            Length = nLen,
-                            Height = nHeight,
-                            UAxis = uAxis,
-                            VAxis = vAxis
-                        });
-                    }
+                        Det = det, Cx = cx, Cy = cy, Len = len, Height = ht,
+                        Ux = ux, Uy = uy, Vx = -uy, Vy = ux, IsRbox = isRbox
+                    });
                 }
                 else if (string.Equals(cname, padCategory, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (TryExtractMinAreaRect(det, out RotatedRect rect))
+                    int cid = SafeInt(det["category_id"], -1);
+                    if (!fallbackCid.HasValue && cid >= 0) fallbackCid = cid;
+                    pads.Add(new PadItem
                     {
-                        Point2f[] fPts = Cv2.BoxPoints(rect);
-                        var dPts = new Point2d[4];
-                        for (int k = 0; k < 4; k++)
-                        {
-                            dPts[k] = new Point2d(fPts[k].X, fPts[k].Y);
-                        }
-                        pads.Add(new PadCandidate
-                        {
-                            Det = det,
-                            Rect = rect,
-                            BoxPts = dPts,
-                            Center = new Point2d(rect.Center.X, rect.Center.Y),
-                            Area = (double)rect.Size.Width * rect.Size.Height,
-                            Score = SafeScore(det, 0.0)
-                        });
-                    }
+                        Det = det, Cx = cx, Cy = cy, W = w, H = h, Ang = ang,
+                        Area = w * h, Score = SafeScore(det, 0.0), IsRbox = isRbox
+                    });
                 }
             }
 
-            if (bodies.Count == 0)
-            {
-                return dets;
-            }
+            if (bodies.Count == 0) return dets;
 
             if (pads.Count > 0)
             {
-                for (int bi = 0; bi < bodies.Count; bi++)
+                foreach (BodyInfo b in bodies)
                 {
-                    BodyInfo body = bodies[bi];
-                    if (body.Length / Math.Max(1e-3, body.Height) >= 1.15) continue;
-
-                    int nearbyCount = 0;
-                    double sumDu = 0.0;
-                    double sumDv = 0.0;
-                    for (int pi = 0; pi < pads.Count; pi++)
+                    if (b.Len / Math.Max(1e-3, b.Height) >= 1.15) continue;
+                    double sDu = 0.0, sDv = 0.0;
+                    foreach (PadItem p in pads)
                     {
-                        var rel = new Point2d(pads[pi].Center.X - body.Center.X, pads[pi].Center.Y - body.Center.Y);
-                        double du = Dot(rel, body.UAxis);
-                        double dv = Dot(rel, body.VAxis);
-                        if (Math.Abs(du) <= body.Length * 1.5 && Math.Abs(dv) <= body.Height * 1.5)
+                        double du = (p.Cx - b.Cx) * b.Ux + (p.Cy - b.Cy) * b.Uy;
+                        double dv = (p.Cx - b.Cx) * b.Vx + (p.Cy - b.Cy) * b.Vy;
+                        if (Math.Abs(du) <= b.Len * 1.5 && Math.Abs(dv) <= b.Height * 1.5)
                         {
-                            nearbyCount++;
-                            sumDu += Math.Abs(du);
-                            sumDv += Math.Abs(dv);
+                            sDu += Math.Abs(du);
+                            sDv += Math.Abs(dv);
                         }
                     }
-
-                    if (nearbyCount > 0 && sumDv > sumDu)
+                    if (sDv > sDu)
                     {
-                        Point2d newU = body.VAxis;
-                        var newV = new Point2d(-body.UAxis.X, -body.UAxis.Y);
-                        if (newU.X < -1e-6 || (Math.Abs(newU.X) <= 1e-6 && newU.Y < 0.0))
-                        {
-                            newU = new Point2d(-newU.X, -newU.Y);
-                            newV = new Point2d(-newV.X, -newV.Y);
-                        }
-                        body.UAxis = newU;
-                        body.VAxis = newV;
-                        double tmp = body.Length;
-                        body.Length = body.Height;
-                        body.Height = tmp;
+                        bool pos = b.Vx > 1e-6 || (Math.Abs(b.Vx) <= 1e-6 && b.Vy >= 0.0);
+                        double nux = pos ? b.Vx : -b.Vx, nuy = pos ? b.Vy : -b.Vy;
+                        b.Ux = nux; b.Uy = nuy; b.Vx = -nuy; b.Vy = nux;
+                        double tmp = b.Len; b.Len = b.Height; b.Height = tmp;
                     }
                 }
             }
 
-            for (int pi = 0; pi < pads.Count; pi++)
+            foreach (PadItem p in pads)
             {
-                PadCandidate pad = pads[pi];
-                int bestBodyIdx = -1;
+                double pcos = Math.Cos(p.Ang), psin = Math.Sin(p.Ang);
+                int bestIdx = -1;
                 double bestDist = double.PositiveInfinity;
-                double bestPcU = 0.0, bestUMin = 0.0, bestUMax = 0.0, bestVMin = 0.0, bestVMax = 0.0;
-
+                PadProj bestProj = null;
                 for (int bi = 0; bi < bodies.Count; bi++)
                 {
-                    BodyInfo body = bodies[bi];
-                    var relC = new Point2d(pad.Center.X - body.Center.X, pad.Center.Y - body.Center.Y);
-                    double pcU = Dot(relC, body.UAxis);
-                    double pcV = Dot(relC, body.VAxis);
-                    if (Math.Abs(pcU) > body.Length * 1.5 || Math.Abs(pcV) > body.Height * 1.2)
+                    BodyInfo b = bodies[bi];
+                    double pcU = (p.Cx - b.Cx) * b.Ux + (p.Cy - b.Cy) * b.Uy;
+                    double pcV = (p.Cx - b.Cx) * b.Vx + (p.Cy - b.Cy) * b.Vy;
+                    if (Math.Abs(pcU) > b.Len * 1.5 || Math.Abs(pcV) > b.Height * 1.2) continue;
+                    double d = Math.Pow(pcU / Math.Max(1e-3, b.Len * 0.5), 2.0) + Math.Pow(pcV / Math.Max(1e-3, b.Height * 0.5), 2.0);
+                    if (d < bestDist)
                     {
-                        continue;
-                    }
-
-                    double uHalf = Math.Max(1e-3, body.Length * 0.5);
-                    double vHalf = Math.Max(1e-3, body.Height * 0.5);
-                    double normDist = (pcU / uHalf) * (pcU / uHalf) + (pcV / vHalf) * (pcV / vHalf);
-                    if (normDist < bestDist)
-                    {
-                        double uMin = double.PositiveInfinity, uMax = double.NegativeInfinity;
-                        double vMin = double.PositiveInfinity, vMax = double.NegativeInfinity;
-                        for (int k = 0; k < 4; k++)
-                        {
-                            var relP = new Point2d(pad.BoxPts[k].X - body.Center.X, pad.BoxPts[k].Y - body.Center.Y);
-                            double u = Dot(relP, body.UAxis);
-                            double v = Dot(relP, body.VAxis);
-                            if (u < uMin) uMin = u;
-                            if (u > uMax) uMax = u;
-                            if (v < vMin) vMin = v;
-                            if (v > vMax) vMax = v;
-                        }
-                        bestDist = normDist;
-                        bestBodyIdx = bi;
-                        bestPcU = pcU;
-                        bestUMin = uMin;
-                        bestUMax = uMax;
-                        bestVMin = vMin;
-                        bestVMax = vMax;
+                        double hu = 0.5 * (p.W * Math.Abs(pcos * b.Ux + psin * b.Uy) + p.H * Math.Abs(-psin * b.Ux + pcos * b.Uy));
+                        double hv = 0.5 * (p.W * Math.Abs(pcos * b.Vx + psin * b.Vy) + p.H * Math.Abs(-psin * b.Vx + pcos * b.Vy));
+                        bestDist = d; bestIdx = bi;
+                        bestProj = new PadProj { Pad = p, PcU = pcU, PcV = pcV, UMin = pcU - hu, UMax = pcU + hu, VMin = pcV - hv, VMax = pcV + hv };
                     }
                 }
-
-                if (bestBodyIdx >= 0)
+                if (bestIdx >= 0 && bestProj != null)
                 {
-                    var attached = new AttachedPadInfo
-                    {
-                        Pad = pad,
-                        UMin = bestUMin,
-                        UMax = bestUMax,
-                        VMin = bestVMin,
-                        VMax = bestVMax
-                    };
-                    if (bestPcU >= 0.0)
-                    {
-                        bodies[bestBodyIdx].PosPads.Add(attached);
-                    }
-                    else
-                    {
-                        bodies[bestBodyIdx].NegPads.Add(attached);
-                    }
+                    if (bestProj.PcU >= 0.0) bodies[bestIdx].PosPads.Add(bestProj);
+                    else bodies[bestIdx].NegPads.Add(bestProj);
                 }
             }
 
-            int fallbackPadCatId = 0;
-            for (int i = 0; i < pads.Count; i++)
-            {
-                int cid = SafeInt(pads[i].Det["category_id"], -1);
-                if (cid >= 0)
-                {
-                    fallbackPadCatId = cid;
-                    break;
-                }
-            }
-
+            int padCid = fallbackCid ?? 0;
             var generated = new List<JObject>();
-            for (int bi = 0; bi < bodies.Count; bi++)
+            foreach (BodyInfo b in bodies)
             {
-                BodyInfo body = bodies[bi];
-                if (body.PosPads.Count > 0 && body.NegPads.Count > 0) continue;
-
-                bool useRbox = IsRotatedBoxDet(body.Det);
-
-                if (body.PosPads.Count > 0 || body.NegPads.Count > 0)
+                if (b.PosPads.Count > 0 && b.NegPads.Count > 0) continue;
+                if (b.PosPads.Count > 0 || b.NegPads.Count > 0)
                 {
-                    List<AttachedPadInfo> refList = body.PosPads.Count > 0 ? body.PosPads : body.NegPads;
-                    AttachedPadInfo refInfo = refList[0];
-                    for (int ri = 1; ri < refList.Count; ri++)
+                    bool hasPos = b.PosPads.Count > 0;
+                    List<PadProj> refs = hasPos ? b.PosPads : b.NegPads;
+                    PadProj refInfo = refs[0];
+                    for (int ri = 1; ri < refs.Count; ri++)
                     {
-                        AttachedPadInfo cand = refList[ri];
+                        PadProj cand = refs[ri];
                         if (cand.Pad.Score > refInfo.Pad.Score ||
                             (Math.Abs(cand.Pad.Score - refInfo.Pad.Score) <= 1e-12 && cand.Pad.Area > refInfo.Pad.Area))
-                        {
                             refInfo = cand;
-                        }
                     }
+                    PadItem rp = refInfo.Pad;
+                    int cid = SafeInt(rp.Det["category_id"], padCid);
+                    if (cid < 0) cid = padCid;
+                    double score = SafeScore(rp.Det, 1.0);
+                    if (score <= 0.0) score = 1.0;
 
-                    bool refUseRbox = useRbox || IsRotatedBoxDet(refInfo.Pad.Det);
-
-                    double padULen = Math.Max(1.0, refInfo.UMax - refInfo.UMin);
-                    double u0, u1;
-                    if (body.PosPads.Count > 0)
+                    if (b.IsRbox || rp.IsRbox)
                     {
-                        double innerMag = Math.Max(body.Length * 0.5, refInfo.UMin);
-                        double outerMag = innerMag + padULen;
-                        u0 = -outerMag;
-                        u1 = -innerMag;
+                        double overlap = hasPos ? Math.Max(0.0, b.Len * 0.5 - refInfo.UMin) : Math.Max(0.0, b.Len * 0.5 + refInfo.UMax);
+                        double newU = hasPos ? -(refInfo.PcU + overlap) : (-refInfo.PcU + overlap);
+                        double pcos = Math.Cos(rp.Ang), psin = Math.Sin(rp.Ang);
+                        double du = pcos * b.Ux + psin * b.Uy, dv = pcos * b.Vx + psin * b.Vy;
+                        double newAng = Math.Atan2(-du * b.Uy + dv * b.Vy, -du * b.Ux + dv * b.Vx);
+                        generated.Add(BuildRboxDet(
+                            padCategory, cid, score,
+                            b.Cx + newU * b.Ux + refInfo.PcV * b.Vx, b.Cy + newU * b.Uy + refInfo.PcV * b.Vy,
+                            rp.W, rp.H, newAng, hasSize, imgW, imgH));
                     }
                     else
                     {
-                        double innerMag = Math.Max(body.Length * 0.5, -refInfo.UMax);
-                        double outerMag = innerMag + padULen;
-                        u0 = innerMag;
-                        u1 = outerMag;
+                        double plen = Math.Max(1.0, refInfo.UMax - refInfo.UMin);
+                        double inner = hasPos ? Math.Max(b.Len * 0.5, refInfo.UMin) : Math.Max(b.Len * 0.5, -refInfo.UMax);
+                        double u0 = hasPos ? -(inner + plen) : inner;
+                        double u1 = hasPos ? -inner : (inner + plen);
+                        JObject g = BuildBboxDet(padCategory, cid, score, b.Cx, b.Cy, b.Ux, b.Uy, b.Vx, b.Vy,
+                            u0, u1, refInfo.VMin, refInfo.VMax, hasSize, imgW, imgH);
+                        if (g != null) generated.Add(g);
                     }
-
-                    Point2d[] quad = MakeQuadFromUv(body.Center, body.UAxis, body.VAxis, u0, u1, refInfo.VMin, refInfo.VMax);
-                    int cid = SafeInt(refInfo.Pad.Det["category_id"], fallbackPadCatId);
-                    if (cid < 0) cid = fallbackPadCatId;
-                    double padScore = SafeScore(refInfo.Pad.Det, 1.0);
-                    if (padScore <= 0.0) padScore = 1.0;
-
-                    double outULen = Math.Abs(u1 - u0);
-                    double outVLen = Math.Max(1.0, Math.Abs(refInfo.VMax - refInfo.VMin));
-                    bool hasRboxOverride = false;
-                    Point2d rboxCenter = default(Point2d);
-                    double rboxAngleRad = 0.0;
-                    if (refUseRbox)
-                    {
-                        RotatedRect refRect = refInfo.Pad.Rect;
-                        double prw = Math.Max(1.0, (double)refRect.Size.Width);
-                        double prh = Math.Max(1.0, (double)refRect.Size.Height);
-                        double pangRad = refRect.Angle * Math.PI / 180.0;
-                        var relPc = new Point2d(refInfo.Pad.Center.X - body.Center.X, refInfo.Pad.Center.Y - body.Center.Y);
-                        double pcU = Dot(relPc, body.UAxis);
-                        double pcV = Dot(relPc, body.VAxis);
-                        double newU;
-                        if (body.PosPads.Count > 0)
-                        {
-                            double overlap = Math.Max(0.0, body.Length * 0.5 - refInfo.UMin);
-                            newU = -(pcU + overlap);
-                        }
-                        else
-                        {
-                            double overlap = Math.Max(0.0, body.Length * 0.5 - (-refInfo.UMax));
-                            newU = (-pcU) + overlap;
-                        }
-                        rboxCenter = new Point2d(
-                            body.Center.X + newU * body.UAxis.X + pcV * body.VAxis.X,
-                            body.Center.Y + newU * body.UAxis.Y + pcV * body.VAxis.Y);
-                        var refDir = new Point2d(Math.Cos(pangRad), Math.Sin(pangRad));
-                        double duDir = Dot(refDir, body.UAxis);
-                        double dvDir = Dot(refDir, body.VAxis);
-                        var reflDir = new Point2d(
-                            (-duDir) * body.UAxis.X + dvDir * body.VAxis.X,
-                            (-duDir) * body.UAxis.Y + dvDir * body.VAxis.Y);
-                        rboxAngleRad = Math.Atan2(reflDir.Y, reflDir.X);
-                        outULen = prw;
-                        outVLen = prh;
-                        hasRboxOverride = true;
-                    }
-
-                    JObject newDet = BuildPadDetection(
-                        quad,
-                        body.UAxis,
-                        outULen,
-                        outVLen,
-                        padCategory,
-                        cid,
-                        padScore,
-                        refUseRbox,
-                        hasImageSize,
-                        imgW,
-                        imgH,
-                        hasRboxOverride,
-                        rboxCenter,
-                        rboxAngleRad);
-                    if (newDet != null) generated.Add(newDet);
                 }
                 else
                 {
-                    double pw = Math.Max(1.0, body.Length * widthRatio);
-                    double ph = Math.Max(1.0, body.Height * heightRatio);
-                    int cid = fallbackPadCatId;
-                    if (cid == 0 && pads.Count == 0)
-                    {
-                        int bodyCid = SafeInt(body.Det["category_id"], -1);
-                        if (bodyCid >= 0) cid = bodyCid;
-                    }
-                    double padScore = SafeScore(body.Det, 1.0);
-                    if (padScore <= 0.0) padScore = 1.0;
-
+                    double pw = Math.Max(1.0, b.Len * widthRatio), ph = Math.Max(1.0, b.Height * heightRatio);
+                    int cid = (padCid == 0 && pads.Count == 0) ? Math.Max(0, SafeInt(b.Det["category_id"], padCid)) : padCid;
+                    double score = SafeScore(b.Det, 1.0);
+                    if (score <= 0.0) score = 1.0;
+                    double baseAng = Math.Atan2(b.Uy, b.Ux);
                     for (int side = 0; side < 2; side++)
                     {
-                        double u0 = side == 0 ? body.Length * 0.5 : -body.Length * 0.5 - pw;
-                        double u1 = side == 0 ? body.Length * 0.5 + pw : -body.Length * 0.5;
-                        Point2d[] quad = MakeQuadFromUv(body.Center, body.UAxis, body.VAxis, u0, u1, -ph * 0.5, ph * 0.5);
-                        JObject newDet = BuildPadDetection(
-                            quad,
-                            body.UAxis,
-                            pw,
-                            ph,
-                            padCategory,
-                            cid,
-                            padScore,
-                            useRbox,
-                            hasImageSize,
-                            imgW,
-                            imgH);
-                        if (newDet != null) generated.Add(newDet);
+                        double sign = side == 0 ? 1.0 : -1.0;
+                        if (b.IsRbox)
+                        {
+                            double cu = sign * (b.Len + pw) * 0.5;
+                            generated.Add(BuildRboxDet(
+                                padCategory, cid, score, b.Cx + cu * b.Ux, b.Cy + cu * b.Uy, pw, ph, baseAng, hasSize, imgW, imgH));
+                        }
+                        else
+                        {
+                            double u0 = sign > 0 ? b.Len * 0.5 : -b.Len * 0.5 - pw;
+                            double u1 = sign > 0 ? b.Len * 0.5 + pw : -b.Len * 0.5;
+                            JObject g = BuildBboxDet(padCategory, cid, score, b.Cx, b.Cy, b.Ux, b.Uy, b.Vx, b.Vy,
+                                u0, u1, -ph * 0.5, ph * 0.5, hasSize, imgW, imgH);
+                            if (g != null) generated.Add(g);
+                        }
                     }
                 }
             }
 
-            if (generated.Count == 0)
-            {
-                return dets;
-            }
-
+            if (generated.Count == 0) return dets;
             changed = true;
-            var outDets = new JArray(dets);
-            for (int i = 0; i < generated.Count; i++)
-            {
-                outDets.Add(generated[i]);
-            }
+            var outDets = (JArray)dets.DeepClone();
+            foreach (JObject g in generated) outDets.Add(g);
             return outDets;
         }
 
@@ -1103,89 +454,51 @@ namespace DlcvModules
         {
             var images = imageList ?? new List<ModuleImage>();
             var results = resultList ?? new JArray();
-
             HashSet<string> targetSet = ParseTargetCategories(Properties);
-            string bodyCategory = ReadNonEmptyString("body_category", "noumenon");
-            string padCategory = ReadNonEmptyString("pad_category", "pad");
+            string bodyCat = ReadNonEmptyString("body_category", "noumenon");
+            string padCat = ReadNonEmptyString("pad_category", "pad");
             double heightRatio = ReadPositiveDouble("height_ratio", 1.1);
             double widthRatio = ReadPositiveDouble("width_ratio", 0.29);
 
             var pair1 = (ExtraInputsIn != null && ExtraInputsIn.Count > 0) ? ExtraInputsIn[0] : null;
-            var clsResults = pair1 != null ? (pair1.ResultList ?? new JArray()) : new JArray();
-            bool hasClsStream = clsResults.Count > 0;
-
-            Dictionary<int, string> indexMap;
-            Dictionary<int, string> originMap;
-            Dictionary<string, string> transformMap;
-            if (hasClsStream)
-            {
-                BuildClsMaps(clsResults, out indexMap, out originMap, out transformMap);
-            }
-            else
-            {
-                indexMap = new Dictionary<int, string>();
-                originMap = new Dictionary<int, string>();
-                transformMap = new Dictionary<string, string>();
-            }
+            var clsResults = pair1?.ResultList ?? new JArray();
+            bool hasCls = clsResults.Count > 0;
+            var indexMap = new Dictionary<int, string>();
+            var originMap = new Dictionary<int, string>();
+            if (hasCls) BuildClsMaps(clsResults, out indexMap, out originMap);
 
             var outResults = new JArray();
-            for (int i = 0; i < results.Count; i++)
+            foreach (JToken token in results)
             {
-                JToken token = results[i];
                 if (!(token is JObject entry) ||
-                    !string.Equals(entry.Value<string>("type"), "local", StringComparison.OrdinalIgnoreCase))
+                    !string.Equals(entry.Value<string>("type"), "local", StringComparison.OrdinalIgnoreCase) ||
+                    !(entry["sample_results"] is JArray dets) || dets.Count == 0)
                 {
                     outResults.Add(token);
                     continue;
                 }
-
-                var dets = entry["sample_results"] as JArray;
-                if (dets == null || dets.Count == 0)
+                if (targetSet.Count > 0 && hasCls)
                 {
-                    outResults.Add(entry);
-                    continue;
+                    int idx = SafeInt(entry["index"], -1);
+                    int oidx = SafeInt(entry["origin_index"], -1);
+                    string label = indexMap.TryGetValue(idx, out string s1) ? s1 : (originMap.TryGetValue(oidx, out string s2) ? s2 : null);
+                    if (string.IsNullOrEmpty(label) || !targetSet.Contains(label.Trim()))
+                    {
+                        outResults.Add(entry);
+                        continue;
+                    }
                 }
-
-                bool hasImageSize = ResolveImageSize(entry, images, out int imgW, out int imgH);
-                if (!ShouldProcessEntry(
-                    entry,
-                    targetSet,
-                    hasClsStream,
-                    indexMap,
-                    originMap,
-                    transformMap,
-                    bodyCategory,
-                    padCategory,
-                    hasImageSize,
-                    imgW,
-                    imgH))
-                {
-                    outResults.Add(entry);
-                    continue;
-                }
-
-                JArray newDets = ProcessSampleResults(
-                    dets,
-                    bodyCategory,
-                    padCategory,
-                    heightRatio,
-                    widthRatio,
-                    hasImageSize,
-                    imgW,
-                    imgH,
-                    out bool changed);
-
+                bool hasSize = ResolveImageSize(entry, images, out int imgW, out int imgH);
+                JArray newDets = ProcessSampleResults(dets, bodyCat, padCat, heightRatio, widthRatio, hasSize, imgW, imgH, out bool changed);
                 if (!changed)
                 {
                     outResults.Add(entry);
                     continue;
                 }
-
-                var entryCopy = (JObject)entry.DeepClone();
-                entryCopy["sample_results"] = newDets;
-                outResults.Add(entryCopy);
+                var copy = (JObject)entry.DeepClone();
+                copy["sample_results"] = newDets;
+                outResults.Add(copy);
             }
-
             return new ModuleIO(images, outResults);
         }
     }

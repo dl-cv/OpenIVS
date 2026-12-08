@@ -289,26 +289,7 @@ namespace DlcvCSharpTest
                 Require(Math.Abs(bbOverlap[0].Value<double>() - 80.0) <= 0.1 &&
                         Math.Abs(bbOverlap[2].Value<double>() - 10.0) <= 0.1, "普通 bbox 重叠镜像焊盘未保持原宽度");
 
-                // 10. 合并分类结果（无第二路 cls_results）按全图分类项过滤
-                var ioMergedIc = RunCase(
-                    new JArray
-                    {
-                        new JObject
-                        {
-                            ["category_id"] = 8,
-                            ["category_name"] = "IC",
-                            ["score"] = 0.99
-                        },
-                        MakeRboxDet("noumenon", 100, 100, 60, 30, 0)
-                    },
-                    null,
-                    null,
-                    200,
-                    200,
-                    false);
-                Require(((JArray)ioMergedIc.ResultList[0]["sample_results"]).Count == 2, "合并分类结果为 IC 时不应补焊盘");
-
-                // 11. transform 优先消歧（即使 index 错位）
+                // 10. 第二路分类按 index 优先、缺失回退 origin_index 匹配
                 using (var matT = new Mat(200, 200, MatType.CV_8UC3, Scalar.Black))
                 {
                     var imgT = new ModuleImage(matT, matT, new TransformationState(200, 200), 0);
@@ -317,18 +298,12 @@ namespace DlcvCSharpTest
                     {
                         new JObject
                         {
-                            ["type"] = "local",
-                            ["index"] = 0,
-                            ["origin_index"] = 0,
-                            ["transform"] = new JObject { ["tx"] = 10.0, ["ty"] = 20.0 },
+                            ["type"] = "local", ["index"] = 0, ["origin_index"] = 0,
                             ["sample_results"] = new JArray { new JObject { ["category_id"] = 0, ["category_name"] = "IC", ["score"] = 0.99 } }
                         },
                         new JObject
                         {
-                            ["type"] = "local",
-                            ["index"] = 1,
-                            ["origin_index"] = 0,
-                            ["transform"] = new JObject { ["tx"] = 100.0, ["ty"] = 20.0 },
+                            ["type"] = "local", ["index"] = 1, ["origin_index"] = 0,
                             ["sample_results"] = new JArray { new JObject { ["category_id"] = 1, ["category_name"] = "电容", ["score"] = 0.99 } }
                         }
                     };
@@ -336,16 +311,20 @@ namespace DlcvCSharpTest
                     {
                         new JObject
                         {
-                            ["type"] = "local",
-                            ["index"] = 0,
-                            ["origin_index"] = 0,
-                            ["transform"] = new JObject { ["ty"] = 20.0000001, ["tx"] = 100.0 },
+                            ["type"] = "local", ["index"] = 0, ["origin_index"] = 0,
+                            ["sample_results"] = new JArray { MakeRboxDet("noumenon", 100, 100, 60, 30, 0) }
+                        },
+                        new JObject
+                        {
+                            ["type"] = "local", ["index"] = 5, ["origin_index"] = 0,
                             ["sample_results"] = new JArray { MakeRboxDet("noumenon", 100, 100, 60, 30, 0) }
                         }
                     };
                     modT.ExtraInputsIn.Add(new ModuleChannel(new List<ModuleImage> { imgT }, clsListT));
                     var ioTrans = modT.Process(new List<ModuleImage> { imgT }, mainListT);
-                    Require(((JArray)ioTrans.ResultList[0]["sample_results"]).Count == 3, "transform 优先匹配电容应补全 2 个焊盘");
+                    Require(((JArray)ioTrans.ResultList[0]["sample_results"]).Count == 1 &&
+                            ((JArray)ioTrans.ResultList[1]["sample_results"]).Count == 1,
+                            "第二路分类 index 优先、缺失回退 origin_index 匹配异常");
                 }
 
                 // 13. FlowGraphModel 端到端流程图执行

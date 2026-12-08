@@ -3309,17 +3309,7 @@ int RunPadPostProcessSelfTest() {
         return fail("tilted single rbox exact size or le90 invalid");
     }
 
-    // 8. 合并分类项跳过与 transform 优先消歧
-    auto ioMergedIc = runCase(
-        json::array({
-            json::object({{"category_id", 8}, {"category_name", "IC"}, {"score", 0.99}}),
-            MakePadRboxDet("noumenon", 100, 100, 60, 30, 0)
-        }),
-        "", json::object(), 200, 200);
-    if (ioMergedIc.ResultList.at(0).at("sample_results").size() != 2) {
-        return fail("merged IC classification should skip");
-    }
-
+    // 8. 第二路分类按 index 优先、缺失回退 origin_index 匹配
     {
         cv::Mat imgT(200, 200, CV_8UC3, cv::Scalar(0, 0, 0));
         std::vector<dlcv_infer::flow::ModuleImage> imgsT{
@@ -3331,12 +3321,10 @@ int RunPadPostProcessSelfTest() {
         clsChanT.ResultList = json::array({
             json::object({
                 {"type", "local"}, {"index", 0}, {"origin_index", 0},
-                {"transform", json::object({{"tx", 10.0}, {"ty", 20.0}})},
                 {"sample_results", json::array({json::object({{"category_id", 0}, {"category_name", "IC"}, {"score", 0.99}})})}
             }),
             json::object({
                 {"type", "local"}, {"index", 1}, {"origin_index", 0},
-                {"transform", json::object({{"tx", 100.0}, {"ty", 20.0}})},
                 {"sample_results", json::array({json::object({{"category_id", 1}, {"category_name", "电容"}, {"score", 0.99}})})}
             })
         });
@@ -3344,12 +3332,16 @@ int RunPadPostProcessSelfTest() {
         auto ioTrans = modT->Process(imgsT, json::array({
             json::object({
                 {"type", "local"}, {"index", 0}, {"origin_index", 0},
-                {"transform", json::object({{"ty", 20.0000001}, {"tx", 100.0}})},
+                {"sample_results", json::array({MakePadRboxDet("noumenon", 100, 100, 60, 30, 0)})}
+            }),
+            json::object({
+                {"type", "local"}, {"index", 5}, {"origin_index", 0},
                 {"sample_results", json::array({MakePadRboxDet("noumenon", 100, 100, 60, 30, 0)})}
             })
         }));
-        if (ioTrans.ResultList.at(0).at("sample_results").size() != 3) {
-            return fail("transform disambiguation should process matched capacitor");
+        if (ioTrans.ResultList.at(0).at("sample_results").size() != 1 ||
+            ioTrans.ResultList.at(1).at("sample_results").size() != 1) {
+            return fail("cls index/origin_index fallback mismatch");
         }
     }
 
