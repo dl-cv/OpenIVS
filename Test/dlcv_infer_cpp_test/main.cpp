@@ -2997,6 +2997,397 @@ int RunDefectCheckSelfTest() {
     return 0;
 }
 
+json MakePadRectMaskDet(
+    const std::string& categoryName,
+    double cx,
+    double cy,
+    double w,
+    double h,
+    double angleDeg,
+    double score = 0.9,
+    int categoryId = 1
+) {
+    const cv::RotatedRect rr(
+        cv::Point2f(static_cast<float>(cx), static_cast<float>(cy)),
+        cv::Size2f(static_cast<float>(w), static_cast<float>(h)),
+        static_cast<float>(angleDeg));
+    cv::Point2f pts[4];
+    rr.points(pts);
+    float minX = pts[0].x, maxX = pts[0].x;
+    float minY = pts[0].y, maxY = pts[0].y;
+    for (int i = 1; i < 4; i++) {
+        minX = std::min(minX, pts[i].x);
+        maxX = std::max(maxX, pts[i].x);
+        minY = std::min(minY, pts[i].y);
+        maxY = std::max(maxY, pts[i].y);
+    }
+    const int x1 = std::max(0, static_cast<int>(std::floor(minX)));
+    const int y1 = std::max(0, static_cast<int>(std::floor(minY)));
+    const int x2 = static_cast<int>(std::ceil(maxX));
+    const int y2 = static_cast<int>(std::ceil(maxY));
+    const int bw = std::max(1, x2 - x1);
+    const int bh = std::max(1, y2 - y1);
+
+    cv::Mat mask = cv::Mat::zeros(bh, bw, CV_8UC1);
+    std::vector<cv::Point> poly(4);
+    for (int i = 0; i < 4; i++) {
+        poly[static_cast<size_t>(i)] = cv::Point(
+            static_cast<int>(std::llround(pts[i].x - x1)),
+            static_cast<int>(std::llround(pts[i].y - y1)));
+    }
+    cv::fillConvexPoly(mask, poly, cv::Scalar(255));
+    const int area = cv::countNonZero(mask);
+
+    return json::object({
+        {"category_id", categoryId},
+        {"category_name", categoryName},
+        {"score", score},
+        {"area", area},
+        {"bbox", json::array({static_cast<double>(x1), static_cast<double>(y1),
+                              static_cast<double>(bw), static_cast<double>(bh)})},
+        {"with_bbox", true},
+        {"with_angle", false},
+        {"angle", -100.0},
+        {"with_mask", true},
+        {"mask_rle", dlcv_infer::flow::MatToMaskInfo(mask)}
+    });
+}
+
+json BuildPadPostProcessFlow() {
+    json nodes = json::array({
+        json::object({
+            {"id", 1}, {"order", 1}, {"type", "input/frontend_image"},
+            {"outputs", json::array({
+                json::object({{"type", "image_chan"}, {"links", json::array({10, 12})}}),
+                json::object({{"type", "result_chan"}, {"links", json::array({11, 13})}})
+            })}
+        }),
+        json::object({
+            {"id", 2}, {"order", 2}, {"type", "input/build_results"},
+            {"properties", json::object({
+                {"category_id", 1}, {"category_name", "noumenon"}, {"score", 0.92},
+                {"bbox_x", 40.0}, {"bbox_y", 50.0}, {"bbox_w", 40.0}, {"bbox_h", 20.0}
+            })},
+            {"inputs", json::array({
+                json::object({{"type", "image_chan"}, {"link", 10}}),
+                json::object({{"type", "result_chan"}, {"link", 11}})
+            })},
+            {"outputs", json::array({
+                json::object({{"type", "image_chan"}, {"links", json::array({20})}}),
+                json::object({{"type", "result_chan"}, {"links", json::array({21})}})
+            })}
+        }),
+        json::object({
+            {"id", 3}, {"order", 3}, {"type", "input/build_results"},
+            {"properties", json::object({
+                {"category_id", 8}, {"category_name", "电容"}, {"score", 0.99},
+                {"bbox_x", 0.0}, {"bbox_y", 0.0}, {"bbox_w", 120.0}, {"bbox_h", 120.0}
+            })},
+            {"inputs", json::array({
+                json::object({{"type", "image_chan"}, {"link", 12}}),
+                json::object({{"type", "result_chan"}, {"link", 13}})
+            })},
+            {"outputs", json::array({
+                json::object({{"type", "image_chan"}, {"links", json::array()}}),
+                json::object({{"type", "result_chan"}, {"links", json::array({22})}})
+            })}
+        }),
+        json::object({
+            {"id", 4}, {"order", 4}, {"type", "post_process/pad_post_process"},
+            {"properties", json::object({
+                {"target_categories", json::array({"电容", "电阻"})},
+                {"body_category", "noumenon"},
+                {"pad_category", "pad"},
+                {"height_ratio", 1.1},
+                {"width_ratio", 0.29}
+            })},
+            {"inputs", json::array({
+                json::object({{"type", "image_chan"}, {"link", 20}}),
+                json::object({{"type", "result_chan"}, {"link", 21}}),
+                json::object({{"type", "result_chan"}, {"link", 22}})
+            })},
+            {"outputs", json::array({
+                json::object({{"type", "image_chan"}, {"links", json::array({30})}}),
+                json::object({{"type", "result_chan"}, {"links", json::array({31})}})
+            })}
+        }),
+        json::object({
+            {"id", 5}, {"order", 5}, {"type", "output/return_json"},
+            {"inputs", json::array({
+                json::object({{"type", "image_chan"}, {"link", 30}}),
+                json::object({{"type", "result_chan"}, {"link", 31}})
+            })},
+            {"outputs", json::array()}
+        })
+    });
+    return json::object({{"nodes", std::move(nodes)}});
+}
+
+int RunPadPostProcessSelfTest() {
+    auto fail = [](const std::string& message) -> int {
+        PrintUtf8Line("pad_post_process selftest failed: " + message);
+        return 1;
+    };
+
+    auto factory = dlcv_infer::flow::ModuleRegistry::Get("post_process/pad_post_process");
+    if (!factory) {
+        return fail("post_process/pad_post_process not registered");
+    }
+
+    auto runCase = [&](const json& dets,
+                       const std::string& clsLabel,
+                       const json& props,
+                       int imgW,
+                       int imgH) -> dlcv_infer::flow::ModuleIO {
+        cv::Mat img(imgH, imgW, CV_8UC3, cv::Scalar(0, 0, 0));
+        std::vector<dlcv_infer::flow::ModuleImage> imgs{
+            dlcv_infer::flow::ModuleImage(img, img, dlcv_infer::flow::TransformationState(imgW, imgH), 0)
+        };
+        auto mod = factory(1, "", props, nullptr);
+        if (!clsLabel.empty()) {
+            dlcv_infer::flow::ModuleChannel clsChan;
+            clsChan.ImageList = imgs;
+            clsChan.ResultList = json::array({
+                json::object({
+                    {"type", "local"}, {"index", 0}, {"origin_index", 0},
+                    {"sample_results", json::array({
+                        json::object({
+                            {"category_id", 0}, {"category_name", clsLabel}, {"score", 0.99},
+                            {"bbox", json::array({imgW * 0.5, imgH * 0.5, static_cast<double>(imgW), static_cast<double>(imgH), 0.0})}
+                        })
+                    })}
+                })
+            });
+            mod->ExtraInputsIn.push_back(std::move(clsChan));
+        }
+        return mod->Process(imgs, json::array({
+            json::object({{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", dets}})
+        }));
+    };
+
+    // 1. 已有 2 焊盘保持不变
+    auto ioTwo = runCase(
+        json::array({
+            MakePadRectMaskDet("noumenon", 100, 100, 80, 40, 0),
+            MakePadRectMaskDet("pad", 48, 100, 24, 44, 0, 0.9, 2),
+            MakePadRectMaskDet("pad", 152, 100, 24, 44, 0, 0.91, 2)
+        }),
+        "电容", json::object(), 200, 200);
+    if (ioTwo.ResultList.at(0).at("sample_results").size() != 3) {
+        return fail("two pads should remain unchanged");
+    }
+
+    // 2. 水平单焊盘对称补全
+    auto ioOneH = runCase(
+        json::array({
+            MakePadRectMaskDet("noumenon", 100, 100, 80, 40, 0),
+            MakePadRectMaskDet("pad", 48, 100, 24, 44, 0, 0.88, 2)
+        }),
+        "电容", json::object(), 200, 200);
+    const json& detsOneH = ioOneH.ResultList.at(0).at("sample_results");
+    if (detsOneH.size() != 3) return fail("horizontal one pad should add opposite pad");
+    const json& newBbox = detsOneH.at(2).at("bbox");
+    const double newCx = newBbox.at(0).get<double>() + newBbox.at(2).get<double>() * 0.5;
+    const double newCy = newBbox.at(1).get<double>() + newBbox.at(3).get<double>() * 0.5;
+    if (std::abs(newCx - 152.0) > 1.5 || std::abs(newCy - 100.0) > 1.5) {
+        return fail("mirrored horizontal pad center mismatch");
+    }
+    if (!detsOneH.at(2).contains("mask_rle") || !detsOneH.at(2).at("mask_rle").is_object()) {
+        return fail("generated pad missing mask_rle");
+    }
+
+    // 3. 竖直单焊盘对称补全
+    auto ioOneV = runCase(
+        json::array({
+            MakePadRectMaskDet("noumenon", 100, 100, 40, 80, 0),
+            MakePadRectMaskDet("pad", 100, 48, 44, 24, 0, 0.85, 2)
+        }),
+        "电容", json::object(), 200, 200);
+    const json& detsOneV = ioOneV.ResultList.at(0).at("sample_results");
+    if (detsOneV.size() != 3) return fail("vertical one pad should add opposite pad");
+    const double vCy = detsOneV.at(2).at("bbox").at(1).get<double>() +
+                       detsOneV.at(2).at("bbox").at(3).get<double>() * 0.5;
+    if (std::abs(vCy - 152.0) > 1.5) return fail("vertical mirrored pad center mismatch");
+
+    // 4. 斜向 45 度 0 焊盘按参数生成 2 个
+    auto ioTiltZero = runCase(
+        json::array({ MakePadRectMaskDet("noumenon", 100, 100, 60, 30, 45) }),
+        "电阻",
+        json::object({
+            {"height_ratio", 1.2},
+            {"width_ratio", 0.25},
+            {"pad_category", "custom_pad"}
+        }),
+        200, 200);
+    const json& detsTilt = ioTiltZero.ResultList.at(0).at("sample_results");
+    if (detsTilt.size() != 3) return fail("tilted zero pad should add 2 pads");
+    if (detsTilt.at(1).at("category_name").get<std::string>() != "custom_pad") {
+        return fail("custom pad_category not applied");
+    }
+    const double c1x = detsTilt.at(1).at("bbox").at(0).get<double>() + detsTilt.at(1).at("bbox").at(2).get<double>() * 0.5;
+    const double c1y = detsTilt.at(1).at("bbox").at(1).get<double>() + detsTilt.at(1).at("bbox").at(3).get<double>() * 0.5;
+    const double c2x = detsTilt.at(2).at("bbox").at(0).get<double>() + detsTilt.at(2).at("bbox").at(2).get<double>() * 0.5;
+    const double c2y = detsTilt.at(2).at("bbox").at(1).get<double>() + detsTilt.at(2).at("bbox").at(3).get<double>() * 0.5;
+    const double dist = std::hypot(c1x - c2x, c1y - c2y);
+    if (std::abs(dist - 75.0) > 3.0) return fail("tilted zero pad spacing mismatch");
+
+    // 5. 分类过滤与无主体透传与边界裁剪
+    auto ioIc = runCase(
+        json::array({ MakePadRectMaskDet("noumenon", 100, 100, 60, 30, 0) }),
+        "IC", json::object(), 200, 200);
+    if (ioIc.ResultList.at(0).at("sample_results").size() != 1) {
+        return fail("IC classification should be skipped");
+    }
+
+    auto ioAll = runCase(
+        json::array({ MakePadRectMaskDet("noumenon", 100, 100, 60, 30, 0) }),
+        "IC", json::object({{"target_categories", json::array()}}), 200, 200);
+    if (ioAll.ResultList.at(0).at("sample_results").size() != 3) {
+        return fail("empty target_categories should process all");
+    }
+
+    auto ioEdge = runCase(
+        json::array({ MakePadRectMaskDet("noumenon", 18, 25, 30, 18, 0) }),
+        "电容", json::object(), 60, 50);
+    const json& edgeDets = ioEdge.ResultList.at(0).at("sample_results");
+    for (size_t i = 1; i < edgeDets.size(); i++) {
+        const json& bb = edgeDets.at(i).at("bbox");
+        const double ex = bb.at(0).get<double>();
+        const double ey = bb.at(1).get<double>();
+        const double ew = bb.at(2).get<double>();
+        const double eh = bb.at(3).get<double>();
+        if (ex < 0.0 || ey < 0.0 || ex + ew > 60.0 || ey + eh > 50.0) {
+            return fail("padded box exceeds image bounds");
+        }
+    }
+
+    // 6. 近似正方形双焊盘不变
+    auto ioNearSq = runCase(
+        json::array({
+            MakePadRectMaskDet("noumenon", 100, 100, 50, 46, 0),
+            MakePadRectMaskDet("pad", 100, 68, 48, 16, 0, 0.9, 2),
+            MakePadRectMaskDet("pad", 100, 132, 48, 16, 0, 0.91, 2)
+        }),
+        "电容", json::object(), 200, 200);
+    if (ioNearSq.ResultList.at(0).at("sample_results").size() != 3) {
+        return fail("near-square body with 2 pads should remain unchanged");
+    }
+
+    // 7. 旋转框与多边形输入输出格式
+    auto ioRbox = runCase(
+        json::array({
+            json::object({
+                {"category_id", 1}, {"category_name", "noumenon"}, {"score", 0.95},
+                {"bbox", json::array({100.0, 100.0, 60.0, 30.0, 0.5})},
+                {"with_bbox", true}, {"with_angle", true}, {"angle", 0.5}, {"with_mask", false}
+            })
+        }),
+        "电容", json::object(), 200, 200);
+    const json& rboxDets = ioRbox.ResultList.at(0).at("sample_results");
+    if (rboxDets.size() != 3 || rboxDets.at(1).at("bbox").size() != 5 || !rboxDets.at(1).value("with_angle", false)) {
+        return fail("rbox output format invalid");
+    }
+
+    auto ioPoly = runCase(
+        json::array({
+            json::object({
+                {"category_id", 1}, {"category_name", "noumenon"}, {"score", 0.95},
+                {"bbox", json::array({70.0, 85.0, 60.0, 30.0})},
+                {"with_bbox", true}, {"with_angle", false}, {"angle", -100.0}, {"with_mask", false},
+                {"polygon", json::array({
+                    json::array({70.0, 85.0}), json::array({130.0, 85.0}),
+                    json::array({130.0, 115.0}), json::array({70.0, 115.0})
+                })}
+            })
+        }),
+        "电容", json::object(), 200, 200);
+    const json& polyDets = ioPoly.ResultList.at(0).at("sample_results");
+    if (polyDets.size() != 3 || !polyDets.at(1).contains("polygon") || polyDets.at(1).at("polygon").size() != 4) {
+        return fail("polygon output format invalid");
+    }
+
+    // 8. 合并分类项跳过与 transform 优先消歧
+    auto ioMergedIc = runCase(
+        json::array({
+            json::object({{"category_id", 8}, {"category_name", "IC"}, {"score", 0.99}}),
+            MakePadRectMaskDet("noumenon", 100, 100, 60, 30, 0)
+        }),
+        "", json::object(), 200, 200);
+    if (ioMergedIc.ResultList.at(0).at("sample_results").size() != 2) {
+        return fail("merged IC classification should skip");
+    }
+
+    {
+        cv::Mat imgT(200, 200, CV_8UC3, cv::Scalar(0, 0, 0));
+        std::vector<dlcv_infer::flow::ModuleImage> imgsT{
+            dlcv_infer::flow::ModuleImage(imgT, imgT, dlcv_infer::flow::TransformationState(200, 200), 0)
+        };
+        auto modT = factory(1, "", json::object(), nullptr);
+        dlcv_infer::flow::ModuleChannel clsChanT;
+        clsChanT.ImageList = imgsT;
+        clsChanT.ResultList = json::array({
+            json::object({
+                {"type", "local"}, {"index", 0}, {"origin_index", 0},
+                {"transform", json::object({{"tx", 10.0}, {"ty", 20.0}})},
+                {"sample_results", json::array({json::object({{"category_id", 0}, {"category_name", "IC"}, {"score", 0.99}})})}
+            }),
+            json::object({
+                {"type", "local"}, {"index", 1}, {"origin_index", 0},
+                {"transform", json::object({{"tx", 100.0}, {"ty", 20.0}})},
+                {"sample_results", json::array({json::object({{"category_id", 1}, {"category_name", "电容"}, {"score", 0.99}})})}
+            })
+        });
+        modT->ExtraInputsIn.push_back(std::move(clsChanT));
+        auto ioTrans = modT->Process(imgsT, json::array({
+            json::object({
+                {"type", "local"}, {"index", 0}, {"origin_index", 0},
+                {"transform", json::object({{"ty", 20.0000001}, {"tx", 100.0}})},
+                {"sample_results", json::array({MakePadRectMaskDet("noumenon", 100, 100, 60, 30, 0)})}
+            })
+        }));
+        if (ioTrans.ResultList.at(0).at("sample_results").size() != 3) {
+            return fail("transform disambiguation should process matched capacitor");
+        }
+    }
+
+    // 9. FlowGraphModel 端到端流程图验证
+    const std::string tempDir = BuildTempRectCorrectionDir();
+    const std::string flowPath = JoinPathA(tempDir, "pad_post_process_selftest.json");
+    {
+        std::ofstream ofs(flowPath, std::ios::binary);
+        if (!ofs) return fail("cannot write temp flow file");
+        ofs << BuildPadPostProcessFlow().dump(2);
+    }
+    try {
+        dlcv_infer::flow::FlowGraphModel model;
+        const json report = model.Load(flowPath, 0);
+        if (!report.is_object() || report.value("code", 1) != 0) {
+            DeleteFileA(flowPath.c_str());
+            return fail("FlowGraphModel load failed: " + report.dump());
+        }
+        cv::Mat img(120, 120, CV_8UC3, cv::Scalar(10, 20, 30));
+        const json outArr = model.InferOneOutJson(img, json::object());
+        int padCount = 0;
+        if (outArr.is_array()) {
+            for (const auto& item : outArr) {
+                if (item.is_object() && item.value("category_name", std::string()) == "pad") {
+                    padCount++;
+                }
+            }
+        }
+        DeleteFileA(flowPath.c_str());
+        if (padCount != 2) {
+            return fail("FlowGraphModel end-to-end expected 2 pads, got " + std::to_string(padCount));
+        }
+    } catch (const std::exception& ex) {
+        DeleteFileA(flowPath.c_str());
+        return fail(ex.what());
+    }
+
+    PrintUtf8Line("pad_post_process selftest passed");
+    return 0;
+}
+
 json BuildImageGenerationExpandFlow(const std::string& saveDir,
                                     const std::string& suffix,
                                     const json& cropProperties,
@@ -6236,6 +6627,10 @@ int wmain(int argc, wchar_t* argv[]) {
 
     if (argc >= 2 && std::wstring(argv[1]) == L"defect-check-selftest") {
         return RunDefectCheckSelfTest();
+    }
+
+    if (argc >= 2 && std::wstring(argv[1]) == L"pad-post-process-selftest") {
+        return RunPadPostProcessSelfTest();
     }
 
     if (argc >= 2 && std::wstring(argv[1]) == L"image-generation-expand-selftest") {

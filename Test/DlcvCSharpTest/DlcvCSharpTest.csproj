@@ -124,6 +124,7 @@
     <Compile Include="ForegroundBackgroundStatisticsSelfTest.cs" />
     <Compile Include="BlobAnalysisSelfTest.cs" />
     <Compile Include="DefectCheckSelfTest.cs" />
+    <Compile Include="PadPostProcessSelfTest.cs" />
     <Compile Include="BarcodeReaderSelfTest.cs" />
     <Compile Include="DpmSelfTest.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />

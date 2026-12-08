@@ -269,6 +269,11 @@ namespace DlcvCSharpTest
                     return DefectCheckSelfTest.Run();
                 }
 
+                if (args != null && args.Length >= 1 && string.Equals(args[0], "pad-post-process-selftest", StringComparison.OrdinalIgnoreCase))
+                {
+                    return PadPostProcessSelfTest.Run();
+                }
+
                 if (args != null && args.Length >= 1 && string.Equals(args[0], "merge-results-shared-source-selftest", StringComparison.OrdinalIgnoreCase))
                 {
                     return RunMergeResultsSharedSourceSelfTest();
