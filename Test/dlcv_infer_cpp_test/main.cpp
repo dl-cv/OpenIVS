@@ -2997,59 +2997,58 @@ int RunDefectCheckSelfTest() {
     return 0;
 }
 
-json MakePadRectMaskDet(
+json MakePadRboxDet(
     const std::string& categoryName,
     double cx,
     double cy,
     double w,
     double h,
-    double angleDeg,
+    double angleRad,
     double score = 0.9,
     int categoryId = 1
 ) {
-    const cv::RotatedRect rr(
-        cv::Point2f(static_cast<float>(cx), static_cast<float>(cy)),
-        cv::Size2f(static_cast<float>(w), static_cast<float>(h)),
-        static_cast<float>(angleDeg));
-    cv::Point2f pts[4];
-    rr.points(pts);
-    float minX = pts[0].x, maxX = pts[0].x;
-    float minY = pts[0].y, maxY = pts[0].y;
-    for (int i = 1; i < 4; i++) {
-        minX = std::min(minX, pts[i].x);
-        maxX = std::max(maxX, pts[i].x);
-        minY = std::min(minY, pts[i].y);
-        maxY = std::max(maxY, pts[i].y);
+    double rw = w;
+    double rh = h;
+    double ang = angleRad;
+    if (rw < rh) {
+        std::swap(rw, rh);
+        ang += 1.5707963267948966;
     }
-    const int x1 = std::max(0, static_cast<int>(std::floor(minX)));
-    const int y1 = std::max(0, static_cast<int>(std::floor(minY)));
-    const int x2 = static_cast<int>(std::ceil(maxX));
-    const int y2 = static_cast<int>(std::ceil(maxY));
-    const int bw = std::max(1, x2 - x1);
-    const int bh = std::max(1, y2 - y1);
-
-    cv::Mat mask = cv::Mat::zeros(bh, bw, CV_8UC1);
-    std::vector<cv::Point> poly(4);
-    for (int i = 0; i < 4; i++) {
-        poly[static_cast<size_t>(i)] = cv::Point(
-            static_cast<int>(std::llround(pts[i].x - x1)),
-            static_cast<int>(std::llround(pts[i].y - y1)));
-    }
-    cv::fillConvexPoly(mask, poly, cv::Scalar(255));
-    const int area = cv::countNonZero(mask);
-
+    ang = std::fmod(ang + 1.5707963267948966, 3.1415926535897932);
+    if (ang < 0.0) ang += 3.1415926535897932;
+    ang -= 1.5707963267948966;
     return json::object({
         {"category_id", categoryId},
         {"category_name", categoryName},
         {"score", score},
-        {"area", area},
-        {"bbox", json::array({static_cast<double>(x1), static_cast<double>(y1),
-                              static_cast<double>(bw), static_cast<double>(bh)})},
+        {"area", rw * rh},
+        {"bbox", json::array({cx, cy, rw, rh, ang})},
+        {"with_bbox", true},
+        {"with_angle", true},
+        {"angle", ang},
+        {"with_mask", false}
+    });
+}
+
+json MakePadBboxDet(
+    const std::string& categoryName,
+    double bx,
+    double by,
+    double bw,
+    double bh,
+    double score = 0.9,
+    int categoryId = 1
+) {
+    return json::object({
+        {"category_id", categoryId},
+        {"category_name", categoryName},
+        {"score", score},
+        {"area", bw * bh},
+        {"bbox", json::array({bx, by, bw, bh})},
         {"with_bbox", true},
         {"with_angle", false},
         {"angle", -100.0},
-        {"with_mask", true},
-        {"mask_rle", dlcv_infer::flow::MatToMaskInfo(mask)}
+        {"with_mask", false}
     });
 }
 
@@ -3168,50 +3167,51 @@ int RunPadPostProcessSelfTest() {
     // 1. 已有 2 焊盘保持不变
     auto ioTwo = runCase(
         json::array({
-            MakePadRectMaskDet("noumenon", 100, 100, 80, 40, 0),
-            MakePadRectMaskDet("pad", 48, 100, 24, 44, 0, 0.9, 2),
-            MakePadRectMaskDet("pad", 152, 100, 24, 44, 0, 0.91, 2)
+            MakePadRboxDet("noumenon", 100, 100, 80, 40, 0),
+            MakePadRboxDet("pad", 48, 100, 24, 44, 0, 0.9, 2),
+            MakePadRboxDet("pad", 152, 100, 24, 44, 0, 0.91, 2)
         }),
         "电容", json::object(), 200, 200);
     if (ioTwo.ResultList.at(0).at("sample_results").size() != 3) {
         return fail("two pads should remain unchanged");
     }
 
-    // 2. 水平单焊盘对称补全
+    // 2. 水平单焊盘对称补全（最小外接矩）
     auto ioOneH = runCase(
         json::array({
-            MakePadRectMaskDet("noumenon", 100, 100, 80, 40, 0),
-            MakePadRectMaskDet("pad", 48, 100, 24, 44, 0, 0.88, 2)
+            MakePadRboxDet("noumenon", 100, 100, 80, 40, 0),
+            MakePadRboxDet("pad", 48, 100, 24, 44, 0, 0.88, 2)
         }),
         "电容", json::object(), 200, 200);
     const json& detsOneH = ioOneH.ResultList.at(0).at("sample_results");
     if (detsOneH.size() != 3) return fail("horizontal one pad should add opposite pad");
     const json& newBbox = detsOneH.at(2).at("bbox");
-    const double newCx = newBbox.at(0).get<double>() + newBbox.at(2).get<double>() * 0.5;
-    const double newCy = newBbox.at(1).get<double>() + newBbox.at(3).get<double>() * 0.5;
-    if (std::abs(newCx - 152.0) > 1.5 || std::abs(newCy - 100.0) > 1.5) {
-        return fail("mirrored horizontal pad center mismatch");
+    if (newBbox.size() != 5 || !detsOneH.at(2).value("with_angle", false) || detsOneH.at(2).contains("mask_rle")) {
+        return fail("generated pad should be 5-elem rbox without mask_rle");
     }
-    if (!detsOneH.at(2).contains("mask_rle") || !detsOneH.at(2).at("mask_rle").is_object()) {
-        return fail("generated pad missing mask_rle");
+    if (std::abs(newBbox.at(0).get<double>() - 152.0) > 1e-4 ||
+        std::abs(newBbox.at(1).get<double>() - 100.0) > 1e-4 ||
+        std::abs(newBbox.at(2).get<double>() - 44.0) > 1e-4 ||
+        std::abs(newBbox.at(3).get<double>() - 24.0) > 1e-4) {
+        return fail("mirrored horizontal pad center or size mismatch");
     }
 
     // 3. 竖直单焊盘对称补全
     auto ioOneV = runCase(
         json::array({
-            MakePadRectMaskDet("noumenon", 100, 100, 40, 80, 0),
-            MakePadRectMaskDet("pad", 100, 48, 44, 24, 0, 0.85, 2)
+            MakePadRboxDet("noumenon", 100, 100, 40, 80, 0),
+            MakePadRboxDet("pad", 100, 48, 44, 24, 0, 0.85, 2)
         }),
         "电容", json::object(), 200, 200);
     const json& detsOneV = ioOneV.ResultList.at(0).at("sample_results");
     if (detsOneV.size() != 3) return fail("vertical one pad should add opposite pad");
-    const double vCy = detsOneV.at(2).at("bbox").at(1).get<double>() +
-                       detsOneV.at(2).at("bbox").at(3).get<double>() * 0.5;
-    if (std::abs(vCy - 152.0) > 1.5) return fail("vertical mirrored pad center mismatch");
+    if (std::abs(detsOneV.at(2).at("bbox").at(1).get<double>() - 152.0) > 1e-4) {
+        return fail("vertical mirrored pad center mismatch");
+    }
 
     // 4. 斜向 45 度 0 焊盘按参数生成 2 个
     auto ioTiltZero = runCase(
-        json::array({ MakePadRectMaskDet("noumenon", 100, 100, 60, 30, 45) }),
+        json::array({ MakePadRboxDet("noumenon", 100, 100, 60, 30, 0.7853981633974483) }),
         "电阻",
         json::object({
             {"height_ratio", 1.2},
@@ -3224,30 +3224,30 @@ int RunPadPostProcessSelfTest() {
     if (detsTilt.at(1).at("category_name").get<std::string>() != "custom_pad") {
         return fail("custom pad_category not applied");
     }
-    const double c1x = detsTilt.at(1).at("bbox").at(0).get<double>() + detsTilt.at(1).at("bbox").at(2).get<double>() * 0.5;
-    const double c1y = detsTilt.at(1).at("bbox").at(1).get<double>() + detsTilt.at(1).at("bbox").at(3).get<double>() * 0.5;
-    const double c2x = detsTilt.at(2).at("bbox").at(0).get<double>() + detsTilt.at(2).at("bbox").at(2).get<double>() * 0.5;
-    const double c2y = detsTilt.at(2).at("bbox").at(1).get<double>() + detsTilt.at(2).at("bbox").at(3).get<double>() * 0.5;
+    const double c1x = detsTilt.at(1).at("bbox").at(0).get<double>();
+    const double c1y = detsTilt.at(1).at("bbox").at(1).get<double>();
+    const double c2x = detsTilt.at(2).at("bbox").at(0).get<double>();
+    const double c2y = detsTilt.at(2).at("bbox").at(1).get<double>();
     const double dist = std::hypot(c1x - c2x, c1y - c2y);
-    if (std::abs(dist - 75.0) > 3.0) return fail("tilted zero pad spacing mismatch");
+    if (std::abs(dist - 75.0) > 1e-3) return fail("tilted zero pad spacing mismatch");
 
-    // 5. 分类过滤与无主体透传与边界裁剪
+    // 5. 分类过滤与无主体透传与普通 bbox 边界裁剪
     auto ioIc = runCase(
-        json::array({ MakePadRectMaskDet("noumenon", 100, 100, 60, 30, 0) }),
+        json::array({ MakePadRboxDet("noumenon", 100, 100, 60, 30, 0) }),
         "IC", json::object(), 200, 200);
     if (ioIc.ResultList.at(0).at("sample_results").size() != 1) {
         return fail("IC classification should be skipped");
     }
 
     auto ioAll = runCase(
-        json::array({ MakePadRectMaskDet("noumenon", 100, 100, 60, 30, 0) }),
+        json::array({ MakePadRboxDet("noumenon", 100, 100, 60, 30, 0) }),
         "IC", json::object({{"target_categories", json::array()}}), 200, 200);
     if (ioAll.ResultList.at(0).at("sample_results").size() != 3) {
         return fail("empty target_categories should process all");
     }
 
     auto ioEdge = runCase(
-        json::array({ MakePadRectMaskDet("noumenon", 18, 25, 30, 18, 0) }),
+        json::array({ MakePadBboxDet("noumenon", 3, 16, 30, 18) }),
         "电容", json::object(), 60, 50);
     const json& edgeDets = ioEdge.ResultList.at(0).at("sample_results");
     for (size_t i = 1; i < edgeDets.size(); i++) {
@@ -3264,21 +3264,21 @@ int RunPadPostProcessSelfTest() {
     // 6. 近似正方形双焊盘不变
     auto ioNearSq = runCase(
         json::array({
-            MakePadRectMaskDet("noumenon", 100, 100, 50, 46, 0),
-            MakePadRectMaskDet("pad", 100, 68, 48, 16, 0, 0.9, 2),
-            MakePadRectMaskDet("pad", 100, 132, 48, 16, 0, 0.91, 2)
+            MakePadRboxDet("noumenon", 100, 100, 50, 46, 0),
+            MakePadRboxDet("pad", 100, 68, 48, 16, 0, 0.9, 2),
+            MakePadRboxDet("pad", 100, 132, 48, 16, 0, 0.91, 2)
         }),
         "电容", json::object(), 200, 200);
     if (ioNearSq.ResultList.at(0).at("sample_results").size() != 3) {
         return fail("near-square body with 2 pads should remain unchanged");
     }
 
-    // 7. 旋转框与多边形输入输出格式
+    // 7. 旋转框（含 4 元 with_angle=true）输入输出格式与斜向单框镜像保尺寸
     auto ioRbox = runCase(
         json::array({
             json::object({
                 {"category_id", 1}, {"category_name", "noumenon"}, {"score", 0.95},
-                {"bbox", json::array({100.0, 100.0, 60.0, 30.0, 0.5})},
+                {"bbox", json::array({100.0, 100.0, 60.0, 30.0})},
                 {"with_bbox", true}, {"with_angle", true}, {"angle", 0.5}, {"with_mask", false}
             })
         }),
@@ -3295,16 +3295,8 @@ int RunPadPostProcessSelfTest() {
 
     auto ioTiltRb = runCase(
         json::array({
-            json::object({
-                {"category_id", 1}, {"category_name", "noumenon"}, {"score", 0.95},
-                {"bbox", json::array({100.0, 100.0, 36.0, 20.0, 0.55})},
-                {"with_bbox", true}, {"with_angle", true}, {"angle", 0.55}, {"with_mask", false}
-            }),
-            json::object({
-                {"category_id", 2}, {"category_name", "pad"}, {"score", 0.91},
-                {"bbox", json::array({120.0, 112.0, 24.0, 10.5, -0.95})},
-                {"with_bbox", true}, {"with_angle", true}, {"angle", -0.95}, {"with_mask", false}
-            })
+            MakePadRboxDet("noumenon", 100.0, 100.0, 36.0, 20.0, 0.55, 0.95, 1),
+            MakePadRboxDet("pad", 120.0, 112.0, 24.0, 10.5, -0.95, 0.91, 2)
         }),
         "电容", json::object(), 200, 200);
     const json& tiltRbDets = ioTiltRb.ResultList.at(0).at("sample_results");
@@ -3317,29 +3309,11 @@ int RunPadPostProcessSelfTest() {
         return fail("tilted single rbox exact size or le90 invalid");
     }
 
-    auto ioPoly = runCase(
-        json::array({
-            json::object({
-                {"category_id", 1}, {"category_name", "noumenon"}, {"score", 0.95},
-                {"bbox", json::array({70.0, 85.0, 60.0, 30.0})},
-                {"with_bbox", true}, {"with_angle", false}, {"angle", -100.0}, {"with_mask", false},
-                {"polygon", json::array({
-                    json::array({70.0, 85.0}), json::array({130.0, 85.0}),
-                    json::array({130.0, 115.0}), json::array({70.0, 115.0})
-                })}
-            })
-        }),
-        "电容", json::object(), 200, 200);
-    const json& polyDets = ioPoly.ResultList.at(0).at("sample_results");
-    if (polyDets.size() != 3 || !polyDets.at(1).contains("polygon") || polyDets.at(1).at("polygon").size() != 4) {
-        return fail("polygon output format invalid");
-    }
-
     // 8. 合并分类项跳过与 transform 优先消歧
     auto ioMergedIc = runCase(
         json::array({
             json::object({{"category_id", 8}, {"category_name", "IC"}, {"score", 0.99}}),
-            MakePadRectMaskDet("noumenon", 100, 100, 60, 30, 0)
+            MakePadRboxDet("noumenon", 100, 100, 60, 30, 0)
         }),
         "", json::object(), 200, 200);
     if (ioMergedIc.ResultList.at(0).at("sample_results").size() != 2) {
@@ -3371,7 +3345,7 @@ int RunPadPostProcessSelfTest() {
             json::object({
                 {"type", "local"}, {"index", 0}, {"origin_index", 0},
                 {"transform", json::object({{"ty", 20.0000001}, {"tx", 100.0}})},
-                {"sample_results", json::array({MakePadRectMaskDet("noumenon", 100, 100, 60, 30, 0)})}
+                {"sample_results", json::array({MakePadRboxDet("noumenon", 100, 100, 60, 30, 0)})}
             })
         }));
         if (ioTrans.ResultList.at(0).at("sample_results").size() != 3) {
@@ -3379,64 +3353,42 @@ int RunPadPostProcessSelfTest() {
         }
     }
 
-    // 9. 浮点 bbox + ceil-floor 1:1 掩码贴合与重叠保宽
+    // 9. 普通 bbox 贴合与重叠保宽
     {
-        auto makeFloatSubMask = [](const std::string& cat,
-                                   double bx1, double by1, double bx2, double by2,
-                                   int fx0, int fy0, int fx1, int fy1) -> json {
-            const int mx1 = static_cast<int>(std::floor(bx1));
-            const int my1 = static_cast<int>(std::floor(by1));
-            const int mx2 = static_cast<int>(std::ceil(bx2));
-            const int my2 = static_cast<int>(std::ceil(by2));
-            const int mw = std::max(1, mx2 - mx1);
-            const int mh = std::max(1, my2 - my1);
-            cv::Mat subMask = cv::Mat::zeros(mh, mw, CV_8UC1);
-            cv::rectangle(subMask, cv::Rect(fx0 - mx1, fy0 - my1, fx1 - fx0, fy1 - fy0), cv::Scalar(255), -1);
-            const int area = cv::countNonZero(subMask);
-            return json::object({
-                {"category_id", cat == "noumenon" ? 1 : 2},
-                {"category_name", cat},
-                {"score", 0.9},
-                {"area", area},
-                {"bbox", json::array({bx1, by1, bx2 - bx1, by2 - by1})},
-                {"with_bbox", true},
-                {"with_angle", false},
-                {"angle", -100.0},
-                {"with_mask", true},
-                {"mask_rle", dlcv_infer::flow::MatToMaskInfo(subMask)}
-            });
-        };
-
         auto ioFlushH = runCase(
             json::array({
-                makeFloatSubMask("noumenon", 14.72, 15.99, 52.18, 37.14, 15, 16, 52, 37),
-                makeFloatSubMask("pad", 5.59, 13.69, 15.23, 39.68, 6, 14, 15, 40)
+                MakePadBboxDet("noumenon", 15.0, 16.0, 37.0, 21.0),
+                MakePadBboxDet("pad", 6.0, 14.0, 9.0, 26.0, 0.9, 2)
             }),
             "电容", json::object(), 68, 60);
-        const json& bbFlushH = ioFlushH.ResultList.at(0).at("sample_results").at(2).at("bbox");
-        if (std::abs(bbFlushH.at(0).get<double>() - 52.0) > 0.5 ||
-            std::abs(bbFlushH.at(2).get<double>() - 9.0) > 0.5 ||
-            std::abs(bbFlushH.at(3).get<double>() - 26.0) > 0.5) {
-            return fail("float horizontal submask flush check failed");
+        const json& genFlushH = ioFlushH.ResultList.at(0).at("sample_results").at(2);
+        const json& bbFlushH = genFlushH.at("bbox");
+        if (bbFlushH.size() != 4 || genFlushH.value("with_angle", true) || genFlushH.value("with_mask", true)) {
+            return fail("plain bbox output format invalid");
+        }
+        if (std::abs(bbFlushH.at(0).get<double>() - 52.0) > 0.1 ||
+            std::abs(bbFlushH.at(2).get<double>() - 9.0) > 0.1 ||
+            std::abs(bbFlushH.at(3).get<double>() - 26.0) > 0.1) {
+            return fail("plain bbox horizontal flush check failed");
         }
 
         auto ioFlushV = runCase(
             json::array({
-                makeFloatSubMask("noumenon", 36.24, 10.62, 56.84, 48.37, 36, 11, 57, 48),
-                makeFloatSubMask("pad", 33.15, 47.59, 60.18, 58.92, 33, 48, 60, 59)
+                MakePadBboxDet("noumenon", 36.0, 11.0, 21.0, 37.0),
+                MakePadBboxDet("pad", 33.0, 48.0, 27.0, 11.0, 0.9, 2)
             }),
             "电容", json::object(), 68, 67);
         const json& bbFlushV = ioFlushV.ResultList.at(0).at("sample_results").at(2).at("bbox");
         if (std::abs(bbFlushV.at(1).get<double>() - 0.0) > 0.1 ||
             std::abs(bbFlushV.at(2).get<double>() - 27.0) > 0.1 ||
             std::abs(bbFlushV.at(3).get<double>() - 11.0) > 0.1) {
-            return fail("float vertical submask flush check failed");
+            return fail("plain bbox vertical flush check failed");
         }
 
         auto ioOverlap = runCase(
             json::array({
-                makeFloatSubMask("noumenon", 40.0, 40.0, 80.0, 60.0, 40, 40, 80, 60),
-                makeFloatSubMask("pad", 32.0, 38.0, 42.0, 62.0, 32, 38, 42, 62)
+                MakePadBboxDet("noumenon", 40.0, 40.0, 40.0, 20.0),
+                MakePadBboxDet("pad", 32.0, 38.0, 10.0, 24.0, 0.9, 2)
             }),
             "电容", json::object(), 120, 100);
         const json& bbOverlap = ioOverlap.ResultList.at(0).at("sample_results").at(2).at("bbox");

@@ -243,13 +243,6 @@ namespace DlcvModules
             }
         }
 
-        private static bool HasValidPolygon(JObject det)
-        {
-            if (det == null) return false;
-            return TryExtractPolygonPoints(det["polygon"], out _) ||
-                   TryExtractPolygonPoints(det["poly"], out _);
-        }
-
         private static JToken CanonicalizeToken(JToken token)
         {
             if (token is JObject obj)
@@ -532,156 +525,12 @@ namespace DlcvModules
             return true;
         }
 
-        private static bool TryExtractPolygonPoints(JToken raw, out List<Point2f> points)
-        {
-            points = null;
-            if (!(raw is JArray arr) || arr.Count == 0) return false;
-
-            // 支持 [[x,y],...] 与 [[[x,y],...]]
-            JArray targetRing = arr;
-            if (arr[0] is JArray firstItem && firstItem.Count > 0 && firstItem[0] is JArray)
-            {
-                JArray bestRing = null;
-                foreach (JToken token in arr)
-                {
-                    if (token is JArray ring && ring.Count >= 3 && (bestRing == null || ring.Count > bestRing.Count))
-                    {
-                        bestRing = ring;
-                    }
-                }
-                if (bestRing == null) return false;
-                targetRing = bestRing;
-            }
-
-            if (targetRing.Count < 3) return false;
-            var pts = new List<Point2f>(targetRing.Count);
-            foreach (JToken ptToken in targetRing)
-            {
-                if (!(ptToken is JArray ptArr) || ptArr.Count < 2) return false;
-                try
-                {
-                    float px = ptArr[0].Value<float>();
-                    float py = ptArr[1].Value<float>();
-                    if (float.IsNaN(px) || float.IsInfinity(px) || float.IsNaN(py) || float.IsInfinity(py))
-                    {
-                        return false;
-                    }
-                    pts.Add(new Point2f(px, py));
-                }
-                catch
-                {
-                    return false;
-                }
-            }
-
-            if (pts.Count < 3) return false;
-            points = pts;
-            return true;
-        }
-
         private static bool TryExtractMinAreaRect(JObject det, out RotatedRect rect)
         {
             rect = default(RotatedRect);
             if (det == null) return false;
 
             var bbox = det["bbox"] as JArray;
-            JToken maskRle = det["mask_rle"];
-            if (maskRle != null && maskRle.Type == JTokenType.Object && bbox != null && bbox.Count == 4 && !SafeBool(det["with_angle"], false))
-            {
-                if (SafeDouble(bbox[0], out double bx) &&
-                    SafeDouble(bbox[1], out double by) &&
-                    SafeDouble(bbox[2], out double bwRaw) &&
-                    SafeDouble(bbox[3], out double bhRaw) &&
-                    bwRaw > 0.0 && bhRaw > 0.0)
-                {
-                    try
-                    {
-                        using (Mat decoded = MaskRleUtils.MaskInfoToMat(maskRle))
-                        {
-                            if (!decoded.Empty())
-                            {
-                                using (var bin = new Mat())
-                                {
-                                    Cv2.Threshold(decoded, bin, 127.0, 255.0, ThresholdTypes.Binary);
-                                    Cv2.FindContours(bin, out Point[][] contours, out _, RetrievalModes.External, ContourApproximationModes.ApproxNone);
-                                    if (contours != null && contours.Length > 0)
-                                    {
-                                        Point[] largest = contours[0];
-                                        double bestArea = Cv2.ContourArea(largest);
-                                        for (int i = 1; i < contours.Length; i++)
-                                        {
-                                            double area = Cv2.ContourArea(contours[i]);
-                                            if (area > bestArea)
-                                            {
-                                                bestArea = area;
-                                                largest = contours[i];
-                                            }
-                                        }
-                                        if (largest.Length > 0)
-                                        {
-                                            int mw = Math.Max(1, decoded.Width);
-                                            int mh = Math.Max(1, decoded.Height);
-                                            double fx1 = Math.Floor(bx);
-                                            double fy1 = Math.Floor(by);
-                                            double cx2 = Math.Ceiling(bx + bwRaw);
-                                            double cy2 = Math.Ceiling(by + bhRaw);
-                                            double ox, oy, sx, sy;
-                                            if (mw == Math.Max(1, (int)(cx2 - fx1)) && mh == Math.Max(1, (int)(cy2 - fy1)))
-                                            {
-                                                ox = fx1;
-                                                oy = fy1;
-                                                sx = 1.0;
-                                                sy = 1.0;
-                                            }
-                                            else
-                                            {
-                                                ox = bx;
-                                                oy = by;
-                                                sx = bwRaw / mw;
-                                                sy = bhRaw / mh;
-                                            }
-
-                                            var pts = new Point2f[largest.Length];
-                                            for (int i = 0; i < largest.Length; i++)
-                                            {
-                                                pts[i] = new Point2f(
-                                                    (float)(ox + (largest[i].X + 0.5) * sx),
-                                                    (float)(oy + (largest[i].Y + 0.5) * sy));
-                                            }
-                                            RotatedRect rr = Cv2.MinAreaRect(pts);
-                                            double rad = rr.Angle * Math.PI / 180.0;
-                                            double stepW = Math.Sqrt(Math.Pow(sx * Math.Cos(rad), 2.0) + Math.Pow(sy * Math.Sin(rad), 2.0));
-                                            double stepH = Math.Sqrt(Math.Pow(sx * Math.Sin(rad), 2.0) + Math.Pow(sy * Math.Cos(rad), 2.0));
-                                            float rwAdj = (float)(rr.Size.Width + stepW);
-                                            float rhAdj = (float)(rr.Size.Height + stepH);
-                                            if (rwAdj > 0.0f && rhAdj > 0.0f)
-                                            {
-                                                rect = new RotatedRect(rr.Center, new Size2f(rwAdj, rhAdj), rr.Angle);
-                                                return true;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    catch
-                    {
-                    }
-                }
-            }
-
-            if (TryExtractPolygonPoints(det["polygon"], out List<Point2f> polyPts) ||
-                TryExtractPolygonPoints(det["poly"], out polyPts))
-            {
-                RotatedRect rr = Cv2.MinAreaRect(polyPts);
-                if (rr.Size.Width > 0.0f && rr.Size.Height > 0.0f)
-                {
-                    rect = rr;
-                    return true;
-                }
-            }
-
             if (bbox != null && bbox.Count >= 5)
             {
                 if (SafeDouble(bbox[0], out double cx) &&
@@ -769,11 +618,6 @@ namespace DlcvModules
 
         private static double Dot(Point2d a, Point2d b) => a.X * b.X + a.Y * b.Y;
 
-        private static bool HasValidMask(JObject det)
-        {
-            return det != null && det["mask_rle"] is JObject maskObj && maskObj["runs"] is JArray;
-        }
-
         private static bool IsRotatedBoxDet(JObject det)
         {
             if (det == null) return false;
@@ -817,18 +661,10 @@ namespace DlcvModules
             string padCategory,
             int padCategoryId,
             double padScore,
-            bool useMask,
             bool useRbox,
-            bool usePolygon,
             bool hasImageSize,
             int imgW,
             int imgH,
-            Point2d nc,
-            Point2d vAxis,
-            double u0,
-            double u1,
-            double v0,
-            double v1,
             bool hasRboxOverride = false,
             Point2d rboxCenter = default(Point2d),
             double rboxAngleRad = 0.0)
@@ -859,66 +695,6 @@ namespace DlcvModules
             if (x2 <= x1 || y2 <= y1)
             {
                 return null;
-            }
-
-            if (useMask)
-            {
-                int bw = x2 - x1;
-                int bh = y2 - y1;
-                double uLo = Math.Min(u0, u1);
-                double uHi = Math.Max(u0, u1);
-                double vLo = Math.Min(v0, v1);
-                double vHi = Math.Max(v0, v1);
-                using (var mask = new Mat(bh, bw, MatType.CV_8UC1, Scalar.Black))
-                {
-                    int minRx = bw, maxRx = -1, minRy = bh, maxRy = -1;
-                    var indexer = mask.GetGenericIndexer<byte>();
-                    for (int py = 0; py < bh; py++)
-                    {
-                        double dy = y1 + py + 0.5 - nc.Y;
-                        for (int px = 0; px < bw; px++)
-                        {
-                            double dx = x1 + px + 0.5 - nc.X;
-                            double u = dx * uAxis.X + dy * uAxis.Y;
-                            double v = dx * vAxis.X + dy * vAxis.Y;
-                            if (u >= uLo - 1e-9 && u <= uHi + 1e-9 && v >= vLo - 1e-9 && v <= vHi + 1e-9)
-                            {
-                                indexer[py, px] = 255;
-                                if (px < minRx) minRx = px;
-                                if (px > maxRx) maxRx = px;
-                                if (py < minRy) minRy = py;
-                                if (py > maxRy) maxRy = py;
-                            }
-                        }
-                    }
-
-                    if (maxRx < minRx || maxRy < minRy) return null;
-                    int tightW = maxRx - minRx + 1;
-                    int tightH = maxRy - minRy + 1;
-                    using (var roi = new Mat(mask, new Rect(minRx, minRy, tightW, tightH)))
-                    using (var tightMask = roi.Clone())
-                    {
-                        int area = Cv2.CountNonZero(tightMask);
-                        if (area <= 0) return null;
-
-                        int outX1 = x1 + minRx;
-                        int outY1 = y1 + minRy;
-                        JObject maskRle = MaskRleUtils.MatToMaskInfo(tightMask);
-                        return new JObject
-                        {
-                            ["category_id"] = padCategoryId,
-                            ["category_name"] = padCategory,
-                            ["score"] = padScore,
-                            ["area"] = area,
-                            ["bbox"] = new JArray((double)outX1, (double)outY1, (double)tightW, (double)tightH),
-                            ["with_bbox"] = true,
-                            ["with_angle"] = false,
-                            ["angle"] = -100.0,
-                            ["with_mask"] = true,
-                            ["mask_rle"] = maskRle
-                        };
-                    }
-                }
             }
 
             if (useRbox)
@@ -968,40 +744,6 @@ namespace DlcvModules
                     ["with_angle"] = true,
                     ["angle"] = angRad,
                     ["with_mask"] = false
-                };
-            }
-
-            if (usePolygon)
-            {
-                var contour = new Point2f[4];
-                var polyArr = new JArray();
-                for (int i = 0; i < 4; i++)
-                {
-                    double px = quad[i].X;
-                    double py = quad[i].Y;
-                    if (hasImageSize)
-                    {
-                        px = Math.Min(Math.Max(px, 0.0), imgW);
-                        py = Math.Min(Math.Max(py, 0.0), imgH);
-                    }
-                    contour[i] = new Point2f((float)px, (float)py);
-                    polyArr.Add(new JArray(px, py));
-                }
-                double polyArea = Cv2.ContourArea(contour);
-                double boxWPoly = x2 - x1;
-                double boxHPoly = y2 - y1;
-                return new JObject
-                {
-                    ["category_id"] = padCategoryId,
-                    ["category_name"] = padCategory,
-                    ["score"] = padScore,
-                    ["area"] = polyArea > 0.0 ? polyArea : boxWPoly * boxHPoly,
-                    ["bbox"] = new JArray((double)x1, (double)y1, boxWPoly, boxHPoly),
-                    ["with_bbox"] = true,
-                    ["with_angle"] = false,
-                    ["angle"] = -100.0,
-                    ["with_mask"] = false,
-                    ["polygon"] = polyArr
                 };
             }
 
@@ -1204,25 +946,13 @@ namespace DlcvModules
                 }
             }
 
-            bool anyMaskInEntry = false;
-            for (int i = 0; i < bodies.Count && !anyMaskInEntry; i++)
-            {
-                if (HasValidMask(bodies[i].Det)) anyMaskInEntry = true;
-            }
-            for (int i = 0; i < pads.Count && !anyMaskInEntry; i++)
-            {
-                if (HasValidMask(pads[i].Det)) anyMaskInEntry = true;
-            }
-
             var generated = new List<JObject>();
             for (int bi = 0; bi < bodies.Count; bi++)
             {
                 BodyInfo body = bodies[bi];
                 if (body.PosPads.Count > 0 && body.NegPads.Count > 0) continue;
 
-                bool useMask = anyMaskInEntry || HasValidMask(body.Det);
-                bool useRbox = !useMask && IsRotatedBoxDet(body.Det);
-                bool usePolygon = !useMask && !useRbox && HasValidPolygon(body.Det);
+                bool useRbox = IsRotatedBoxDet(body.Det);
 
                 if (body.PosPads.Count > 0 || body.NegPads.Count > 0)
                 {
@@ -1238,9 +968,7 @@ namespace DlcvModules
                         }
                     }
 
-                    bool refUseMask = useMask || HasValidMask(refInfo.Pad.Det);
-                    bool refUseRbox = !refUseMask && (useRbox || IsRotatedBoxDet(refInfo.Pad.Det));
-                    bool refUsePolygon = !refUseMask && !refUseRbox && (usePolygon || HasValidPolygon(refInfo.Pad.Det));
+                    bool refUseRbox = useRbox || IsRotatedBoxDet(refInfo.Pad.Det);
 
                     double padULen = Math.Max(1.0, refInfo.UMax - refInfo.UMin);
                     double u0, u1;
@@ -1313,18 +1041,10 @@ namespace DlcvModules
                         padCategory,
                         cid,
                         padScore,
-                        refUseMask,
                         refUseRbox,
-                        refUsePolygon,
                         hasImageSize,
                         imgW,
                         imgH,
-                        body.Center,
-                        body.VAxis,
-                        u0,
-                        u1,
-                        refInfo.VMin,
-                        refInfo.VMax,
                         hasRboxOverride,
                         rboxCenter,
                         rboxAngleRad);
@@ -1356,18 +1076,10 @@ namespace DlcvModules
                             padCategory,
                             cid,
                             padScore,
-                            useMask,
                             useRbox,
-                            usePolygon,
                             hasImageSize,
                             imgW,
-                            imgH,
-                            body.Center,
-                            body.VAxis,
-                            u0,
-                            u1,
-                            -ph * 0.5,
-                            ph * 0.5);
+                            imgH);
                         if (newDet != null) generated.Add(newDet);
                     }
                 }

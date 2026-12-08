@@ -3912,14 +3912,6 @@ private:
         }
     }
 
-    static bool HasValidPolygon(const Json& det) {
-        if (!det.is_object()) return false;
-        std::vector<cv::Point2f> pts;
-        if (det.contains("polygon") && TryExtractPolygonPoints(det.at("polygon"), pts)) return true;
-        if (det.contains("poly") && TryExtractPolygonPoints(det.at("poly"), pts)) return true;
-        return false;
-    }
-
     static Json CanonicalizeJson(const Json& token) {
         if (token.is_object()) {
             Json out = Json::object();
@@ -4192,120 +4184,10 @@ private:
         return true;
     }
 
-    static bool TryExtractPolygonPoints(const Json& raw, std::vector<cv::Point2f>& points) {
-        if (!raw.is_array() || raw.empty()) return false;
-        const Json* targetRing = &raw;
-        if (raw.at(0).is_array() && !raw.at(0).empty() && raw.at(0).at(0).is_array()) {
-            const Json* bestRing = nullptr;
-            for (const auto& ring : raw) {
-                if (ring.is_array() && ring.size() >= 3 &&
-                    (bestRing == nullptr || ring.size() > bestRing->size())) {
-                    bestRing = &ring;
-                }
-            }
-            if (bestRing == nullptr) return false;
-            targetRing = bestRing;
-        }
-        if (targetRing->size() < 3) return false;
-
-        std::vector<cv::Point2f> pts;
-        pts.reserve(targetRing->size());
-        for (const auto& pt : *targetRing) {
-            if (!pt.is_array() || pt.size() < 2) return false;
-            try {
-                const float x = pt.at(0).get<float>();
-                const float y = pt.at(1).get<float>();
-                if (!std::isfinite(x) || !std::isfinite(y)) return false;
-                pts.emplace_back(x, y);
-            } catch (...) {
-                return false;
-            }
-        }
-        if (pts.size() < 3) return false;
-        points = std::move(pts);
-        return true;
-    }
-
     static bool TryExtractMinAreaRect(const Json& det, cv::RotatedRect& rect) {
         if (!det.is_object()) return false;
         const bool hasBbox = det.contains("bbox") && det.at("bbox").is_array();
         const Json* bboxPtr = hasBbox ? &det.at("bbox") : nullptr;
-
-        if (bboxPtr != nullptr && bboxPtr->size() == 4 &&
-            !SafeBool(det, "with_angle", false) &&
-            det.contains("mask_rle") && det.at("mask_rle").is_object()) {
-            double bx = 0.0, by = 0.0, bwRaw = 0.0, bhRaw = 0.0;
-            if (SafeDouble(bboxPtr->at(0), bx) &&
-                SafeDouble(bboxPtr->at(1), by) &&
-                SafeDouble(bboxPtr->at(2), bwRaw) &&
-                SafeDouble(bboxPtr->at(3), bhRaw) &&
-                bwRaw > 0.0 && bhRaw > 0.0) {
-                try {
-                    cv::Mat decoded = MaskInfoToMat(det.at("mask_rle"));
-                    if (!decoded.empty()) {
-                        cv::Mat bin;
-                        cv::threshold(decoded, bin, 127.0, 255.0, cv::THRESH_BINARY);
-                        std::vector<std::vector<cv::Point>> contours;
-                        cv::findContours(bin, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
-                        if (!contours.empty()) {
-                            size_t bestIdx = 0;
-                            double bestArea = cv::contourArea(contours[0]);
-                            for (size_t i = 1; i < contours.size(); i++) {
-                                const double area = cv::contourArea(contours[i]);
-                                if (area > bestArea) {
-                                    bestArea = area;
-                                    bestIdx = i;
-                                }
-                            }
-                            if (!contours[bestIdx].empty()) {
-                                const int mw = std::max(1, decoded.cols);
-                                const int mh = std::max(1, decoded.rows);
-                                const double fx1 = std::floor(bx);
-                                const double fy1 = std::floor(by);
-                                const double cx2 = std::ceil(bx + bwRaw);
-                                const double cy2 = std::ceil(by + bhRaw);
-                                double ox = bx, oy = by, sx = bwRaw / mw, sy = bhRaw / mh;
-                                if (mw == std::max(1, static_cast<int>(cx2 - fx1)) &&
-                                    mh == std::max(1, static_cast<int>(cy2 - fy1))) {
-                                    ox = fx1;
-                                    oy = fy1;
-                                    sx = 1.0;
-                                    sy = 1.0;
-                                }
-
-                                std::vector<cv::Point2f> pts;
-                                pts.reserve(contours[bestIdx].size());
-                                for (const auto& p : contours[bestIdx]) {
-                                    pts.emplace_back(
-                                        static_cast<float>(ox + (p.x + 0.5) * sx),
-                                        static_cast<float>(oy + (p.y + 0.5) * sy));
-                                }
-                                cv::RotatedRect rr = cv::minAreaRect(pts);
-                                const double rad = static_cast<double>(rr.angle) * kPi / 180.0;
-                                const double stepW = std::hypot(sx * std::cos(rad), sy * std::sin(rad));
-                                const double stepH = std::hypot(sx * std::sin(rad), sy * std::cos(rad));
-                                const float rwAdj = static_cast<float>(rr.size.width + stepW);
-                                const float rhAdj = static_cast<float>(rr.size.height + stepH);
-                                if (rwAdj > 0.0f && rhAdj > 0.0f) {
-                                    rect = cv::RotatedRect(rr.center, cv::Size2f(rwAdj, rhAdj), rr.angle);
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                } catch (...) {}
-            }
-        }
-
-        std::vector<cv::Point2f> polyPts;
-        if ((det.contains("polygon") && TryExtractPolygonPoints(det.at("polygon"), polyPts)) ||
-            (det.contains("poly") && TryExtractPolygonPoints(det.at("poly"), polyPts))) {
-            cv::RotatedRect rr = cv::minAreaRect(polyPts);
-            if (rr.size.width > 0.0f && rr.size.height > 0.0f) {
-                rect = rr;
-                return true;
-            }
-        }
 
         if (bboxPtr != nullptr && bboxPtr->size() >= 5) {
             double cx = 0.0, cy = 0.0, w = 0.0, h = 0.0, angRad = 0.0;
@@ -4397,11 +4279,6 @@ private:
         return a.x * b.x + a.y * b.y;
     }
 
-    static bool HasValidMask(const Json& det) {
-        return det.is_object() && det.contains("mask_rle") && det.at("mask_rle").is_object() &&
-               det.at("mask_rle").contains("runs") && det.at("mask_rle").at("runs").is_array();
-    }
-
     static bool IsRotatedBoxDet(const Json& det) {
         if (!det.is_object()) return false;
         if (det.contains("bbox") && det.at("bbox").is_array() && det.at("bbox").size() >= 5) return true;
@@ -4440,18 +4317,10 @@ private:
         const std::string& padCategory,
         int padCategoryId,
         double padScore,
-        bool useMask,
         bool useRbox,
-        bool usePolygon,
         bool hasImageSize,
         int imgW,
         int imgH,
-        const cv::Point2d& nc,
-        const cv::Point2d& vAxis,
-        double u0,
-        double u1,
-        double v0,
-        double v1,
         Json& outDet,
         bool hasRboxOverride = false,
         const cv::Point2d& rboxCenter = cv::Point2d(),
@@ -4479,56 +4348,6 @@ private:
         }
 
         if (x2 <= x1 || y2 <= y1) return false;
-
-        if (useMask) {
-            const int bw = x2 - x1;
-            const int bh = y2 - y1;
-            const double uLo = std::min(u0, u1);
-            const double uHi = std::max(u0, u1);
-            const double vLo = std::min(v0, v1);
-            const double vHi = std::max(v0, v1);
-            cv::Mat mask = cv::Mat::zeros(bh, bw, CV_8UC1);
-            int minRx = bw, maxRx = -1, minRy = bh, maxRy = -1;
-            for (int py = 0; py < bh; py++) {
-                const double dy = y1 + py + 0.5 - nc.y;
-                uchar* rowPtr = mask.ptr<uchar>(py);
-                for (int px = 0; px < bw; px++) {
-                    const double dx = x1 + px + 0.5 - nc.x;
-                    const double u = dx * uAxis.x + dy * uAxis.y;
-                    const double v = dx * vAxis.x + dy * vAxis.y;
-                    if (u >= uLo - 1e-9 && u <= uHi + 1e-9 && v >= vLo - 1e-9 && v <= vHi + 1e-9) {
-                        rowPtr[px] = 255;
-                        if (px < minRx) minRx = px;
-                        if (px > maxRx) maxRx = px;
-                        if (py < minRy) minRy = py;
-                        if (py > maxRy) maxRy = py;
-                    }
-                }
-            }
-            if (maxRx < minRx || maxRy < minRy) return false;
-            const int tightW = maxRx - minRx + 1;
-            const int tightH = maxRy - minRy + 1;
-            cv::Mat tightMask = mask(cv::Rect(minRx, minRy, tightW, tightH)).clone();
-            const int area = cv::countNonZero(tightMask);
-            if (area <= 0) return false;
-
-            const int outX1 = x1 + minRx;
-            const int outY1 = y1 + minRy;
-            outDet = Json::object({
-                {"category_id", padCategoryId},
-                {"category_name", padCategory},
-                {"score", padScore},
-                {"area", area},
-                {"bbox", Json::array({static_cast<double>(outX1), static_cast<double>(outY1),
-                                      static_cast<double>(tightW), static_cast<double>(tightH)})},
-                {"with_bbox", true},
-                {"with_angle", false},
-                {"angle", -100.0},
-                {"with_mask", true},
-                {"mask_rle", MatToMaskInfo(tightMask)}
-            });
-            return true;
-        }
 
         if (useRbox) {
             double cx = 0.0, cy = 0.0;
@@ -4565,37 +4384,6 @@ private:
                 {"with_angle", true},
                 {"angle", angRad},
                 {"with_mask", false}
-            });
-            return true;
-        }
-
-        if (usePolygon) {
-            std::vector<cv::Point2f> contour(4);
-            Json polyArr = Json::array();
-            for (int i = 0; i < 4; i++) {
-                double px = quad[static_cast<size_t>(i)].x;
-                double py = quad[static_cast<size_t>(i)].y;
-                if (hasImageSize) {
-                    px = std::min(std::max(px, 0.0), static_cast<double>(imgW));
-                    py = std::min(std::max(py, 0.0), static_cast<double>(imgH));
-                }
-                contour[static_cast<size_t>(i)] = cv::Point2f(static_cast<float>(px), static_cast<float>(py));
-                polyArr.push_back(Json::array({px, py}));
-            }
-            const double polyArea = cv::contourArea(contour);
-            const double boxW = static_cast<double>(x2 - x1);
-            const double boxH = static_cast<double>(y2 - y1);
-            outDet = Json::object({
-                {"category_id", padCategoryId},
-                {"category_name", padCategory},
-                {"score", padScore},
-                {"area", polyArea > 0.0 ? polyArea : boxW * boxH},
-                {"bbox", Json::array({static_cast<double>(x1), static_cast<double>(y1), boxW, boxH})},
-                {"with_bbox", true},
-                {"with_angle", false},
-                {"angle", -100.0},
-                {"with_mask", false},
-                {"polygon", std::move(polyArr)}
             });
             return true;
         }
@@ -4763,23 +4551,11 @@ private:
             }
         }
 
-        bool anyMaskInEntry = false;
-        for (const auto& b : bodies) {
-            if (HasValidMask(b.det)) { anyMaskInEntry = true; break; }
-        }
-        if (!anyMaskInEntry) {
-            for (const auto& p : pads) {
-                if (HasValidMask(p.det)) { anyMaskInEntry = true; break; }
-            }
-        }
-
         std::vector<Json> generated;
         for (const auto& body : bodies) {
             if (!body.posPads.empty() && !body.negPads.empty()) continue;
 
-            const bool useMask = anyMaskInEntry || HasValidMask(body.det);
-            const bool useRbox = !useMask && IsRotatedBoxDet(body.det);
-            const bool usePolygon = !useMask && !useRbox && HasValidPolygon(body.det);
+            const bool useRbox = IsRotatedBoxDet(body.det);
 
             if (!body.posPads.empty() || !body.negPads.empty()) {
                 const auto& refList = !body.posPads.empty() ? body.posPads : body.negPads;
@@ -4792,9 +4568,7 @@ private:
                     }
                 }
 
-                const bool refUseMask = useMask || HasValidMask(refInfo->pad.det);
-                const bool refUseRbox = !refUseMask && (useRbox || IsRotatedBoxDet(refInfo->pad.det));
-                const bool refUsePolygon = !refUseMask && !refUseRbox && (usePolygon || HasValidPolygon(refInfo->pad.det));
+                const bool refUseRbox = useRbox || IsRotatedBoxDet(refInfo->pad.det);
 
                 const double padULen = std::max(1.0, refInfo->uMax - refInfo->uMin);
                 double u0 = 0.0, u1 = 0.0;
@@ -4860,18 +4634,10 @@ private:
                     padCategory,
                     cid,
                     padScore,
-                    refUseMask,
                     refUseRbox,
-                    refUsePolygon,
                     hasImageSize,
                     imgW,
                     imgH,
-                    body.center,
-                    body.vAxis,
-                    u0,
-                    u1,
-                    refInfo->vMin,
-                    refInfo->vMax,
                     newDet,
                     hasRboxOverride,
                     rboxCenter,
@@ -4903,18 +4669,10 @@ private:
                         padCategory,
                         cid,
                         padScore,
-                        useMask,
                         useRbox,
-                        usePolygon,
                         hasImageSize,
                         imgW,
                         imgH,
-                        body.center,
-                        body.vAxis,
-                        u0,
-                        u1,
-                        -ph * 0.5,
-                        ph * 0.5,
                         newDet)) {
                         generated.push_back(std::move(newDet));
                     }

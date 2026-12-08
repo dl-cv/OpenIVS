@@ -14,59 +14,64 @@ namespace DlcvCSharpTest
             if (!cond) throw new InvalidOperationException(message);
         }
 
-        private static JObject MakeRectMaskDet(
+        private static JObject MakeRboxDet(
             string categoryName,
             double cx,
             double cy,
             double w,
             double h,
-            double angleDeg,
+            double angleRad,
             double score = 0.9,
             int categoryId = 1)
         {
-            var rr = new RotatedRect(new Point2f((float)cx, (float)cy), new Size2f((float)w, (float)h), (float)angleDeg);
-            Point2f[] pts = Cv2.BoxPoints(rr);
-            float minX = pts[0].X, maxX = pts[0].X;
-            float minY = pts[0].Y, maxY = pts[0].Y;
-            for (int i = 1; i < 4; i++)
+            double rw = w;
+            double rh = h;
+            double ang = angleRad;
+            if (rw < rh)
             {
-                if (pts[i].X < minX) minX = pts[i].X;
-                if (pts[i].X > maxX) maxX = pts[i].X;
-                if (pts[i].Y < minY) minY = pts[i].Y;
-                if (pts[i].Y > maxY) maxY = pts[i].Y;
+                double tmp = rw;
+                rw = rh;
+                rh = tmp;
+                ang += Math.PI * 0.5;
             }
-            int x1 = Math.Max(0, (int)Math.Floor(minX));
-            int y1 = Math.Max(0, (int)Math.Floor(minY));
-            int x2 = (int)Math.Ceiling(maxX);
-            int y2 = (int)Math.Ceiling(maxY);
-            int bw = Math.Max(1, x2 - x1);
-            int bh = Math.Max(1, y2 - y1);
+            ang = (ang + Math.PI * 0.5) % Math.PI;
+            if (ang < 0.0) ang += Math.PI;
+            ang -= Math.PI * 0.5;
+            return new JObject
+            {
+                ["category_id"] = categoryId,
+                ["category_name"] = categoryName,
+                ["score"] = score,
+                ["area"] = rw * rh,
+                ["bbox"] = new JArray(cx, cy, rw, rh, ang),
+                ["with_bbox"] = true,
+                ["with_angle"] = true,
+                ["angle"] = ang,
+                ["with_mask"] = false
+            };
+        }
 
-            using (var mask = new Mat(bh, bw, MatType.CV_8UC1, Scalar.Black))
+        private static JObject MakeBboxDet(
+            string categoryName,
+            double bx,
+            double by,
+            double bw,
+            double bh,
+            double score = 0.9,
+            int categoryId = 1)
+        {
+            return new JObject
             {
-                var localPts = new Point[4];
-                for (int i = 0; i < 4; i++)
-                {
-                    localPts[i] = new Point(
-                        (int)Math.Round(pts[i].X - x1, MidpointRounding.AwayFromZero),
-                        (int)Math.Round(pts[i].Y - y1, MidpointRounding.AwayFromZero));
-                }
-                Cv2.FillConvexPoly(mask, localPts, Scalar.All(255));
-                int area = Cv2.CountNonZero(mask);
-                return new JObject
-                {
-                    ["category_id"] = categoryId,
-                    ["category_name"] = categoryName,
-                    ["score"] = score,
-                    ["area"] = area,
-                    ["bbox"] = new JArray((double)x1, (double)y1, (double)bw, (double)bh),
-                    ["with_bbox"] = true,
-                    ["with_angle"] = false,
-                    ["angle"] = -100.0,
-                    ["with_mask"] = true,
-                    ["mask_rle"] = MaskRleUtils.MatToMaskInfo(mask)
-                };
-            }
+                ["category_id"] = categoryId,
+                ["category_name"] = categoryName,
+                ["score"] = score,
+                ["area"] = bw * bh,
+                ["bbox"] = new JArray(bx, by, bw, bh),
+                ["with_bbox"] = true,
+                ["with_angle"] = false,
+                ["angle"] = -100.0,
+                ["with_mask"] = false
+            };
         }
 
         private static JObject MakeEntry(int index, JArray dets)
@@ -121,41 +126,43 @@ namespace DlcvCSharpTest
                 // 1. 已有2个焊盘：不变
                 var ioTwo = RunCase(new JArray
                 {
-                    MakeRectMaskDet("noumenon", 100, 100, 80, 40, 0),
-                    MakeRectMaskDet("pad", 48, 100, 24, 44, 0, 0.9, 2),
-                    MakeRectMaskDet("pad", 152, 100, 24, 44, 0, 0.91, 2)
+                    MakeRboxDet("noumenon", 100, 100, 80, 40, 0),
+                    MakeRboxDet("pad", 48, 100, 24, 44, 0, 0.9, 2),
+                    MakeRboxDet("pad", 152, 100, 24, 44, 0, 0.91, 2)
                 });
                 var detsTwo = (JArray)ioTwo.ResultList[0]["sample_results"];
                 Require(detsTwo.Count == 3, "双焊盘样本应保持3个目标");
 
-                // 2. 水平单焊盘：对称补全对侧
+                // 2. 水平单焊盘（最小外接矩）：精确对称补全对侧
                 var ioOneH = RunCase(new JArray
                 {
-                    MakeRectMaskDet("noumenon", 100, 100, 80, 40, 0),
-                    MakeRectMaskDet("pad", 48, 100, 24, 44, 0, 0.88, 2)
+                    MakeRboxDet("noumenon", 100, 100, 80, 40, 0),
+                    MakeRboxDet("pad", 48, 100, 24, 44, 0, 0.88, 2)
                 });
                 var detsOneH = (JArray)ioOneH.ResultList[0]["sample_results"];
                 Require(detsOneH.Count == 3, "单焊盘样本应补成3个目标");
                 var newPadBbox = (JArray)detsOneH[2]["bbox"];
-                double newCx = newPadBbox[0].Value<double>() + newPadBbox[2].Value<double>() * 0.5;
-                double newCy = newPadBbox[1].Value<double>() + newPadBbox[3].Value<double>() * 0.5;
-                Require(Math.Abs(newCx - 152.0) <= 1.5 && Math.Abs(newCy - 100.0) <= 1.5, "镜像焊盘中心坐标偏差过大");
-                Require(detsOneH[2]["mask_rle"] is JObject, "补充焊盘应包含 mask_rle");
+                Require(newPadBbox.Count == 5 && detsOneH[2]["with_angle"].Value<bool>(), "最小外接矩输出应为 5 元旋转框");
+                Require(detsOneH[2]["mask_rle"] == null, "最小外接矩输出不应包含 mask_rle");
+                Require(Math.Abs(newPadBbox[0].Value<double>() - 152.0) <= 1e-4 &&
+                        Math.Abs(newPadBbox[1].Value<double>() - 100.0) <= 1e-4 &&
+                        Math.Abs(newPadBbox[2].Value<double>() - 44.0) <= 1e-4 &&
+                        Math.Abs(newPadBbox[3].Value<double>() - 24.0) <= 1e-4, "镜像焊盘中心或尺寸偏差过大");
 
                 // 3. 竖直单焊盘：补对侧
                 var ioOneV = RunCase(new JArray
                 {
-                    MakeRectMaskDet("noumenon", 100, 100, 40, 80, 0),
-                    MakeRectMaskDet("pad", 100, 48, 44, 24, 0, 0.85, 2)
+                    MakeRboxDet("noumenon", 100, 100, 40, 80, 0),
+                    MakeRboxDet("pad", 100, 48, 44, 24, 0, 0.85, 2)
                 });
                 var detsOneV = (JArray)ioOneV.ResultList[0]["sample_results"];
                 Require(detsOneV.Count == 3, "竖直单焊盘应补成3个目标");
                 var vBox = (JArray)detsOneV[2]["bbox"];
-                Require(Math.Abs(vBox[1].Value<double>() + vBox[3].Value<double>() * 0.5 - 152.0) <= 1.5, "竖直镜像 Y 偏差过大");
+                Require(Math.Abs(vBox[1].Value<double>() - 152.0) <= 1e-4, "竖直镜像 Y 偏差过大");
 
                 // 4. 斜向 45 度 0 焊盘：按参数补 2 个
                 var ioTiltZero = RunCase(
-                    new JArray { MakeRectMaskDet("noumenon", 100, 100, 60, 30, 45) },
+                    new JArray { MakeRboxDet("noumenon", 100, 100, 60, 30, Math.PI * 0.25) },
                     "电阻",
                     new Dictionary<string, object>
                     {
@@ -168,28 +175,26 @@ namespace DlcvCSharpTest
                 Require(detsTiltZero[1]["category_name"].Value<string>() == "custom_pad", "自定义焊盘类别未生效");
                 var p1b = (JArray)detsTiltZero[1]["bbox"];
                 var p2b = (JArray)detsTiltZero[2]["bbox"];
-                double c1x = p1b[0].Value<double>() + p1b[2].Value<double>() * 0.5;
-                double c1y = p1b[1].Value<double>() + p1b[3].Value<double>() * 0.5;
-                double c2x = p2b[0].Value<double>() + p2b[2].Value<double>() * 0.5;
-                double c2y = p2b[1].Value<double>() + p2b[3].Value<double>() * 0.5;
-                double dist = Math.Sqrt((c1x - c2x) * (c1x - c2x) + (c1y - c2y) * (c1y - c2y));
-                Require(Math.Abs(dist - 75.0) <= 3.0, "斜向 0 焊盘中心距与设定比例不符");
+                double dist = Math.Sqrt(
+                    Math.Pow(p1b[0].Value<double>() - p2b[0].Value<double>(), 2.0) +
+                    Math.Pow(p1b[1].Value<double>() - p2b[1].Value<double>(), 2.0));
+                Require(Math.Abs(dist - 75.0) <= 1e-3, "斜向 0 焊盘中心距与设定比例不符");
 
                 // 5. 分类过滤：IC 跳过，空目标全量处理
-                var ioIc = RunCase(new JArray { MakeRectMaskDet("noumenon", 100, 100, 60, 30, 0) }, "IC");
+                var ioIc = RunCase(new JArray { MakeRboxDet("noumenon", 100, 100, 60, 30, 0) }, "IC");
                 Require(((JArray)ioIc.ResultList[0]["sample_results"]).Count == 1, "IC 分类不应补焊盘");
 
                 var ioAll = RunCase(
-                    new JArray { MakeRectMaskDet("noumenon", 100, 100, 60, 30, 0) },
+                    new JArray { MakeRboxDet("noumenon", 100, 100, 60, 30, 0) },
                     "IC",
                     new Dictionary<string, object> { ["target_categories"] = new JArray() });
                 Require(((JArray)ioAll.ResultList[0]["sample_results"]).Count == 3, "空目标集合应处理全部分类");
 
-                // 6. 无主体安全透传 + 贴边裁剪
-                var ioLone = RunCase(new JArray { MakeRectMaskDet("pad", 40, 40, 20, 20, 0) });
+                // 6. 无主体安全透传 + 普通 bbox 贴边裁剪
+                var ioLone = RunCase(new JArray { MakeRboxDet("pad", 40, 40, 20, 20, 0) });
                 Require(((JArray)ioLone.ResultList[0]["sample_results"]).Count == 1, "无主体时不应补充焊盘");
 
-                var ioEdge = RunCase(new JArray { MakeRectMaskDet("noumenon", 18, 25, 30, 18, 0) }, "电容", null, 60, 50);
+                var ioEdge = RunCase(new JArray { MakeBboxDet("noumenon", 3, 16, 30, 18) }, "电容", null, 60, 50);
                 var edgeDets = (JArray)ioEdge.ResultList[0]["sample_results"];
                 for (int i = 1; i < edgeDets.Count; i++)
                 {
@@ -201,28 +206,28 @@ namespace DlcvCSharpTest
                     Require(ex >= 0 && ey >= 0 && ex + ew <= 60 && ey + eh <= 50, "补充焊盘超出图像边界");
                 }
 
-                // 7. 近似正方形主体双焊盘不变 & 单短轴焊盘镜像
+                // 7. 近似正方形主体双焊盘不变
                 var ioNearSqTwo = RunCase(new JArray
                 {
-                    MakeRectMaskDet("noumenon", 100, 100, 50, 46, 0),
-                    MakeRectMaskDet("pad", 100, 68, 48, 16, 0, 0.9, 2),
-                    MakeRectMaskDet("pad", 100, 132, 48, 16, 0, 0.91, 2)
+                    MakeRboxDet("noumenon", 100, 100, 50, 46, 0),
+                    MakeRboxDet("pad", 100, 68, 48, 16, 0, 0.9, 2),
+                    MakeRboxDet("pad", 100, 132, 48, 16, 0, 0.91, 2)
                 });
                 Require(((JArray)ioNearSqTwo.ResultList[0]["sample_results"]).Count == 3, "近正方形双焊盘不应重复补全");
 
-                // 8. 旋转框输入生成 5 元旋转框输出
-                var rboxBody = new JObject
+                // 8. 旋转框（含 4 元 with_angle=true）输入生成 5 元 le90 旋转框输出
+                var rbox4Body = new JObject
                 {
                     ["category_id"] = 1,
                     ["category_name"] = "noumenon",
                     ["score"] = 0.95,
-                    ["bbox"] = new JArray(100.0, 100.0, 60.0, 30.0, 0.5),
+                    ["bbox"] = new JArray(100.0, 100.0, 60.0, 30.0),
                     ["with_bbox"] = true,
                     ["with_angle"] = true,
                     ["angle"] = 0.5,
                     ["with_mask"] = false
                 };
-                var ioRbox = RunCase(new JArray { rboxBody });
+                var ioRbox = RunCase(new JArray { rbox4Body });
                 var detsRbox = (JArray)ioRbox.ResultList[0]["sample_results"];
                 Require(detsRbox.Count == 3, "旋转框 0 焊盘应生成 2 个旋转框焊盘");
                 var rbPadBb = (JArray)detsRbox[1]["bbox"];
@@ -232,18 +237,8 @@ namespace DlcvCSharpTest
                         rbPadBb[4].Value<double>() < Math.PI * 0.5, "旋转框未满足 le90 规范");
 
                 // 8b. 斜向单侧旋转框精确镜像保尺寸
-                var tiltRbBody = new JObject
-                {
-                    ["category_id"] = 1, ["category_name"] = "noumenon", ["score"] = 0.95,
-                    ["bbox"] = new JArray(100.0, 100.0, 36.0, 20.0, 0.55),
-                    ["with_bbox"] = true, ["with_angle"] = true, ["angle"] = 0.55, ["with_mask"] = false
-                };
-                var tiltRbPad = new JObject
-                {
-                    ["category_id"] = 2, ["category_name"] = "pad", ["score"] = 0.91,
-                    ["bbox"] = new JArray(120.0, 112.0, 24.0, 10.5, -0.95),
-                    ["with_bbox"] = true, ["with_angle"] = true, ["angle"] = -0.95, ["with_mask"] = false
-                };
+                var tiltRbBody = MakeRboxDet("noumenon", 100.0, 100.0, 36.0, 20.0, 0.55, 0.95, 1);
+                var tiltRbPad = MakeRboxDet("pad", 120.0, 112.0, 24.0, 10.5, -0.95, 0.91, 2);
                 var ioTiltRb = RunCase(new JArray { tiltRbBody, tiltRbPad });
                 var detsTiltRb = (JArray)ioTiltRb.ResultList[0]["sample_results"];
                 Require(detsTiltRb.Count == 3, "斜向单旋转框应生成镜像焊盘");
@@ -253,29 +248,46 @@ namespace DlcvCSharpTest
                         genRb[4].Value<double>() >= -Math.PI * 0.5 - 1e-6 &&
                         genRb[4].Value<double>() < Math.PI * 0.5, "斜向单旋转框镜像未保持原尺寸或 le90 规范");
 
-                // 9. 多边形输入生成四点 polygon 输出
-                var polyBody = new JObject
-                {
-                    ["category_id"] = 1,
-                    ["category_name"] = "noumenon",
-                    ["score"] = 0.95,
-                    ["bbox"] = new JArray(70.0, 85.0, 60.0, 30.0),
-                    ["with_bbox"] = true,
-                    ["with_angle"] = false,
-                    ["angle"] = -100.0,
-                    ["with_mask"] = false,
-                    ["polygon"] = new JArray
+                // 9. 普通 bbox 贴合与重叠保宽
+                var ioFlushH = RunCase(
+                    new JArray
                     {
-                        new JArray(70.0, 85.0),
-                        new JArray(130.0, 85.0),
-                        new JArray(130.0, 115.0),
-                        new JArray(70.0, 115.0)
-                    }
-                };
-                var ioPoly = RunCase(new JArray { polyBody });
-                var detsPoly = (JArray)ioPoly.ResultList[0]["sample_results"];
-                Require(detsPoly.Count == 3, "多边形 0 焊盘应生成 2 个焊盘");
-                Require(detsPoly[1]["polygon"] is JArray pa && pa.Count == 4, "多边形输出应包含 4 点 polygon");
+                        MakeBboxDet("noumenon", 15.0, 16.0, 37.0, 21.0),
+                        MakeBboxDet("pad", 6.0, 14.0, 9.0, 26.0, 0.9, 2)
+                    },
+                    "电容", null, 68, 60);
+                var detsFlushH = (JArray)ioFlushH.ResultList[0]["sample_results"];
+                Require(detsFlushH.Count == 3, "普通 bbox 水平单焊盘应补成3个");
+                var bbFlushH = (JArray)detsFlushH[2]["bbox"];
+                Require(bbFlushH.Count == 4 && !detsFlushH[2]["with_angle"].Value<bool>() && !detsFlushH[2]["with_mask"].Value<bool>(), "普通 bbox 输出格式错误");
+                Require(Math.Abs(bbFlushH[0].Value<double>() - 52.0) <= 0.1 &&
+                        Math.Abs(bbFlushH[2].Value<double>() - 9.0) <= 0.1 &&
+                        Math.Abs(bbFlushH[3].Value<double>() - 26.0) <= 0.1, "普通 bbox 水平镜像焊盘位置或尺寸有误");
+
+                var ioFlushV = RunCase(
+                    new JArray
+                    {
+                        MakeBboxDet("noumenon", 36.0, 11.0, 21.0, 37.0),
+                        MakeBboxDet("pad", 33.0, 48.0, 27.0, 11.0, 0.9, 2)
+                    },
+                    "电容", null, 68, 67);
+                var detsFlushV = (JArray)ioFlushV.ResultList[0]["sample_results"];
+                var bbFlushV = (JArray)detsFlushV[2]["bbox"];
+                Require(Math.Abs(bbFlushV[1].Value<double>() - 0.0) <= 0.1 &&
+                        Math.Abs(bbFlushV[2].Value<double>() - 27.0) <= 0.1 &&
+                        Math.Abs(bbFlushV[3].Value<double>() - 11.0) <= 0.1, "普通 bbox 竖直镜像焊盘未紧贴主体或高度缩小");
+
+                var ioOverlap = RunCase(
+                    new JArray
+                    {
+                        MakeBboxDet("noumenon", 40.0, 40.0, 40.0, 20.0),
+                        MakeBboxDet("pad", 32.0, 38.0, 10.0, 24.0, 0.9, 2)
+                    },
+                    "电容", null, 120, 100);
+                var detsOverlap = (JArray)ioOverlap.ResultList[0]["sample_results"];
+                var bbOverlap = (JArray)detsOverlap[2]["bbox"];
+                Require(Math.Abs(bbOverlap[0].Value<double>() - 80.0) <= 0.1 &&
+                        Math.Abs(bbOverlap[2].Value<double>() - 10.0) <= 0.1, "普通 bbox 重叠镜像焊盘未保持原宽度");
 
                 // 10. 合并分类结果（无第二路 cls_results）按全图分类项过滤
                 var ioMergedIc = RunCase(
@@ -287,7 +299,7 @@ namespace DlcvCSharpTest
                             ["category_name"] = "IC",
                             ["score"] = 0.99
                         },
-                        MakeRectMaskDet("noumenon", 100, 100, 60, 30, 0)
+                        MakeRboxDet("noumenon", 100, 100, 60, 30, 0)
                     },
                     null,
                     null,
@@ -328,86 +340,13 @@ namespace DlcvCSharpTest
                             ["index"] = 0,
                             ["origin_index"] = 0,
                             ["transform"] = new JObject { ["ty"] = 20.0000001, ["tx"] = 100.0 },
-                            ["sample_results"] = new JArray { MakeRectMaskDet("noumenon", 100, 100, 60, 30, 0) }
+                            ["sample_results"] = new JArray { MakeRboxDet("noumenon", 100, 100, 60, 30, 0) }
                         }
                     };
                     modT.ExtraInputsIn.Add(new ModuleChannel(new List<ModuleImage> { imgT }, clsListT));
                     var ioTrans = modT.Process(new List<ModuleImage> { imgT }, mainListT);
                     Require(((JArray)ioTrans.ResultList[0]["sample_results"]).Count == 3, "transform 优先匹配电容应补全 2 个焊盘");
                 }
-
-                // 12. 浮点 bbox + ceil-floor 1:1 掩码贴合与重叠保宽
-                Func<string, double, double, double, double, int, int, int, int, JObject> makeFloatSubMask =
-                    (cat, bx1, by1, bx2, by2, fx0, fy0, fx1, fy1) =>
-                    {
-                        int mx1 = (int)Math.Floor(bx1);
-                        int my1 = (int)Math.Floor(by1);
-                        int mx2 = (int)Math.Ceiling(bx2);
-                        int my2 = (int)Math.Ceiling(by2);
-                        int mw = Math.Max(1, mx2 - mx1);
-                        int mh = Math.Max(1, my2 - my1);
-                        using (var subMask = new Mat(mh, mw, MatType.CV_8UC1, Scalar.Black))
-                        {
-                            Cv2.Rectangle(
-                                subMask,
-                                new Rect(fx0 - mx1, fy0 - my1, fx1 - fx0, fy1 - fy0),
-                                Scalar.All(255),
-                                -1);
-                            int area = Cv2.CountNonZero(subMask);
-                            return new JObject
-                            {
-                                ["category_id"] = cat == "noumenon" ? 1 : 2,
-                                ["category_name"] = cat,
-                                ["score"] = 0.9,
-                                ["area"] = area,
-                                ["bbox"] = new JArray(bx1, by1, bx2 - bx1, by2 - by1),
-                                ["with_bbox"] = true,
-                                ["with_angle"] = false,
-                                ["angle"] = -100.0,
-                                ["with_mask"] = true,
-                                ["mask_rle"] = MaskRleUtils.MatToMaskInfo(subMask)
-                            };
-                        }
-                    };
-
-                var ioFlushH = RunCase(
-                    new JArray
-                    {
-                        makeFloatSubMask("noumenon", 14.72, 15.99, 52.18, 37.14, 15, 16, 52, 37),
-                        makeFloatSubMask("pad", 5.59, 13.69, 15.23, 39.68, 6, 14, 15, 40)
-                    },
-                    "电容", null, 68, 60);
-                var detsFlushH = (JArray)ioFlushH.ResultList[0]["sample_results"];
-                Require(detsFlushH.Count == 3, "浮点水平单焊盘应补成3个");
-                var bbFlushH = (JArray)detsFlushH[2]["bbox"];
-                Require(Math.Abs(bbFlushH[0].Value<double>() - 52.0) <= 0.5 &&
-                        Math.Abs(bbFlushH[2].Value<double>() - 9.0) <= 0.5 &&
-                        Math.Abs(bbFlushH[3].Value<double>() - 26.0) <= 0.5, "浮点水平镜像焊盘位置或尺寸有误");
-
-                var ioFlushV = RunCase(
-                    new JArray
-                    {
-                        makeFloatSubMask("noumenon", 36.24, 10.62, 56.84, 48.37, 36, 11, 57, 48),
-                        makeFloatSubMask("pad", 33.15, 47.59, 60.18, 58.92, 33, 48, 60, 59)
-                    },
-                    "电容", null, 68, 67);
-                var detsFlushV = (JArray)ioFlushV.ResultList[0]["sample_results"];
-                var bbFlushV = (JArray)detsFlushV[2]["bbox"];
-                Require(Math.Abs(bbFlushV[1].Value<double>() - 0.0) <= 0.1 &&
-                        Math.Abs(bbFlushV[2].Value<double>() - 27.0) <= 0.1 &&
-                        Math.Abs(bbFlushV[3].Value<double>() - 11.0) <= 0.1, "浮点竖直镜像焊盘未紧贴主体或高度缩小");
-
-                var ioOverlap = RunCase(
-                    new JArray
-                    {
-                        makeFloatSubMask("noumenon", 40.0, 40.0, 80.0, 60.0, 40, 40, 80, 60),
-                        makeFloatSubMask("pad", 32.0, 38.0, 42.0, 62.0, 32, 38, 42, 62)
-                    },
-                    "电容", null, 120, 100);
-                var detsOverlap = (JArray)ioOverlap.ResultList[0]["sample_results"];
-                var bbOverlap = (JArray)detsOverlap[2]["bbox"];
-                Require(Math.Abs(bbOverlap[0].Value<double>() - 80.0) <= 0.1 &&
-                        Math.Abs(bbOverlap[2].Value<double>() - 10.0) <= 0.1, "重叠镜像焊盘未保持原宽度");
 
                 // 13. FlowGraphModel 端到端流程图执行
                 RunFlowGraphCase();
