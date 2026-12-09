@@ -3,8 +3,12 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#ifdef _MSC_VER
 #include <intrin.h>
 #define DPM_POPCOUNT64(x) static_cast<int>(__popcnt64(x))
+#else
+#define DPM_POPCOUNT64(x) static_cast<int>(__builtin_popcountll(static_cast<unsigned long long>(x)))
+#endif
 namespace dlcv_infer { namespace flow { namespace dpm {
 static int solve_homography_4pts(const float src[8], const float dst[8], double H[9]) {
     double A[8][9];
