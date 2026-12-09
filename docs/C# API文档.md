@@ -609,7 +609,7 @@ using (var model = ModelFactory.CreateFromIndex(existingIndex))
 | `DlcvCsharpApi\` | 普通模型与外部绑定层：`Model.cs`、`Utils.cs`、`DataTypes.cs`、`DllLoader.cs`、`sntl_admin_csharp.cs` |
 | `DlcvCsharpApi\flow\` | 流程入口与执行框架：`FlowGraphModel.cs`、`DvsModel.cs`、`GraphExecutor.cs` |
 | `DlcvCsharpApi\flow\runtime\` | 流程运行时公共类型：`ExecutionRuntime.cs`、`ModuleRuntime.cs` |
-| `DlcvCsharpApi\flow\modules\` | 流程模块实现：`Inputs.cs`、`Models.cs`、`Outputs.cs`、`Features.cs`、`SlidingWindow.cs`、`SlidingMerge.cs`、`PolyFilter.cs`、`ResultFilterRegion.cs`、`ResultCategoryOverride.cs`、`StrokeToPoints.cs`、`Templates.cs`、`Visualize.cs`、`MaskRleUtils.cs` |
+| `DlcvCsharpApi\flow\modules\` | 流程模块实现：`Inputs.cs`、`Models.cs`、`Outputs.cs`、`ImageGeneration.cs`、`ImageRotateByClassification.cs`、`BBoxIoUDedup.cs`、`ImageTransformModules.cs`、`ResultFilterModules.cs`、`MergeModules.cs`、`BoxModules.cs`、`SlidingWindow.cs`、`SlidingMerge.cs`、`PolyFilter.cs`、`ResultFilterRegion.cs`、`ResultCategoryOverride.cs`、`StrokeToPoints.cs`、`Templates.cs`、`Visualize.cs`、`MaskRleUtils.cs` |
 | `DlcvCsharpApi\Properties\` | 程序集元数据：`AssemblyInfo.cs` |
 
 ### 13.2 依赖与运行组件
@@ -758,7 +758,7 @@ C# 侧额外处理 `DV\n` 文件头校验、归档内存读取、子模型二进
 
 ### 15.2 模块实现文件
 
-当前模块实现代码位于 `DlcvCsharpApi\flow\modules\`，主要文件包括 `Inputs.cs`、`Models.cs`、`Outputs.cs`、`Features.cs`、`SlidingWindow.cs`、`SlidingMerge.cs`、`PolyFilter.cs`、`ResultFilterRegion.cs`、`ResultCategoryOverride.cs`、`StrokeToPoints.cs`、`Templates.cs`、`Visualize.cs`。
+当前模块实现代码位于 `DlcvCsharpApi\flow\modules\`，主要文件包括 `Inputs.cs`、`Models.cs`、`Outputs.cs`、`ImageGeneration.cs`、`ImageRotateByClassification.cs`、`BBoxIoUDedup.cs`、`ImageTransformModules.cs`、`ResultFilterModules.cs`、`MergeModules.cs`、`BoxModules.cs`、`SlidingWindow.cs`、`SlidingMerge.cs`、`PolyFilter.cs`、`ResultFilterRegion.cs`、`ResultCategoryOverride.cs`、`StrokeToPoints.cs`、`Templates.cs`、`Visualize.cs`。
 
 ### 15.3 C# 层补充约定
 

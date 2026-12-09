@@ -176,8 +176,20 @@
     <ClCompile Include="flow\modules\InputModules.cpp" />
     <ClCompile Include="flow\modules\OutputModules.cpp" />
     <ClCompile Include="flow\modules\SlidingModules.cpp" />
-    <ClCompile Include="flow\modules\FeatureModules.cpp" />
-    <ClCompile Include="flow\modules\PostProcessModules.cpp" />
+    <ClCompile Include="flow\modules\ImageGenerationModule.cpp" />
+    <ClCompile Include="flow\modules\ImageRotateByClsModule.cpp" />
+    <ClCompile Include="flow\modules\BBoxIoUDedupModule.cpp" />
+    <ClCompile Include="flow\modules\PolyFilterModule.cpp" />
+    <ClCompile Include="flow\modules\PadPostProcessModule.cpp" />
+    <ClCompile Include="flow\modules\ResultFilterRegionModule.cpp" />
+    <ClCompile Include="flow\modules\StrokeToPointsModule.cpp" />
+    <ClCompile Include="flow\modules\VisualizeModules.cpp" />
+    <ClCompile Include="flow\modules\TemplateModules.cpp" />
+    <ClCompile Include="flow\modules\ImageTransformModules.cpp" />
+    <ClCompile Include="flow\modules\ResultFilterModules.cpp" />
+    <ClCompile Include="flow\modules\MergeModules.cpp" />
+    <ClCompile Include="flow\modules\BoxModules.cpp" />
+    <ClCompile Include="flow\modules\CheckModules.cpp" />
     <ClCompile Include="flow\modules\ForegroundBackgroundStatisticsModule.cpp" />
     <ClCompile Include="flow\modules\AlgorithmModules.cpp" />
     <ClCompile Include="flow\modules\BlobAnalysisModule.cpp" />
@@ -187,7 +199,6 @@
       <FloatingPointModel>Strict</FloatingPointModel>
       <LanguageStandard>stdcpp17</LanguageStandard>
     </ClCompile>
-    <ClCompile Include="flow\modules\RegionStrokeVisualizeTemplateModules.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="dlcv_infer.h" />
@@ -202,6 +213,7 @@
     <ClInclude Include="flow\BaseModule.h" />
     <ClInclude Include="flow\ModuleRegistry.h" />
     <ClInclude Include="flow\GraphExecutor.h" />
+    <ClInclude Include="flow\modules\FlowModuleHelpers.h" />
     <ClInclude Include="flow\FlowGraphModel.h" />
     <ClInclude Include="flow\utils\FlowPlatformUtils.h" />
     <ClInclude Include="flow\utils\MaskRleUtils.h" />
