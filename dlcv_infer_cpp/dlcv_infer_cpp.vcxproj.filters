@@ -39,10 +39,21 @@
     <ClCompile Include="flow\modules\InputModules.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
     <ClCompile Include="flow\modules\OutputModules.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
     <ClCompile Include="flow\modules\SlidingModules.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
-    <ClCompile Include="flow\modules\FeatureModules.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
-    <ClCompile Include="flow\modules\PostProcessModules.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
+    <ClCompile Include="flow\modules\ImageGenerationModule.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
+    <ClCompile Include="flow\modules\ImageRotateByClsModule.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
+    <ClCompile Include="flow\modules\BBoxIoUDedupModule.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
+    <ClCompile Include="flow\modules\PolyFilterModule.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
+    <ClCompile Include="flow\modules\PadPostProcessModule.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
+    <ClCompile Include="flow\modules\ResultFilterRegionModule.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
+    <ClCompile Include="flow\modules\StrokeToPointsModule.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
+    <ClCompile Include="flow\modules\VisualizeModules.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
+    <ClCompile Include="flow\modules\TemplateModules.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
+    <ClCompile Include="flow\modules\ImageTransformModules.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
+    <ClCompile Include="flow\modules\ResultFilterModules.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
+    <ClCompile Include="flow\modules\MergeModules.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
+    <ClCompile Include="flow\modules\BoxModules.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
+    <ClCompile Include="flow\modules\CheckModules.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
     <ClCompile Include="flow\modules\ForegroundBackgroundStatisticsModule.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
-    <ClCompile Include="flow\modules\RegionStrokeVisualizeTemplateModules.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="dlcv_infer.h"><Filter>头文件</Filter></ClInclude>
@@ -59,6 +70,7 @@
     <ClInclude Include="flow\GraphExecutor.h"><Filter>头文件\flow</Filter></ClInclude>
     <ClInclude Include="flow\ModuleRegistry.h"><Filter>头文件\flow</Filter></ClInclude>
     <ClInclude Include="flow\modules\ModelModules.h"><Filter>头文件\flow\modules</Filter></ClInclude>
+    <ClInclude Include="flow\modules\FlowModuleHelpers.h"><Filter>头文件\flow\modules</Filter></ClInclude>
     <ClInclude Include="flow\utils\FlowPlatformUtils.h"><Filter>头文件\flow\utils</Filter></ClInclude>
     <ClInclude Include="flow\utils\MaskRleUtils.h"><Filter>头文件\flow\utils</Filter></ClInclude>
     <ClInclude Include="flow\utils\ResultPolygon.h"><Filter>头文件\flow\utils</Filter></ClInclude>

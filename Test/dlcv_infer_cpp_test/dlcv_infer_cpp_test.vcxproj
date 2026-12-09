@@ -67,9 +67,21 @@
     <ClCompile Include="AlgorithmModulesSelfTest.cpp" />
     <ClCompile Include="..\common\NativeSharedIndexTestHelper.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\CurveTextAffineModule.cpp" />
-    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\FeatureModules.cpp" />
+    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\ImageGenerationModule.cpp" />
+    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\ImageRotateByClsModule.cpp" />
+    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\BBoxIoUDedupModule.cpp" />
+    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\PolyFilterModule.cpp" />
+    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\PadPostProcessModule.cpp" />
+    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\ResultFilterRegionModule.cpp" />
+    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\StrokeToPointsModule.cpp" />
+    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\VisualizeModules.cpp" />
+    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\TemplateModules.cpp" />
+    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\ImageTransformModules.cpp" />
+    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\ResultFilterModules.cpp" />
+    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\MergeModules.cpp" />
+    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\BoxModules.cpp" />
+    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\CheckModules.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\InputModules.cpp" />
-    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\PostProcessModules.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\ForegroundBackgroundStatisticsModule.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\AlgorithmModules.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\BlobAnalysisModule.cpp" />
@@ -80,7 +92,6 @@
       <FloatingPointModel>Strict</FloatingPointModel>
     </ClCompile>
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\SlidingModules.cpp" />
-    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\RegionStrokeVisualizeTemplateModules.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\common\NativeSharedIndexTestHelper.h" />

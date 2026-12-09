@@ -94,7 +94,13 @@
     <Compile Include="flow\modules\Models.cs" />
     <Compile Include="flow\modules\CurveTextAffine.cs" />
     <Compile Include="flow\modules\Outputs.cs" />
-    <Compile Include="flow\modules\Features.cs" />
+    <Compile Include="flow\modules\ImageGeneration.cs" />
+    <Compile Include="flow\modules\ImageRotateByClassification.cs" />
+    <Compile Include="flow\modules\BBoxIoUDedup.cs" />
+    <Compile Include="flow\modules\ImageTransformModules.cs" />
+    <Compile Include="flow\modules\ResultFilterModules.cs" />
+    <Compile Include="flow\modules\MergeModules.cs" />
+    <Compile Include="flow\modules\BoxModules.cs" />
     <Compile Include="flow\modules\SlidingWindow.cs" />
     <Compile Include="flow\modules\SlidingMerge.cs" />
     <Compile Include="flow\modules\PolyFilter.cs" />
