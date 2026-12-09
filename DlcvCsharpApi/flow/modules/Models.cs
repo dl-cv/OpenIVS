@@ -414,14 +414,11 @@ namespace DlcvModules
 					var wrap = wraps[localIdx];
 					outImages.Add(images[srcIdx]);
 
-					var entry = new JObject
-					{
-						["type"] = "local",
-						["index"] = outIndex,
-						["origin_index"] = wrap != null ? wrap.OriginalIndex : srcIdx,
-						["transform"] = wrap != null && wrap.TransformState != null ? JObject.FromObject(wrap.TransformState.ToDict()) : null,
-						["sample_results"] = ConvertToLocalSamples(sampleByLocal[localIdx])
-					};
+					var entry = MakeLocalResult(
+						wrap,
+						ConvertToLocalSamples(sampleByLocal[localIdx]),
+						index: outIndex,
+						originIndex: wrap != null ? wrap.OriginalIndex : srcIdx);
 					outResults.Add(entry);
 					outIndex += 1;
 				}
@@ -647,7 +644,6 @@ namespace DlcvModules
 				}
 			}
 			int topK = _topK;
-			var categoryByIndex = new Dictionary<int, string>();
 
 			int n = Math.Min(resultsOut.Count, imagesOut.Count);
 			for (int i = 0; i < n; i++)
@@ -661,19 +657,11 @@ namespace DlcvModules
 				var imgMat = imagesOut[i] != null ? imagesOut[i].ImageObject : null;
 				int iw = imgMat != null ? Math.Max(1, imgMat.Width) : 1;
 				int ih = imgMat != null ? Math.Max(1, imgMat.Height) : 1;
-				JObject top1 = null;
-				double top1Score = double.MinValue;
 
 				foreach (var s in samples)
 				{
 					var so = s as JObject;
 					if (so == null) continue;
-					double score = so.Value<double?>("score") ?? 0.0;
-					if (top1 == null || score > top1Score)
-					{
-						top1 = so;
-						top1Score = score;
-					}
 
 					var bboxArr = so["bbox"] as JArray;
 					bool withBbox = so.Value<bool?>("with_bbox") ?? false;
@@ -696,23 +684,20 @@ namespace DlcvModules
 						so["angle"] = -100.0;
 					}
 				}
-
-				int index = entry.Value<int?>("index") ?? i;
-				string categoryName = top1 != null ? top1.Value<string>("category_name") : null;
-				if (categoryName != null) categoryByIndex[index] = categoryName;
 			}
 
 			if (resultList != null && resultList.Count > 0)
 			{
+				var clsLookup = LookupResults(resultsOut, imagesOut, allowParent: true);
 				var overlaidResults = new JArray();
 				foreach (var token in resultList)
 				{
 					var sourceEntry = token as JObject;
 					var overlaidEntry = sourceEntry != null ? (JObject)sourceEntry.DeepClone() : null;
-					int index = sourceEntry != null ? (sourceEntry.Value<int?>("index") ?? -1) : -1;
-					if (overlaidEntry != null
-						&& string.Equals(sourceEntry.Value<string>("type"), "local", StringComparison.Ordinal)
-						&& categoryByIndex.TryGetValue(index, out string categoryName))
+					string categoryName = (overlaidEntry != null && FlowIndex.IsLocalEntry(sourceEntry))
+						? clsLookup.Top1Label(sourceEntry, imagesOut)
+						: null;
+					if (overlaidEntry != null && categoryName != null)
 					{
 						var samples = overlaidEntry["sample_results"] as JArray;
 						if (samples != null)
@@ -754,7 +739,10 @@ namespace DlcvModules
 					sourceImage.AffineImage,
 					sourceImage.OriginalImage,
 					sourceImage.TransformState,
-					sourceImage.OriginalIndex)
+					sourceImage.OriginalIndex,
+					imageId: sourceImage.ImageId,
+					parentImageId: sourceImage.ParentImageId,
+					targetId: sourceImage.TargetId)
 				{
 					AffineImage = sourceImage.AffineImage,
 					UniqueId = sourceImage.UniqueId,
@@ -825,7 +813,10 @@ namespace DlcvModules
                         sourceImage.AffineImage,
                         sourceImage.OriginalImage,
                         sourceImage.TransformState,
-                        sourceImage.OriginalIndex)
+                        sourceImage.OriginalIndex,
+                        imageId: sourceImage.ImageId,
+                        parentImageId: sourceImage.ParentImageId,
+                        targetId: sourceImage.TargetId)
                     {
                         AffineImage = sourceImage.AffineImage,
                         UniqueId = sourceImage.UniqueId,
@@ -879,35 +870,6 @@ namespace DlcvModules
                 }
             }
 
-            var ocrTextByIndex = new Dictionary<int, string>();
-            foreach (var token in resultsOut)
-            {
-                var entry = token as JObject;
-                var samples = entry != null ? entry["sample_results"] as JArray : null;
-                if (entry == null || samples == null) continue;
-
-                JObject best = null;
-                double bestScore = double.MinValue;
-                foreach (var sample in samples)
-                {
-                    var sampleObject = sample as JObject;
-                    string text = sampleObject != null ? sampleObject.Value<string>("category_name") : null;
-                    if (string.IsNullOrEmpty(text)) continue;
-                    double score = sampleObject.Value<double?>("score") ?? 0.0;
-                    if (best == null || score > bestScore)
-                    {
-                        best = sampleObject;
-                        bestScore = score;
-                    }
-                }
-
-                if (best != null)
-                {
-                    int index = entry.Value<int?>("index") ?? -1;
-                    ocrTextByIndex[index] = best.Value<string>("category_name");
-                }
-            }
-
             if (sourceByInferImage != null)
             {
                 for (int i = 0; i < imagesOut.Count; i++)
@@ -922,15 +884,16 @@ namespace DlcvModules
 
             if (resultList != null && resultList.Count > 0)
             {
+                var ocrLookup = LookupResults(resultsOut, imagesOut, allowParent: true);
                 var overlaidResults = new JArray();
                 foreach (var token in resultList)
                 {
                     var sourceEntry = token as JObject;
                     var overlaidEntry = sourceEntry != null ? (JObject)sourceEntry.DeepClone() : null;
-                    int index = sourceEntry != null ? (sourceEntry.Value<int?>("index") ?? -1) : -1;
-                    if (overlaidEntry != null
-                        && string.Equals(sourceEntry.Value<string>("type"), "local", StringComparison.Ordinal)
-                        && ocrTextByIndex.TryGetValue(index, out string ocrText))
+                    string ocrText = (overlaidEntry != null && FlowIndex.IsLocalEntry(sourceEntry))
+                        ? ocrLookup.Top1Label(sourceEntry, imagesOut)
+                        : null;
+                    if (overlaidEntry != null && ocrText != null)
                     {
                         var samples = overlaidEntry["sample_results"] as JArray;
                         if (samples != null)

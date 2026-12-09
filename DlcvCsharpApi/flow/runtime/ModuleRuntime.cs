@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Reflection;
 using Newtonsoft.Json.Linq;
 using OpenCvSharp;
 
@@ -190,15 +192,85 @@ namespace DlcvModules
         public Mat OriginalImage { get; private set; }
         public TransformationState TransformState { get; private set; }
         public int OriginalIndex { get; private set; }
+        public long ImageId { get; private set; }
+        public long ParentImageId { get; private set; }
+        public long TargetId { get; private set; }
         public string UniqueId { get; set; } = "";
         public JObject SlidingMeta { get; set; }
 
-        public ModuleImage(Mat imageObject, Mat originalImage, TransformationState transformState, int originalIndex = 0)
+        public ModuleImage(
+            Mat imageObject,
+            Mat originalImage,
+            TransformationState transformState,
+            int originalIndex = 0,
+            long imageId = 0,
+            long parentImageId = 0,
+            long targetId = 0)
         {
             ImageObject = imageObject;
             OriginalImage = originalImage ?? imageObject;
             TransformState = transformState;
             OriginalIndex = originalIndex;
+            ImageId = imageId > 0 ? imageId : FlowIndex.AllocateImageId();
+            ParentImageId = parentImageId > 0 ? parentImageId : 0;
+            TargetId = targetId > 0 ? targetId : ImageId;
+        }
+
+        /// <summary>
+        /// 基于当前图像派生裁图子图：分配新 ImageId 与独立 TargetId，并记录 ParentImageId。
+        /// </summary>
+        public ModuleImage DeriveCrop(
+            Mat cropImage,
+            TransformationState childState,
+            string uniqueId = null,
+            JObject slidingMeta = null)
+        {
+            var child = new ModuleImage(
+                cropImage,
+                OriginalImage ?? ImageObject,
+                childState ?? (TransformState != null ? TransformState.Clone() : null),
+                OriginalIndex,
+                imageId: 0,
+                parentImageId: ImageId,
+                targetId: 0);
+            if (!string.IsNullOrEmpty(uniqueId))
+            {
+                child.UniqueId = uniqueId;
+            }
+            if (slidingMeta != null)
+            {
+                child.SlidingMeta = (JObject)slidingMeta.DeepClone();
+            }
+            return child;
+        }
+
+        /// <summary>
+        /// 基于当前图像派生一对一变换图（旋转/翻转/缩放等）：分配新 ImageId，共享 TargetId 与 ParentImageId。
+        /// </summary>
+        public ModuleImage DeriveTransform(
+            Mat transformedImage,
+            TransformationState childState = null,
+            bool copyAffine = false,
+            bool copySlidingMeta = false)
+        {
+            var child = new ModuleImage(
+                transformedImage,
+                OriginalImage ?? ImageObject,
+                childState ?? (TransformState != null ? TransformState.Clone() : null),
+                OriginalIndex,
+                imageId: 0,
+                parentImageId: ParentImageId,
+                targetId: TargetId);
+            child.UniqueId = UniqueId ?? "";
+            if (copyAffine)
+            {
+                child.AffineImage = AffineImage;
+            }
+            if (copySlidingMeta && SlidingMeta != null)
+            {
+                child.SlidingMeta = (JObject)SlidingMeta.DeepClone();
+            }
+            return child;
         }
 
         public Mat GetImage()
@@ -210,6 +282,7 @@ namespace DlcvModules
         {
             var meta = new Dictionary<string, object>();
             meta["origin_index"] = OriginalIndex;
+            meta["image_id"] = ImageId;
             if (!string.IsNullOrEmpty(UniqueId)) meta["unique_id"] = UniqueId;
             meta["transform"] = TransformState != null ? (object)TransformState.ToDict() : null;
             if (SlidingMeta != null) meta["sliding_meta"] = SlidingMeta.DeepClone();
@@ -256,6 +329,9 @@ namespace DlcvModules
     /// </summary>
     public class BaseModule
     {
+        private static readonly ConcurrentDictionary<Type, bool> ProcessItemsOverrideCache =
+            new ConcurrentDictionary<Type, bool>();
+
         public int NodeId { get; private set; }
         public string Title { get; private set; }
         public Dictionary<string, object> Properties { get; private set; }
@@ -271,6 +347,8 @@ namespace DlcvModules
         public Dictionary<int, object> ScalarInputsByIndex { get; set; } = new Dictionary<int, object>();
         public Dictionary<string, object> ScalarInputsByName { get; set; } = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, object> ScalarOutputsByName { get; set; } = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        protected List<JToken> ActivePassthroughResults { get; private set; } = new List<JToken>();
+        protected virtual bool PreserveInputImages { get { return false; } }
 
         public BaseModule(int nodeId, string title = null, Dictionary<string, object> properties = null, ExecutionContext context = null)
         {
@@ -289,6 +367,7 @@ namespace DlcvModules
             ScalarInputsByIndex.Clear();
             ScalarInputsByName.Clear();
             ScalarOutputsByName.Clear();
+            ActivePassthroughResults.Clear();
         }
 
         internal void ResetPerRequestState()
@@ -300,12 +379,141 @@ namespace DlcvModules
             ScalarInputsByIndex.Clear();
             ScalarInputsByName.Clear();
             ScalarOutputsByName.Clear();
+            ActivePassthroughResults.Clear();
+        }
+
+        private static bool HasProcessItemsOverride(Type moduleType)
+        {
+            return ProcessItemsOverrideCache.GetOrAdd(moduleType, t =>
+            {
+                var method = t.GetMethod(
+                    nameof(ProcessItems),
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                    null,
+                    new[] { typeof(List<FlowItem>) },
+                    null);
+                return method != null && method.DeclaringType != typeof(BaseModule);
+            });
+        }
+
+        /// <summary>
+        /// 基于 FlowItem 的业务处理入口；覆写本方法后由 Process() 自动打包与解包。
+        /// </summary>
+        protected virtual List<FlowItem> ProcessItems(List<FlowItem> items)
+        {
+            return items;
         }
 
         public virtual ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
         {
+            var images = imageList ?? new List<ModuleImage>();
+            var results = resultList ?? new JArray();
+            if (HasProcessItemsOverride(GetType()))
+            {
+                var packed = PackItems(images, results);
+                ActivePassthroughResults = new List<JToken>(packed.PassthroughResults);
+                ExtraOutputs.Clear();
+                List<FlowItem> outItems;
+                List<JToken> passthrough;
+                try
+                {
+                    outItems = ProcessItems(packed.Items) ?? new List<FlowItem>();
+                }
+                finally
+                {
+                    passthrough = new List<JToken>(ActivePassthroughResults);
+                    ActivePassthroughResults.Clear();
+                }
+                return UnpackItems(
+                    outItems,
+                    passthroughResults: passthrough,
+                    preserveImages: PreserveInputImages ? images : null);
+            }
             // 缺省透传
-            return new ModuleIO(imageList ?? new List<ModuleImage>(), resultList ?? new JArray(), new List<SimpleTemplate>());
+            return new ModuleIO(images, results, new List<SimpleTemplate>());
+        }
+
+        public FlowRelations GetFlowRelations()
+        {
+            return FlowIndex.GetFlowRelations(Context);
+        }
+
+        public ChannelMatcher MatchChannel(IList<ModuleImage> imageList = null, bool? allNative = null)
+        {
+            return new ChannelMatcher(imageList ?? new List<ModuleImage>(), GetFlowRelations(), allNative: allNative);
+        }
+
+        public PackedFlowChannel PackItems(
+            IList<ModuleImage> imageList = null,
+            JArray resultList = null,
+            bool includeUnmatchedImages = true)
+        {
+            return FlowIndex.PackFlowItems(
+                imageList ?? new List<ModuleImage>(),
+                resultList ?? new JArray(),
+                relations: GetFlowRelations(),
+                includeUnmatchedImages: includeUnmatchedImages);
+        }
+
+        public ModuleIO UnpackItems(
+            IList<FlowItem> items,
+            IList<JToken> passthroughResults = null,
+            IList<ModuleImage> preserveImages = null)
+        {
+            var io = FlowIndex.UnpackFlowItems(items, passthroughResults: passthroughResults, preserveImages: preserveImages);
+            GetFlowRelations().RegisterImages(io.ImageList);
+            return io;
+        }
+
+        protected ModuleChannel SetExtraItems(
+            int extraSlot,
+            IList<FlowItem> items,
+            IList<JToken> passthroughResults = null)
+        {
+            var passthrough = passthroughResults ?? ActivePassthroughResults;
+            var io = UnpackItems(items, passthroughResults: passthrough);
+            var channel = new ModuleChannel(io.ImageList, io.ResultList);
+            while (ExtraOutputs.Count <= extraSlot)
+            {
+                ExtraOutputs.Add(new ModuleChannel(new List<ModuleImage>(), new JArray()));
+            }
+            ExtraOutputs[extraSlot] = channel;
+            return channel;
+        }
+
+        public FlowResultLookup LookupResults(
+            JArray sourceResults,
+            IList<ModuleImage> sourceImages = null,
+            bool allowParent = true,
+            bool allowLegacyFallback = true)
+        {
+            return new FlowResultLookup(
+                sourceResults,
+                sourceImages,
+                relations: GetFlowRelations(),
+                allowParent: allowParent,
+                allowLegacyFallback: allowLegacyFallback);
+        }
+
+        protected JObject MakeLocalResult(
+            ModuleImage image,
+            JArray sampleResults,
+            int index = 0,
+            string originatingModule = null,
+            int? originIndex = null,
+            JToken transform = null,
+            bool hasTransformOverride = false,
+            bool includeUniqueId = false)
+        {
+            return FlowIndex.MakeLocalResult(
+                image,
+                sampleResults,
+                index: index,
+                originatingModule: originatingModule,
+                originIndex: originIndex,
+                transform: transform,
+                hasTransformOverride: hasTransformOverride,
+                includeUniqueId: includeUniqueId);
         }
 
         protected string ReadStringOrDefault(string key, string defaultValue)

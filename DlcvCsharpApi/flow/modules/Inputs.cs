@@ -103,16 +103,9 @@ namespace DlcvModules
                         var wrap = new ModuleImage(frontendMat, frontendMat, state, ctxIndex);
                         images.Add(wrap);
 
-                        var entryBatch = new JObject
-                        {
-                            ["type"] = "local",
-                            ["index"] = ctxIndex,
-                            ["origin_index"] = ctxIndex,
-                            ["transform"] = JObject.FromObject(state.ToDict()),
-                            ["sample_results"] = new JArray(),
-                            ["filename"] = "frontend_mat_" + ctxIndex.ToString(),
-                            ["filepath"] = ""
-                        };
+                        var entryBatch = MakeLocalResult(wrap, new JArray(), index: ctxIndex, originIndex: ctxIndex);
+                        entryBatch["filename"] = "frontend_mat_" + ctxIndex.ToString();
+                        entryBatch["filepath"] = "";
                         results.Add(entryBatch);
                         ctxIndex += 1;
                     }
@@ -132,16 +125,9 @@ namespace DlcvModules
                     var wrap = new ModuleImage(frontendMat, frontendMat, state, 0);
                     images.Add(wrap);
 
-                    var entryCtx = new JObject
-                    {
-                        ["type"] = "local",
-                        ["index"] = 0,
-                        ["origin_index"] = 0,
-                        ["transform"] = JObject.FromObject(state.ToDict()),
-                        ["sample_results"] = new JArray(),
-                        ["filename"] = "frontend_mat",
-                        ["filepath"] = ""
-                    };
+                    var entryCtx = MakeLocalResult(wrap, new JArray(), index: 0, originIndex: 0);
+                    entryCtx["filename"] = "frontend_mat";
+                    entryCtx["filepath"] = "";
                     results.Add(entryCtx);
                     try { ScalarOutputsByName["filename"] = "frontend_mat"; } catch { }
                     return new ModuleIO(images, results);
@@ -163,16 +149,9 @@ namespace DlcvModules
                     var wrap = new ModuleImage(rgb, rgb, state, index);
                     images.Add(wrap);
 
-                    var entry = new JObject
-                    {
-                        ["type"] = "local",
-                        ["index"] = index,
-                        ["origin_index"] = index,
-                        ["transform"] = JObject.FromObject(state.ToDict()),
-                        ["sample_results"] = new JArray(),
-                        ["filename"] = Path.GetFileNameWithoutExtension(file),
-                        ["filepath"] = file
-                    };
+                    var entry = MakeLocalResult(wrap, new JArray(), index: index, originIndex: index);
+                    entry["filename"] = Path.GetFileNameWithoutExtension(file);
+                    entry["filepath"] = file;
                     results.Add(entry);
                     index += 1;
                 }
@@ -279,15 +258,8 @@ namespace DlcvModules
                         var wrap = new ModuleImage(frontendMat, frontendMat, state, ctxIndex);
                         images.Add(wrap);
 
-                        var entryBatch = new JObject
-                        {
-                            ["type"] = "local",
-                            ["index"] = ctxIndex,
-                            ["origin_index"] = ctxIndex,
-                            ["transform"] = JObject.FromObject(state.ToDict()),
-                            ["sample_results"] = new JArray(),
-                            ["filename"] = "frontend_mat_" + ctxIndex.ToString()
-                        };
+                        var entryBatch = MakeLocalResult(wrap, new JArray(), index: ctxIndex, originIndex: ctxIndex);
+                        entryBatch["filename"] = "frontend_mat_" + ctxIndex.ToString();
                         results.Add(entryBatch);
                         ctxIndex += 1;
                     }
@@ -306,15 +278,8 @@ namespace DlcvModules
                     var wrap = new ModuleImage(frontendMat, frontendMat, state, 0);
                     images.Add(wrap);
 
-                    var entry = new JObject
-                    {
-                        ["type"] = "local",
-                        ["index"] = 0,
-                        ["origin_index"] = 0,
-                        ["transform"] = JObject.FromObject(state.ToDict()),
-                        ["sample_results"] = new JArray(),
-                        ["filename"] = "frontend_mat"
-                    };
+                    var entry = MakeLocalResult(wrap, new JArray(), index: 0, originIndex: 0);
+                    entry["filename"] = "frontend_mat";
                     results.Add(entry);
                     return new ModuleIO(images, results);
                 }
@@ -339,15 +304,8 @@ namespace DlcvModules
                         var wrap = new ModuleImage(rgb, rgb, state, 0);
                         images.Add(wrap);
 
-                        var entry = new JObject
-                        {
-                            ["type"] = "local",
-                            ["index"] = 0,
-                            ["origin_index"] = 0,
-                            ["transform"] = JObject.FromObject(state.ToDict()),
-                            ["sample_results"] = new JArray(),
-                            ["filename"] = path
-                        };
+                        var entry = MakeLocalResult(wrap, new JArray(), index: 0, originIndex: 0);
+                        entry["filename"] = path;
                         results.Add(entry);
                     }
                 }
@@ -520,15 +478,12 @@ namespace DlcvModules
                 ["angle"] = -100.0
             };
 
-            var entry = new JObject
-            {
-                ["type"] = "local",
-                ["originating_module"] = "input/build_results",
-                ["sample_results"] = new JArray(det),
-                ["index"] = 0,
-                ["origin_index"] = usedWrap != null ? usedWrap.OriginalIndex : 0,
-                ["transform"] = usedWrap != null && usedWrap.TransformState != null ? JObject.FromObject(usedWrap.TransformState.ToDict()) : null
-            };
+            var entry = MakeLocalResult(
+                usedWrap,
+                new JArray(det),
+                index: 0,
+                originatingModule: "input/build_results",
+                originIndex: usedWrap != null ? usedWrap.OriginalIndex : 0);
 
             outResults.Add(entry);
             return new ModuleIO(outImages, outResults);

@@ -470,6 +470,7 @@ namespace DlcvModules
 
 			long setupStart = Stopwatch.GetTimestamp();
 			var outputs = buildPublicOutputs ? new Dictionary<int, Dictionary<string, object>>(plan.Nodes.Length) : null;
+			var flowRelations = FlowIndex.GetFlowRelations(context);
 			InferTiming.AddFlowNodeMs(-1, "graph/setup", "compiled_plan", (Stopwatch.GetTimestamp() - setupStart) * TimestampToMs);
 
 			var nodes = plan.Nodes;
@@ -559,6 +560,17 @@ namespace DlcvModules
 				if (mainImages == null) mainImages = new List<ModuleImage>();
 				if (mainResults == null) mainResults = new JArray();
 				if (mainTemplates == null) mainTemplates = new List<SimpleTemplate>();
+				flowRelations.RegisterImages(mainImages);
+				if (extraPairs != null)
+				{
+					for (int ei = 0; ei < extraPairs.Length; ei++)
+					{
+						if (extraPairs[ei] != null)
+						{
+							flowRelations.RegisterImages(extraPairs[ei].ImageList);
+						}
+					}
+				}
 
 				bool runMultiLaneModel = node.IsModelNode && (node.MultiInputEnabled || node.MaxInputPairIdx > 0);
 				module.ExtraInputsIn.Clear();
@@ -663,6 +675,16 @@ namespace DlcvModules
 				else if (module.ExtraOutputs != null && module.ExtraOutputs.Count > 0)
 				{
 					nodeOut.Extra.AddRange(module.ExtraOutputs);
+				}
+
+				flowRelations.StampChannelOutputs(nodeOut.Main.ImageList, nodeOut.Main.ResultList, syncIndex: false);
+				for (int ei = 0; ei < nodeOut.Extra.Count; ei++)
+				{
+					var extraCh = nodeOut.Extra[ei];
+					if (extraCh != null)
+					{
+						flowRelations.StampChannelOutputs(extraCh.ImageList, extraCh.ResultList, syncIndex: false);
+					}
 				}
 
 				Dictionary<int, object> scalarsByIdx = null;

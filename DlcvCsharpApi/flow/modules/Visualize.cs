@@ -281,6 +281,7 @@ namespace DlcvModules
                 outImages.Add(new ModuleImage(mat, mat, st, kv.Key));
             }
 
+            GetFlowRelations().RegisterImages(outImages);
 			return new ModuleIO(outImages, results);
 		}
 
@@ -509,79 +510,75 @@ namespace DlcvModules
 			var images = imageList ?? new List<ModuleImage>();
 			var results = resultList ?? new JArray();
 
+			var matcher = MatchChannel(images);
+			bool anyId = matcher.HasAnyIdMatch(results);
+			var posToEntries = new Dictionary<int, List<JObject>>();
+			foreach (var token in results)
+			{
+				if (!(token is JObject entry) || !FlowIndex.IsLocalEntry(entry)) continue;
+				int pos = matcher.MatchPos(entry, strictId: matcher.IsFilteredOther(entry, anyId), foldIndices: true);
+				if (pos < 0) continue;
+				int srcPos = matcher.SourcePositions[pos];
+				if (!posToEntries.TryGetValue(srcPos, out var bucket))
+				{
+					bucket = new List<JObject>();
+					posToEntries[srcPos] = bucket;
+				}
+				bucket.Add(entry);
+			}
+
 			for (int i = 0; i < images.Count; i++)
 			{
 				var (wrap, bmp) = Unwrap(images[i]);
                 if (bmp == null || bmp.Empty()) continue;
-				var matched = FindResultByIndex(results, i);
-				if (matched == null) continue;
-                var samples = matched?["sample_results"] as JArray;
-				if (samples == null) continue;
-                foreach (var s in samples)
-                {
-                    if (!(s is JObject so)) continue;
-                    var bbox = so["bbox"] as JArray;
-                    if (bbox != null && bbox.Count >= 5)
+				if (!posToEntries.TryGetValue(i, out var matchedList)) continue;
+				foreach (var matched in matchedList)
+				{
+                    var samples = matched?["sample_results"] as JArray;
+					if (samples == null) continue;
+                    foreach (var s in samples)
                     {
-                        double cx = bbox[0].Value<double>();
-                        double cy = bbox[1].Value<double>();
-                        double halfW = Math.Max(1.0, bbox[2].Value<double>()) / 2.0;
-                        double halfH = Math.Max(1.0, bbox[3].Value<double>()) / 2.0;
-                        double angle = bbox[4].Value<double>();
-                        double c = Math.Cos(angle), sn = Math.Sin(angle);
-                        double[,] offsets = new double[,] { { -halfW, -halfH }, { halfW, -halfH }, { halfW, halfH }, { -halfW, halfH } };
-                        var corners = new Point[4];
-                        for (int k = 0; k < 4; k++)
+                        if (!(s is JObject so)) continue;
+                        var bbox = so["bbox"] as JArray;
+                        if (bbox != null && bbox.Count >= 5)
                         {
-                            double dx = offsets[k, 0], dy = offsets[k, 1];
-                            corners[k] = new Point((int)Math.Round(cx + c * dx - sn * dy), (int)Math.Round(cy + sn * dx + c * dy));
+                            double cx = bbox[0].Value<double>();
+                            double cy = bbox[1].Value<double>();
+                            double halfW = Math.Max(1.0, bbox[2].Value<double>()) / 2.0;
+                            double halfH = Math.Max(1.0, bbox[3].Value<double>()) / 2.0;
+                            double angle = bbox[4].Value<double>();
+                            double c = Math.Cos(angle), sn = Math.Sin(angle);
+                            double[,] offsets = new double[,] { { -halfW, -halfH }, { halfW, -halfH }, { halfW, halfH }, { -halfW, halfH } };
+                            var corners = new Point[4];
+                            for (int k = 0; k < 4; k++)
+                            {
+                                double dx = offsets[k, 0], dy = offsets[k, 1];
+                                corners[k] = new Point((int)Math.Round(cx + c * dx - sn * dy), (int)Math.Round(cy + sn * dx + c * dy));
+                            }
+                            Cv2.Polylines(bmp, new Point[][] { corners }, true, new Scalar(0, 128, 255), 2, LineTypes.AntiAlias);
                         }
-                        Cv2.Polylines(bmp, new Point[][] { corners }, true, new Scalar(0, 128, 255), 2, LineTypes.AntiAlias);
-                    }
-                    else if (TryReadBbox(so, out int x, out int y, out int w, out int h))
-                    {
-                        Cv2.Rectangle(bmp, new OpenCvSharp.Rect(Math.Max(0, x), Math.Max(0, y), Math.Max(1, w), Math.Max(1, h)), new Scalar(0, 255, 0), 2);
-                    }
+                        else if (TryReadBbox(so, out int x, out int y, out int w, out int h))
+                        {
+                            Cv2.Rectangle(bmp, new OpenCvSharp.Rect(Math.Max(0, x), Math.Max(0, y), Math.Max(1, w), Math.Max(1, h)), new Scalar(0, 255, 0), 2);
+                        }
 
-                    var polyline = Utils.GetExtraInfoPolyline(so["extra_info"] as JObject);
-                    if (polyline.Count >= 2)
-                    {
-                        var points = polyline.Select(p => new Point((int)Math.Round(p.X), (int)Math.Round(p.Y))).ToArray();
-                        Cv2.Polylines(bmp, new Point[][] { points }, false, new Scalar(0, 255, 0), 2, LineTypes.AntiAlias);
+                        var polyline = Utils.GetExtraInfoPolyline(so["extra_info"] as JObject);
+                        if (polyline.Count >= 2)
+                        {
+                            var points = polyline.Select(p => new Point((int)Math.Round(p.X), (int)Math.Round(p.Y))).ToArray();
+                            Cv2.Polylines(bmp, new Point[][] { points }, false, new Scalar(0, 255, 0), 2, LineTypes.AntiAlias);
+                        }
                     }
-                }
+				}
 			}
 
 			return new ModuleIO(images, results);
-		}
-
-        private static JObject FindResultByIndex(JArray results, int idx)
-		{
-			foreach (var token in results)
-			{
-				var r = token as JObject;
-				int index = r?["index"]?.Value<int?>() ?? -1;
-				if (index == idx) return r;
-			}
-			return null;
 		}
 
         private static Tuple<ModuleImage, Mat> Unwrap(ModuleImage obj)
 		{
 			if (obj == null) return Tuple.Create<ModuleImage, Mat>(null, null);
 			return Tuple.Create(obj, obj.ImageObject);
-		}
-
-		private static int ReadInt(Dictionary<string, object> d, string k, int dv)
-		{
-			if (d == null || k == null || !d.TryGetValue(k, out object v) || v == null) return dv;
-			try { return Convert.ToInt32(v); } catch { return dv; }
-		}
-
-		private static List<Dictionary<string, object>> ReadSamples(Dictionary<string, object> d)
-		{
-			if (d == null || !d.TryGetValue("sample_results", out object v) || v == null) return null;
-			return v as List<Dictionary<string, object>>;
 		}
 
         private static bool TryReadBbox(JObject s, out int x, out int y, out int w, out int h)

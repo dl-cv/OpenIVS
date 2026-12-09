@@ -63,6 +63,25 @@ namespace DlcvModules
 
         private static int SelectGroup(List<ModuleImage> images, List<int> groups, JObject entry)
         {
+            long eid = FlowIndex.ParsePositiveImageId(entry["image_id"]);
+            if (eid > 0)
+            {
+                for (int i = 0; i < images.Count; i++)
+                {
+                    if (images[i] != null && images[i].ImageId == eid) return groups[i];
+                }
+                int targetMatch = -1;
+                int targetCount = 0;
+                for (int i = 0; i < images.Count; i++)
+                {
+                    if (images[i] != null && images[i].TargetId == eid)
+                    {
+                        targetMatch = groups[i];
+                        targetCount++;
+                    }
+                }
+                if (targetCount == 1 && targetMatch >= 0) return targetMatch;
+            }
             int? index = ReadIndex(entry["index"], "index");
             int? imageIndex = ReadIndex(entry["image_index"], "image_index");
             int? origin = ReadIndex(entry["origin_index"], "origin_index");

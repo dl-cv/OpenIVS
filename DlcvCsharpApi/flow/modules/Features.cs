@@ -102,70 +102,19 @@ namespace DlcvModules
                 return Tuple.Create(cropExpand, cropExpand);
             };
 
-            // 构建 transform/index 映射，便于按条目裁剪。transform 仅在唯一时使用，避免多张整图恒等变换互相串图。
-            var transformKeyToImage = new Dictionary<string, Tuple<ModuleImage, Mat, int>>();
-            var duplicateTransformKeys = new HashSet<string>(StringComparer.Ordinal);
-            var indexToImage = new Dictionary<int, Tuple<ModuleImage, Mat, int>>();
-            var originToImage = new Dictionary<int, Tuple<ModuleImage, Mat, int>>();
-            for (int i = 0; i < imagesIn.Count; i++)
-            {
-                var (wrap, bmp) = UnwrapImage(imagesIn[i]);
-                if (bmp == null || bmp.Empty()) continue;
-                var tup = Tuple.Create(wrap, bmp, i);
-                indexToImage[i] = tup;
-
-                int originIndex = wrap != null ? wrap.OriginalIndex : i;
-                if (!originToImage.ContainsKey(originIndex))
-                {
-                    originToImage[originIndex] = tup;
-                }
-
-                string key = SerializeTransformKey(wrap != null ? wrap.TransformState : null);
-                if (!string.IsNullOrEmpty(key))
-                {
-                    if (transformKeyToImage.ContainsKey(key))
-                    {
-                        transformKeyToImage.Remove(key);
-                        duplicateTransformKeys.Add(key);
-                    }
-                    else if (!duplicateTransformKeys.Contains(key))
-                    {
-                        transformKeyToImage[key] = tup;
-                    }
-                }
-            }
-
+            var packed = PackItems(imagesIn, resultsIn, includeUnmatchedImages: false);
             var imagesOut = new List<ModuleImage>();
             var resultsOut = new JArray();
             int outIndex = 0;
 
-            foreach (var entryToken in resultsIn)
+            foreach (var item in packed.Items)
             {
-                if (!(entryToken is JObject entry)) continue;
-                int idx = entry["index"]?.Value<int?>() ?? -1;
-                int originIndex = entry["origin_index"]?.Value<int?>() ?? idx;
-                var stateDict = entry["transform"] as JObject;
-                Tuple<ModuleImage, Mat, int> tup = null;
+                if (!item.HasLocalEntry || item.Image == null) continue;
+                var parentWrap = item.Image;
+                var baseMat = parentWrap.ImageObject;
+                if (baseMat == null || baseMat.Empty()) continue;
 
-                string key = SerializeTransformKey(stateDict);
-                if (!string.IsNullOrEmpty(key) && !duplicateTransformKeys.Contains(key))
-                {
-                    transformKeyToImage.TryGetValue(key, out tup);
-                }
-
-                if (tup == null && idx >= 0)
-                {
-                    indexToImage.TryGetValue(idx, out tup);
-                }
-
-                if (tup == null && originIndex >= 0)
-                {
-                    originToImage.TryGetValue(originIndex, out tup);
-                }
-
-                if (tup == null) continue;
-
-                var sampleResults = entry["sample_results"] as JArray;
+                var sampleResults = item.Results;
                 if (sampleResults == null || sampleResults.Count == 0) continue;
 
                 foreach (var sr in sampleResults)
@@ -216,7 +165,7 @@ namespace DlcvModules
                         rotMat.Set<double>(1, 2, rotMat.Get<double>(1, 2) + (h2 / 2.0) - cy);
 
                         var dst = new Mat();
-                        Cv2.WarpAffine(tup.Item2, dst, rotMat, new Size(iw, ih));
+                        Cv2.WarpAffine(baseMat, dst, rotMat, new Size(iw, ih));
                         cropped = dst;
 
                         cw = iw;
@@ -262,7 +211,7 @@ namespace DlcvModules
                         }
                         catch
                         {
-                            // 与 Python 一致的兜底：退回裁剪中心 + 原宽高
+                            // 拟合异常时退回裁剪中心与原宽高
                             rbx0 = w2 / 2.0;
                             rbx1 = h2 / 2.0;
                             rbx2 = Math.Max(1.0, w);
@@ -275,10 +224,9 @@ namespace DlcvModules
                     }
                     else
                     {
-                        // 轴对齐框: 输入 bbox 为 xywh，但按要求先转换成 Python 语义的 xyxy，再按 Python 的方式裁剪
-                        // Python 规则：xyxy 的 x2/y2 为 end-exclusive；裁剪用 [y1:y2, x1:x2]
-                        int W = tup.Item2.Width;
-                        int H = tup.Item2.Height;
+                        // 水平框: 输入 bbox 为 xywh，先转换为 xyxy 再裁剪
+                        int W = baseMat.Width;
+                        int H = baseMat.Height;
 
                         double x = bbox[0].Value<double>();
                         double y = bbox[1].Value<double>();
@@ -293,7 +241,6 @@ namespace DlcvModules
                         int nx1, ny1, nx2, ny2;
                         if (cropW.HasValue && cropH.HasValue)
                         {
-                            // 固定尺寸：以中心点裁剪（与 Python 一致，左上 int(...) 相当于 floor）
                             double cx = (x1 + x2) / 2.0;
                             double cy = (y1 + y2) / 2.0;
                             double tx1 = Math.Max(0.0, Math.Min((double)W, cx - cropW.Value / 2.0));
@@ -305,7 +252,6 @@ namespace DlcvModules
                         }
                         else
                         {
-                            // 外扩：左上 int(...)（floor），右下 int 截断后再 clamp（与 Python 一致）
                             var expand = resolveExpand(bw, bh);
                             double expandW = expand.Item1;
                             double expandH = expand.Item2;
@@ -322,7 +268,6 @@ namespace DlcvModules
                             ny2 = Math.Max(ny1 + minSize, ny2);
                         }
 
-                        // 最终 clamp，保持 end-exclusive 语义：nx2/ny2 允许等于 W/H
                         nx1 = Math.Max(0, Math.Min(W, nx1));
                         ny1 = Math.Max(0, Math.Min(H, ny1));
                         nx2 = Math.Max(nx1 + 1, Math.Min(W, nx2));
@@ -333,13 +278,11 @@ namespace DlcvModules
                         if (rw <= 0 || rh <= 0) continue;
 
                         var rect = new OpenCvSharp.Rect(nx1, ny1, rw, rh);
-                        cropped = new Mat(tup.Item2, rect).Clone();
+                        cropped = new Mat(baseMat, rect).Clone();
                         cw = rect.Width;
                         ch = rect.Height;
-                        // 平移到左上角（与 Python 的 translation_mat 一致）
                         childA2x3 = new double[] { 1, 0, -nx1, 0, 1, -ny1 };
 
-                        // 普通框重建：保持 C# xywh 语义，回写裁剪图局部坐标
                         rbx0 = x - nx1;
                         rbx1 = y - ny1;
                         rbx2 = bw;
@@ -351,12 +294,9 @@ namespace DlcvModules
 
                     if (cropped == null) continue;
 
-                    // 派生状态
-                    var parentWrap = tup.Item1;
-                    var parentState = parentWrap != null ? parentWrap.TransformState : new TransformationState(tup.Item2.Width, tup.Item2.Height);
+                    var parentState = parentWrap.TransformState ?? new TransformationState(baseMat.Width, baseMat.Height);
                     var childState = parentState.DeriveChild(childA2x3, cw, ch);
-                    var childWrap = new ModuleImage(cropped, parentWrap != null ? parentWrap.OriginalImage : tup.Item2, childState, parentWrap != null ? parentWrap.OriginalIndex : originIndex);
-                    childWrap.UniqueId = Guid.NewGuid().ToString();
+                    var childWrap = parentWrap.DeriveCrop(cropped, childState, uniqueId: Guid.NewGuid().ToString());
                     imagesOut.Add(childWrap);
 
                     var outDet = (JObject)srObj.DeepClone();
@@ -374,27 +314,19 @@ namespace DlcvModules
                     outDet["with_angle"] = rebuiltWithAngle;
                     outDet["angle"] = rebuiltWithAngle ? rebuiltAngle : -100.0;
 
-                    var outEntry = new JObject
-                    {
-                        ["type"] = "local",
-                        ["originating_module"] = "pre_process/image_generation",
-                        ["index"] = outIndex,
-                        ["origin_index"] = parentWrap != null ? parentWrap.OriginalIndex : originIndex,
-                        ["transform"] = JObject.FromObject(childState.ToDict()),
-                        ["sample_results"] = new JArray(outDet)
-                    };
+                    var outEntry = MakeLocalResult(
+                        childWrap,
+                        new JArray(outDet),
+                        index: outIndex,
+                        originatingModule: "pre_process/image_generation",
+                        originIndex: parentWrap.OriginalIndex);
                     resultsOut.Add(outEntry);
                     outIndex += 1;
                 }
             }
 
+            GetFlowRelations().RegisterImages(imagesOut);
             return new ModuleIO(imagesOut, resultsOut);
-        }
-
-        private static Tuple<ModuleImage, Mat> UnwrapImage(ModuleImage obj)
-        {
-            if (obj == null) return Tuple.Create<ModuleImage, Mat>(null, null);
-            return Tuple.Create(obj, obj.ImageObject);
         }
 
         private static int GetInt(Dictionary<string, object> d, string k, int dv)
@@ -413,121 +345,6 @@ namespace DlcvModules
         {
             if (d == null || k == null || !d.TryGetValue(k, out object v) || v == null) return dv;
             try { return Convert.ToString(v); } catch { return dv; }
-        }
-
-        private static bool GetBool(Dictionary<string, object> d, string k, bool dv)
-        {
-            if (d == null || k == null || !d.TryGetValue(k, out object v) || v == null) return dv;
-            try { return Convert.ToBoolean(v); } catch { return dv; }
-        }
-
-        private static List<Dictionary<string, object>> GetList(Dictionary<string, object> d, string k)
-        {
-            if (d == null || k == null || !d.TryGetValue(k, out object v) || v == null) return null;
-            return v as List<Dictionary<string, object>>;
-        }
-
-        private static List<double> GetDoubleList(Dictionary<string, object> d, string k)
-        {
-            if (d == null || k == null || !d.TryGetValue(k, out object v) || v == null) return null;
-            if (v is List<double> dl) return dl;
-            if (v is IEnumerable<object> objs)
-            {
-                var list = new List<double>();
-                foreach (var o in objs)
-                {
-                    try { list.Add(Convert.ToDouble(o)); } catch { }
-                }
-                return list;
-            }
-            return null;
-        }
-
-        private static string SerializeTransform(TransformationState st, int index, int originIndex)
-        {
-            if (st == null || st.AffineMatrix2x3 == null)
-            {
-                return $"idx:{index}|org:{originIndex}|T:null";
-            }
-            var a = st.AffineMatrix2x3;
-            return $"idx:{index}|org:{originIndex}|T:{a[0]:F4},{a[1]:F4},{a[2]:F2},{a[3]:F4},{a[4]:F4},{a[5]:F2}";
-        }
-
-        private static string SerializeTransformKey(TransformationState st)
-        {
-            if (st == null) return null;
-            try
-            {
-                return SerializeTransformKey(JObject.FromObject(st.ToDict()));
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        private static string SerializeTransformKey(JObject stObj)
-        {
-            if (stObj == null) return null;
-            try
-            {
-                return NormalizeTransformJson(stObj).ToString(Newtonsoft.Json.Formatting.None);
-            }
-            catch
-            {
-                return stObj.ToString(Newtonsoft.Json.Formatting.None);
-            }
-        }
-
-        private static JToken NormalizeTransformJson(JToken token)
-        {
-            if (token is JObject obj)
-            {
-                var normalized = new JObject();
-                foreach (var prop in obj.Properties().OrderBy(p => p.Name, StringComparer.Ordinal))
-                {
-                    normalized[prop.Name] = NormalizeTransformJson(prop.Value);
-                }
-                return normalized;
-            }
-
-            if (token is JArray arr)
-            {
-                var normalized = new JArray();
-                foreach (var item in arr)
-                {
-                    normalized.Add(NormalizeTransformJson(item));
-                }
-                return normalized;
-            }
-
-            if (token != null && token.Type == JTokenType.Float)
-            {
-                return Math.Round(token.Value<double>(), 6);
-            }
-
-            return token != null ? token.DeepClone() : JValue.CreateNull();
-        }
-
-
-        private static int ClampToInt(double v)
-        {
-            if (double.IsNaN(v) || double.IsInfinity(v)) return 0;
-            if (v > int.MaxValue) return int.MaxValue;
-            if (v < int.MinValue) return int.MinValue;
-            return (int)Math.Round(v);
-        }
-
-        private static Mat CropRotated(Mat src, float cx, float cy, float w, float h, float angleDeg)
-        {
-            int iw = Math.Max(1, (int)Math.Round(w));
-            int ih = Math.Max(1, (int)Math.Round(h));
-            var rotMat = Cv2.GetRotationMatrix2D(new Point2f(cx, cy), angleDeg, 1.0);
-            rotMat.Set<double>(0, 2, rotMat.Get<double>(0, 2) + (w / 2.0) - cx);
-            rotMat.Set<double>(1, 2, rotMat.Get<double>(1, 2) + (h / 2.0) - cy);
-            var dst = new Mat();
-            Cv2.WarpAffine(src, dst, rotMat, new Size(iw, ih));
-            return dst;
         }
     }
 
@@ -605,11 +422,10 @@ namespace DlcvModules
 
                 var parentState = wrap.TransformState ?? new TransformationState(w, h);
                 var childState = parentState.DeriveChild(A, w, h);
-                var child = new ModuleImage(flipped, wrap.OriginalImage ?? baseImg, childState, wrap.OriginalIndex);
-                child.UniqueId = wrap.UniqueId;
-                outImages.Add(child);
+                outImages.Add(wrap.DeriveTransform(flipped, childState));
             }
 
+            GetFlowRelations().RegisterImages(outImages);
             // 不透传 results
             return new ModuleIO(outImages, new JArray());
         }
@@ -819,26 +635,29 @@ namespace DlcvModules
             var mergedImages = new List<ModuleImage>(Math.Max(0, estimatedImageCount));
             var mergedResults = new JArray();
 
-            var globalIndexBySource = new Dictionary<ModuleImage, int>();
-            MergeGroup(imageList, resultList, mergedImages, mergedResults, globalIndexBySource);
+            var globalIndexByImageId = new Dictionary<long, int>();
+            var globalIndexByRef = new Dictionary<ModuleImage, int>(ReferenceEqualityComparer<ModuleImage>.Instance);
+            MergeGroup(imageList, resultList, mergedImages, mergedResults, globalIndexByImageId, globalIndexByRef);
             if (ExtraInputsIn != null)
             {
                 foreach (var ch in ExtraInputsIn)
                 {
                     if (ch == null) continue;
-                    MergeGroup(ch.ImageList, ch.ResultList, mergedImages, mergedResults, globalIndexBySource);
+                    MergeGroup(ch.ImageList, ch.ResultList, mergedImages, mergedResults, globalIndexByImageId, globalIndexByRef);
                 }
             }
 
+            GetFlowRelations().RegisterImages(mergedImages);
             return new ModuleIO(mergedImages, mergedResults);
         }
 
-        private static void MergeGroup(
+        private void MergeGroup(
             List<ModuleImage> imageList,
             JArray resultList,
             List<ModuleImage> mergedImages,
             JArray mergedResults,
-            Dictionary<ModuleImage, int> globalIndexBySource)
+            Dictionary<long, int> globalIndexByImageId,
+            Dictionary<ModuleImage, int> globalIndexByRef)
         {
             int[] localToGlobal = null;
             if (imageList != null && imageList.Count > 0)
@@ -852,76 +671,95 @@ namespace DlcvModules
                     if (im == null) continue;
 
                     int globalIdx;
-                    if (!globalIndexBySource.TryGetValue(im, out globalIdx))
+                    if (im.ImageId > 0 && globalIndexByImageId.TryGetValue(im.ImageId, out globalIdx))
+                    {
+                    }
+                    else if (!globalIndexByRef.TryGetValue(im, out globalIdx))
                     {
                         globalIdx = mergedImages.Count;
-                        globalIndexBySource[im] = globalIdx;
-
-                        // 同一源图可能在分类、OCR 等分支中重复出现。这里只追加一次并复用编号，
-                        // 避免下游按 origin_index 聚合时把同一原图拆成多张逻辑原图。
-                        var newWrap = new ModuleImage(im.ImageObject, im.OriginalImage, im.TransformState, globalIdx);
-                        newWrap.UniqueId = im.UniqueId;
-                        mergedImages.Add(newWrap);
+                        if (im.ImageId > 0) globalIndexByImageId[im.ImageId] = globalIdx;
+                        globalIndexByRef[im] = globalIdx;
+                        mergedImages.Add(im);
                     }
                     localToGlobal[i] = globalIdx;
                 }
             }
 
             if (resultList == null || resultList.Count == 0) return;
+            var matcher = (imageList != null && imageList.Count > 0) ? MatchChannel(imageList) : null;
 
             for (int i = 0; i < resultList.Count; i++)
             {
                 var token = resultList[i];
-                if (!(token is JObject r))
+                if (!(token is JObject r)) continue;
+
+                if (!FlowIndex.IsLocalEntry(r))
                 {
+                    mergedResults.Add(r.Parent != null ? r.DeepClone() : r);
                     continue;
                 }
 
-                if (!string.Equals(r["type"]?.ToString(), "local", StringComparison.OrdinalIgnoreCase))
+                var outEntry = (JObject)r.DeepClone();
+                long eid = FlowIndex.ParsePositiveImageId(outEntry["image_id"]);
+                int globalIdx = -1;
+                long matchedImageId = eid;
+                ModuleImage matchedImage = null;
+
+                if (matcher != null)
                 {
-                    resultList[i] = null;
-                    mergedResults.Add(r);
-                    continue;
-                }
-
-                int idx = r["index"]?.Value<int?>() ?? -1;
-                int oidx = r["origin_index"]?.Value<int?>() ?? idx;
-
-                // 若本组只有 1 张图，所有 local 结果都属于该图；索引异常时也使用这张图的全局编号。
-                if (imageList != null && imageList.Count == 1 && localToGlobal != null &&
-                    localToGlobal.Length == 1 && localToGlobal[0] >= 0)
-                {
-                    r["index"] = localToGlobal[0];
-                    r["origin_index"] = localToGlobal[0];
-                }
-                else
-                {
-                    if (TryMapLocalIndex(localToGlobal, idx, out int gidx))
-                        r["index"] = gidx;
-
-                    if (TryMapLocalIndex(localToGlobal, oidx, out int goidx))
-                        r["origin_index"] = goidx;
-
-                    // 兜底：若 origin_index 仍缺失，则用 index 补齐。
-                    if ((r["origin_index"] == null || r["origin_index"].Type == JTokenType.Null) && r["index"] != null)
+                    int pos = matcher.MatchPos(outEntry, strictId: eid > 0, foldIndices: true);
+                    if (pos >= 0 && localToGlobal != null)
                     {
-                        try { r["origin_index"] = r["index"].Value<int>(); } catch { }
+                        int srcPos = matcher.SourcePositions[pos];
+                        if (srcPos >= 0 && srcPos < localToGlobal.Length && localToGlobal[srcPos] >= 0)
+                        {
+                            globalIdx = localToGlobal[srcPos];
+                            matchedImage = imageList[srcPos];
+                            if (matchedImageId <= 0 && matchedImage != null && matchedImage.ImageId > 0)
+                            {
+                                matchedImageId = matchedImage.ImageId;
+                            }
+                        }
+                    }
+                }
+                if (globalIdx < 0 && eid > 0 && globalIndexByImageId.TryGetValue(eid, out int mappedById))
+                {
+                    globalIdx = mappedById;
+                    matchedImage = mergedImages[globalIdx];
+                }
+                if (globalIdx < 0 && eid <= 0 && imageList != null && imageList.Count == 1 &&
+                    localToGlobal != null && localToGlobal.Length == 1 && localToGlobal[0] >= 0)
+                {
+                    globalIdx = localToGlobal[0];
+                    matchedImage = imageList[0];
+                    if (matchedImage != null && matchedImage.ImageId > 0)
+                    {
+                        matchedImageId = matchedImage.ImageId;
                     }
                 }
 
-                resultList[i] = null;
-                mergedResults.Add(r);
-            }
-        }
+                if (globalIdx >= 0)
+                {
+                    outEntry["index"] = globalIdx;
+                }
+                if (matchedImageId > 0)
+                {
+                    outEntry["image_id"] = matchedImageId;
+                }
+                if (outEntry["origin_index"] == null || outEntry["origin_index"].Type == JTokenType.Null)
+                {
+                    if (matchedImage != null)
+                    {
+                        outEntry["origin_index"] = matchedImage.OriginalIndex;
+                    }
+                    else if (outEntry["index"] != null)
+                    {
+                        outEntry["origin_index"] = FlowIndex.ParseInt(outEntry["index"], 0);
+                    }
+                }
 
-        private static bool TryMapLocalIndex(int[] localToGlobal, int localIdx, out int globalIdx)
-        {
-            globalIdx = -1;
-            if (localToGlobal == null || localIdx < 0 || localIdx >= localToGlobal.Length) return false;
-            int mapped = localToGlobal[localIdx];
-            if (mapped < 0) return false;
-            globalIdx = mapped;
-            return true;
+                mergedResults.Add(outEntry);
+            }
         }
     }
 
@@ -945,122 +783,41 @@ namespace DlcvModules
             _keepSet = new HashSet<string>(ReadCategories(), StringComparer.OrdinalIgnoreCase);
         }
 
-        public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
+        protected override List<FlowItem> ProcessItems(List<FlowItem> items)
         {
-            var inImages = imageList ?? new List<ModuleImage>();
-            var inResults = resultList ?? new JArray();
+            var mainItems = new List<FlowItem>();
+            var altItems = new List<FlowItem>();
+            bool hasPositive = false;
 
-            var keepSet = _keepSet;
-
-            var mainImages = new List<ModuleImage>();
-            var mainResults = new JArray();
-            var altImages = new List<ModuleImage>();
-            var altResults = new JArray();
-
-            // 构建 image 映射：优先 index/origin_index（折回 batch 槽位），transform+origin 兜底
-            int imageCount = inImages.Count;
-            var indexToImageObj = new Dictionary<int, ModuleImage>();
-            var originToImageObj = new Dictionary<int, ModuleImage>();
-            var keyToImageObj = new Dictionary<string, ModuleImage>();
-            for (int i = 0; i < inImages.Count; i++)
+            foreach (var item in items)
             {
-                var (wrap, bmp) = ImageGeneration_Unwrap(inImages[i]);
-                if (bmp == null) continue;
-                int originRaw = wrap != null ? wrap.OriginalIndex : i;
-                int idxFolded = FoldAliasIndex(i, imageCount);
-                int originFolded = FoldAliasIndex(originRaw, imageCount);
-                string key = SerializeTransform(wrap != null ? wrap.TransformState : null, idxFolded, originFolded);
-                indexToImageObj[idxFolded] = inImages[i];
-                originToImageObj[originFolded] = inImages[i];
-                keyToImageObj[key] = inImages[i];
-            }
-
-            for (int ri = 0; ri < inResults.Count; ri++)
-            {
-                var r = inResults[ri] as JObject;
-                if (r == null) continue;
-                int idxRaw = r["index"]?.Value<int?>() ?? -1;
-                int originRaw = r["origin_index"]?.Value<int?>() ?? idxRaw;
-                int idx = FoldAliasIndex(idxRaw, imageCount);
-                int originIndex = FoldAliasIndex(originRaw, imageCount);
-                var stDict = r["transform"] as JObject;
-                var st = stDict != null ? TransformationState.FromDict(stDict.ToObject<Dictionary<string, object>>()) : null;
-                string key = SerializeTransform(st, idx, originIndex);
-                ModuleImage imgObj = null;
-
-                // 复制结果，并按 categories 过滤 sample_results
-                var srsArray = r["sample_results"] as JArray;
-                var sKeep = new List<JObject>();
-                var sAlt = new List<JObject>();
-                if (srsArray != null)
+                if (!item.HasLocalEntry || item.Image == null) continue;
+                bool hadNullSamples = item.RawEntry != null &&
+                    (item.RawEntry["sample_results"] == null || item.RawEntry["sample_results"].Type == JTokenType.Null);
+                var sKeep = new List<JToken>();
+                var sAlt = new List<JToken>();
+                foreach (var sToken in item.Results)
                 {
-                    foreach (var sToken in srsArray)
-                    {
-                        if (!(sToken is JObject s)) continue;
-                        string cat = s["category_name"]?.ToString() ?? "";
-                        if (keepSet.Count == 0 || keepSet.Contains(cat)) sKeep.Add(s);
-                        else sAlt.Add(s);
-                    }
+                    if (!(sToken is JObject s)) continue;
+                    string cat = s["category_name"]?.ToString() ?? "";
+                    if (_keepSet.Count == 0 || _keepSet.Contains(cat)) sKeep.Add(s);
+                    else sAlt.Add(s);
                 }
 
-                if (!indexToImageObj.TryGetValue(idx, out imgObj))
+                if (sKeep.Count > 0 || hadNullSamples)
                 {
-                    if (!originToImageObj.TryGetValue(originIndex, out imgObj))
-                    {
-                        keyToImageObj.TryGetValue(key, out imgObj);
-                    }
+                    mainItems.Add(item.WithResults(sKeep));
+                    if (sKeep.Count > 0) hasPositive = true;
                 }
-
-                if (imgObj != null)
+                if (sAlt.Count > 0)
                 {
-                    if (sKeep.Count > 0 || srsArray == null)
-                    {
-                        mainImages.Add(imgObj);
-                        var e = new JObject
-                        {
-                            ["type"] = "local",
-                            ["index"] = mainResults.Count,
-                            ["origin_index"] = originIndex,
-                            ["transform"] = st != null ? JObject.FromObject(st.ToDict()) : null,
-                            ["sample_results"] = new JArray(sKeep)
-                        };
-                        mainResults.Add(e);
-                    }
-                    if (sAlt.Count > 0)
-                    {
-                        altImages.Add(imgObj);
-                        var e2 = new JObject
-                        {
-                            ["type"] = "local",
-                            ["index"] = altResults.Count,
-                            ["origin_index"] = originIndex,
-                            ["transform"] = st != null ? JObject.FromObject(st.ToDict()) : null,
-                            ["sample_results"] = new JArray(sAlt)
-                        };
-                        altResults.Add(e2);
-                    }
+                    altItems.Add(item.WithResults(sAlt));
                 }
             }
 
-            // 通过 extra output 暴露第二路
-            this.ExtraOutputs.Add(new ModuleChannel(altImages, altResults));
-
-            // 衍生布尔标量：是否存在保留类别（用于 D 面 OK/NG 判定）
-            try
-            {
-                bool hasPositive = false;
-                foreach (var t in mainResults)
-                {
-                    var e = t as JObject; if (e == null) continue;
-                    var srs = e["sample_results"] as JArray;
-                    if (srs != null && srs.Count > 0) { hasPositive = true; break; }
-                }
-                // 输出到 ScalarOutputsByName，供执行器写入标量出口
-                this.ScalarOutputsByName["has_positive"] = hasPositive;
-            }
-            catch { }
-
-            return new ModuleIO(mainImages, mainResults);
+            SetExtraItems(0, altItems, passthroughResults: new List<JToken>());
+            ScalarOutputsByName["has_positive"] = hasPositive;
+            return mainItems;
         }
 
         private List<string> ReadCategories()
@@ -1077,47 +834,11 @@ namespace DlcvModules
             }
             return cats;
         }
-
-        private static Tuple<ModuleImage, Mat> ImageGeneration_Unwrap(ModuleImage obj)
-        {
-            if (obj == null) return Tuple.Create<ModuleImage, Mat>(null, null);
-            return Tuple.Create(obj, obj.ImageObject);
-        }
-
-        private static int GetInt(Dictionary<string, object> d, string k, int dv)
-        {
-            if (d == null || k == null || !d.TryGetValue(k, out object v) || v == null) return dv;
-            try { return Convert.ToInt32(v); } catch { return dv; }
-        }
-
-        private static Dictionary<string, object> GetDict(Dictionary<string, object> d, string k)
-        {
-            if (d == null || k == null || !d.TryGetValue(k, out object v) || v == null) return null;
-            return v as Dictionary<string, object>;
-        }
-
-        private static string SerializeTransform(TransformationState st, int index, int originIndex)
-        {
-            if (st == null || st.AffineMatrix2x3 == null)
-            {
-                return $"idx:{index}|org:{originIndex}|T:null";
-            }
-            var a = st.AffineMatrix2x3;
-            return $"idx:{index}|org:{originIndex}|T:{a[0]:F4},{a[1]:F4},{a[2]:F2},{a[3]:F4},{a[4]:F4},{a[5]:F2}";
-        }
-
-        private static int FoldAliasIndex(int rawIndex, int imageCount)
-        {
-            if (imageCount <= 0) return rawIndex >= 0 ? rawIndex : 0;
-            if (rawIndex < 0) return 0;
-            return rawIndex % imageCount;
-        }
-
     }
+
     /// <summary>
     /// 模块名称：多类别筛选
     /// 按多个类别名将结果分流到多路输出，每路对应一个类别，最后一路输出“其他”。
-    /// 与 Python 侧 backend/multi_tasks/NewModules/multi_category_filter.py 行为保持一致。
     /// </summary>
     public class MultiCategoryFilter : BaseModule
     {
@@ -1139,94 +860,43 @@ namespace DlcvModules
                 _catLowerMap[_categories[i].ToLowerInvariant()] = i;
         }
 
-        public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
+        protected override List<FlowItem> ProcessItems(List<FlowItem> items)
         {
-            var inImages = imageList ?? new List<ModuleImage>();
-            var inResults = resultList ?? new JArray();
-            var categories = _categories;
-
-            if (categories.Count == 0)
+            if (_categories.Count == 0)
             {
-                // 无类别时全部走主输出，额外输出一路空结果以保持端口对对齐
                 ScalarOutputsByName["has_positive"] = false;
-                ExtraOutputs.Add(new ModuleChannel(new List<ModuleImage>(), new JArray()));
-                return new ModuleIO(inImages, inResults);
+                SetExtraItems(0, new List<FlowItem>(), passthroughResults: new List<JToken>());
+                return items;
             }
 
-            int imageCount = inImages.Count;
+            var buckets = new List<FlowItem>[_categories.Count];
+            for (int i = 0; i < _categories.Count; i++) buckets[i] = new List<FlowItem>();
+            var othersBucket = new List<FlowItem>();
 
-            // 构建图像索引映射（与 Python 侧 _pick_wrapper_index 一致）
-            var indexToImage = new Dictionary<int, ModuleImage>();
-            var originToImage = new Dictionary<int, ModuleImage>();
-            var originToWrapperIndex = new Dictionary<int, int>();
-            var sigToIndices = new Dictionary<string, List<int>>(StringComparer.Ordinal);
-            for (int i = 0; i < inImages.Count; i++)
+            foreach (var item in items)
             {
-                var wrap = inImages[i];
-                if (wrap == null) continue;
-                int idxFolded = FoldAliasIndex(i, imageCount);
-                int originFolded = FoldAliasIndex(wrap.OriginalIndex, imageCount);
-                indexToImage[idxFolded] = wrap;
-                originToImage[originFolded] = wrap;
-                originToWrapperIndex[originFolded] = i;
-
-                string sig = SerializeTransformKey(wrap.TransformState);
-                if (!string.IsNullOrEmpty(sig))
+                if (!item.HasLocalEntry) continue;
+                if (item.RawEntry != null &&
+                    (item.RawEntry["sample_results"] == null || item.RawEntry["sample_results"].Type == JTokenType.Null))
                 {
-                    if (!sigToIndices.TryGetValue(sig, out var list))
-                    {
-                        list = new List<int>();
-                        sigToIndices[sig] = list;
-                    }
-                    list.Add(i);
-                }
-            }
-
-            // 为每个类别和 others 准备桶
-            var categoryBuckets = new List<List<Tuple<JObject, int?>>>();
-            for (int i = 0; i < categories.Count; i++)
-                categoryBuckets.Add(new List<Tuple<JObject, int?>>());
-            var othersBucket = new List<Tuple<JObject, int?>>();
-            var nonLocalOthers = new List<JObject>();
-
-            var catLowerMap = _catLowerMap;
-
-            foreach (var entryToken in inResults)
-            {
-                if (!(entryToken is JObject entry)) continue;
-                if (!string.Equals(entry["type"]?.ToString(), "local", StringComparison.OrdinalIgnoreCase))
-                {
-                    nonLocalOthers.Add(entry);
-                    continue;
-                }
-                var sampleResults = entry["sample_results"] as JArray;
-                if (sampleResults == null)
-                {
-                    nonLocalOthers.Add(entry);
+                    ActivePassthroughResults.Add(item.RawEntry);
                     continue;
                 }
 
-                int? wrapperIndex = PickWrapperIndex(entry, imageCount, indexToImage, originToWrapperIndex, sigToIndices);
-
-                var catDets = new Dictionary<int, List<JObject>>();
-                var uncategorizedDets = new List<JObject>();
-                foreach (var dToken in sampleResults)
+                var catDets = new Dictionary<int, List<JToken>>();
+                var uncategorizedDets = new List<JToken>();
+                foreach (var dToken in item.Results)
                 {
                     if (!(dToken is JObject d)) continue;
                     var cn = d["category_name"]?.ToString();
-                    if (string.IsNullOrWhiteSpace(cn))
-                    {
-                        uncategorizedDets.Add(d);
-                        continue;
-                    }
-                    if (!catLowerMap.TryGetValue(cn, out int catIdx))
+                    if (string.IsNullOrWhiteSpace(cn) || !_catLowerMap.TryGetValue(cn, out int catIdx))
                     {
                         uncategorizedDets.Add(d);
                         continue;
                     }
                     if (!catDets.TryGetValue(catIdx, out var list))
                     {
-                        list = new List<JObject>();
+                        list = new List<JToken>();
                         catDets[catIdx] = list;
                     }
                     list.Add(d);
@@ -1234,49 +904,27 @@ namespace DlcvModules
 
                 foreach (var kv in catDets)
                 {
-                    var e = (JObject)entry.DeepClone();
-                    e["sample_results"] = new JArray(kv.Value);
-                    categoryBuckets[kv.Key].Add(Tuple.Create(e, wrapperIndex));
+                    buckets[kv.Key].Add(item.WithResults(kv.Value));
                 }
-
                 if (uncategorizedDets.Count > 0)
                 {
-                    var e = (JObject)entry.DeepClone();
-                    e["sample_results"] = new JArray(uncategorizedDets);
-                    othersBucket.Add(Tuple.Create(e, wrapperIndex));
+                    othersBucket.Add(item.WithResults(uncategorizedDets));
                 }
             }
 
-            // 构建每个类别的输出
-            var categoryOutputs = new List<Tuple<List<ModuleImage>, JArray>>();
-            for (int i = 0; i < categories.Count; i++)
-                categoryOutputs.Add(BuildImagesAndResults(categoryBuckets[i], inImages, imageCount, nonLocalOthers));
-
-            var othersOutput = BuildImagesAndResults(othersBucket, inImages, imageCount, nonLocalOthers);
-
-            // 主输出 = 第一个类别
-            var mainOutput = categoryOutputs[0];
-
-            // ExtraOutputs = 其他类别
-            for (int i = 1; i < categoryOutputs.Count; i++)
-                ExtraOutputs.Add(new ModuleChannel(categoryOutputs[i].Item1, categoryOutputs[i].Item2));
-
-            // others 放在最后一个 pair
-            ExtraOutputs.Add(new ModuleChannel(othersOutput.Item1, othersOutput.Item2));
-
-            // 标量输出：是否存在任何匹配
-            bool hasAny = false;
-            for (int i = 0; i < categoryOutputs.Count; i++)
+            for (int i = 1; i < _categories.Count; i++)
             {
-                if (categoryOutputs[i].Item2.Count > 0)
-                {
-                    hasAny = true;
-                    break;
-                }
+                SetExtraItems(i - 1, buckets[i]);
+            }
+            SetExtraItems(_categories.Count - 1, othersBucket);
+
+            bool hasAny = ActivePassthroughResults.Count > 0;
+            for (int i = 0; i < buckets.Length && !hasAny; i++)
+            {
+                if (buckets[i].Count > 0) hasAny = true;
             }
             ScalarOutputsByName["has_positive"] = hasAny;
-
-            return new ModuleIO(mainOutput.Item1, mainOutput.Item2);
+            return buckets[0];
         }
 
         private List<string> ReadCategories()
@@ -1301,197 +949,13 @@ namespace DlcvModules
             }
             return cats;
         }
-
-        private static int? FoldIndex(object value, int imageCount)
-        {
-            if (imageCount <= 0 || value is bool) return null;
-            try
-            {
-                int iv = Convert.ToInt32(value);
-                if (iv < 0) return null;
-                return iv % imageCount;
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        private static string SerializeTransformKey(TransformationState st)
-        {
-            if (st == null) return null;
-            try
-            {
-                return SerializeTransformKey(JObject.FromObject(st.ToDict()));
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        private static string SerializeTransformKey(JObject stObj)
-        {
-            if (stObj == null) return null;
-            try
-            {
-                return NormalizeTransformJson(stObj).ToString(Newtonsoft.Json.Formatting.None);
-            }
-            catch
-            {
-                return stObj.ToString(Newtonsoft.Json.Formatting.None);
-            }
-        }
-
-        private static JToken NormalizeTransformJson(JToken token)
-        {
-            if (token is JObject obj)
-            {
-                var normalized = new JObject();
-                foreach (var prop in obj.Properties().OrderBy(p => p.Name, StringComparer.Ordinal))
-                {
-                    normalized[prop.Name] = NormalizeTransformJson(prop.Value);
-                }
-                return normalized;
-            }
-            if (token is JArray arr)
-            {
-                var normalized = new JArray();
-                foreach (var item in arr)
-                {
-                    normalized.Add(NormalizeTransformJson(item));
-                }
-                return normalized;
-            }
-            if (token is JValue jv && jv.Value is double d)
-            {
-                return Math.Round(d, 6);
-            }
-            return token;
-        }
-
-        private static int FoldAliasIndex(int rawIndex, int imageCount)
-        {
-            if (imageCount <= 0) return rawIndex >= 0 ? rawIndex : 0;
-            if (rawIndex < 0) return 0;
-            return rawIndex % imageCount;
-        }
-
-        private static int? PickWrapperIndex(
-            JObject entry,
-            int imageCount,
-            Dictionary<int, ModuleImage> indexToImage,
-            Dictionary<int, int> originToWrapperIndex,
-            Dictionary<string, List<int>> sigToIndices)
-        {
-            int? idx = FoldIndex(entry["index"], imageCount);
-            if (idx.HasValue && indexToImage.ContainsKey(idx.Value))
-                return idx.Value;
-
-            int? oidx = FoldIndex(entry["origin_index"], imageCount);
-            if (oidx.HasValue && originToWrapperIndex.TryGetValue(oidx.Value, out int wi))
-                return wi;
-
-            string sig = SerializeTransformKey(entry["transform"] as JObject);
-            if (!string.IsNullOrEmpty(sig) && sigToIndices.TryGetValue(sig, out var list) && list.Count == 1)
-                return list[0];
-
-            return null;
-        }
-
-        private static Tuple<List<ModuleImage>, JArray> BuildImagesAndResults(
-            List<Tuple<JObject, int?>> bucket,
-            List<ModuleImage> wrappers,
-            int imageCount,
-            List<JObject> nonLocalOthers)
-        {
-            var flags = new bool[wrappers.Count];
-            var transFlags = new HashSet<string>(StringComparer.Ordinal);
-            var indexFlags = new HashSet<int>();
-            var originFlags = new HashSet<int>();
-
-            foreach (var t in bucket)
-            {
-                var e = t.Item1;
-                int? wi = t.Item2;
-                if (wi.HasValue && wi.Value >= 0)
-                {
-                    flags[wi.Value] = true;
-                    continue;
-                }
-
-                string sig = SerializeTransformKey(e["transform"] as JObject);
-                if (!string.IsNullOrEmpty(sig))
-                {
-                    transFlags.Add(sig);
-                    continue;
-                }
-                int? idx = FoldIndex(e["index"], imageCount);
-                if (idx.HasValue)
-                {
-                    indexFlags.Add(idx.Value);
-                    continue;
-                }
-                int? oidx = FoldIndex(e["origin_index"], imageCount);
-                if (oidx.HasValue)
-                    originFlags.Add(oidx.Value);
-            }
-
-            for (int i = 0; i < wrappers.Count; i++)
-            {
-                if (flags[i]) continue;
-                var wrap = wrappers[i];
-                string sig = SerializeTransformKey(wrap?.TransformState);
-                int wrappedOrigin = FoldAliasIndex(wrap?.OriginalIndex ?? i, imageCount);
-                if (!string.IsNullOrEmpty(sig) && transFlags.Contains(sig))
-                    flags[i] = true;
-                else if (indexFlags.Contains(i))
-                    flags[i] = true;
-                else if (originFlags.Contains(wrappedOrigin))
-                    flags[i] = true;
-            }
-
-            var outImages = new List<ModuleImage>();
-            var reindex = new Dictionary<int, int>();
-            for (int i = 0; i < wrappers.Count; i++)
-            {
-                if (flags[i])
-                {
-                    reindex[i] = outImages.Count;
-                    outImages.Add(wrappers[i]);
-                }
-            }
-
-            var outResults = new JArray();
-            foreach (var t in bucket)
-            {
-                var e = t.Item1;
-                int? wi = t.Item2;
-                if (wi.HasValue && reindex.TryGetValue(wi.Value, out int newIdx))
-                {
-                    e["index"] = newIdx;
-                }
-                outResults.Add(e);
-            }
-            foreach (var e in nonLocalOthers)
-            {
-                outResults.Add(e);
-            }
-
-            return Tuple.Create(outImages, outResults);
-        }
     }
 
 
     /// <summary>
     /// 模块名称：结果过滤（高级）
     /// 高级结果过滤：支持按 bbox/rbox 的 w/h、bbox 面积、mask 面积过滤。
-    /// 通过主通道输出通过项；通过 ExtraOutputs[0] 输出未通过项；同时保持图像对齐。
-    /// properties:
-    /// - enable_bbox_wh(bool), enable_rbox_wh(bool), enable_bbox_area(bool), enable_mask_area(bool)
-    /// - bbox_w_min/max, bbox_h_min/max
-    /// - rbox_w_min/max, rbox_h_min/max
-    /// - bbox_area_min/max, mask_area_min/max
+    /// 通过主通道输出通过项；通过 ExtraOutputs[0] 输出未通过项；同时保持图像一致。
     /// </summary>
     public class ResultFilterAdvanced : BaseModule
     {
@@ -1506,12 +970,8 @@ namespace DlcvModules
         {
         }
 
-        public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
+        protected override List<FlowItem> ProcessItems(List<FlowItem> items)
         {
-            var inImages = imageList ?? new List<ModuleImage>();
-            var inResults = resultList ?? new JArray();
-
-            // 读取配置
             bool enableBBoxWh = ReadBool("enable_bbox_wh", false);
             bool enableRBoxWh = ReadBool("enable_rbox_wh", false);
             bool enableBBoxArea = ReadBool("enable_bbox_area", false);
@@ -1534,340 +994,69 @@ namespace DlcvModules
             bool noFilter = !enableBBoxWh && !enableRBoxWh && !enableBBoxArea && !enableMaskArea;
             var maskAreaCache = enableMaskArea ? new Dictionary<JToken, double>(new JTokenEqualityComparer()) : null;
 
-            // 常见 batch 路径里，image_list 与 result_list 是按相同顺序一一对应的。
-            // 这里直接走顺序匹配，避免每次都做 transform 反序列化和多张映射表构建。
-            if (CanUseAlignedFastPath(inImages, inResults))
+            var passItems = new List<FlowItem>();
+            var failItems = new List<FlowItem>();
+
+            foreach (var item in items)
             {
-                return ProcessAlignedFastPath(
-                    inImages,
-                    inResults,
-                    enableBBoxWh,
-                    enableRBoxWh,
-                    enableBBoxArea,
-                    enableMaskArea,
-                    bboxWMin,
-                    bboxWMax,
-                    bboxHMin,
-                    bboxHMax,
-                    rboxWMin,
-                    rboxWMax,
-                    rboxHMin,
-                    rboxHMax,
-                    bboxAreaMin,
-                    bboxAreaMax,
-                    maskAreaMin,
-                    maskAreaMax,
-                    noFilter,
-                    maskAreaCache);
-            }
+                if (!item.HasLocalEntry || item.Image == null) continue;
+                bool hadNullSamples = item.RawEntry != null &&
+                    (item.RawEntry["sample_results"] == null || item.RawEntry["sample_results"].Type == JTokenType.Null);
 
-            var mainImages = new List<ModuleImage>();
-            var mainResults = new JArray();
-            var altImages = new List<ModuleImage>();
-            var altResults = new JArray();
-
-            // 精确标记哪些图像有通过/未通过结果，避免 transform 相同导致串图
-            int imageCount = inImages.Count;
-            var passFlags = new bool[imageCount];
-            var failFlags = new bool[imageCount];
-            var passEntries = new List<JObject>();
-            var failEntries = new List<JObject>();
-
-            var indexToImageObj = new Dictionary<int, ModuleImage>();
-            var originToImageObj = new Dictionary<int, ModuleImage>();
-            var keyToImageObj = new Dictionary<string, ModuleImage>();
-            for (int i = 0; i < inImages.Count; i++)
-            {
-                var wrap = inImages[i];
-                if (wrap == null || wrap.ImageObject == null) continue;
-                int orgRaw = wrap.OriginalIndex;
-                int idxFolded = FoldAliasIndex(i, imageCount);
-                int orgFolded = FoldAliasIndex(orgRaw, imageCount);
-                string key = SerializeTransformOnly(wrap.TransformState, orgFolded);
-                indexToImageObj[idxFolded] = wrap;
-                originToImageObj[orgFolded] = wrap;
-                keyToImageObj[key] = wrap;
-            }
-
-            for (int ri = 0; ri < inResults.Count; ri++)
-            {
-                var r = inResults[ri] as JObject;
-                if (r == null) continue;
-                int idxRaw = r["index"]?.Value<int?>() ?? -1;
-                int originRaw = r["origin_index"]?.Value<int?>() ?? idxRaw;
-                int idx = FoldAliasIndex(idxRaw, imageCount);
-                int originIndex = FoldAliasIndex(originRaw, imageCount);
-                var stDict = r["transform"] as JObject;
-                string key = SerializeTransformOnly(stDict, originIndex);
-                ModuleImage imgObj = null;
-
-                if (!indexToImageObj.TryGetValue(idx, out imgObj))
+                if (noFilter)
                 {
-                    if (!originToImageObj.TryGetValue(originIndex, out imgObj))
+                    if (item.Results.Count > 0 || hadNullSamples)
                     {
-                        keyToImageObj.TryGetValue(key, out imgObj);
+                        passItems.Add(item);
+                    }
+                    continue;
+                }
+
+                var passList = new List<JToken>();
+                var failList = new List<JToken>();
+                foreach (var token in item.Results)
+                {
+                    if (!(token is JObject s)) continue;
+                    if (EvaluateAdvancedFilterPass(
+                        s,
+                        enableBBoxWh,
+                        enableRBoxWh,
+                        enableBBoxArea,
+                        enableMaskArea,
+                        bboxWMin,
+                        bboxWMax,
+                        bboxHMin,
+                        bboxHMax,
+                        rboxWMin,
+                        rboxWMax,
+                        rboxHMin,
+                        rboxHMax,
+                        bboxAreaMin,
+                        bboxAreaMax,
+                        maskAreaMin,
+                        maskAreaMax,
+                        maskAreaCache))
+                    {
+                        passList.Add(s);
+                    }
+                    else
+                    {
+                        failList.Add(s);
                     }
                 }
-                if (imgObj == null) continue;
 
-                var srsArray = r["sample_results"] as JArray;
-                JArray failArray = null;
-                if (!noFilter && srsArray != null && srsArray.Count > 0)
+                if (passList.Count > 0 || hadNullSamples)
                 {
-                    SplitAdvancedFilterSamplesFast(
-                        srsArray,
-                        enableBBoxWh,
-                        enableRBoxWh,
-                        enableBBoxArea,
-                        enableMaskArea,
-                        bboxWMin,
-                        bboxWMax,
-                        bboxHMin,
-                        bboxHMax,
-                        rboxWMin,
-                        rboxWMax,
-                        rboxHMin,
-                        rboxHMax,
-                        bboxAreaMin,
-                        bboxAreaMax,
-                        maskAreaMin,
-                        maskAreaMax,
-                        maskAreaCache,
-                        out srsArray,
-                        out failArray);
+                    passItems.Add(item.WithResults(passList));
                 }
-
-                if ((srsArray != null && srsArray.Count > 0) || srsArray == null)
+                if (failList.Count > 0)
                 {
-                    passFlags[idx] = true;
-                    var e = new JObject
-                    {
-                        ["type"] = "local",
-                        ["index"] = idx,
-                        ["origin_index"] = originIndex,
-                        ["transform"] = stDict != null ? (JToken)stDict.DeepClone() : null,
-                        ["sample_results"] = srsArray ?? new JArray()
-                    };
-                    passEntries.Add(e);
-                }
-                if (failArray != null && failArray.Count > 0)
-                {
-                    failFlags[idx] = true;
-                    var e2 = new JObject
-                    {
-                        ["type"] = "local",
-                        ["index"] = idx,
-                        ["origin_index"] = originIndex,
-                        ["transform"] = stDict != null ? (JToken)stDict.DeepClone() : null,
-                        ["sample_results"] = failArray
-                    };
-                    failEntries.Add(e2);
+                    failItems.Add(item.WithResults(failList));
                 }
             }
 
-            var passReindex = BuildReindexMap(passFlags);
-            var failReindex = BuildReindexMap(failFlags);
-
-            for (int i = 0; i < imageCount; i++)
-            {
-                if (passFlags[i]) mainImages.Add(inImages[i]);
-                if (failFlags[i]) altImages.Add(inImages[i]);
-            }
-
-            foreach (var e in passEntries)
-            {
-                int imgIdx = e["index"]?.Value<int?>() ?? -1;
-                if (imgIdx >= 0 && passReindex.TryGetValue(imgIdx, out int pNewIdx))
-                {
-                    e["index"] = pNewIdx;
-                }
-                mainResults.Add(e);
-            }
-            foreach (var e in failEntries)
-            {
-                int imgIdx = e["index"]?.Value<int?>() ?? -1;
-                if (imgIdx >= 0 && failReindex.TryGetValue(imgIdx, out int fNewIdx))
-                {
-                    e["index"] = fNewIdx;
-                }
-                altResults.Add(e);
-            }
-
-            // 通过 extra output 暴露第二路（未通过项）
-            this.ExtraOutputs.Add(new ModuleChannel(altImages, altResults));
-            return new ModuleIO(mainImages, mainResults);
-        }
-
-        private ModuleIO ProcessAlignedFastPath(
-            List<ModuleImage> inImages,
-            JArray inResults,
-            bool enableBBoxWh,
-            bool enableRBoxWh,
-            bool enableBBoxArea,
-            bool enableMaskArea,
-            double? bboxWMin,
-            double? bboxWMax,
-            double? bboxHMin,
-            double? bboxHMax,
-            double? rboxWMin,
-            double? rboxWMax,
-            double? rboxHMin,
-            double? rboxHMax,
-            double? bboxAreaMin,
-            double? bboxAreaMax,
-            double? maskAreaMin,
-            double? maskAreaMax,
-            bool noFilter,
-            Dictionary<JToken, double> maskAreaCache)
-        {
-            var mainImages = new List<ModuleImage>();
-            var mainResults = new JArray();
-            var altImages = new List<ModuleImage>();
-            var altResults = new JArray();
-
-            for (int i = 0; i < inImages.Count; i++)
-            {
-                var imgObj = inImages[i];
-                var resultObj = i < inResults.Count ? inResults[i] as JObject : null;
-                if (imgObj == null || resultObj == null) continue;
-
-                var srsArray = resultObj["sample_results"] as JArray;
-                JArray failArray = null;
-                if (!noFilter && srsArray != null && srsArray.Count > 0)
-                {
-                    SplitAdvancedFilterSamplesFast(
-                        srsArray,
-                        enableBBoxWh,
-                        enableRBoxWh,
-                        enableBBoxArea,
-                        enableMaskArea,
-                        bboxWMin,
-                        bboxWMax,
-                        bboxHMin,
-                        bboxHMax,
-                        rboxWMin,
-                        rboxWMax,
-                        rboxHMin,
-                        rboxHMax,
-                        bboxAreaMin,
-                        bboxAreaMax,
-                        maskAreaMin,
-                        maskAreaMax,
-                        maskAreaCache,
-                        out srsArray,
-                        out failArray);
-                }
-
-                int originIndex = resultObj["origin_index"]?.Value<int?>() ?? (imgObj != null ? imgObj.OriginalIndex : i);
-                JToken transformToken = resultObj["transform"];
-
-                if ((srsArray != null && srsArray.Count > 0) || srsArray == null)
-                {
-                    mainImages.Add(imgObj);
-                    resultObj["type"] = "local";
-                    resultObj["index"] = mainResults.Count;
-                    resultObj["origin_index"] = originIndex;
-                    if (srsArray == null) resultObj["sample_results"] = new JArray();
-                    else if (!ReferenceEquals(resultObj["sample_results"], srsArray)) resultObj["sample_results"] = srsArray;
-                    inResults[i] = null;
-                    mainResults.Add(resultObj);
-                }
-
-                if (failArray != null && failArray.Count > 0)
-                {
-                    altImages.Add(imgObj);
-                    altResults.Add(new JObject
-                    {
-                        ["type"] = "local",
-                        ["index"] = altResults.Count,
-                        ["origin_index"] = originIndex,
-                        ["transform"] = transformToken != null ? transformToken.DeepClone() : null,
-                        ["sample_results"] = failArray
-                    });
-                }
-            }
-
-            this.ExtraOutputs.Add(new ModuleChannel(altImages, altResults));
-            return new ModuleIO(mainImages, mainResults);
-        }
-
-        private static bool CanUseAlignedFastPath(List<ModuleImage> inImages, JArray inResults)
-        {
-            if (inImages == null || inResults == null) return false;
-            if (inImages.Count == 0 || inImages.Count != inResults.Count) return false;
-            for (int i = 0; i < inResults.Count; i++)
-            {
-                var obj = inResults[i] as JObject;
-                if (obj == null) return false;
-                string type = obj["type"] != null ? obj["type"].ToString() : null;
-                if (!string.Equals(type, "local", StringComparison.OrdinalIgnoreCase)) return false;
-            }
-            return true;
-        }
-
-        private static void SplitAdvancedFilterSamplesFast(
-            JArray srsArray,
-            bool enableBBoxWh,
-            bool enableRBoxWh,
-            bool enableBBoxArea,
-            bool enableMaskArea,
-            double? bboxWMin,
-            double? bboxWMax,
-            double? bboxHMin,
-            double? bboxHMax,
-            double? rboxWMin,
-            double? rboxWMax,
-            double? rboxHMin,
-            double? rboxHMax,
-            double? bboxAreaMin,
-            double? bboxAreaMax,
-            double? maskAreaMin,
-            double? maskAreaMax,
-            Dictionary<JToken, double> maskAreaCache,
-            out JArray passArray,
-            out JArray failArray)
-        {
-            passArray = new JArray();
-            failArray = null;
-            if (srsArray == null || srsArray.Count == 0) return;
-
-            for (int i = 0; i < srsArray.Count; i++)
-            {
-                var token = srsArray[i];
-                srsArray[i] = null;
-                if (!(token is JObject s))
-                {
-                    // 与旧实现保持一致：非对象样本直接丢弃
-                    continue;
-                }
-
-                if (EvaluateAdvancedFilterPass(
-                    s,
-                    enableBBoxWh,
-                    enableRBoxWh,
-                    enableBBoxArea,
-                    enableMaskArea,
-                    bboxWMin,
-                    bboxWMax,
-                    bboxHMin,
-                    bboxHMax,
-                    rboxWMin,
-                    rboxWMax,
-                    rboxHMin,
-                    rboxHMax,
-                    bboxAreaMin,
-                    bboxAreaMax,
-                    maskAreaMin,
-                    maskAreaMax,
-                    maskAreaCache))
-                {
-                    passArray.Add(s);
-                    continue;
-                }
-
-                if (failArray == null) failArray = new JArray();
-                failArray.Add(s);
-            }
+            SetExtraItems(0, failItems, passthroughResults: new List<JToken>());
+            return passItems;
         }
 
         private static bool EvaluateAdvancedFilterPass(
@@ -1971,58 +1160,6 @@ namespace DlcvModules
                 if (double.TryParse(v.ToString(), out x)) return x;
             }
             return null;
-        }
-
-        private static string SerializeTransformOnly(TransformationState st, int originIndex)
-        {
-            if (st == null || st.AffineMatrix2x3 == null)
-            {
-                return $"org:{originIndex}|T:null";
-            }
-            var a = st.AffineMatrix2x3;
-            return $"org:{originIndex}|T:{a[0]:F4},{a[1]:F4},{a[2]:F2},{a[3]:F4},{a[4]:F4},{a[5]:F2}";
-        }
-
-        private static string SerializeTransformOnly(JObject stObj, int originIndex)
-        {
-            if (stObj == null) return $"org:{originIndex}|T:null";
-            var affine = stObj["affine_2x3"] as JArray;
-            if (affine == null || affine.Count < 6) return $"org:{originIndex}|T:null";
-            try
-            {
-                double a0 = affine[0].Value<double>();
-                double a1 = affine[1].Value<double>();
-                double a2 = affine[2].Value<double>();
-                double a3 = affine[3].Value<double>();
-                double a4 = affine[4].Value<double>();
-                double a5 = affine[5].Value<double>();
-                return $"org:{originIndex}|T:{a0:F4},{a1:F4},{a2:F2},{a3:F4},{a4:F4},{a5:F2}";
-            }
-            catch
-            {
-                return $"org:{originIndex}|T:null";
-            }
-        }
-
-        private static int FoldAliasIndex(int rawIndex, int imageCount)
-        {
-            if (imageCount <= 0) return rawIndex >= 0 ? rawIndex : 0;
-            if (rawIndex < 0) return 0;
-            return rawIndex % imageCount;
-        }
-
-        private static Dictionary<int, int> BuildReindexMap(bool[] flags)
-        {
-            var mp = new Dictionary<int, int>();
-            int newIdx = 0;
-            for (int i = 0; i < flags.Length; i++)
-            {
-                if (flags[i])
-                {
-                    mp[i] = newIdx++;
-                }
-            }
-            return mp;
         }
     }
 
@@ -2198,12 +1335,10 @@ namespace DlcvModules
                 var trans = new double[] { 1, 0, -x0, 0, 1, -y0 };
                 var parentState = wrap.TransformState ?? new TransformationState(W, H);
                 var childState = parentState.DeriveChild(trans, cw, ch);
-
-                var child = new ModuleImage(crop, wrap.OriginalImage ?? baseMat, childState, wrap.OriginalIndex);
-                child.UniqueId = wrap.UniqueId;
-                outImages.Add(child);
+                outImages.Add(wrap.DeriveCrop(crop, childState, uniqueId: wrap.UniqueId));
             }
 
+            GetFlowRelations().RegisterImages(outImages);
             return new ModuleIO(outImages, results);
         }
 
@@ -2302,13 +1437,13 @@ namespace DlcvModules
 
                 var parentState = wrap.TransformState ?? new TransformationState(w, h);
                 var childState = parentState.DeriveChild(A, newW, newH);
-                var child = new ModuleImage(rotated, wrap.OriginalImage ?? baseMat, childState, wrap.OriginalIndex);
-                child.UniqueId = wrap.UniqueId;
+                var child = wrap.DeriveTransform(rotated, childState);
                 if (wrap.AffineImage != null && !wrap.AffineImage.Empty())
                     child.AffineImage = RotateView(wrap.AffineImage, angle);
                 outImages.Add(child);
             }
 
+            GetFlowRelations().RegisterImages(outImages);
             return new ModuleIO(outImages, new JArray());
         }
 
@@ -2407,10 +1542,9 @@ namespace DlcvModules
                 var A = new double[] { (double)tw / W, 0, 0, 0, (double)th / H, 0 };
                 var parentState = wrap.TransformState ?? new TransformationState(W, H);
                 var childState = parentState.DeriveChild(A, tw, th);
-                var child = new ModuleImage(resized, wrap.OriginalImage ?? baseMat, childState, wrap.OriginalIndex);
-                child.UniqueId = wrap.UniqueId;
-                outImages.Add(child);
+                outImages.Add(wrap.DeriveTransform(resized, childState));
             }
+            GetFlowRelations().RegisterImages(outImages);
             return new ModuleIO(outImages, results);
         }
 
@@ -2589,23 +1723,20 @@ namespace DlcvModules
 
             // 从额外输入对0中读取分类结果
             JArray clsResults = new JArray();
-            if (ExtraInputsIn != null && ExtraInputsIn.Count > 0 && ExtraInputsIn[0] != null && ExtraInputsIn[0].ResultList != null)
+            List<ModuleImage> clsImages = null;
+            if (ExtraInputsIn != null && ExtraInputsIn.Count > 0 && ExtraInputsIn[0] != null)
             {
-                clsResults = ExtraInputsIn[0].ResultList;
+                if (ExtraInputsIn[0].ResultList != null) clsResults = ExtraInputsIn[0].ResultList;
+                clsImages = ExtraInputsIn[0].ImageList;
             }
 
-            // 聚合分类结果映射（仅基于分类结果，不透传分类本身）
-            // 修正：同时也从 results_det 中尝试获取分类标签，以支持用户将分类结果连接到主 results 端口的情况
-            var allClsSources = clsResults.Concat(resultsDet);
-
-            Dictionary<string, string> tmap;
-            Dictionary<int, string> imap;
-            Dictionary<int, string> omap;
-            BuildLabelMaps(allClsSources, out tmap, out imap, out omap);
+            var clsLookup = LookupResults(clsResults, clsImages, allowParent: true);
+            var detLookup = LookupResults(resultsDet, images, allowParent: true);
 
             var outImages = new List<ModuleImage>();
-            // 仅记录实际旋转 ImageObject 的新 TransformationState，用于后续更新检测结果
-            var imgNewStates = new Dictionary<int, TransformationState>();
+            // 仅记录实际旋转 ImageObject 的新 ImageId 与 TransformationState，用于后续更新检测结果
+            var imgNewStates = new Dictionary<int, Tuple<long, TransformationState>>();
+            var imgIdToNew = new Dictionary<long, Tuple<long, TransformationState>>();
 
             for (int i = 0; i < images.Count; i++)
             {
@@ -2619,22 +1750,8 @@ namespace DlcvModules
                 int w = baseImg.Width;
                 int h = baseImg.Height;
 
-                string sig = SerializeTransformKey(wrap.TransformState);
-                string label = null;
-
-                // 逐对匹配：transform > index > origin_index
-                if (sig != null && tmap != null && tmap.ContainsKey(sig))
-                {
-                    label = tmap[sig];
-                }
-                else if (imap != null && imap.ContainsKey(i))
-                {
-                    label = imap[i];
-                }
-                else if (omap != null && omap.ContainsKey(wrap.OriginalIndex))
-                {
-                    label = omap[wrap.OriginalIndex];
-                }
+                string label = clsLookup.Top1Label(wrap, targetIndex: i)
+                    ?? detLookup.Top1Label(wrap, targetIndex: i);
 
                 int angleCcw = 0;
                 if (!string.IsNullOrEmpty(label))
@@ -2678,16 +1795,8 @@ namespace DlcvModules
                     var affineState = wrap.TransformState != null
                         ? wrap.TransformState.Clone()
                         : new TransformationState(w, h);
-                    var affineChild = new ModuleImage(
-                        baseImg,
-                        wrap.OriginalImage ?? baseImg,
-                        affineState,
-                        wrap.OriginalIndex)
-                    {
-                        AffineImage = rotatedAffine,
-                        UniqueId = wrap.UniqueId,
-                        SlidingMeta = wrap.SlidingMeta != null ? (JObject)wrap.SlidingMeta.DeepClone() : null
-                    };
+                    var affineChild = wrap.DeriveTransform(baseImg, affineState, copySlidingMeta: true);
+                    affineChild.AffineImage = rotatedAffine;
                     outImages.Add(affineChild);
                     // 只旋转 AffineImage，不记录新几何状态，确保原检测结果原样透传
                     continue;
@@ -2731,57 +1840,73 @@ namespace DlcvModules
                 if (rotated == null || rotated.Empty())
                 {
                     outImages.Add(wrap);
-                    imgNewStates[i] = wrap.TransformState != null ? wrap.TransformState.Clone() : new TransformationState(w, h);
+                    var keepState = wrap.TransformState != null ? wrap.TransformState.Clone() : new TransformationState(w, h);
+                    var keepInfo = Tuple.Create(wrap.ImageId, keepState);
+                    imgNewStates[i] = keepInfo;
+                    if (wrap.ImageId > 0) imgIdToNew[wrap.ImageId] = keepInfo;
                     continue;
                 }
 
                 var parentState = wrap.TransformState ?? new TransformationState(w, h);
                 var childState = parentState.DeriveChild(A, newW, newH);
-                var child = new ModuleImage(rotated, wrap.OriginalImage ?? baseImg, childState, wrap.OriginalIndex);
-                child.UniqueId = wrap.UniqueId;
+                var child = wrap.DeriveTransform(rotated, childState);
                 outImages.Add(child);
-                imgNewStates[i] = childState;
+                var rotatedInfo = Tuple.Create(child.ImageId, childState);
+                imgNewStates[i] = rotatedInfo;
+                if (wrap.ImageId > 0) imgIdToNew[wrap.ImageId] = rotatedInfo;
             }
 
-            // 若没有任何有效图像，直接透传检测结果
+            GetFlowRelations().RegisterImages(outImages);
+
+            // 若没有任何图像发生主图旋转，直接透传检测结果
             if (imgNewStates.Count == 0)
             {
                 return new ModuleIO(outImages, resultsDet);
             }
 
             // 根据旋转后的 TransformationState 更新检测/旋转框结果
+            var matcher = MatchChannel(images);
+            bool anyId = matcher.HasAnyIdMatch(resultsDet);
             var outResults = new JArray();
             foreach (var token in resultsDet)
             {
                 var res = token as JObject;
-                if (res == null)
+                if (res == null || !FlowIndex.IsLocalEntry(res))
                 {
                     outResults.Add(token);
                     continue;
                 }
 
-                var typeStr = res.Value<string>("type") ?? string.Empty;
-                if (!string.Equals(typeStr, "local", StringComparison.OrdinalIgnoreCase))
+                Tuple<long, TransformationState> newInfo = null;
+                long eid = FlowIndex.ParsePositiveImageId(res["image_id"]);
+                if (eid > 0 && imgIdToNew.TryGetValue(eid, out var byIdInfo))
                 {
-                    outResults.Add(res);
-                    continue;
+                    newInfo = byIdInfo;
                 }
-
-                int idx = res["index"] != null ? (res["index"].Value<int?>() ?? -1) : -1;
-                if (!imgNewStates.ContainsKey(idx))
+                else
                 {
-                    // 该 result 不对应本模块中被旋转的图像，原样透传
+                    int pos = matcher.MatchPos(res, strictId: matcher.IsFilteredOther(res, anyId), foldIndices: true);
+                    if (pos >= 0 && imgNewStates.TryGetValue(matcher.SourcePositions[pos], out var byPosInfo))
+                    {
+                        newInfo = byPosInfo;
+                    }
+                }
+                if (newInfo == null)
+                {
                     outResults.Add(res);
                     continue;
                 }
 
                 var oldTransform = res["transform"] as JObject;
-                var childState = imgNewStates[idx];
+                var childState = newInfo.Item2;
                 var T_o2n = ForwardMatrixFromState(childState);
 
                 var newRes = (JObject)res.DeepClone();
-                // 将 transform 更新为旋转后图像的 state
                 newRes["transform"] = childState != null ? JObject.FromObject(childState.ToDict()) : null;
+                if (newInfo.Item1 > 0)
+                {
+                    newRes["image_id"] = newInfo.Item1;
+                }
 
                 var oldDets = res["sample_results"] as JArray;
                 var newDets = new JArray();
@@ -2949,155 +2074,6 @@ namespace DlcvModules
             return set;
         }
 
-        private static string SerializeTransformKey(TransformationState st)
-        {
-            if (st == null || st.AffineMatrix2x3 == null || st.AffineMatrix2x3.Length < 6)
-            {
-                return null;
-            }
-            var a = st.AffineMatrix2x3;
-            return string.Format(
-                System.Globalization.CultureInfo.InvariantCulture,
-                "T:{0:F4},{1:F4},{2:F2},{3:F4},{4:F4},{5:F2}",
-                a[0], a[1], a[2], a[3], a[4], a[5]);
-        }
-
-        private static void BuildLabelMaps(IEnumerable<JToken> clsResults, out Dictionary<string, string> tmap, out Dictionary<int, string> imap, out Dictionary<int, string> omap)
-        {
-            tmap = new Dictionary<string, string>(StringComparer.Ordinal);
-            imap = new Dictionary<int, string>();
-            omap = new Dictionary<int, string>();
-
-            if (clsResults == null) return;
-
-            foreach (var token in clsResults)
-            {
-                var entry = token as JObject;
-                if (entry == null) continue;
-                var type = entry.Value<string>("type") ?? "";
-                if (!string.Equals(type, "local", StringComparison.OrdinalIgnoreCase)) continue;
-
-                string label = ClsTop1Label(entry);
-                if (label == null) continue;
-
-                // transform -> label（仅使用 affine_2x3；若无则不建键）
-                string tSig = null;
-                var stDict = entry["transform"] as JObject;
-                if (stDict != null)
-                {
-                    try
-                    {
-                        var dict = stDict.ToObject<Dictionary<string, object>>();
-                        var st = TransformationState.FromDict(dict);
-                        tSig = SerializeTransformKey(st);
-                    }
-                    catch
-                    {
-                        tSig = null;
-                    }
-                }
-                if (tSig != null && !tmap.ContainsKey(tSig))
-                {
-                    tmap[tSig] = label;
-                }
-
-                // index -> label
-                int idx = entry["index"] != null ? (entry["index"].Value<int?>() ?? -1) : -1;
-                if (idx >= 0 && !imap.ContainsKey(idx))
-                {
-                    imap[idx] = label;
-                }
-
-                // origin_index -> label
-                int oidx;
-                var originToken = entry["origin_index"];
-                if (originToken != null)
-                {
-                    oidx = originToken.Value<int?>() ?? -1;
-                }
-                else
-                {
-                    oidx = idx;
-                }
-                if (oidx >= 0 && !omap.ContainsKey(oidx))
-                {
-                    omap[oidx] = label;
-                }
-            }
-        }
-
-        private static string ClsTop1Label(JObject entry)
-        {
-            try
-            {
-                if (entry == null) return null;
-                var type = entry.Value<string>("type") ?? "";
-                if (!string.Equals(type, "local", StringComparison.OrdinalIgnoreCase)) return null;
-
-                var srsToken = entry["sample_results"] as JArray;
-                if (srsToken == null || srsToken.Count == 0) return null;
-
-                var dets = new List<JObject>();
-
-                foreach (var t in srsToken)
-                {
-                    var obj = t as JObject;
-                    if (obj == null) continue;
-
-                    bool hasCategory = obj["category_name"] != null || obj["results"] != null || obj["bbox"] != null;
-                    if (!hasCategory) continue;
-
-                    var innerResults = obj["results"] as JArray;
-                    if (innerResults != null)
-                    {
-                        foreach (var r in innerResults)
-                        {
-                            var ro = r as JObject;
-                            if (ro != null) dets.Add(ro);
-                        }
-                    }
-                    else
-                    {
-                        dets.Add(obj);
-                    }
-                }
-
-                if (dets.Count == 0) return null;
-
-                JObject best = null;
-                double bestScore = double.MinValue;
-                foreach (var d in dets)
-                {
-                    double sc = 0.0;
-                    var sv = d["score"];
-                    if (sv != null)
-                    {
-                        double tmp;
-                        if (double.TryParse(sv.ToString(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out tmp))
-                        {
-                            sc = tmp;
-                        }
-                    }
-                    if (best == null || sc > bestScore)
-                    {
-                        best = d;
-                        bestScore = sc;
-                    }
-                }
-
-                if (best == null) return null;
-                var cnToken = best["category_name"];
-                if (cnToken == null) return null;
-                var cn = cnToken.ToString();
-                if (string.IsNullOrEmpty(cn)) return null;
-                return cn;
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
         private static void GetRotationAffineCcwDeg(int angle, int width, int height, out double[] A, out int newWidth, out int newHeight)
         {
             int w = width;
@@ -3151,7 +2127,7 @@ namespace DlcvModules
         /// 将当前图像坐标系下的点映射回原图坐标（使用 transform 中的 crop_box + affine）。
         /// 等价于 Python 中 RBoxAngleCorrection._map_points_to_original。
         /// </summary>
-        private static Point2f[] MapPointsToOriginal(JObject transformObj, Point2f[] pts)
+        internal static Point2f[] MapPointsToOriginal(JObject transformObj, Point2f[] pts)
         {
             if (transformObj == null || pts == null || pts.Length == 0)
             {
@@ -3500,15 +2476,16 @@ namespace DlcvModules
                 }
             }
 
-            // 2. 建立 Image Index -> List[Result Entry] 映射（仅 type==local）
+            // 2. 建立图像槽位 -> List[Result Entry] 映射（仅 type==local，优先按 image_id/target_id 绑定）
+            var matcher = MatchChannel(wrappers);
+            bool anyId = matcher.HasAnyIdMatch(results);
             var imgIdxToLocalResults = new Dictionary<int, List<JObject>>();
             foreach (var token in results)
             {
                 var res = token as JObject;
-                if (res == null) continue;
-                var typeStr = res.Value<string>("type") ?? string.Empty;
-                if (!string.Equals(typeStr, "local", StringComparison.OrdinalIgnoreCase)) continue;
-                int idx = res["index"] != null ? (res["index"].Value<int?>() ?? -1) : -1;
+                if (res == null || !FlowIndex.IsLocalEntry(res)) continue;
+                int pos = matcher.MatchPos(res, strictId: matcher.IsFilteredOther(res, anyId), foldIndices: true);
+                int idx = pos >= 0 ? matcher.SourcePositions[pos] : -1;
                 if (idx >= 0 && idx < wrappers.Count)
                 {
                     if (!imgIdxToLocalResults.TryGetValue(idx, out List<JObject> lst))
@@ -3521,8 +2498,9 @@ namespace DlcvModules
             }
 
             // 3. 计算每张图的旋转矩阵
-            // Map: index -> (A_rot_2x3, child_state_of_new_image, angle_rad)
-            var imgTransforms = new Dictionary<int, Tuple<double[], TransformationState, double>>();
+            // Map: index -> (A_rot_2x3, child_state_of_new_image, new_image_id)
+            var imgTransforms = new Dictionary<int, Tuple<double[], TransformationState, long>>();
+            var imgIdTransforms = new Dictionary<long, Tuple<double[], TransformationState, long>>();
             var outImages = new List<ModuleImage>();
 
             for (int i = 0; i < wrappers.Count; i++)
@@ -3555,7 +2533,6 @@ namespace DlcvModules
 
                 if (!foundRef)
                 {
-                    // 没有可用的基准 transform，则不做矫正
                     outImages.Add(wrap);
                     continue;
                 }
@@ -3567,7 +2544,6 @@ namespace DlcvModules
                 int w = baseImg.Width;
                 var center = new Point2f(w / 2.0f, h / 2.0f);
 
-                // 使用 OpenCV 获取旋转矩阵，再提取 2x3 double[]
                 var rotMat = Cv2.GetRotationMatrix2D(center, rotDeg, 1.0);
                 double[] A = new double[6];
                 A[0] = rotMat.Get<double>(0, 0);
@@ -3581,7 +2557,6 @@ namespace DlcvModules
                 try
                 {
                     rotatedImg = new Mat();
-                    // 使用常量边界填充值
                     Cv2.WarpAffine(baseImg, rotatedImg, rotMat, new Size(w, h), borderMode: BorderTypes.Constant, borderValue: new Scalar(fillVal, fillVal, fillVal));
                 }
                 catch
@@ -3591,11 +2566,12 @@ namespace DlcvModules
 
                 var parentState = wrap.TransformState ?? new TransformationState(w, h);
                 var childState = parentState.DeriveChild(A, w, h);
-                var newWrap = new ModuleImage(rotatedImg, wrap.OriginalImage ?? baseImg, childState, wrap.OriginalIndex);
-                newWrap.UniqueId = wrap.UniqueId;
+                var newWrap = wrap.DeriveTransform(rotatedImg, childState);
                 outImages.Add(newWrap);
 
-                imgTransforms[i] = Tuple.Create(A, childState, refAngleRad);
+                var info = Tuple.Create(A, childState, newWrap.ImageId);
+                imgTransforms[i] = info;
+                if (wrap.ImageId > 0) imgIdTransforms[wrap.ImageId] = info;
             }
 
             // 4. 更新结果
@@ -3603,21 +2579,27 @@ namespace DlcvModules
             foreach (var token in results)
             {
                 var res = token as JObject;
-                if (res == null)
+                if (res == null || !FlowIndex.IsLocalEntry(res))
                 {
                     outResults.Add(token);
                     continue;
                 }
 
-                var typeStr = res.Value<string>("type") ?? string.Empty;
-                if (!string.Equals(typeStr, "local", StringComparison.OrdinalIgnoreCase))
+                Tuple<double[], TransformationState, long> tup = null;
+                long eid = FlowIndex.ParsePositiveImageId(res["image_id"]);
+                if (eid > 0 && imgIdTransforms.TryGetValue(eid, out var byIdTup))
                 {
-                    outResults.Add(res);
-                    continue;
+                    tup = byIdTup;
                 }
-
-                int idx = res["index"] != null ? (res["index"].Value<int?>() ?? -1) : -1;
-                if (!imgTransforms.TryGetValue(idx, out Tuple<double[], TransformationState, double> tup))
+                else
+                {
+                    int pos = matcher.MatchPos(res, strictId: matcher.IsFilteredOther(res, anyId), foldIndices: true);
+                    if (pos >= 0 && imgTransforms.TryGetValue(matcher.SourcePositions[pos], out var byPosTup))
+                    {
+                        tup = byPosTup;
+                    }
+                }
+                if (tup == null)
                 {
                     outResults.Add(res);
                     continue;
@@ -3627,8 +2609,11 @@ namespace DlcvModules
                 var newState = tup.Item2;
 
                 var newRes = (JObject)res.DeepClone();
-                // 更新 transform 为新图像的 state
                 newRes["transform"] = newState != null ? JObject.FromObject(newState.ToDict()) : null;
+                if (tup.Item3 > 0)
+                {
+                    newRes["image_id"] = tup.Item3;
+                }
 
                 var oldDets = res["sample_results"] as JArray;
                 var newDets = new JArray();
@@ -3654,16 +2639,12 @@ namespace DlcvModules
                             {
                                 try
                                 {
-                                    // 1. 当前图 -> 原图
-                                    var ptsOrig = MapPointsToOriginal(tOrigin, ptsCrop);
-                                    // 2. 原图 -> 旋转后
+                                    var ptsOrig = ImageRotateByClassification.MapPointsToOriginal(tOrigin, ptsCrop);
                                     var ptsNew = TransformPoints2x3(Arot, ptsOrig);
-
                                     ImageRotateByClassification.WriteRefittedRBox(dNew, ptsNew);
                                 }
                                 catch
                                 {
-                                    // 几何更新失败时保留原 bbox
                                 }
                             }
                         }
@@ -3676,13 +2657,13 @@ namespace DlcvModules
                 outResults.Add(newRes);
             }
 
-            // 过滤掉 null 图像占位
             var finalImages = new List<ModuleImage>();
             foreach (var im in outImages)
             {
                 if (im != null) finalImages.Add(im);
             }
 
+            GetFlowRelations().RegisterImages(finalImages);
             return new ModuleIO(finalImages, outResults);
         }
 
@@ -3716,78 +2697,6 @@ namespace DlcvModules
             catch
             {
                 return null;
-            }
-        }
-
-        /// <summary>
-        /// 将当前图像坐标系下的点映射回原图坐标（使用 transform 中的 crop_box + affine）。
-        /// 与 ImageRotateByClassification.MapPointsToOriginal 行为保持一致。
-        /// </summary>
-        private static Point2f[] MapPointsToOriginal(JObject transformObj, Point2f[] pts)
-        {
-            if (transformObj == null || pts == null || pts.Length == 0)
-            {
-                return pts;
-            }
-
-            try
-            {
-                int x0 = 0, y0 = 0;
-                var crop = transformObj["crop_box"] as JArray;
-                if (crop != null && crop.Count >= 2)
-                {
-                    x0 = crop[0].Value<int>();
-                    y0 = crop[1].Value<int>();
-                }
-
-                double[] a2x3 = null;
-                var flat = transformObj["affine_2x3"] as JArray;
-                if (flat != null && flat.Count >= 6)
-                {
-                    a2x3 = new double[6];
-                    for (int i = 0; i < 6; i++)
-                    {
-                        a2x3[i] = flat[i].Value<double>();
-                    }
-                }
-                else
-                {
-                    var mat = transformObj["affine_matrix"] as JArray;
-                    if (mat != null && mat.Count >= 2)
-                    {
-                        var row0 = mat[0] as JArray;
-                        var row1 = mat[1] as JArray;
-                        if (row0 != null && row0.Count >= 3 && row1 != null && row1.Count >= 3)
-                        {
-                            a2x3 = new double[]
-                            {
-                                row0[0].Value<double>(), row0[1].Value<double>(), row0[2].Value<double>(),
-                                row1[0].Value<double>(), row1[1].Value<double>(), row1[2].Value<double>()
-                            };
-                        }
-                    }
-                }
-
-                if (a2x3 == null || a2x3.Length != 6)
-                {
-                    return pts;
-                }
-
-                double[] inv = TransformationState.Inverse2x3(a2x3);
-                var outPts = new Point2f[pts.Length];
-                for (int i = 0; i < pts.Length; i++)
-                {
-                    double x = pts[i].X;
-                    double y = pts[i].Y;
-                    double rx = inv[0] * x + inv[1] * y + inv[2];
-                    double ry = inv[3] * x + inv[4] * y + inv[5];
-                    outPts[i] = new Point2f((float)(rx + x0), (float)(ry + y0));
-                }
-                return outPts;
-            }
-            catch
-            {
-                return pts;
             }
         }
 
@@ -3856,57 +2765,53 @@ namespace DlcvModules
                 throw new InvalidOperationException("结果标签合并需要第2路输入（image_2/results_2）。");
             }
 
-            if (imagesA.Count != imagesB.Count)
-            {
-                throw new InvalidOperationException(
-                    string.Format("两路输入图像数量不一致: {0} vs {1}", imagesA.Count, imagesB.Count)
-                );
-            }
+            var relations = GetFlowRelations();
+            relations.RegisterImages(imagesA);
+            relations.RegisterImages(imagesB);
 
-            for (int i = 0; i < imagesA.Count; i++)
+            if (imagesA.Count > 0 && !relations.AreGroupsRelated(imagesA, imagesB))
             {
-                if (!ImageSignature(imagesA[i]).Equals(ImageSignature(imagesB[i])))
+                if (imagesA.Count != imagesB.Count)
                 {
-                    throw new InvalidOperationException(string.Format("两路输入不是同一组图像，index={0}", i));
+                    throw new InvalidOperationException(
+                        string.Format("两路输入图像数量不一致: {0} vs {1}", imagesA.Count, imagesB.Count)
+                    );
+                }
+                for (int i = 0; i < imagesA.Count; i++)
+                {
+                    if (!ImageSignature(imagesA[i]).Equals(ImageSignature(imagesB[i])))
+                    {
+                        throw new InvalidOperationException(string.Format("两路输入图像来源不一致，index={0}", i));
+                    }
                 }
             }
 
             string fixedText = GetPropertyString("fixed_text", string.Empty);
             bool useTop1 = GetPropertyBool("use_first_score_top1", true);
 
-            // 第一路标签映射：entry.index -> top1 category_name
-            var labelMap = new Dictionary<int, string>();
-            foreach (var token in resultsA)
-            {
-                var entry = token as JObject;
-                if (entry == null) continue;
-                if (!string.Equals(entry.Value<string>("type"), "local", StringComparison.OrdinalIgnoreCase)) continue;
-
-                int idx = SafeInt(entry["index"], -1);
-                if (idx < 0) continue;
-
-                var dets = entry["sample_results"] as JArray;
-                if (dets == null) continue;
-
-                string firstLabel = PickFirstLabel(dets, useTop1);
-                if (!string.IsNullOrWhiteSpace(firstLabel))
-                {
-                    labelMap[idx] = firstLabel;
-                }
-            }
-
+            var lookupA = LookupResults(resultsA, imagesA, allowParent: true);
             var outResults = new JArray();
             foreach (var token in resultsB)
             {
                 var entry = token as JObject;
-                if (entry == null || !string.Equals(entry.Value<string>("type"), "local", StringComparison.OrdinalIgnoreCase))
+                if (entry == null || !FlowIndex.IsLocalEntry(entry))
                 {
                     outResults.Add(token);
                     continue;
                 }
 
-                int idx = SafeInt(entry["index"], -1);
-                string prefix = labelMap.ContainsKey(idx) ? (labelMap[idx] ?? string.Empty) : string.Empty;
+                string prefix = string.Empty;
+                var matchedA = lookupA.MatchEntries(entry, images: imagesB);
+                for (int mi = 0; mi < matchedA.Count; mi++)
+                {
+                    string candidate = PickFirstLabel(matchedA[mi]["sample_results"] as JArray, useTop1);
+                    if (!string.IsNullOrWhiteSpace(candidate))
+                    {
+                        prefix = candidate;
+                        break;
+                    }
+                }
+
                 var dets = entry["sample_results"] as JArray;
                 if (dets == null || string.IsNullOrEmpty(prefix))
                 {
@@ -5054,25 +3959,13 @@ namespace DlcvModules
         {
         }
 
-        public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
+        protected override bool PreserveInputImages { get { return true; } }
+
+        protected override List<FlowItem> ProcessItems(List<FlowItem> items)
         {
-            var baseImages = imageList ?? new List<ModuleImage>();
-            var baseResults = resultList ?? new JArray();
-
-            var groups = new List<Tuple<List<ModuleImage>, JArray>>();
-            groups.Add(Tuple.Create(baseImages, baseResults));
-            if (ExtraInputsIn != null)
+            if (items == null || items.Count == 0 || ExtraInputsIn == null || ExtraInputsIn.Count == 0)
             {
-                foreach (var ch in ExtraInputsIn)
-                {
-                    if (ch == null) continue;
-                    groups.Add(Tuple.Create(ch.ImageList ?? new List<ModuleImage>(), ch.ResultList ?? new JArray()));
-                }
-            }
-
-            if (groups.Count == 0)
-            {
-                return new ModuleIO(new List<ModuleImage>(), new JArray());
+                return items ?? new List<FlowItem>();
             }
 
             string fixedText = "";
@@ -5081,115 +3974,86 @@ namespace DlcvModules
                 fixedText = ftObj.ToString() ?? "";
             }
 
-            var groupMaps = new List<Dictionary<string, JObject>>();
-            foreach (var g in groups)
+            var otherLookups = new List<FlowResultLookup>();
+            foreach (var ch in ExtraInputsIn)
             {
-                groupMaps.Add(BuildUidToResultMap(g.Item1, g.Item2));
+                if (ch == null) continue;
+                otherLookups.Add(LookupResults(
+                    ch.ResultList ?? new JArray(),
+                    ch.ImageList ?? new List<ModuleImage>(),
+                    allowParent: false,
+                    allowLegacyFallback: false));
             }
+            if (otherLookups.Count == 0) return items;
 
-            var outResults = new JArray();
-            foreach (var token in baseResults)
+            var outItems = new List<FlowItem>(items.Count);
+            foreach (var item in items)
             {
-                var entry = token as JObject;
-                if (entry == null)
+                if (!item.HasLocalEntry)
                 {
-                    outResults.Add(token);
+                    outItems.Add(item);
                     continue;
                 }
 
-                var typeStr = entry.Value<string>("type") ?? string.Empty;
-                if (!string.Equals(typeStr, "local", StringComparison.OrdinalIgnoreCase))
-                {
-                    outResults.Add(entry);
-                    continue;
-                }
-
-                string baseLabel = ExtractFirstCategoryName(entry);
+                string baseLabel = ExtractFirstCategoryName(item.RawEntry);
                 if (string.IsNullOrEmpty(baseLabel))
                 {
-                    outResults.Add(entry);
-                    continue;
-                }
-
-                string entryUid = null;
-                int idx = entry["index"] != null ? (entry["index"].Value<int?>() ?? -1) : -1;
-                if (idx >= 0 && idx < baseImages.Count)
-                {
-                    entryUid = baseImages[idx].UniqueId;
-                }
-
-                if (string.IsNullOrEmpty(entryUid))
-                {
-                    outResults.Add(entry);
+                    outItems.Add(item);
                     continue;
                 }
 
                 var suffixes = new List<string>();
-                for (int i = 1; i < groupMaps.Count; i++)
+                for (int i = 0; i < otherLookups.Count; i++)
                 {
-                    if (groupMaps[i].TryGetValue(entryUid, out JObject otherEntry))
+                    var matched = otherLookups[i].MatchEntries(item);
+                    for (int mi = 0; mi < matched.Count; mi++)
                     {
-                        string suffix = ExtractFirstCategoryName(otherEntry);
+                        string suffix = ExtractFirstCategoryName(matched[mi]);
                         if (!string.IsNullOrEmpty(suffix))
                         {
                             suffixes.Add(suffix);
+                            break;
                         }
                     }
                 }
 
                 if (suffixes.Count == 0)
                 {
-                    outResults.Add(entry);
+                    outItems.Add(item);
                     continue;
                 }
 
                 string mergedLabel = MergeCategoryNames(baseLabel, suffixes, fixedText);
-
                 bool changed = false;
-                var entryCopy = (JObject)entry.DeepClone();
-
-                if (entry["category_name"] != null && entry["category_name"].Type == JTokenType.String)
+                JObject metaUpdates = null;
+                if (item.RawEntry != null && item.RawEntry["category_name"] != null &&
+                    item.RawEntry["category_name"].Type == JTokenType.String)
                 {
-                    entryCopy["category_name"] = mergedLabel;
+                    metaUpdates = new JObject { ["category_name"] = mergedLabel };
                     changed = true;
                 }
 
-                var sampleResults = entry["sample_results"] as JArray;
-                if (sampleResults != null)
+                var newDets = new List<JToken>(item.Results.Count);
+                for (int di = 0; di < item.Results.Count; di++)
                 {
-                    bool sampleChanged = false;
-                    var newSampleResults = new JArray();
-                    foreach (var detToken in sampleResults)
+                    var det = item.Results[di] as JObject;
+                    if (det != null && det["category_name"] != null && det["category_name"].Type == JTokenType.String)
                     {
-                        var det = detToken as JObject;
-                        if (det == null)
-                        {
-                            newSampleResults.Add(detToken);
-                            continue;
-                        }
-                        if (det["category_name"] != null && det["category_name"].Type == JTokenType.String)
-                        {
-                            var detCopy = (JObject)det.DeepClone();
-                            detCopy["category_name"] = mergedLabel;
-                            newSampleResults.Add(detCopy);
-                            sampleChanged = true;
-                        }
-                        else
-                        {
-                            newSampleResults.Add(det);
-                        }
-                    }
-                    if (sampleChanged)
-                    {
-                        entryCopy["sample_results"] = newSampleResults;
+                        var detCopy = (JObject)det.DeepClone();
+                        detCopy["category_name"] = mergedLabel;
+                        newDets.Add(detCopy);
                         changed = true;
+                    }
+                    else
+                    {
+                        newDets.Add(item.Results[di]);
                     }
                 }
 
-                outResults.Add(changed ? (JToken)entryCopy : entry);
+                outItems.Add(changed ? item.WithResults(newDets, metaUpdates) : item);
             }
 
-            return new ModuleIO(baseImages, outResults);
+            return outItems;
         }
 
         private static string ExtractFirstCategoryName(JObject entry)
@@ -5219,55 +4083,6 @@ namespace DlcvModules
             if (token == null || token.Type != JTokenType.String) return null;
             string value = token.Value<string>();
             return string.IsNullOrWhiteSpace(value) ? null : value;
-        }
-
-        private static Dictionary<string, JObject> BuildUidToResultMap(List<ModuleImage> images, JArray results)
-        {
-            var uidToEntry = new Dictionary<string, JObject>();
-
-            var indexToUid = new Dictionary<int, string>();
-            var originToUid = new Dictionary<int, string>();
-            for (int i = 0; i < images.Count; i++)
-            {
-                string uid = images[i].UniqueId;
-                if (!string.IsNullOrEmpty(uid))
-                {
-                    indexToUid[i] = uid;
-                    originToUid[images[i].OriginalIndex] = uid;
-                }
-            }
-
-            foreach (var token in results)
-            {
-                var entry = token as JObject;
-                if (entry == null) continue;
-                var typeStr = entry.Value<string>("type") ?? string.Empty;
-                if (!string.Equals(typeStr, "local", StringComparison.OrdinalIgnoreCase)) continue;
-
-                string matchedUid = null;
-
-                int idx = entry["index"] != null ? (entry["index"].Value<int?>() ?? -1) : -1;
-                if (idx >= 0 && indexToUid.TryGetValue(idx, out string uid1))
-                {
-                    matchedUid = uid1;
-                }
-
-                if (matchedUid == null)
-                {
-                    int oidx = entry["origin_index"] != null ? (entry["origin_index"].Value<int?>() ?? -1) : -1;
-                    if (oidx >= 0 && originToUid.TryGetValue(oidx, out string uid2))
-                    {
-                        matchedUid = uid2;
-                    }
-                }
-
-                if (!string.IsNullOrEmpty(matchedUid) && !uidToEntry.ContainsKey(matchedUid))
-                {
-                    uidToEntry[matchedUid] = entry;
-                }
-            }
-
-            return uidToEntry;
         }
 
         private static string MergeCategoryNames(string baseName, List<string> suffixes, string fixedText)
