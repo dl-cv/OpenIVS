@@ -66,6 +66,7 @@
     <ClCompile Include="main.cpp"><AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions></ClCompile>
     <ClCompile Include="AlgorithmModulesSelfTest.cpp" />
     <ClCompile Include="..\common\NativeSharedIndexTestHelper.cpp" />
+    <ClCompile Include="..\..\dlcv_infer_cpp\flow\FlowIndex.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\CurveTextAffineModule.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\ImageGenerationModule.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\ImageRotateByClsModule.cpp" />

@@ -567,8 +567,10 @@ auto nodes = dlcv_infer::Model::GetLastFlowNodeTimings();
 | 入口与外部绑定 | `dlcv_infer.cpp` | `Model`、`Utils`、底层 `dlcv_infer.dll` 绑定、DVS 归档解包、普通模型与 Flow 结果转换 |
 | 入口与外部绑定 | `dlcv_infer_c_api.cpp` | C 接口导出、C 结构转换、模型表管理与结果释放 |
 | 入口与外部绑定 | `dlcv_sntl_admin.cpp` | 加密狗管理 DLL 绑定、XML 转 JSON、设备与特性查询 |
+| Flow 执行框架 | `flow/FlowIndex.h` / `FlowIndex.cpp` | 唯一图像编号、轻量血缘关系表 `FlowRelations`、`ChannelMatcher`、`FlowItem`、`FlowResultLookup` |
 | Flow 执行框架 | `flow/GraphExecutor.cpp` | 节点排序、连接路由、属性覆盖、标量端口写入、节点计时 |
 | Flow 执行框架 | `flow/FlowGraphModel.cpp` | Flow JSON 加载、`model/*` 预加载、执行上下文初始化、前端结果聚合 |
+| Flow 节点公共辅助 | `flow/modules/FlowModuleHelpers.h` | 跨流程模块共用的 JSON、属性读取与几何变换内联辅助函数 |
 | Flow 节点实现 | `flow/modules/InputModules.cpp` | 输入图像读取、前端图像接入、测试结果构造 |
 | Flow 节点实现 | `flow/modules/ModelModules.cpp` | `model/*` 节点、模型池、批量推理调用 |
 | Flow 节点实现 | `flow/modules/OutputModules.cpp` | 图片保存、预览透传、`return_json` 前端结果回写 |

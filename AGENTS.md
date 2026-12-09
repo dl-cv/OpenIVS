@@ -21,3 +21,4 @@
 - **双 DLL 与共享索引**：首次普通模型按 `dog_provider` 选定默认库（`dlcv_infer.dll` 或 `dlcv_infer_v.dll`）后不切换，后续模型仍逐个查授权；两 DLL 模型表不互通。共享 `model_index` 固定 5 个接口（`dlcv_register_dvs_model`、`dlcv_get_dvs_model`、`dlcv_get_index_type`、`dlcv_bind_index`、`dlcv_get_all_models`），释放不重置计数器。
 - **图像与结果**：调用方负责 `BGR/BGRA → RGB`；API 层只按期望通道（1/3）做最小规整与 `CV_8U` 位深统一；均值与中值仅存于 `extra_info`；C 动态内存由 `dlcv_infer_cpp_free_model_result_c` 释放；C++ 优先用 `std::wstring` 路径，`std::string` 须为 GBK/本地 ANSI。
 - **多端同步**：修改结果字段、预处理（`dlcv_infer.cpp` / `Model.cs`）、参数 JSON 或可视化规则时同步核对 C++、C、C# 及 `docs/` 文档。底层推理库位于 `C:\dlcv\Lib\site-packages\dlcvpro_infer\dlcv_infer.dll`（或 `dlcv_infer_v.dll`）；Linux Sentinel 查询固定查 `/usr/local/dlcv/lib/libsntl_adminapi.so`。
+- **流程索引与模块分组**：新增或改造流程模块须遵循 [模块、流程与模型推理标准文档](docs/模块、流程与模型推理标准文档.md) 第 9 节，统一通过 `DeriveCrop` / `DeriveTransform`、`ProcessItems`（`FlowItem`）与 `FlowResultLookup` / `LookupResults` 关联图像与结果，保持 `OriginalIndex`/`origin_index` 只读，禁止复制手写手工索引或 `transform` 匹配逻辑，并按职责放入对应分组或独立模块文件。
