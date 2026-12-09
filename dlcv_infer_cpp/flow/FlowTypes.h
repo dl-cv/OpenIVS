@@ -186,22 +186,123 @@ struct ModuleImage final {
     /// 用于合并结果时按“同一包装器”去重，与 C# 侧 ModuleImage 引用相等的语义一致。
     std::uint64_t InstanceId = 0;
 
+    /// 全局唯一图像帧编号（严格单调递增正整数），派生新图时重新分配，透传复制时保持不变。
+    std::int64_t ImageId = 0;
+    /// 直接父图编号；原始输入图与无父图场景为 0。
+    std::int64_t ParentImageId = 0;
+    /// 目标实体编号：裁剪产生独立目标（默认等于 ImageId）；翻转/缩放/旋转/矫正共享父图目标编号。
+    std::int64_t TargetId = 0;
+
     static std::uint64_t NextInstanceId() {
         static std::atomic<std::uint64_t> counter{1};
         return counter.fetch_add(1, std::memory_order_relaxed);
     }
 
-    ModuleImage() : InstanceId(NextInstanceId()) {}
-    ModuleImage(const cv::Mat& imageObject, const cv::Mat& originalImage, const TransformationState& ts, int originalIndex = 0)
-        : ImageObject(imageObject), OriginalImage(originalImage.empty() ? imageObject : originalImage), TransformState(ts), OriginalIndex(originalIndex), InstanceId(NextInstanceId()) {}
-    ModuleImage(const cv::Mat& imageObject, const cv::Mat& originalImage, const TransformationState& ts, int originalIndex, const std::string& uniqueId)
-        : ImageObject(imageObject), OriginalImage(originalImage.empty() ? imageObject : originalImage), TransformState(ts), OriginalIndex(originalIndex), UniqueId(uniqueId), InstanceId(NextInstanceId()) {}
+    static std::int64_t AllocateImageId() {
+        static std::atomic<std::int64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    ModuleImage()
+        : InstanceId(NextInstanceId()),
+          ImageId(AllocateImageId()),
+          ParentImageId(0),
+          TargetId(ImageId) {}
+
+    ModuleImage(const cv::Mat& imageObject,
+                const cv::Mat& originalImage,
+                const TransformationState& ts,
+                int originalIndex = 0)
+        : ImageObject(imageObject),
+          OriginalImage(originalImage.empty() ? imageObject : originalImage),
+          TransformState(ts),
+          OriginalIndex(originalIndex),
+          InstanceId(NextInstanceId()),
+          ImageId(AllocateImageId()),
+          ParentImageId(0),
+          TargetId(ImageId) {}
+
+    ModuleImage(const cv::Mat& imageObject,
+                const cv::Mat& originalImage,
+                const TransformationState& ts,
+                int originalIndex,
+                const std::string& uniqueId)
+        : ImageObject(imageObject),
+          OriginalImage(originalImage.empty() ? imageObject : originalImage),
+          TransformState(ts),
+          OriginalIndex(originalIndex),
+          UniqueId(uniqueId),
+          InstanceId(NextInstanceId()),
+          ImageId(AllocateImageId()),
+          ParentImageId(0),
+          TargetId(ImageId) {}
+
+    ModuleImage(const cv::Mat& imageObject,
+                const cv::Mat& originalImage,
+                const TransformationState& ts,
+                int originalIndex,
+                const std::string& uniqueId,
+                std::int64_t parentImageId,
+                std::int64_t targetId)
+        : ImageObject(imageObject),
+          OriginalImage(originalImage.empty() ? imageObject : originalImage),
+          TransformState(ts),
+          OriginalIndex(originalIndex),
+          UniqueId(uniqueId),
+          InstanceId(NextInstanceId()),
+          ImageId(AllocateImageId()),
+          ParentImageId(parentImageId > 0 ? parentImageId : 0),
+          TargetId(targetId > 0 ? targetId : ImageId) {}
+
+    /// 派生裁剪子图：生成新的独立 ImageId 与 TargetId，并记录 ParentImageId。
+    ModuleImage DeriveCrop(const cv::Mat& imageObject,
+                           const TransformationState& transformState,
+                           const std::string& uniqueId = std::string(),
+                           const cv::Mat& originalImage = cv::Mat()) const {
+        const cv::Mat& orig = !originalImage.empty()
+            ? originalImage
+            : (OriginalImage.empty() ? ImageObject : OriginalImage);
+        return ModuleImage(
+            imageObject,
+            orig,
+            transformState,
+            OriginalIndex,
+            uniqueId,
+            ImageId,
+            0);
+    }
+
+    /// 派生一对一几何变换图：生成新的 ImageId，共享当前 TargetId 与 ParentImageId。
+    ModuleImage DeriveTransform(const cv::Mat& imageObject,
+                                const TransformationState& transformState,
+                                bool copyAffine = false,
+                                const std::string& uniqueId = std::string(),
+                                const cv::Mat& originalImage = cv::Mat()) const {
+        const cv::Mat& orig = !originalImage.empty()
+            ? originalImage
+            : (OriginalImage.empty() ? ImageObject : OriginalImage);
+        const std::string effectiveUniqueId = uniqueId.empty() ? UniqueId : uniqueId;
+        const std::int64_t inheritedTargetId = TargetId > 0 ? TargetId : ImageId;
+        ModuleImage child(
+            imageObject,
+            orig,
+            transformState,
+            OriginalIndex,
+            effectiveUniqueId,
+            ParentImageId,
+            inheritedTargetId);
+        if (copyAffine && !AffineImage.empty()) {
+            child.AffineImage = AffineImage;
+        }
+        return child;
+    }
 
     const cv::Mat& GetImage() const { return ImageObject; }
 
     Json ToMeta() const {
         Json m = Json::object();
         m["origin_index"] = OriginalIndex;
+        if (ImageId > 0) m["image_id"] = ImageId;
         if (!UniqueId.empty()) m["unique_id"] = UniqueId;
         m["transform"] = TransformState.ToJson();
         return m;

@@ -518,6 +518,7 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
     };
 
     const size_t n = plan.Nodes.size();
+    auto flowRelations = FlowRelations::GetFromContext(ctx);
     std::vector<bool> nodeExecuted(n, false);
     std::vector<NodeExecOutput> nodeExecOutputs(n);
     std::vector<std::map<int, Json>> nodeScalars(n);
@@ -643,6 +644,10 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
         NodeExecOutput nodeOut;
         nodeOut.Main = ModuleChannel(std::move(io.ImageList), std::move(io.ResultList), std::move(io.TemplateList));
         nodeOut.Extra = runMultiLaneModel ? std::move(extraLanes) : std::move(module->ExtraOutputs);
+        flowRelations->StampChannelOutputs(nodeOut.Main.ImageList, nodeOut.Main.ResultList, false);
+        for (auto& extraCh : nodeOut.Extra) {
+            flowRelations->StampChannelOutputs(extraCh.ImageList, extraCh.ResultList, false);
+        }
         nodeExecOutputs[i] = std::move(nodeOut);
         nodeExecuted[i] = true;
 

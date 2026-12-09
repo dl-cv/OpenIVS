@@ -55,6 +55,7 @@
     <ClInclude Include="flow\FlowGraphModel.h"><Filter>头文件\flow</Filter></ClInclude>
     <ClInclude Include="flow\FlowPayloadTypes.h"><Filter>头文件\flow</Filter></ClInclude>
     <ClInclude Include="flow\FlowTypes.h"><Filter>头文件\flow</Filter></ClInclude>
+    <ClInclude Include="flow\FlowIndex.h"><Filter>头文件\flow</Filter></ClInclude>
     <ClInclude Include="flow\GraphExecutor.h"><Filter>头文件\flow</Filter></ClInclude>
     <ClInclude Include="flow\ModuleRegistry.h"><Filter>头文件\flow</Filter></ClInclude>
     <ClInclude Include="flow\modules\ModelModules.h"><Filter>头文件\flow\modules</Filter></ClInclude>

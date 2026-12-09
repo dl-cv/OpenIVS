@@ -198,6 +198,7 @@
     <ClInclude Include="flow\ExecutionContext.h" />
     <ClInclude Include="flow\FlowPayloadTypes.h" />
     <ClInclude Include="flow\FlowTypes.h" />
+    <ClInclude Include="flow\FlowIndex.h" />
     <ClInclude Include="flow\BaseModule.h" />
     <ClInclude Include="flow\ModuleRegistry.h" />
     <ClInclude Include="flow\GraphExecutor.h" />

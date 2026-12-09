@@ -200,87 +200,6 @@ static bool TryReadBboxXywh(const Json& det, double& x, double& y, double& w, do
 
 // ---- sliding_merge helpers（对齐 DlcvCsharpApi/SlidingMerge.cs）----
 
-static std::string Round6Sliding(double v) {
-    if (std::isnan(v) || std::isinf(v)) return "0";
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(6) << v;
-    std::string s = oss.str();
-    while (!s.empty() && s.back() == '0') s.pop_back();
-    if (!s.empty() && s.back() == '.') s.pop_back();
-    return s.empty() ? "0" : s;
-}
-
-static bool TryReadAffine2x3FromTransformJson(const Json& transformObj, std::array<double, 6>& outAffine) {
-    try {
-        if (transformObj.contains("affine_2x3") && transformObj.at("affine_2x3").is_array() &&
-            transformObj.at("affine_2x3").size() >= 6) {
-            const Json& a23 = transformObj.at("affine_2x3");
-            for (int i = 0; i < 6; i++) {
-                if (!TryReadDoubleToken(a23.at(static_cast<size_t>(i)), outAffine[static_cast<size_t>(i)])) return false;
-            }
-            return true;
-        }
-    } catch (...) {}
-    return false;
-}
-
-static std::string SerializeTransformStateSig(const TransformationState& st) {
-    if (st.AffineMatrix2x3.size() < 6) return std::string();
-    int cbx = 0, cby = 0, cbw = 0, cbh = 0;
-    if (st.CropBox.size() >= 4) {
-        cbx = st.CropBox[0];
-        cby = st.CropBox[1];
-        cbw = st.CropBox[2];
-        cbh = st.CropBox[3];
-    }
-    int outW = 0, outH = 0;
-    if (st.OutputSize.size() >= 2) {
-        outW = st.OutputSize[0];
-        outH = st.OutputSize[1];
-    }
-    const std::vector<double>& a = st.AffineMatrix2x3;
-    std::ostringstream oss;
-    oss << "cb:" << cbx << "," << cby << "," << cbw << "," << cbh
-        << "|os:" << outW << "," << outH
-        << "|ori:" << st.OriginalWidth << "," << st.OriginalHeight
-        << "|A:" << Round6Sliding(a[0]) << "," << Round6Sliding(a[1]) << "," << Round6Sliding(a[2]) << ","
-        << Round6Sliding(a[3]) << "," << Round6Sliding(a[4]) << "," << Round6Sliding(a[5]);
-    return oss.str();
-}
-
-static std::string SerializeTransformJsonSig(const Json& transformObj) {
-    if (!transformObj.is_object()) return std::string();
-    try {
-        int cbx = 0, cby = 0, cbw = 0, cbh = 0;
-        if (transformObj.contains("crop_box") && transformObj.at("crop_box").is_array() &&
-            transformObj.at("crop_box").size() >= 4) {
-            cbx = transformObj.at("crop_box").at(0).get<int>();
-            cby = transformObj.at("crop_box").at(1).get<int>();
-            cbw = transformObj.at("crop_box").at(2).get<int>();
-            cbh = transformObj.at("crop_box").at(3).get<int>();
-        }
-        int outW = 0, outH = 0;
-        if (transformObj.contains("output_size") && transformObj.at("output_size").is_array() &&
-            transformObj.at("output_size").size() >= 2) {
-            outW = transformObj.at("output_size").at(0).get<int>();
-            outH = transformObj.at("output_size").at(1).get<int>();
-        }
-        int ow = transformObj.value("original_width", 0);
-        int oh = transformObj.value("original_height", 0);
-        std::array<double, 6> affine{};
-        if (!TryReadAffine2x3FromTransformJson(transformObj, affine)) return std::string();
-        std::ostringstream oss;
-        oss << "cb:" << cbx << "," << cby << "," << cbw << "," << cbh
-            << "|os:" << outW << "," << outH
-            << "|ori:" << ow << "," << oh
-            << "|A:" << Round6Sliding(affine[0]) << "," << Round6Sliding(affine[1]) << "," << Round6Sliding(affine[2]) << ","
-            << Round6Sliding(affine[3]) << "," << Round6Sliding(affine[4]) << "," << Round6Sliding(affine[5]);
-        return oss.str();
-    } catch (...) {
-        return std::string();
-    }
-}
-
 static int64_t PackWinDet(int winIdx, int detIdx) {
     return (static_cast<int64_t>(static_cast<uint32_t>(winIdx)) << 32) |
            static_cast<uint64_t>(static_cast<uint32_t>(detIdx));
@@ -1058,28 +977,21 @@ public:
                     slidingMeta.W = rect.width;
                     slidingMeta.H = rect.height;
 
-                    ModuleImage childWrap(cropped,
-                                          wrap.OriginalImage.empty() ? mat : wrap.OriginalImage,
-                                          childState,
-                                          wrap.OriginalIndex);
+                    ModuleImage childWrap = wrap.DeriveCrop(cropped, childState);
                     childWrap.SlidingMeta = slidingMeta;
                     outImages.push_back(childWrap);
 
                     if (emitResultEntries) {
-                        Json entry = Json::object();
-                        entry["type"] = "local";
-                        entry["index"] = outIndex;
-                        entry["origin_index"] = wrap.OriginalIndex;
-                        entry["transform"] = childState.ToJson();
-                        entry["sample_results"] = Json::array();
-                        entry["sliding_meta"] = slidingMeta.ToJson();
-                        outResults.push_back(std::move(entry));
+                        const Json extra = Json::object({{"sliding_meta", slidingMeta.ToJson()}});
+                        outResults.push_back(MakeLocalResult(
+                            outIndex, &outImages.back(), Json::array(), nullptr, wrap.OriginalIndex, &extra));
                         outIndex += 1;
                     }
                 }
             }
         }
 
+        GetFlowRelations()->RegisterImages(outImages);
         if (!emitResultEntries) outResults = Json::array();
         return ModuleIO(std::move(outImages), std::move(outResults), Json::array());
     }
@@ -1108,9 +1020,13 @@ public:
         const bool dedupResults = ReadBool("dedup_results", true);
         const std::string taskType = NormalizeTaskType(ReadString("task_type", "auto"));
 
-        std::unordered_map<std::string, std::vector<Json>> transToSamples;
-        std::unordered_map<int, std::vector<Json>> indexToSamples;
-        std::unordered_map<int, std::vector<Json>> originToSamples;
+        auto relations = GetFlowRelations();
+        relations->RegisterImages(wrappers);
+        const ChannelMatcher matcher(wrappers, relations);
+        const bool hasAnyId = matcher.HasAnyIdMatch(inResults);
+
+        const int nWin = static_cast<int>(wrappers.size());
+        std::vector<std::vector<Json>> windowDets(static_cast<size_t>(nWin));
         std::unordered_map<int, ModuleImage::SlidingMetaInfo> indexToSlidingMeta;
         Json otherResults = Json::array();
 
@@ -1127,58 +1043,34 @@ public:
             if (!entry.contains("sample_results") || !entry.at("sample_results").is_array()) continue;
             const Json& dets = entry.at("sample_results");
 
-            const int entryIndex = SafeJsonInt(entry, "index", -1);
+            const bool isFiltered = matcher.IsFilteredOther(entry, hasAnyId);
+            ChannelMatchOptions opts;
+            opts.StrictId = isFiltered;
+            opts.PreferTransform = true;
+            opts.TransformExclusive = true;
+            opts.IndexExclusive = true;
+            opts.FoldIndices = false;
+            opts.AllowOriginFallback = !hasAnyId;
 
-            std::string sig;
-            try {
-                if (entry.contains("transform") && entry.at("transform").is_object()) {
-                    sig = SerializeTransformJsonSig(entry.at("transform"));
-                }
-            } catch (...) { sig.clear(); }
-
-            if (!sig.empty()) {
-                auto& list = transToSamples[sig];
-                for (const auto& s : dets) {
-                    if (s.is_object()) list.push_back(s);
+            const std::vector<int> positions = matcher.MatchPositions(entry, opts);
+            if (!positions.empty()) {
+                for (int pos : positions) {
+                    if (pos < 0 || pos >= nWin) continue;
+                    auto& list = windowDets[static_cast<size_t>(pos)];
+                    for (const auto& s : dets) {
+                        if (s.is_object()) list.push_back(s);
+                    }
                 }
                 continue;
             }
-            if (entryIndex >= 0) {
-                auto& list = indexToSamples[entryIndex];
-                for (const auto& s : dets) {
-                    if (s.is_object()) list.push_back(s);
-                }
-                continue;
-            }
-            const int originIdx = SafeJsonInt(entry, "origin_index", -1);
-            if (originIdx >= 0) {
-                auto& list = originToSamples[originIdx];
-                for (const auto& s : dets) {
-                    if (s.is_object()) list.push_back(s);
-                }
-                continue;
-            }
-            otherResults.push_back(token);
-        }
 
-        const int nWin = static_cast<int>(wrappers.size());
-        std::vector<std::vector<Json>> windowDets(static_cast<size_t>(nWin));
-        for (int i = 0; i < nWin; i++) {
-            const ModuleImage& wrap = wrappers[static_cast<size_t>(i)];
-            std::vector<Json> dets;
-            const std::string ws = SerializeTransformStateSig(wrap.TransformState);
-            if (!ws.empty()) {
-                auto it = transToSamples.find(ws);
-                if (it != transToSamples.end()) dets = it->second;
-            } else {
-                auto itIdx = indexToSamples.find(i);
-                if (itIdx != indexToSamples.end()) dets = itIdx->second;
-                else {
-                    auto itO = originToSamples.find(wrap.OriginalIndex);
-                    if (itO != originToSamples.end()) dets = itO->second;
-                }
+            const bool hasAnyKey = ParseEntryImageId(entry) > 0 ||
+                (entry.contains("transform") && entry.at("transform").is_object() && !entry.at("transform").empty()) ||
+                ParseEntryIndex(entry, -1) >= 0 ||
+                ParseEntryOriginIndex(entry, -1) >= 0;
+            if (!hasAnyKey) {
+                otherResults.push_back(token);
             }
-            windowDets[static_cast<size_t>(i)] = std::move(dets);
         }
 
         bool hasSlidingMeta = false;
@@ -1199,7 +1091,11 @@ public:
             const int oi = wrap.OriginalIndex;
             if (originIdxToImgwrap.find(oi) == originIdxToImgwrap.end()) {
                 TransformationState st(originMat.cols, originMat.rows);
-                originIdxToImgwrap.emplace(oi, ModuleImage(originMat, originMat, st, oi));
+                const std::int64_t inheritedTarget = (wrap.ParentImageId > 0)
+                    ? relations->ResolveTargetId(wrap.ParentImageId)
+                    : 0;
+                originIdxToImgwrap.emplace(
+                    oi, ModuleImage(originMat, originMat, st, oi, std::string(), 0, inheritedTarget));
             }
         }
 
@@ -1223,6 +1119,7 @@ public:
         auto buildOutput = [&](const std::unordered_map<int, std::vector<Json>>& originIdxToItems) {
             std::vector<ModuleImage> outImages;
             Json outRes = Json::array();
+            const Json nullTransform = Json();
             int outIdx = 0;
             for (const auto& kv : originIdxToImgwrap) {
                 outImages.push_back(kv.second);
@@ -1231,15 +1128,11 @@ public:
                 if (it != originIdxToItems.end()) {
                     for (const auto& item : it->second) samples.push_back(item);
                 }
-                Json mergedEntry = Json::object();
-                mergedEntry["type"] = "local";
-                mergedEntry["index"] = outIdx;
-                mergedEntry["origin_index"] = kv.first;
-                mergedEntry["transform"] = nullptr;
-                mergedEntry["sample_results"] = std::move(samples);
-                outRes.push_back(std::move(mergedEntry));
+                outRes.push_back(MakeLocalResult(
+                    outIdx, &outImages.back(), std::move(samples), &nullTransform, kv.first));
                 outIdx += 1;
             }
+            relations->RegisterImages(outImages);
             for (const auto& t : otherResults) outRes.push_back(t);
             return ModuleIO(std::move(outImages), std::move(outRes), Json::array());
         };

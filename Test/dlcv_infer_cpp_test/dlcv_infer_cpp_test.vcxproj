@@ -85,6 +85,7 @@
   <ItemGroup>
     <ClInclude Include="..\common\NativeSharedIndexTestHelper.h" />
     <ClInclude Include="SlidingMergeSelfTest.h" />
+    <ClInclude Include="FlowIndexSelfTest.h" />
     <ClInclude Include="CategoryBlockSelfTest.h" />
     <ClInclude Include="ImageAngleSelfTest.h" />
     <ClInclude Include="AlgorithmModulesSelfTest.h" />

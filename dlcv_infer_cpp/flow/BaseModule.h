@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "flow/ExecutionContext.h"
+#include "flow/FlowIndex.h"
 #include "flow/FlowTypes.h"
 
 namespace dlcv_infer {
@@ -79,9 +80,28 @@ public:
     }
 
     /// <summary>
-    /// 默认透传：不修改图像与结果，模板输出为空数组。
+    /// 可选：基于统一 FlowItem 序列处理，子类覆写 UsesFlowItems() 返回 true 并实现 ProcessItems 即可。
+    /// </summary>
+    virtual bool UsesFlowItems() const { return false; }
+    virtual bool PreserveInputImages() const { return false; }
+    virtual bool IncludeUnmatchedImages() const { return true; }
+
+    virtual std::vector<FlowItem> ProcessItems(const std::vector<FlowItem>& items) {
+        return items;
+    }
+
+    /// <summary>
+    /// 默认透传或自动调度 ProcessItems：不改变原有 Process 签名，兼容所有既有模块。
     /// </summary>
     virtual ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) {
+        if (UsesFlowItems()) {
+            auto relations = GetFlowRelations();
+            relations->RegisterImages(imageList);
+            PackedFlowChannel packed = PackFlowItems(
+                imageList, resultList, relations.get(), IncludeUnmatchedImages());
+            const std::vector<FlowItem> outItems = ProcessItems(packed.Items);
+            return UnpackFlowItems(outItems, &packed, PreserveInputImages(), relations.get());
+        }
         return ModuleIO(imageList, resultList, Json::array());
     }
 
@@ -94,6 +114,54 @@ public:
     }
 
 protected:
+    // ---- FlowIndex helpers ----
+    std::shared_ptr<FlowRelations> GetFlowRelations() const {
+        return FlowRelations::GetFromContext(Context);
+    }
+
+    ChannelMatcher MatchChannel(const std::vector<ModuleImage>& images) const {
+        auto relations = GetFlowRelations();
+        relations->RegisterImages(images);
+        return ChannelMatcher(images, std::move(relations));
+    }
+
+    PackedFlowChannel PackItems(const std::vector<ModuleImage>& images,
+                                const Json& results,
+                                bool includeUnmatchedImages = true,
+                                bool foldIndices = false) const {
+        auto relations = GetFlowRelations();
+        relations->RegisterImages(images);
+        return PackFlowItems(images, results, relations.get(), includeUnmatchedImages, foldIndices);
+    }
+
+    ModuleIO UnpackItems(const std::vector<FlowItem>& items,
+                         const PackedFlowChannel* packed = nullptr,
+                         bool preserveInputImages = false) const {
+        auto relations = GetFlowRelations();
+        return UnpackFlowItems(items, packed, preserveInputImages, relations.get());
+    }
+
+    void SetExtraItems(size_t slotIndex,
+                       const std::vector<FlowItem>& items,
+                       const PackedFlowChannel* packed = nullptr,
+                       bool preserveInputImages = false) {
+        ModuleIO io = UnpackItems(items, packed, preserveInputImages);
+        if (ExtraOutputs.size() <= slotIndex) {
+            ExtraOutputs.resize(slotIndex + 1);
+        }
+        ExtraOutputs[slotIndex] = ModuleChannel(
+            std::move(io.ImageList), std::move(io.ResultList), std::move(io.TemplateList));
+    }
+
+    FlowResultLookup LookupResults(const Json& sourceResults,
+                                   const std::vector<ModuleImage>& sourceImages,
+                                   bool allowParent = true,
+                                   bool allowLegacyFallback = true) const {
+        auto relations = GetFlowRelations();
+        relations->RegisterImages(sourceImages);
+        return FlowResultLookup(sourceResults, sourceImages, std::move(relations), allowParent, allowLegacyFallback);
+    }
+
     // ---- Properties helpers (best-effort) ----
     std::string ReadString(const std::string& key, const std::string& dv) const {
         try {

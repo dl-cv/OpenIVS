@@ -527,11 +527,13 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
         auto combined = merge->Process(images, Json::array({local(Json::array({
             det("Char", 10, 10), det("Char", 20, 10), det("Char", 30, 10)
         }))}));
-        check(combined.ImageList.size() == 1 && combined.ImageList[0].OriginalIndex == 0 &&
+        check(combined.ImageList.size() == 1 && combined.ImageList[0].OriginalIndex == 7 &&
+            combined.ImageList[0].ImageId == images[0].ImageId &&
             images[0].OriginalIndex == 7, "MergeResults shared-source numbering");
         check(combined.ResultList.size() == 3, "MergeResults shared-source result count");
         for (const auto& entry : combined.ResultList)
-            check(entry.at("index") == 0 && entry.at("origin_index") == 0,
+            check(entry.at("index") == 0 && entry.at("origin_index") == 7 &&
+                entry.at("image_id") == images[0].ImageId,
                 "MergeResults shared-source identity");
 
         auto countFactory = ModuleRegistry::Get("post_process/category_count_check");
@@ -555,12 +557,16 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
         distinctMerge->ExtraInputsIn.emplace_back(otherImages, Json::array({local(Json::array({det("B", 13, 14)}))}));
         auto distinctCombined = distinctMerge->Process(images, Json::array({local(Json::array({det("A", 10, 10)}))}));
         check(distinctCombined.ImageList.size() == 2 &&
-            distinctCombined.ImageList[0].OriginalIndex == 0 &&
-            distinctCombined.ImageList[1].OriginalIndex == 1, "distinct-source numbering");
+            distinctCombined.ImageList[0].OriginalIndex == 7 &&
+            distinctCombined.ImageList[1].OriginalIndex == 8 &&
+            distinctCombined.ImageList[0].ImageId == images[0].ImageId &&
+            distinctCombined.ImageList[1].ImageId == otherImages[0].ImageId, "distinct-source numbering");
         check(distinctCombined.ResultList.at(0).at("index") == 0 &&
-            distinctCombined.ResultList.at(0).at("origin_index") == 0 &&
+            distinctCombined.ResultList.at(0).at("origin_index") == 7 &&
+            distinctCombined.ResultList.at(0).at("image_id") == images[0].ImageId &&
             distinctCombined.ResultList.at(1).at("index") == 1 &&
-            distinctCombined.ResultList.at(1).at("origin_index") == 1,
+            distinctCombined.ResultList.at(1).at("origin_index") == 8 &&
+            distinctCombined.ResultList.at(1).at("image_id") == otherImages[0].ImageId,
             "distinct-source result identity");
         for (bool distance : {false, true}) {
             rejects(distance, {}, Json::array({local(Json::array())}), Json::object());

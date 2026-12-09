@@ -124,7 +124,7 @@ cv::Mat FillHoles(const cv::Mat& bin, int fgConn) {
 }
 
 Json MakeEntry(int idx, int origIdx, const ModuleImage& wrap, const Json& samples) {
-    Json e = { {"type", "local"}, {"index", idx}, {"origin_index", origIdx}, {"sample_results", samples}, {"transform", wrap.TransformState.ToJson()} };
+    Json e = MakeLocalResult(idx, &wrap, samples, nullptr, origIdx);
     if (!wrap.UniqueId.empty()) e["unique_id"] = wrap.UniqueId;
     if (wrap.SlidingMeta.Valid) e["sliding_meta"] = wrap.SlidingMeta.ToJson();
     return e;
@@ -186,7 +186,7 @@ public:
 
             cv::Mat binRgb, labels, stats, centroids;
             cv::cvtColor(binary, binRgb, cv::COLOR_GRAY2RGB);
-            binaryImages.emplace_back(binRgb, binRgb, TransformationState(binary.cols, binary.rows), wrap.OriginalIndex);
+            binaryImages.push_back(wrap.DeriveTransform(binRgb, TransformationState(binary.cols, binary.rows), false, wrap.UniqueId, binRgb));
 
             int n = cv::connectedComponentsWithStats(binary, labels, stats, centroids, conn, CV_32S);
             std::vector<BlobItem> cands;

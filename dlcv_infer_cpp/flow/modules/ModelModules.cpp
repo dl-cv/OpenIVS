@@ -722,14 +722,8 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
         const int srcIdx = sourceIndices[static_cast<size_t>(localIdx)];
         const ModuleImage& wrap = wraps[static_cast<size_t>(localIdx)];
         outImages.push_back(images[static_cast<size_t>(srcIdx)]);
-
-        Json entry = Json::object();
-        entry["type"] = "local";
-        entry["index"] = outIndex;
-        entry["origin_index"] = wrap.OriginalIndex;
-        entry["transform"] = wrap.TransformState.ToJson();
-        entry["sample_results"] = sampleByLocal[static_cast<size_t>(localIdx)];
-        outResults.push_back(entry);
+        outResults.push_back(MakeLocalResult(
+            outIndex, &wrap, std::move(sampleByLocal[static_cast<size_t>(localIdx)])));
         outIndex += 1;
     }
 
@@ -787,29 +781,11 @@ ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, cons
 
     ModuleIO baseIo = DetModelModule::Process(inferImages, resultList);
     const int topK = _topK;
-    std::unordered_map<int, std::string> categoryByIndex;
-    if (baseIo.ResultList.is_array()) {
+    if (baseIo.ResultList.is_array() && topK > 0) {
         for (auto& token : baseIo.ResultList) {
             if (!token.is_object()) continue;
-            Json& entry = token;
-            if (!entry.contains("sample_results") || !entry["sample_results"].is_array()) continue;
-            Json& samples = entry["sample_results"];
-            if (topK > 0) KeepTopKByScore(samples, topK);
-
-            std::string categoryName;
-            double bestScore = -std::numeric_limits<double>::infinity();
-            for (const auto& sample : samples) {
-                if (!sample.is_object()) continue;
-                const std::string name = sample.value("category_name", std::string());
-                if (name.empty()) continue;
-                const double score = ReadScoreForSort(sample);
-                if (categoryName.empty() || score > bestScore) {
-                    categoryName = name;
-                    bestScore = score;
-                }
-            }
-            if (!categoryName.empty()) {
-                categoryByIndex[entry.value("index", -1)] = categoryName;
+            if (token.contains("sample_results") && token["sample_results"].is_array()) {
+                KeepTopKByScore(token["sample_results"], topK);
             }
         }
     }
@@ -821,19 +797,21 @@ ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     EnsureBboxForAllSamples(baseIo.ImageList, baseIo.ResultList);
 
     if (resultList.is_array() && !resultList.empty()) {
+        FlowResultLookup clsLookup = LookupResults(baseIo.ResultList, baseIo.ImageList, false, true);
         Json overlaidResults = Json::array();
+        int fallbackIdx = 0;
         for (const auto& token : resultList) {
             Json overlaid = token;
             if (overlaid.is_object() && overlaid.value("type", std::string()) == "local") {
-                const int index = overlaid.value("index", -1);
-                const auto categoryIt = categoryByIndex.find(index);
-                if (categoryIt != categoryByIndex.end()
+                const std::string label = clsLookup.Top1Label(overlaid, &imageList, fallbackIdx);
+                if (!label.empty()
                     && overlaid.contains("sample_results")
                     && overlaid["sample_results"].is_array()) {
                     for (auto& sample : overlaid["sample_results"]) {
-                        if (sample.is_object()) sample["category_name"] = categoryIt->second;
+                        if (sample.is_object()) sample["category_name"] = label;
                     }
                 }
+                fallbackIdx++;
             }
             overlaidResults.push_back(std::move(overlaid));
         }
@@ -858,48 +836,27 @@ ModuleIO OcrModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     ModuleIO baseIo = DetModelModule::Process(inferImages, resultList);
     EnsureBboxForAllSamples(baseIo.ImageList, baseIo.ResultList);
 
-    std::unordered_map<int, std::string> ocrTextByIndex;
-    if (baseIo.ResultList.is_array()) {
-        for (const auto& token : baseIo.ResultList) {
-            if (!token.is_object() || !token.contains("sample_results") || !token.at("sample_results").is_array()) continue;
-
-            std::string bestText;
-            double bestScore = -std::numeric_limits<double>::infinity();
-            for (const auto& sample : token.at("sample_results")) {
-                if (!sample.is_object()) continue;
-                const std::string text = sample.value("category_name", std::string());
-                if (text.empty()) continue;
-                const double score = ReadScoreForSort(sample);
-                if (bestText.empty() || score > bestScore) {
-                    bestText = text;
-                    bestScore = score;
-                }
-            }
-            if (!bestText.empty()) {
-                ocrTextByIndex[token.value("index", -1)] = bestText;
-            }
-        }
-    }
-
     if (useAffineImage) {
         const size_t count = std::min(baseIo.ImageList.size(), imageList.size());
         for (size_t i = 0; i < count; i++) baseIo.ImageList[i] = imageList[i];
     }
 
     if (resultList.is_array() && !resultList.empty()) {
+        FlowResultLookup ocrLookup = LookupResults(baseIo.ResultList, baseIo.ImageList, false, true);
         Json overlaidResults = Json::array();
+        int fallbackIdx = 0;
         for (const auto& token : resultList) {
             Json overlaid = token;
             if (overlaid.is_object() && overlaid.value("type", std::string()) == "local") {
-                const int index = overlaid.value("index", -1);
-                const auto textIt = ocrTextByIndex.find(index);
-                if (textIt != ocrTextByIndex.end()
+                const std::string label = ocrLookup.Top1Label(overlaid, &imageList, fallbackIdx);
+                if (!label.empty()
                     && overlaid.contains("sample_results")
                     && overlaid["sample_results"].is_array()) {
                     for (auto& sample : overlaid["sample_results"]) {
-                        if (sample.is_object()) sample["category_name"] = textIt->second;
+                        if (sample.is_object()) sample["category_name"] = label;
                     }
                 }
+                fallbackIdx++;
             }
             overlaidResults.push_back(std::move(overlaid));
         }

@@ -181,17 +181,9 @@ static bool TryBuildContextBatchImages(
         ModuleImage wrap(mat, mat, st, ctxIndex);
         images.push_back(wrap);
 
-        Json entry = Json::object();
-        entry["type"] = "local";
-        entry["index"] = ctxIndex;
-        entry["origin_index"] = ctxIndex;
-        entry["transform"] = st.ToJson();
-        entry["sample_results"] = Json::array();
-        entry["filename"] = std::string("frontend_mat_") + std::to_string(ctxIndex);
-        if (includeFilepathField) {
-            entry["filepath"] = "";
-        }
-        results.push_back(entry);
+        Json extra = Json::object({{"filename", std::string("frontend_mat_") + std::to_string(ctxIndex)}});
+        if (includeFilepathField) extra["filepath"] = "";
+        results.push_back(MakeLocalResult(ctxIndex, &images.back(), Json::array(), nullptr, ctxIndex, &extra));
         ctxIndex += 1;
     }
 
@@ -225,15 +217,8 @@ public:
                     ModuleImage wrap(frontendMat, frontendMat, st, 0);
                     images.push_back(wrap);
 
-                    Json entry = Json::object();
-                    entry["type"] = "local";
-                    entry["index"] = 0;
-                    entry["origin_index"] = 0;
-                    entry["transform"] = st.ToJson();
-                    entry["sample_results"] = Json::array();
-                    entry["filename"] = "frontend_mat";
-                    entry["filepath"] = "";
-                    results.push_back(entry);
+                    const Json extra = Json::object({{"filename", "frontend_mat"}, {"filepath", ""}});
+                    results.push_back(MakeLocalResult(0, &images.back(), Json::array(), nullptr, 0, &extra));
 
                     try { ScalarOutputsByName["filename"] = "frontend_mat"; } catch (...) {}
                     return ModuleIO(std::move(images), std::move(results), Json::array());
@@ -253,15 +238,8 @@ public:
                 ModuleImage wrap(rgb, rgb, st, index);
                 images.push_back(wrap);
 
-                Json entry = Json::object();
-                entry["type"] = "local";
-                entry["index"] = index;
-                entry["origin_index"] = index;
-                entry["transform"] = st.ToJson();
-                entry["sample_results"] = Json::array();
-                entry["filename"] = GetFileNameWithoutExt(file);
-                entry["filepath"] = file;
-                results.push_back(entry);
+                const Json extra = Json::object({{"filename", GetFileNameWithoutExt(file)}, {"filepath", file}});
+                results.push_back(MakeLocalResult(index, &images.back(), Json::array(), nullptr, index, &extra));
                 index += 1;
             } catch (...) {
                 // skip bad image
@@ -305,14 +283,8 @@ public:
                     ModuleImage wrap(frontendMat, frontendMat, st, 0);
                     images.push_back(wrap);
 
-                    Json entry = Json::object();
-                    entry["type"] = "local";
-                    entry["index"] = 0;
-                    entry["origin_index"] = 0;
-                    entry["transform"] = st.ToJson();
-                    entry["sample_results"] = Json::array();
-                    entry["filename"] = "frontend_mat";
-                    results.push_back(entry);
+                    const Json extra = Json::object({{"filename", "frontend_mat"}});
+                    results.push_back(MakeLocalResult(0, &images.back(), Json::array(), nullptr, 0, &extra));
                     return ModuleIO(std::move(images), std::move(results), Json::array());
                 }
             }
@@ -339,14 +311,8 @@ public:
                 ModuleImage wrap(rgb, rgb, st, 0);
                 images.push_back(wrap);
 
-                Json entry = Json::object();
-                entry["type"] = "local";
-                entry["index"] = 0;
-                entry["origin_index"] = 0;
-                entry["transform"] = st.ToJson();
-                entry["sample_results"] = Json::array();
-                entry["filename"] = path;
-                results.push_back(entry);
+                const Json extra = Json::object({{"filename", path}});
+                results.push_back(MakeLocalResult(0, &images.back(), Json::array(), nullptr, 0, &extra));
             }
         } catch (...) {}
 
@@ -479,15 +445,8 @@ public:
             det["angle"] = -100.0;
         }
 
-        Json entry = Json::object();
-        entry["type"] = "local";
-        entry["originating_module"] = "input/build_results";
-        entry["sample_results"] = Json::array({ det });
-        entry["index"] = 0;
-        entry["origin_index"] = used.OriginalIndex;
-        entry["transform"] = used.TransformState.ToJson();
-
-        outResults.push_back(entry);
+        const Json extra = Json::object({{"originating_module", "input/build_results"}});
+        outResults.push_back(MakeLocalResult(0, &used, Json::array({ det }), nullptr, used.OriginalIndex, &extra));
         return ModuleIO(std::move(outImages), std::move(outResults), Json::array());
     }
 };
