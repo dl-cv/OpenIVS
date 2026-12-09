@@ -3754,8 +3754,9 @@ public:
 
         const Json clsResults = (!ExtraInputsIn.empty() && ExtraInputsIn[0].ResultList.is_array())
             ? ExtraInputsIn[0].ResultList : Json::array();
-        std::map<int, std::string> indexMap, originMap;
-        if (!clsResults.empty()) BuildClsMaps(clsResults, indexMap, originMap);
+        const bool hasCls = !clsResults.empty();
+        ClsMaps clsMaps;
+        if (hasCls) BuildClsMaps(clsResults, clsMaps);
 
         Json outResults = Json::array();
         for (const auto& entry : results) {
@@ -3765,16 +3766,8 @@ public:
                 outResults.push_back(entry);
                 continue;
             }
-            if (!targetSet.empty() && !clsResults.empty()) {
-                const int idx = entry.contains("index") ? SafeInt(entry.at("index"), -1) : -1;
-                const int oidx = entry.contains("origin_index") ? SafeInt(entry.at("origin_index"), -1) : -1;
-                std::string labelKey;
-                auto it = indexMap.find(idx);
-                if (it != indexMap.end()) labelKey = it->second;
-                else {
-                    auto it2 = originMap.find(oidx);
-                    if (it2 != originMap.end()) labelKey = it2->second;
-                }
+            if (!targetSet.empty() && hasCls) {
+                const std::string labelKey = ResolveClsLabel(entry, images, clsMaps);
                 if (labelKey.empty() || targetSet.count(labelKey) == 0) {
                     outResults.push_back(entry);
                     continue;
@@ -3894,7 +3887,90 @@ private:
         } catch (...) { return def; }
     }
 
-    static void BuildClsMaps(const Json& clsResults, std::map<int, std::string>& indexMap, std::map<int, std::string>& originMap) {
+    struct ClsMaps {
+        std::map<int, std::string> indexMap;
+        std::map<int, std::string> originMap;
+        std::map<int, int> originCounts;
+        std::map<int, bool> originHasCrop;
+        std::unordered_map<std::string, std::string> originTransformMap;
+        std::unordered_set<std::string> ambiguousOriginTransforms;
+        std::unordered_map<std::string, std::string> transformMap;
+        std::unordered_set<std::string> ambiguousTransforms;
+        bool hasClsTransform = false;
+    };
+
+    static std::string MakeOriginTransformKey(int originIndex, const std::string& transformSig) {
+        return std::to_string(originIndex) + '\0' + transformSig;
+    }
+
+    static Json NormalizePadTransformJson(const Json& token) {
+        if (token.is_object()) {
+            Json normalized = Json::object();
+            std::vector<std::string> keys;
+            keys.reserve(token.size());
+            for (auto it = token.begin(); it != token.end(); ++it) keys.push_back(it.key());
+            std::sort(keys.begin(), keys.end());
+            for (const auto& k : keys) normalized[k] = NormalizePadTransformJson(token.at(k));
+            return normalized;
+        }
+        if (token.is_array()) {
+            Json normalized = Json::array();
+            for (const auto& item : token) normalized.push_back(NormalizePadTransformJson(item));
+            return normalized;
+        }
+        if (token.is_number_float()) {
+            const double v = token.get<double>();
+            if (!std::isfinite(v)) return Json(nullptr);
+            double r = std::round(v * 1e6) / 1e6;
+            if (r == 0.0) r = 0.0;
+            return Json(r);
+        }
+        return token;
+    }
+
+    static std::string SerializePadTransformKey(const Json& tObj) {
+        if (!tObj.is_object() || tObj.empty()) return std::string();
+        try {
+            return NormalizePadTransformJson(tObj).dump();
+        } catch (...) {
+            return std::string();
+        }
+    }
+
+    static bool HasEffectiveCrop(const Json& transformObj) {
+        if (!transformObj.is_object() || !transformObj.contains("crop_box") || !transformObj.at("crop_box").is_array()) {
+            return false;
+        }
+        const Json& cropBox = transformObj.at("crop_box");
+        if (cropBox.size() < 4) return false;
+        double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
+        if (!SafeDouble(cropBox.at(0), x) || !SafeDouble(cropBox.at(1), y) ||
+            !SafeDouble(cropBox.at(2), w) || !SafeDouble(cropBox.at(3), h) ||
+            w <= 0.0 || h <= 0.0) {
+            return false;
+        }
+        double ow = 0.0, oh = 0.0;
+        bool hasOrig = false;
+        if (transformObj.contains("original_size") && transformObj.at("original_size").is_array() &&
+            transformObj.at("original_size").size() >= 2 &&
+            SafeDouble(transformObj.at("original_size").at(0), ow) &&
+            SafeDouble(transformObj.at("original_size").at(1), oh) &&
+            ow > 0.0 && oh > 0.0) {
+            hasOrig = true;
+        } else if (transformObj.contains("original_width") && transformObj.contains("original_height") &&
+                   SafeDouble(transformObj.at("original_width"), ow) &&
+                   SafeDouble(transformObj.at("original_height"), oh) &&
+                   ow > 0.0 && oh > 0.0) {
+            hasOrig = true;
+        }
+        if (hasOrig && std::abs(x) <= 1e-6 && std::abs(y) <= 1e-6 &&
+            std::abs(w - ow) <= 1e-6 && std::abs(h - oh) <= 1e-6) {
+            return false;
+        }
+        return true;
+    }
+
+    static void BuildClsMaps(const Json& clsResults, ClsMaps& maps) {
         if (!clsResults.is_array()) return;
         for (const auto& entry : clsResults) {
             if (!entry.is_object() || !entry.contains("sample_results") || !entry.at("sample_results").is_array()) continue;
@@ -3910,9 +3986,82 @@ private:
             if (bestKey.empty()) continue;
             const int idx = entry.contains("index") ? SafeInt(entry.at("index"), -1) : -1;
             const int oidx = entry.contains("origin_index") ? SafeInt(entry.at("origin_index"), -1) : -1;
-            if (idx >= 0 && indexMap.find(idx) == indexMap.end()) indexMap[idx] = bestKey;
-            if (oidx >= 0 && originMap.find(oidx) == originMap.end()) originMap[oidx] = bestKey;
+            if (idx >= 0 && maps.indexMap.find(idx) == maps.indexMap.end()) maps.indexMap[idx] = bestKey;
+            if (oidx >= 0) {
+                if (maps.originMap.find(oidx) == maps.originMap.end()) maps.originMap[oidx] = bestKey;
+                maps.originCounts[oidx] += 1;
+            }
+            if (entry.contains("transform") && entry.at("transform").is_object()) {
+                const Json& tObj = entry.at("transform");
+                const std::string tSig = SerializePadTransformKey(tObj);
+                if (!tSig.empty()) {
+                    maps.hasClsTransform = true;
+                    if (oidx >= 0) {
+                        if (HasEffectiveCrop(tObj)) maps.originHasCrop[oidx] = true;
+                        const std::string otKey = MakeOriginTransformKey(oidx, tSig);
+                        if (maps.ambiguousOriginTransforms.count(otKey) == 0) {
+                            auto it = maps.originTransformMap.find(otKey);
+                            if (it != maps.originTransformMap.end()) {
+                                maps.originTransformMap.erase(it);
+                                maps.ambiguousOriginTransforms.insert(otKey);
+                            } else {
+                                maps.originTransformMap.emplace(otKey, bestKey);
+                            }
+                        }
+                    }
+                    if (maps.ambiguousTransforms.count(tSig) == 0) {
+                        auto it = maps.transformMap.find(tSig);
+                        if (it != maps.transformMap.end()) {
+                            maps.transformMap.erase(it);
+                            maps.ambiguousTransforms.insert(tSig);
+                        } else {
+                            maps.transformMap.emplace(tSig, bestKey);
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    static std::string ResolveClsLabel(const Json& entry, const std::vector<ModuleImage>& images, const ClsMaps& maps) {
+        const int idx = entry.contains("index") ? SafeInt(entry.at("index"), -1) : -1;
+        const int oidx = entry.contains("origin_index") ? SafeInt(entry.at("origin_index"), -1) : -1;
+        std::string tSig;
+        if (entry.contains("transform") && entry.at("transform").is_object()) {
+            tSig = SerializePadTransformKey(entry.at("transform"));
+        }
+        if (tSig.empty() && maps.hasClsTransform && idx >= 0 && static_cast<size_t>(idx) < images.size()) {
+            tSig = SerializePadTransformKey(images[static_cast<size_t>(idx)].TransformState.ToJson());
+        }
+
+        if (maps.hasClsTransform && !tSig.empty()) {
+            if (oidx >= 0) {
+                const std::string otKey = MakeOriginTransformKey(oidx, tSig);
+                auto it = maps.originTransformMap.find(otKey);
+                if (it != maps.originTransformMap.end()) return it->second;
+                if (maps.ambiguousOriginTransforms.count(otKey) == 0) {
+                    auto cntIt = maps.originCounts.find(oidx);
+                    auto cropIt = maps.originHasCrop.find(oidx);
+                    const bool singleUnCropped = (cntIt != maps.originCounts.end() && cntIt->second == 1) &&
+                                                 (cropIt == maps.originHasCrop.end() || !cropIt->second);
+                    if (singleUnCropped) {
+                        auto orgIt = maps.originMap.find(oidx);
+                        if (orgIt != maps.originMap.end()) return orgIt->second;
+                    }
+                    return std::string();
+                }
+            } else {
+                auto it = maps.transformMap.find(tSig);
+                if (it != maps.transformMap.end()) return it->second;
+                if (maps.ambiguousTransforms.count(tSig) == 0) return std::string();
+            }
+        }
+
+        auto it1 = maps.indexMap.find(idx);
+        if (it1 != maps.indexMap.end()) return it1->second;
+        auto it2 = maps.originMap.find(oidx);
+        if (it2 != maps.originMap.end()) return it2->second;
+        return std::string();
     }
 
     static bool ResolveImageSize(const Json& entry, const std::vector<ModuleImage>& images, int& outW, int& outH) {

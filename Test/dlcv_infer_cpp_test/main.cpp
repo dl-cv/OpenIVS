@@ -3390,6 +3390,207 @@ int RunPadPostProcessSelfTest() {
         }
     }
 
+    // 9b. 跨分支 transform 匹配与隔离
+    {
+        auto makeTf = [](int cx, int cy, int cw, int ch, int ow, int oh,
+                         double tx, double ty, bool reverseOrder, bool negZero) -> json {
+            const double z = negZero ? -0.0 : 0.0;
+            if (!reverseOrder) {
+                return json::object({
+                    {"original_width", ow},
+                    {"original_height", oh},
+                    {"crop_box", json::array({cx, cy, cw, ch})},
+                    {"affine_2x3", json::array({1.0, z, tx, z, 1.0, ty})},
+                    {"output_size", json::array({cw, ch})}
+                });
+            }
+            return json::object({
+                {"output_size", json::array({cw, ch})},
+                {"affine_2x3", json::array({1.0, z, tx, z, 1.0, negZero ? -0.0 : ty})},
+                {"crop_box", json::array({cx, cy, cw, ch})},
+                {"original_height", oh},
+                {"original_width", ow}
+            });
+        };
+
+        cv::Mat imgC(100, 100, CV_8UC3, cv::Scalar(0, 0, 0));
+        std::vector<dlcv_infer::flow::ModuleImage> imgsC{
+            dlcv_infer::flow::ModuleImage(imgC, imgC, dlcv_infer::flow::TransformationState(100, 100), 0),
+            dlcv_infer::flow::ModuleImage(imgC, imgC, dlcv_infer::flow::TransformationState(100, 100), 1)
+        };
+
+        // (1) 过滤分流导致 index 重排错位 + 字段顺序与 -0.0 归一差异
+        {
+            auto mod = factory(1, "", json::object(), nullptr);
+            dlcv_infer::flow::ModuleChannel clsChan;
+            clsChan.ImageList = imgsC;
+            clsChan.ResultList = json::array({
+                json::object({
+                    {"type", "local"}, {"index", 0}, {"origin_index", 0},
+                    {"transform", makeTf(0, 0, 100, 100, 300, 300, 0.0, 0.0, false, true)},
+                    {"sample_results", json::array({json::object({{"category_id", 0}, {"category_name", "IC-SOT"}, {"score", 0.99}})})}
+                }),
+                json::object({
+                    {"type", "local"}, {"index", 1}, {"origin_index", 0},
+                    {"transform", makeTf(100, 0, 100, 100, 300, 300, -100.0, 0.0, false, true)},
+                    {"sample_results", json::array({json::object({{"category_id", 1}, {"category_name", "电阻"}, {"score", 0.99}})})}
+                }),
+                json::object({
+                    {"type", "local"}, {"index", 2}, {"origin_index", 0},
+                    {"transform", makeTf(200, 0, 100, 100, 300, 300, -200.0, 0.0, false, false)},
+                    {"sample_results", json::array({json::object({{"category_id", 0}, {"category_name", "IC-SOT"}, {"score", 0.99}})})}
+                })
+            });
+            mod->ExtraInputsIn.push_back(std::move(clsChan));
+            auto ioOut = mod->Process(imgsC, json::array({
+                json::object({
+                    {"type", "local"}, {"index", 0}, {"origin_index", 0},
+                    {"transform", makeTf(100, 0, 100, 100, 300, 300, -100.0, -0.0, true, false)},
+                    {"sample_results", json::array({
+                        MakePadRboxDet("noumenon", 50, 50, 40, 20, 0),
+                        MakePadRboxDet("pad", 24, 50, 12, 22, 0, 0.9, 2)
+                    })}
+                }),
+                json::object({
+                    {"type", "local"}, {"index", 1}, {"origin_index", 0},
+                    {"transform", makeTf(200, 0, 100, 100, 300, 300, -200.0, -0.0, true, true)},
+                    {"sample_results", json::array({
+                        MakePadRboxDet("noumenon", 50, 50, 40, 20, 0),
+                        MakePadRboxDet("pad", 24, 50, 12, 22, 0, 0.9, 2)
+                    })}
+                })
+            }));
+            if (ioOut.ResultList.at(0).at("sample_results").size() != 3 ||
+                ioOut.ResultList.at(1).at("sample_results").size() != 2) {
+                return fail("filtered reindex (origin_index, transform) match failed");
+            }
+        }
+
+        // (2) 裁图级 cls_results 缺失对应 transform 时直接跳过不回退到 index/origin_index
+        {
+            auto mod = factory(1, "", json::object(), nullptr);
+            dlcv_infer::flow::ModuleChannel clsChan;
+            clsChan.ImageList = imgsC;
+            clsChan.ResultList = json::array({
+                json::object({
+                    {"type", "local"}, {"index", 0}, {"origin_index", 0},
+                    {"transform", makeTf(0, 0, 100, 100, 300, 300, 0.0, 0.0, false, false)},
+                    {"sample_results", json::array({json::object({{"category_id", 1}, {"category_name", "电阻"}, {"score", 0.99}})})}
+                })
+            });
+            mod->ExtraInputsIn.push_back(std::move(clsChan));
+            auto ioOut = mod->Process(imgsC, json::array({
+                json::object({
+                    {"type", "local"}, {"index", 0}, {"origin_index", 0},
+                    {"transform", makeTf(100, 100, 100, 100, 300, 300, -100.0, -100.0, false, false)},
+                    {"sample_results", json::array({MakePadRboxDet("noumenon", 50, 50, 40, 20, 0)})}
+                })
+            }));
+            if (ioOut.ResultList.at(0).at("sample_results").size() != 1) {
+                return fail("missing crop transform should skip without index/origin_index fallback");
+            }
+        }
+
+        // (3) 多原图 batch 相同 transform 按 (origin_index, transform) 隔离不串图
+        {
+            auto mod = factory(1, "", json::object(), nullptr);
+            const json sameTf = makeTf(0, 0, 100, 100, 200, 200, 0.0, 0.0, false, false);
+            dlcv_infer::flow::ModuleChannel clsChan;
+            clsChan.ImageList = imgsC;
+            clsChan.ResultList = json::array({
+                json::object({
+                    {"type", "local"}, {"index", 0}, {"origin_index", 0},
+                    {"transform", sameTf},
+                    {"sample_results", json::array({json::object({{"category_id", 0}, {"category_name", "IC-SOT"}, {"score", 0.99}})})}
+                }),
+                json::object({
+                    {"type", "local"}, {"index", 1}, {"origin_index", 1},
+                    {"transform", sameTf},
+                    {"sample_results", json::array({json::object({{"category_id", 1}, {"category_name", "电阻"}, {"score", 0.99}})})}
+                })
+            });
+            mod->ExtraInputsIn.push_back(std::move(clsChan));
+            auto ioOut = mod->Process(imgsC, json::array({
+                json::object({
+                    {"type", "local"}, {"index", 1}, {"origin_index", 0},
+                    {"transform", sameTf},
+                    {"sample_results", json::array({MakePadRboxDet("noumenon", 50, 50, 40, 20, 0)})}
+                }),
+                json::object({
+                    {"type", "local"}, {"index", 0}, {"origin_index", 1},
+                    {"transform", sameTf},
+                    {"sample_results", json::array({MakePadRboxDet("noumenon", 50, 50, 40, 20, 0)})}
+                })
+            }));
+            if (ioOut.ResultList.at(0).at("sample_results").size() != 1 ||
+                ioOut.ResultList.at(1).at("sample_results").size() != 3) {
+                return fail("multi-origin batch same transform isolation failed");
+            }
+        }
+
+        // (4) 整图单条无裁剪分类配合裁图子图主结果可正确继承整图分类
+        {
+            auto mod = factory(1, "", json::object(), nullptr);
+            dlcv_infer::flow::ModuleChannel clsChan;
+            clsChan.ImageList = imgsC;
+            clsChan.ResultList = json::array({
+                json::object({
+                    {"type", "local"}, {"index", 0}, {"origin_index", 0},
+                    {"transform", makeTf(0, 0, 200, 200, 200, 200, 0.0, 0.0, false, false)},
+                    {"sample_results", json::array({json::object({{"category_id", 2}, {"category_name", "电容"}, {"score", 0.99}})})}
+                })
+            });
+            mod->ExtraInputsIn.push_back(std::move(clsChan));
+            auto ioOut = mod->Process(imgsC, json::array({
+                json::object({
+                    {"type", "local"}, {"index", 0}, {"origin_index", 0},
+                    {"transform", makeTf(20, 20, 100, 100, 200, 200, -20.0, -20.0, false, false)},
+                    {"sample_results", json::array({MakePadRboxDet("noumenon", 50, 50, 40, 20, 0)})}
+                })
+            }));
+            if (ioOut.ResultList.at(0).at("sample_results").size() != 3) {
+                return fail("cropped child should inherit single uncropped whole-image cls");
+            }
+        }
+
+        // (5) 同原图同 transform 多副本冲突时退回 index 区分
+        {
+            auto mod = factory(1, "", json::object(), nullptr);
+            const json sameTf = makeTf(0, 0, 100, 100, 200, 200, 0.0, 0.0, false, false);
+            dlcv_infer::flow::ModuleChannel clsChan;
+            clsChan.ImageList = imgsC;
+            clsChan.ResultList = json::array({
+                json::object({
+                    {"type", "local"}, {"index", 0}, {"origin_index", 0},
+                    {"transform", sameTf},
+                    {"sample_results", json::array({json::object({{"category_id", 0}, {"category_name", "IC-SOT"}, {"score", 0.99}})})}
+                }),
+                json::object({
+                    {"type", "local"}, {"index", 1}, {"origin_index", 0},
+                    {"transform", sameTf},
+                    {"sample_results", json::array({json::object({{"category_id", 1}, {"category_name", "电阻"}, {"score", 0.99}})})}
+                })
+            });
+            mod->ExtraInputsIn.push_back(std::move(clsChan));
+            auto ioOut = mod->Process(imgsC, json::array({
+                json::object({
+                    {"type", "local"}, {"index", 0}, {"origin_index", 0},
+                    {"transform", sameTf},
+                    {"sample_results", json::array({MakePadRboxDet("noumenon", 50, 50, 40, 20, 0)})}
+                }),
+                json::object({
+                    {"type", "local"}, {"index", 1}, {"origin_index", 0},
+                    {"transform", sameTf},
+                    {"sample_results", json::array({MakePadRboxDet("noumenon", 50, 50, 40, 20, 0)})}
+                })
+            }));
+            if (ioOut.ResultList.at(0).at("sample_results").size() != 1 ||
+                ioOut.ResultList.at(1).at("sample_results").size() != 3) {
+                return fail("duplicate (origin_index, transform) conflict should fall back to index");
+            }
+        }
+    }
+
     // 10. FlowGraphModel 端到端流程图验证
     const std::string tempDir = BuildTempRectCorrectionDir();
     const std::string flowPath = JoinPathA(tempDir, "pad_post_process_selftest.json");
