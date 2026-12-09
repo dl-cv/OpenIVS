@@ -2065,10 +2065,112 @@ bool RunBBoxIoUDedupKeepStrategyCases(std::string& error) {
     auto confMod = factory(202, "dedup", json::object({{"metric", "iou"}, {"iou_threshold", 0.5}, {"keep_strategy", "high_confidence"}}), nullptr);
     const json inEdge = json::array({{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", json::array({missingScore, boolScore, zeroScore})}}});
     const auto outEdge = confMod->Process({}, inEdge);
-    const json& detsEdge = outEdge.ResultList.at(0).at("sample_results");
+    const json detsEdge = outEdge.ResultList.at(0).at("sample_results");
     if (detsEdge.size() != 1 || std::abs(detsEdge.at(0).at("bbox").at(0).get<double>() - 20.0) > 1e-6) {
         error = "high_confidence missing/bool score ordering failed: " + outEdge.ResultList.dump();
         return false;
+    }
+
+    return true;
+}
+
+bool RunBBoxIoUDedupRotatedCases(std::string& error) {
+    const auto factory = dlcv_infer::flow::ModuleRegistry::Get("post_process/bbox_iou_dedup");
+    if (!factory) {
+        error = "post_process/bbox_iou_dedup module not registered";
+        return false;
+    }
+
+    const double ang45 = 3.14159265358979323846 / 4.0;
+    const double ang30 = 3.14159265358979323846 / 6.0;
+
+    // 1) 相邻倾斜不重叠旋转框（AABB 重叠但真实旋转 IoU = 0）应全部保留
+    {
+        auto mod = factory(301, "dedup", json::object({{"metric", "iou"}}), nullptr);
+        const json inTilted = json::array({{
+            {"type", "local"},
+            {"index", 0},
+            {"origin_index", 0},
+            {"sample_results", json::array({
+                {{"category_id", 1}, {"category_name", "resistor"}, {"score", 0.95}, {"bbox", {150.0, 150.0, 100.0, 24.0, ang45}}},
+                {{"category_id", 1}, {"category_name", "resistor"}, {"score", 0.92}, {"bbox", {150.0 - 30.0 * std::sin(ang45), 150.0 + 30.0 * std::cos(ang45), 100.0, 24.0, ang45}}}
+            })}
+        }});
+        const auto outTilted = mod->Process({}, inTilted);
+        const auto& dets = outTilted.ResultList.at(0).at("sample_results");
+        if (dets.size() != 2) {
+            error = "tilted adjacent rboxes should not be dropped: " + outTilted.ResultList.dump();
+            return false;
+        }
+    }
+
+    // 2) 保留策略：细长倾斜框 (AABB大但area=3200) vs 短粗框 (area=4200)
+    const json slenderA = {{"category_id", 1}, {"category_name", "c"}, {"score", 0.98}, {"bbox", {200.0, 200.0, 160.0, 20.0, ang45}}};
+    const json thickB = {{"category_id", 1}, {"category_name", "c"}, {"score", 0.65}, {"bbox", {200.0, 200.0, 70.0, 60.0, 0.0}}};
+    struct StratCase { const char* s; double expectedScore; };
+    for (const StratCase& sc : std::vector<StratCase>{{"large_area", 0.65}, {"small_area", 0.98}, {"high_confidence", 0.98}}) {
+        auto mod = factory(302, "dedup", json::object({{"metric", "iou"}, {"iou_threshold", 0.2}, {"keep_strategy", sc.s}}), nullptr);
+        const auto o1 = mod->Process({}, json::array({{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", json::array({slenderA, thickB})}}}));
+        const auto o2 = mod->Process({}, json::array({{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", json::array({thickB, slenderA})}}}));
+        const auto& d1 = o1.ResultList.at(0).at("sample_results");
+        const auto& d2 = o2.ResultList.at(0).at("sample_results");
+        if (d1.size() != 1 || d2.size() != 1 ||
+            std::abs(d1.at(0).at("score").get<double>() - sc.expectedScore) > 1e-6 ||
+            std::abs(d2.at(0).at("score").get<double>() - sc.expectedScore) > 1e-6) {
+            error = std::string("rotated keep_strategy failed: ") + sc.s;
+            return false;
+        }
+    }
+
+    // 3) IoS 包含校验
+    {
+        auto mod = factory(303, "dedup", json::object({{"metric", "ios"}, {"iou_threshold", 0.5}, {"keep_strategy", "large_area"}}), nullptr);
+        const json rOuter = {{"category_id", 1}, {"category_name", "c"}, {"score", 0.70}, {"bbox", {200.0, 200.0, 140.0, 100.0, ang30}}};
+        const json rInner = {{"category_id", 1}, {"category_name", "c"}, {"score", 0.95}, {"bbox", {200.0, 200.0, 30.0, 20.0, ang30}}};
+        const auto oIos = mod->Process({}, json::array({{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", json::array({rInner, rOuter})}}}));
+        const auto& dIos = oIos.ResultList.at(0).at("sample_results");
+        if (dIos.size() != 1 || std::abs(dIos.at(0).at("score").get<double>() - 0.70) > 1e-6) {
+            error = "rotated IoS failed";
+            return false;
+        }
+    }
+
+    // 4) cross_model 平移坐标映射
+    {
+        cv::Mat img(400, 400, CV_8UC3, cv::Scalar(0, 0, 0));
+        dlcv_infer::flow::ModuleImage mimg(img, img, dlcv_infer::flow::TransformationState(400, 400), 0);
+        auto mod = factory(304, "dedup", json::object({{"cross_model", true}, {"iou_threshold", 0.2}}), nullptr);
+        const json cropTf = {
+            {"crop_box", {50, 50, 200, 200}},
+            {"affine_matrix", {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}}},
+            {"output_size", {200, 200}}
+        };
+        const json inCm = json::array({
+            {{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"transform", nullptr}, {"sample_results", json::array({{{"category_id", 1}, {"category_name", "A"}, {"score", 0.9}, {"bbox", {150.0, 150.0, 90.0, 30.0, ang30}}}})}},
+            {{"type", "local"}, {"index", 1}, {"origin_index", 0}, {"transform", cropTf}, {"sample_results", json::array({{{"category_id", 1}, {"category_name", "A"}, {"score", 0.7}, {"bbox", {100.0, 100.0, 80.0, 28.0, ang30}}}})}}
+        });
+        const auto oCm = mod->Process({mimg}, inCm);
+        size_t kept = 0;
+        for (const auto& e : oCm.ResultList) kept += e.at("sample_results").size();
+        if (kept != 1) {
+            error = "cross_model rotated dedup failed";
+            return false;
+        }
+    }
+
+    // 5) 4元素旋转框、字典旋转框、与水平框混合及非法框透传
+    {
+        auto mod = factory(305, "dedup", json::object({{"iou_threshold", 0.2}, {"keep_strategy", "large_area"}}), nullptr);
+        const json r4 = {{"category_id", 1}, {"category_name", "A"}, {"score", 0.95}, {"bbox", {200.0, 200.0, 80.0, 30.0}}, {"with_angle", true}, {"angle", 0.0}};
+        const json rDict = {{"category_id", 1}, {"category_name", "A"}, {"score", 0.85}, {"bbox", {{"cx", 200.0}, {"cy", 200.0}, {"w", 75.0}, {"h", 28.0}, {"angle", 0.0}}}};
+        const json hBox = {{"category_id", 1}, {"category_name", "A"}, {"score", 0.80}, {"bbox", {165.0, 188.0, 70.0, 24.0}}};
+        const json badRbox = {{"category_id", 1}, {"category_name", "A"}, {"score", 0.50}, {"bbox", {10.0, 10.0, 0.0, 20.0, 0.0}}};
+        const auto oMix = mod->Process({}, json::array({{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", json::array({r4, rDict, hBox, badRbox})}}}));
+        const auto& dMix = oMix.ResultList.at(0).at("sample_results");
+        if (dMix.size() != 2 || std::abs(dMix.at(0).at("score").get<double>() - 0.95) > 1e-6 || std::abs(dMix.at(1).at("score").get<double>() - 0.50) > 1e-6) {
+            error = "4-elem/dict/mixed/invalid rotated dedup failed";
+            return false;
+        }
     }
 
     return true;
@@ -2085,6 +2187,7 @@ int RunBBoxIoUDedupSelfTest() {
     if (!RunBBoxIoUDedupFlowCase(false, 2, error)) return fail(error);
     if (!RunBBoxIoUDedupNoneVsIdentityCase(error)) return fail(error);
     if (!RunBBoxIoUDedupKeepStrategyCases(error)) return fail(error);
+    if (!RunBBoxIoUDedupRotatedCases(error)) return fail(error);
 
     PrintUtf8Line("bbox_iou_dedup selftest passed");
     return 0;
@@ -6637,6 +6740,15 @@ int wmain(int argc, wchar_t* argv[]) {
             return 1;
         }
         PrintUtf8Line("bbox_iou_dedup strategy selftest passed");
+        return 0;
+    }
+    if (argc >= 2 && std::wstring(argv[1]) == L"bbox-iou-dedup-rotated-selftest") {
+        std::string error;
+        if (!RunBBoxIoUDedupRotatedCases(error)) {
+            PrintUtf8Line("bbox_iou_dedup rotated selftest failed: " + error);
+            return 1;
+        }
+        PrintUtf8Line("bbox_iou_dedup rotated selftest passed");
         return 0;
     }
     if (argc >= 2 && std::wstring(argv[1]) == L"poly-filter-selftest") {

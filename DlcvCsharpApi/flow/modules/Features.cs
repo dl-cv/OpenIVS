@@ -4028,18 +4028,31 @@ namespace DlcvModules
     /// 模块名称：BBox 重叠去重
     /// 对齐 Python: post_process/bbox_iou_dedup
     /// - 仅处理 type == "local" 的条目
-    /// - 从 sample_results 提取 bbox=[x,y,w,h]，内部转换为 xyxy 后按分组与保留策略（keep_strategy）排序去重
+    /// - 支持普通框 bbox=[x,y,w,h]（内部转为 xyxy）、5 元素旋转框 [cx,cy,w,h,angle_rad]、
+    ///   带 with_angle/angle 的 4 元素旋转框及字典 {cx,cy,w,h,angle/theta}，按分组与保留策略（keep_strategy）排序去重
     /// - keep_strategy 支持 large_area（默认，面积大优先）/ small_area（面积小优先）/ high_confidence（置信度高优先）
     /// - metric 支持 iou / ios；per_category 控制是否按类别分别去重
-    /// - cross_model 默认 true：跨不同模型分支按原图指纹分组，并将 bbox 映射到原图坐标比较；false 时按 index/origin_index/transform 严格分组
+    /// - cross_model 默认 true：跨不同模型分支按原图指纹分组，并将框几何映射到原图坐标比较；false 时按 index/origin_index/transform 严格分组
     /// </summary>
     public class BBoxIoUDedup : BaseModule
     {
+        private sealed class BoxGeometry
+        {
+            public bool IsRotated;
+            public double[] Xyxy;
+            public Point2f[] Polygon;
+            public double[] Aabb;
+            public double Area;
+        }
+
         private sealed class Candidate
         {
             public int EntryIndex;
             public int DetIndex;
-            public double[] BBox;
+            public bool IsRotated;
+            public double[] Xyxy;
+            public Point2f[] Polygon;
+            public double[] Aabb;
             public double Area;
             public bool HasScore;
             public double Score;
@@ -4062,7 +4075,7 @@ namespace DlcvModules
             var results = resultList ?? new JArray();
 
             string metric = NormalizeMetric(GetPropertyString("metric", "iou"));
-            double threshold = Clamp01(GetPropertyDouble("iou_threshold", 0.5));
+            double threshold = Clamp01(GetPropertyDouble("iou_threshold", 0.2));
             string keepStrategy = NormalizeKeepStrategy(GetPropertyString("keep_strategy", "large_area"));
             bool perCategory = GetPropertyBool("per_category", true);
             bool crossModel = GetPropertyBool("cross_model", true);
@@ -4106,14 +4119,14 @@ namespace DlcvModules
                     var det = dets[detIdx] as JObject;
                     if (det == null) continue;
 
-                    if (!TryExtractBboxXyxy(det, out double[] bbox)) continue;
+                    if (!TryExtractBoxGeometry(det, out BoxGeometry geom)) continue;
                     if (crossModel)
                     {
-                        bbox = BBoxToGlobalXyxy(bbox, entry["transform"]);
+                        geom = TransformGeometryToGlobal(geom, entry["transform"]);
                     }
 
-                    double area = BBoxArea(bbox);
-                    if (area <= 0.0) continue;
+                    double area = geom.Area;
+                    if (area <= 0.0 || double.IsNaN(area) || double.IsInfinity(area)) continue;
 
                     string groupKey;
                     if (perCategory)
@@ -4137,7 +4150,10 @@ namespace DlcvModules
                     {
                         EntryIndex = entryIdx,
                         DetIndex = detIdx,
-                        BBox = bbox,
+                        IsRotated = geom.IsRotated,
+                        Xyxy = geom.Xyxy,
+                        Polygon = geom.Polygon,
+                        Aabb = geom.Aabb,
                         Area = area,
                         HasScore = hasScore,
                         Score = score
@@ -4174,13 +4190,13 @@ namespace DlcvModules
                     return a.DetIndex.CompareTo(b.DetIndex);
                 });
 
-                var keptBoxes = new List<double[]>();
+                var keptItems = new List<Candidate>();
                 foreach (var item in items)
                 {
                     bool shouldDrop = false;
-                    for (int i = 0; i < keptBoxes.Count; i++)
+                    for (int i = 0; i < keptItems.Count; i++)
                     {
-                        if (IsOverlapExceeded(item.BBox, keptBoxes[i], threshold, metric))
+                        if (IsCandidateOverlapExceeded(item, keptItems[i], threshold, metric))
                         {
                             shouldDrop = true;
                             break;
@@ -4199,7 +4215,7 @@ namespace DlcvModules
                         continue;
                     }
 
-                    keptBoxes.Add(item.BBox);
+                    keptItems.Add(item);
                 }
             }
 
@@ -4539,24 +4555,192 @@ namespace DlcvModules
                 && Math.Abs(affine[5]) < eps;
         }
 
+        private static bool IsFinite(double v)
+        {
+            return !double.IsNaN(v) && !double.IsInfinity(v);
+        }
+
+        private static bool TryReadFiniteDouble(JToken token, out double value)
+        {
+            value = 0.0;
+            if (token == null || token.Type == JTokenType.Null || token.Type == JTokenType.Boolean) return false;
+            try
+            {
+                value = token.Value<double>();
+                return IsFinite(value);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static Point2f[] EnsureClockwise(Point2f[] pts)
+        {
+            if (pts == null || pts.Length != 4) return pts;
+            double signedArea2 = 0.0;
+            for (int i = 0; i < 4; i++)
+            {
+                int j = (i + 1) % 4;
+                signedArea2 += (double)pts[i].X * pts[j].Y - (double)pts[j].X * pts[i].Y;
+            }
+            if (signedArea2 < 0.0)
+            {
+                return new[] { pts[3], pts[2], pts[1], pts[0] };
+            }
+            return pts;
+        }
+
+        private static Point2f[] RBoxToPolygon(double cx, double cy, double w, double h, double angleRad)
+        {
+            double cosA = Math.Cos(angleRad);
+            double sinA = Math.Sin(angleRad);
+            double hw = w * 0.5;
+            double hh = h * 0.5;
+            var pts = new[]
+            {
+                new Point2f((float)(cx - hw * cosA + hh * sinA), (float)(cy - hw * sinA - hh * cosA)),
+                new Point2f((float)(cx + hw * cosA + hh * sinA), (float)(cy + hw * sinA - hh * cosA)),
+                new Point2f((float)(cx + hw * cosA - hh * sinA), (float)(cy + hw * sinA + hh * cosA)),
+                new Point2f((float)(cx - hw * cosA - hh * sinA), (float)(cy - hw * sinA + hh * cosA))
+            };
+            return EnsureClockwise(pts);
+        }
+
+        private static Point2f[] XyxyToPolygon(double[] xyxy)
+        {
+            return new[]
+            {
+                new Point2f((float)xyxy[0], (float)xyxy[1]),
+                new Point2f((float)xyxy[2], (float)xyxy[1]),
+                new Point2f((float)xyxy[2], (float)xyxy[3]),
+                new Point2f((float)xyxy[0], (float)xyxy[3])
+            };
+        }
+
+        private static double[] PolygonAabb(Point2f[] pts)
+        {
+            double minX = pts[0].X;
+            double minY = pts[0].Y;
+            double maxX = pts[0].X;
+            double maxY = pts[0].Y;
+            for (int i = 1; i < pts.Length; i++)
+            {
+                minX = Math.Min(minX, pts[i].X);
+                minY = Math.Min(minY, pts[i].Y);
+                maxX = Math.Max(maxX, pts[i].X);
+                maxY = Math.Max(maxY, pts[i].Y);
+            }
+            return new[] { minX, minY, maxX, maxY };
+        }
+
+        private static bool TryExtractBoxGeometry(JObject det, out BoxGeometry geom)
+        {
+            geom = null;
+            if (det == null) return false;
+            JToken bboxToken = det["bbox"];
+            if (bboxToken is JArray arr)
+            {
+                if (arr.Count == 5)
+                {
+                    if (!TryReadFiniteDouble(arr[0], out double cx) ||
+                        !TryReadFiniteDouble(arr[1], out double cy) ||
+                        !TryReadFiniteDouble(arr[2], out double w) ||
+                        !TryReadFiniteDouble(arr[3], out double h) ||
+                        !TryReadFiniteDouble(arr[4], out double angleRad))
+                    {
+                        return false;
+                    }
+                    if (w <= 0.0 || h <= 0.0) return false;
+                    Point2f[] poly = RBoxToPolygon(cx, cy, w, h, angleRad);
+                    geom = new BoxGeometry
+                    {
+                        IsRotated = true,
+                        Xyxy = null,
+                        Polygon = poly,
+                        Aabb = PolygonAabb(poly),
+                        Area = w * h
+                    };
+                    return true;
+                }
+                if (arr.Count == 4)
+                {
+                    bool withAngle = det["with_angle"]?.Type == JTokenType.Boolean && det["with_angle"].Value<bool>();
+                    if (withAngle && TryReadFiniteDouble(det["angle"], out double angleRad) && angleRad > -99.0)
+                    {
+                        if (!TryReadFiniteDouble(arr[0], out double cx) ||
+                            !TryReadFiniteDouble(arr[1], out double cy) ||
+                            !TryReadFiniteDouble(arr[2], out double w) ||
+                            !TryReadFiniteDouble(arr[3], out double h))
+                        {
+                            return false;
+                        }
+                        if (w <= 0.0 || h <= 0.0) return false;
+                        Point2f[] poly = RBoxToPolygon(cx, cy, w, h, angleRad);
+                        geom = new BoxGeometry
+                        {
+                            IsRotated = true,
+                            Xyxy = null,
+                            Polygon = poly,
+                            Aabb = PolygonAabb(poly),
+                            Area = w * h
+                        };
+                        return true;
+                    }
+                    if (!TryExtractBboxXyxy(det, out double[] xyxy)) return false;
+                    geom = new BoxGeometry
+                    {
+                        IsRotated = false,
+                        Xyxy = xyxy,
+                        Polygon = null,
+                        Aabb = xyxy,
+                        Area = BBoxArea(xyxy)
+                    };
+                    return true;
+                }
+                return false;
+            }
+            if (bboxToken is JObject obj &&
+                obj["cx"] != null && obj["cy"] != null && obj["w"] != null && obj["h"] != null)
+            {
+                if (!TryReadFiniteDouble(obj["cx"], out double cx) ||
+                    !TryReadFiniteDouble(obj["cy"], out double cy) ||
+                    !TryReadFiniteDouble(obj["w"], out double w) ||
+                    !TryReadFiniteDouble(obj["h"], out double h))
+                {
+                    return false;
+                }
+                double angleRad = 0.0;
+                JToken angTok = obj["angle"] ?? obj["theta"];
+                if (angTok != null && angTok.Type != JTokenType.Null)
+                {
+                    if (!TryReadFiniteDouble(angTok, out angleRad)) return false;
+                }
+                if (w <= 0.0 || h <= 0.0) return false;
+                Point2f[] poly = RBoxToPolygon(cx, cy, w, h, angleRad);
+                geom = new BoxGeometry
+                {
+                    IsRotated = true,
+                    Xyxy = null,
+                    Polygon = poly,
+                    Aabb = PolygonAabb(poly),
+                    Area = w * h
+                };
+                return true;
+            }
+            return false;
+        }
+
         private static bool TryExtractBboxXyxy(JObject det, out double[] bbox)
         {
             bbox = null;
             var arr = det["bbox"] as JArray;
             if (arr == null || arr.Count != 4) return false;
 
-            double x;
-            double y;
-            double w;
-            double h;
-            try
-            {
-                x = arr[0].Value<double>();
-                y = arr[1].Value<double>();
-                w = arr[2].Value<double>();
-                h = arr[3].Value<double>();
-            }
-            catch
+            if (!TryReadFiniteDouble(arr[0], out double x) ||
+                !TryReadFiniteDouble(arr[1], out double y) ||
+                !TryReadFiniteDouble(arr[2], out double w) ||
+                !TryReadFiniteDouble(arr[3], out double h))
             {
                 return false;
             }
@@ -4584,21 +4768,43 @@ namespace DlcvModules
             return true;
         }
 
-        private static double[] BBoxToGlobalXyxy(double[] bboxLocal, JToken transformToken)
+        private static BoxGeometry TransformGeometryToGlobal(BoxGeometry geom, JToken transformToken)
         {
-            if (bboxLocal == null || bboxLocal.Length < 4) return bboxLocal;
+            if (geom == null) return null;
             var transform = transformToken as JObject;
-            if (transform == null || IsIdentityTransform(transform)) return bboxLocal;
-            if (!TryBuildCurrentToOriginal(transform, out double[] currentToOriginal)) return bboxLocal;
+            if (transform == null || IsIdentityTransform(transform)) return geom;
+            if (!TryBuildCurrentToOriginal(transform, out double[] t)) return geom;
+
+            bool hasRotOrShear = Math.Abs(t[1]) > 1e-6 || Math.Abs(t[3]) > 1e-6;
+            if (geom.IsRotated || hasRotOrShear)
+            {
+                Point2f[] srcPoly = geom.Polygon ?? XyxyToPolygon(geom.Xyxy);
+                var dstPoly = new Point2f[4];
+                for (int i = 0; i < 4; i++)
+                {
+                    var p = TransformPoint(t, srcPoly[i].X, srcPoly[i].Y);
+                    dstPoly[i] = new Point2f((float)p.Item1, (float)p.Item2);
+                }
+                dstPoly = EnsureClockwise(dstPoly);
+                double area = Cv2.ContourArea(dstPoly);
+                if (area <= 0.0 || !IsFinite(area)) return geom;
+                return new BoxGeometry
+                {
+                    IsRotated = true,
+                    Xyxy = null,
+                    Polygon = dstPoly,
+                    Aabb = PolygonAabb(dstPoly),
+                    Area = area
+                };
+            }
 
             var points = new[]
             {
-                TransformPoint(currentToOriginal, bboxLocal[0], bboxLocal[1]),
-                TransformPoint(currentToOriginal, bboxLocal[2], bboxLocal[1]),
-                TransformPoint(currentToOriginal, bboxLocal[2], bboxLocal[3]),
-                TransformPoint(currentToOriginal, bboxLocal[0], bboxLocal[3])
+                TransformPoint(t, geom.Xyxy[0], geom.Xyxy[1]),
+                TransformPoint(t, geom.Xyxy[2], geom.Xyxy[1]),
+                TransformPoint(t, geom.Xyxy[2], geom.Xyxy[3]),
+                TransformPoint(t, geom.Xyxy[0], geom.Xyxy[3])
             };
-
             double minX = points[0].Item1;
             double minY = points[0].Item2;
             double maxX = points[0].Item1;
@@ -4610,7 +4816,57 @@ namespace DlcvModules
                 maxX = Math.Max(maxX, points[i].Item1);
                 maxY = Math.Max(maxY, points[i].Item2);
             }
-            return new[] { minX, minY, maxX, maxY };
+            var globalXyxy = new[] { minX, minY, maxX, maxY };
+            return new BoxGeometry
+            {
+                IsRotated = false,
+                Xyxy = globalXyxy,
+                Polygon = null,
+                Aabb = globalXyxy,
+                Area = BBoxArea(globalXyxy)
+            };
+        }
+
+        private static bool IsCandidateOverlapExceeded(Candidate cand, Candidate kept, double threshold, string metric)
+        {
+            double[] a1 = cand.Aabb;
+            double[] a2 = kept.Aabb;
+            if (a1[2] <= a2[0] || a2[2] <= a1[0] || a1[3] <= a2[1] || a2[3] <= a1[1])
+            {
+                return false;
+            }
+
+            if (!cand.IsRotated && !kept.IsRotated)
+            {
+                return IsOverlapExceeded(cand.Xyxy, kept.Xyxy, threshold, metric);
+            }
+
+            Point2f[] poly1 = cand.Polygon ?? XyxyToPolygon(cand.Xyxy);
+            Point2f[] poly2 = kept.Polygon ?? XyxyToPolygon(kept.Xyxy);
+            double area1 = cand.Area;
+            double area2 = kept.Area;
+            double minArea = Math.Min(area1, area2);
+            if (minArea <= 0.0) return false;
+
+            double interArea;
+            try
+            {
+                interArea = Cv2.IntersectConvexConvex(poly1, poly2, out Point2f[] _);
+                if (!IsFinite(interArea)) interArea = 0.0;
+                interArea = Math.Max(0.0, Math.Min(interArea, minArea));
+            }
+            catch
+            {
+                return IsOverlapExceeded(a1, a2, threshold, metric);
+            }
+
+            if (metric == "ios")
+            {
+                return (interArea / minArea) > threshold;
+            }
+            double union = area1 + area2 - interArea;
+            if (union <= 0.0) return false;
+            return (interArea / union) > threshold;
         }
 
         private static bool TryBuildCurrentToOriginal(JObject transform, out double[] currentToOriginal)

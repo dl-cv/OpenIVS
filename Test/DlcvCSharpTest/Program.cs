@@ -8005,6 +8005,93 @@ namespace DlcvCSharpTest
                     Console.WriteLine("high_confidence 缺失或 bool 类型 score 排序校验失败");
                     return 1;
                 }
+
+                // 1) 倾斜相邻不重叠 5 元素旋转框（AABB 相交但真实旋转框 IoU=0），应全部保留
+                double ang45 = Math.PI / 4.0;
+                var rbox1 = new JArray(150.0, 150.0, 100.0, 24.0, ang45);
+                var rbox2 = new JArray(150.0 - 30.0 * Math.Sin(ang45), 150.0 + 30.0 * Math.Cos(ang45), 100.0, 24.0, ang45);
+                var tiltedMod = new BBoxIoUDedup(106, properties: new Dictionary<string, object> { ["metric"] = "iou" });
+                var ioTilted = tiltedMod.Process(images, new JArray
+                {
+                    new JObject
+                    {
+                        ["type"] = "local",
+                        ["index"] = 0,
+                        ["origin_index"] = 0,
+                        ["sample_results"] = new JArray
+                        {
+                            new JObject { ["category_id"] = 1, ["category_name"] = "resistor", ["score"] = 0.95, ["bbox"] = rbox1 },
+                            new JObject { ["category_id"] = 1, ["category_name"] = "resistor", ["score"] = 0.92, ["bbox"] = rbox2 }
+                        }
+                    }
+                });
+                if (CountBBoxDedupDetections(ioTilted.ResultList) != 2 || tiltedMod.ScalarOutputsByName["removed_count"].Equals(0) == false)
+                {
+                    Console.WriteLine("倾斜相邻不重叠旋转框不应被误删");
+                    return 1;
+                }
+
+                // 2) 旋转框 IoU/IoS 与 3 种保留策略（细长倾斜框 AABB 大但真实面积小 vs 短粗框真实面积大）
+                var slenderA = new JObject { ["category_id"] = 1, ["category_name"] = "c", ["score"] = 0.98, ["bbox"] = new JArray(200.0, 200.0, 160.0, 20.0, ang45) };
+                var thickB = new JObject { ["category_id"] = 1, ["category_name"] = "c", ["score"] = 0.65, ["bbox"] = new JArray(200.0, 200.0, 70.0, 60.0, 0.0) };
+                foreach (var item in new[] { new { S = "large_area", ExpectedScore = 0.65 }, new { S = "small_area", ExpectedScore = 0.98 }, new { S = "high_confidence", ExpectedScore = 0.98 } })
+                {
+                    var smod = new BBoxIoUDedup(107, properties: new Dictionary<string, object> { ["metric"] = "iou", ["iou_threshold"] = 0.2, ["keep_strategy"] = item.S });
+                    var ioS1 = smod.Process(images, new JArray { new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray { slenderA.DeepClone(), thickB.DeepClone() } } });
+                    var ioS2 = smod.Process(images, new JArray { new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray { thickB.DeepClone(), slenderA.DeepClone() } } });
+                    var d1 = ioS1.ResultList[0]["sample_results"] as JArray;
+                    var d2 = ioS2.ResultList[0]["sample_results"] as JArray;
+                    if (d1 == null || d1.Count != 1 || d2 == null || d2.Count != 1 ||
+                        Math.Abs(d1[0]["score"].Value<double>() - item.ExpectedScore) > 1e-6 ||
+                        Math.Abs(d2[0]["score"].Value<double>() - item.ExpectedScore) > 1e-6)
+                    {
+                        Console.WriteLine($"旋转框保留策略 {item.S} 校验失败");
+                        return 1;
+                    }
+                }
+
+                // IoS 包含校验
+                var rOuter = new JObject { ["category_id"] = 1, ["category_name"] = "c", ["score"] = 0.70, ["bbox"] = new JArray(200.0, 200.0, 140.0, 100.0, Math.PI / 6.0) };
+                var rInner = new JObject { ["category_id"] = 1, ["category_name"] = "c", ["score"] = 0.95, ["bbox"] = new JArray(200.0, 200.0, 30.0, 20.0, Math.PI / 6.0) };
+                var iosMod = new BBoxIoUDedup(108, properties: new Dictionary<string, object> { ["metric"] = "ios", ["iou_threshold"] = 0.5, ["keep_strategy"] = "large_area" });
+                var ioIos = iosMod.Process(images, new JArray { new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray { rInner, rOuter } } });
+                if (CountBBoxDedupDetections(ioIos.ResultList) != 1 || Math.Abs(ioIos.ResultList[0]["sample_results"][0]["score"].Value<double>() - 0.70) > 1e-6)
+                {
+                    Console.WriteLine("旋转框 IoS 去重校验失败");
+                    return 1;
+                }
+
+                // 3) per_category、cross_model 平移坐标映射、4元素旋转框/字典/混合/非法框透传
+                var cropTf = new JObject
+                {
+                    ["crop_box"] = new JArray(50, 50, 200, 200),
+                    ["affine_matrix"] = new JArray { new JArray(1.0, 0.0, 0.0), new JArray(0.0, 1.0, 0.0) },
+                    ["output_size"] = new JArray(200, 200)
+                };
+                var cmMod = new BBoxIoUDedup(109, properties: new Dictionary<string, object> { ["cross_model"] = true, ["iou_threshold"] = 0.2 });
+                var ioCm = cmMod.Process(images, new JArray
+                {
+                    new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["transform"] = null, ["sample_results"] = new JArray { new JObject { ["category_id"] = 1, ["category_name"] = "A", ["score"] = 0.9, ["bbox"] = new JArray(150.0, 150.0, 90.0, 30.0, Math.PI / 6.0) } } },
+                    new JObject { ["type"] = "local", ["index"] = 1, ["origin_index"] = 0, ["transform"] = cropTf, ["sample_results"] = new JArray { new JObject { ["category_id"] = 1, ["category_name"] = "A", ["score"] = 0.7, ["bbox"] = new JArray(100.0, 100.0, 80.0, 28.0, Math.PI / 6.0) } } }
+                });
+                if (CountBBoxDedupDetections(ioCm.ResultList) != 1)
+                {
+                    Console.WriteLine("cross_model 旋转框全局坐标去重校验失败");
+                    return 1;
+                }
+
+                var r4 = new JObject { ["category_id"] = 1, ["category_name"] = "A", ["score"] = 0.95, ["bbox"] = new JArray(200.0, 200.0, 80.0, 30.0), ["with_angle"] = true, ["angle"] = 0.0 };
+                var rDict = new JObject { ["category_id"] = 1, ["category_name"] = "A", ["score"] = 0.85, ["bbox"] = new JObject { ["cx"] = 200.0, ["cy"] = 200.0, ["w"] = 75.0, ["h"] = 28.0, ["angle"] = 0.0 } };
+                var hBox = new JObject { ["category_id"] = 1, ["category_name"] = "A", ["score"] = 0.80, ["bbox"] = new JArray(165.0, 188.0, 70.0, 24.0) };
+                var badRbox = new JObject { ["category_id"] = 1, ["category_name"] = "A", ["score"] = 0.50, ["bbox"] = new JArray(10.0, 10.0, 0.0, 20.0, 0.0) };
+                var mixMod = new BBoxIoUDedup(110, properties: new Dictionary<string, object> { ["iou_threshold"] = 0.2, ["keep_strategy"] = "large_area" });
+                var ioMix = mixMod.Process(images, new JArray { new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray { r4, rDict, hBox, badRbox } } });
+                var detsMix = ioMix.ResultList[0]["sample_results"] as JArray;
+                if (detsMix == null || detsMix.Count != 2 || Math.Abs(detsMix[0]["score"].Value<double>() - 0.95) > 1e-6 || Math.Abs(detsMix[1]["score"].Value<double>() - 0.50) > 1e-6)
+                {
+                    Console.WriteLine("4元素旋转框/字典/混合去重/非法框透传校验失败");
+                    return 1;
+                }
             }
 
             Console.WriteLine("BBOX IoU 去重自测通过");
