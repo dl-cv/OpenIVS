@@ -33,6 +33,7 @@
     <ClCompile Include="dlcv_infer_c_api.cpp"><Filter>源文件</Filter></ClCompile>
     <ClCompile Include="dlcv_sntl_admin.cpp"><Filter>源文件</Filter></ClCompile>
     <ClCompile Include="flow\GraphExecutor.cpp"><Filter>源文件\flow</Filter></ClCompile>
+    <ClCompile Include="flow\FlowIndex.cpp"><Filter>源文件\flow</Filter></ClCompile>
     <ClCompile Include="flow\FlowGraphModel.cpp"><Filter>源文件\flow</Filter></ClCompile>
     <ClCompile Include="flow\modules\ModelModules.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
     <ClCompile Include="flow\modules\CurveTextAffineModule.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>

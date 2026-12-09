@@ -170,6 +170,7 @@
     <ClCompile Include="dlcv_infer_c_api.cpp" />
     <ClCompile Include="dlcv_sntl_admin.cpp" />
     <ClCompile Include="flow\GraphExecutor.cpp" />
+    <ClCompile Include="flow\FlowIndex.cpp" />
     <ClCompile Include="flow\FlowGraphModel.cpp" />
     <ClCompile Include="flow\modules\ModelModules.cpp" />
     <ClCompile Include="flow\modules\CurveTextAffineModule.cpp" />

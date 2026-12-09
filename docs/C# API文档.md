@@ -608,7 +608,7 @@ using (var model = ModelFactory.CreateFromIndex(existingIndex))
 | --- | --- |
 | `DlcvCsharpApi\` | 普通模型与外部绑定层：`Model.cs`、`Utils.cs`、`DataTypes.cs`、`DllLoader.cs`、`sntl_admin_csharp.cs` |
 | `DlcvCsharpApi\flow\` | 流程入口与执行框架：`FlowGraphModel.cs`、`DvsModel.cs`、`GraphExecutor.cs` |
-| `DlcvCsharpApi\flow\runtime\` | 流程运行时公共类型：`ExecutionRuntime.cs`、`ModuleRuntime.cs` |
+| `DlcvCsharpApi\flow\runtime\` | 流程运行时公共类型：`ExecutionRuntime.cs`、`ModuleRuntime.cs`、`FlowIndex.cs` |
 | `DlcvCsharpApi\flow\modules\` | 流程模块实现：`Inputs.cs`、`Models.cs`、`Outputs.cs`、`ImageGeneration.cs`、`ImageRotateByClassification.cs`、`BBoxIoUDedup.cs`、`ImageTransformModules.cs`、`ResultFilterModules.cs`、`MergeModules.cs`、`BoxModules.cs`、`SlidingWindow.cs`、`SlidingMerge.cs`、`PolyFilter.cs`、`ResultFilterRegion.cs`、`ResultCategoryOverride.cs`、`StrokeToPoints.cs`、`Templates.cs`、`Visualize.cs`、`MaskRleUtils.cs` |
 | `DlcvCsharpApi\Properties\` | 程序集元数据：`AssemblyInfo.cs` |
 
