@@ -47,12 +47,50 @@ namespace DlcvModules
 				return _parent[key];
 			}
 
+			public bool AreConnected(Tuple<int, int> a, Tuple<int, int> b)
+			{
+				if (a == null || b == null) return false;
+				if (!_parent.ContainsKey(a) || !_parent.ContainsKey(b)) return false;
+				var ra = Find(a);
+				var rb = Find(b);
+				return ra != null && ra.Equals(rb);
+			}
+
 			public void Union(Tuple<int, int> a, Tuple<int, int> b)
 			{
 				var ra = Find(a);
 				var rb = Find(b);
 				if (ra == null || rb == null || ra.Equals(rb)) return;
 				_parent[rb] = ra;
+			}
+		}
+
+		private sealed class MinAreaDetGeometry
+		{
+			public double[] Rbox;
+			public Point2f[] Hull;
+			public double[] Aabb;
+			public int FgInsideRbox;
+			public bool HasMask;
+			public int GlobalBboxArea;
+		}
+
+		private sealed class AlignedBinMaskInfo : IDisposable
+		{
+			public Mat BinMask;
+			public int FgArea;
+			public int X1;
+			public int Y1;
+			public int X2;
+			public int Y2;
+
+			public void Dispose()
+			{
+				if (BinMask != null)
+				{
+					BinMask.Dispose();
+					BinMask = null;
+				}
 			}
 		}
 
@@ -135,6 +173,7 @@ namespace DlcvModules
 			string maskMergeMode = maskMergeModeRaw == "ios" ? "ios" : "px";
 			double maskIosThreshold = Math.Max(0.0, Math.Min(1.0, ReadDoubleProperty("mask_ios_threshold", 0.5)));
 			int maskOverlapPixels = Math.Max(1, Math.Min(10000, (int)Math.Round(ReadDoubleProperty("mask_overlap_pixels", 1.0))));
+			bool mergeByCategory = ReadBoolProperty("merge_by_category", true);
 			bool dedupResults = ReadBoolProperty("dedup_results", true);
 			string taskType = ReadStringProperty("task_type", "auto").Trim().ToLowerInvariant();
 
@@ -398,8 +437,12 @@ namespace DlcvModules
 					if (det == null) continue;
 					if (mergeMode == "min_area_rect")
 					{
-						var rboxMin = ExtractGlobalMinAreaRBox(det, wrap, t, getDetPoly(winIdx, detIdx, det, wrap));
-						if (rboxMin != null) items.Add(BuildMinAreaRectOutputDet(det, rboxMin, null));
+						var geomMin = ExtractGlobalMinAreaGeometry(det, wrap, t, null, null);
+						if (geomMin == null)
+						{
+							geomMin = ExtractGlobalMinAreaGeometry(det, wrap, t, getDetPoly(winIdx, detIdx, det, wrap), null);
+						}
+						if (geomMin != null && geomMin.Rbox != null) items.Add(BuildMinAreaRectOutputDet(det, geomMin.Rbox, null));
 						continue;
 					}
 					if (IsRotatedDet(det))
@@ -515,54 +558,320 @@ namespace DlcvModules
 
 				if (mergeMode == "min_area_rect")
 				{
-					var rboxCache = new Dictionary<long, double[]>();
-					double[] getDetRbox(int winIdx, int detIdx, JObject detObj)
+					var winValidIndices = new Dictionary<int, List<int>>(idxList.Count);
+					var winGeoms = new Dictionary<int, MinAreaDetGeometry[]>(idxList.Count);
+					var winCatBuckets = new Dictionary<int, Dictionary<int, List<int>>>(idxList.Count);
+					var winIsPureTrans = new Dictionary<int, bool>(idxList.Count);
+					var winTransOffset = new Dictionary<int, Tuple<double, double>>(idxList.Count);
+					var binMaskCache = new Dictionary<long, AlignedBinMaskInfo>();
+
+					using (var erodeKernel2x2 = Cv2.GetStructuringElement(MorphShapes.Ellipse, new Size(2, 2)))
 					{
-						long rkey = DetCacheKey(winIdx, detIdx);
-						if (!rboxCache.TryGetValue(rkey, out double[] rb))
+						try
 						{
-							var wrap = wrappers[winIdx];
-							rb = ExtractGlobalMinAreaRBox(detObj, wrap, getT(wrap), getDetPoly(winIdx, detIdx, detObj, wrap));
-							rboxCache[rkey] = rb;
-						}
-						return rb;
-					}
-
-					foreach (var kv in gridToIdx)
-					{
-						int gx = kv.Key.Item1;
-						int gy = kv.Key.Item2;
-						int curIdx = kv.Value;
-
-						foreach (var nbKey in new[] { Tuple.Create(gx + 1, gy), Tuple.Create(gx, gy + 1) })
-						{
-							if (!gridToIdx.TryGetValue(nbKey, out int nbIdx)) continue;
-							var detsA = windowDets[curIdx];
-							var detsB = windowDets[nbIdx];
-							if (detsA.Count == 0 || detsB.Count == 0) continue;
-
-							for (int ia = 0; ia < detsA.Count; ia++)
+							foreach (int winIdx in idxList)
 							{
-								var da = detsA[ia];
-								var rboxA = getDetRbox(curIdx, ia, da);
-								if (rboxA == null) continue;
+								var wrap = wrappers[winIdx];
+								var t = getT(wrap);
+								bool isPureTrans = IsPureTranslationMatrix(t);
+								double tx = (t != null && t.Length >= 6) ? t[2] : 0.0;
+								double ty = (t != null && t.Length >= 6) ? t[5] : 0.0;
+								winIsPureTrans[winIdx] = isPureTrans;
+								winTransOffset[winIdx] = Tuple.Create(tx, ty);
 
-								for (int ib = 0; ib < detsB.Count; ib++)
+								var detsW = windowDets[winIdx];
+								int nDets = detsW.Count;
+								var geomsW = new MinAreaDetGeometry[nDets];
+								var validW = new List<int>(nDets);
+								Dictionary<int, List<int>> catBuckets = mergeByCategory ? new Dictionary<int, List<int>>() : null;
+
+								for (int detIdx = 0; detIdx < nDets; detIdx++)
 								{
-									var db = detsB[ib];
-									if (!SameCategory(da, db)) continue;
-									var rboxB = getDetRbox(nbIdx, ib, db);
-									if (rboxB == null) continue;
-									if (ComputeRotatedIoU(rboxA, rboxB) > iouTh)
+									var detObj = detsW[detIdx];
+									if (detObj == null) continue;
+									bool hasLocalMask = HasMaskPayload(detObj);
+									Point2f[] polyFb = hasLocalMask ? null : getDetPoly(winIdx, detIdx, detObj, wrap);
+									var geom = ExtractGlobalMinAreaGeometry(detObj, wrap, t, polyFb, erodeKernel2x2);
+									if (geom == null && hasLocalMask)
 									{
-										var uidA = Tuple.Create(curIdx, ia);
-										var uidB = Tuple.Create(nbIdx, ib);
+										polyFb = getDetPoly(winIdx, detIdx, detObj, wrap);
+										geom = ExtractGlobalMinAreaGeometry(detObj, wrap, t, polyFb, erodeKernel2x2);
+									}
+									if (geom == null || geom.Rbox == null || geom.Aabb == null) continue;
+
+									geom.HasMask = hasLocalMask;
+									if (isPureTrans && hasLocalMask && TryGetLocalBboxXywh(detObj, out double lx, out double ly, out double lw, out double lh))
+									{
+										int bwG = (int)Math.Round(lx + lw + tx) - (int)Math.Round(lx + tx);
+										int bhG = (int)Math.Round(ly + lh + ty) - (int)Math.Round(ly + ty);
+										if (bwG > 0 && bhG > 0) geom.GlobalBboxArea = bwG * bhG;
+									}
+
+									geomsW[detIdx] = geom;
+									validW.Add(detIdx);
+
+									if (catBuckets != null)
+									{
+										var cidToken = detObj["category_id"];
+										if (cidToken != null && cidToken.Type != JTokenType.Null)
+										{
+											try
+											{
+												int cid = cidToken.Value<int>();
+												if (!catBuckets.TryGetValue(cid, out List<int> bucket))
+												{
+													bucket = new List<int>();
+													catBuckets[cid] = bucket;
+												}
+												bucket.Add(detIdx);
+											}
+											catch
+											{
+												catBuckets = null;
+											}
+										}
+										else
+										{
+											catBuckets = null;
+										}
+									}
+								}
+
+								winGeoms[winIdx] = geomsW;
+								winValidIndices[winIdx] = validW;
+								winCatBuckets[winIdx] = catBuckets;
+							}
+
+							AlignedBinMaskInfo getAlignedBinMask(int winIdx, int detIdx, JObject detObj)
+							{
+								long key = DetCacheKey(winIdx, detIdx);
+								if (binMaskCache.TryGetValue(key, out AlignedBinMaskInfo cached)) return cached;
+
+								AlignedBinMaskInfo created = null;
+								Mat srcMask = DecodeDetMaskMat(detObj);
+								if (srcMask != null && !srcMask.Empty())
+								{
+									try
+									{
+										int x1i, y1i, x2i, y2i;
+										bool hasBox = false;
+										if (winIsPureTrans[winIdx] && TryGetLocalBboxXywh(detObj, out double lx, out double ly, out double lw, out double lh))
+										{
+											var off = winTransOffset[winIdx];
+											x1i = (int)Math.Round(lx + off.Item1);
+											y1i = (int)Math.Round(ly + off.Item2);
+											x2i = (int)Math.Round(lx + lw + off.Item1);
+											y2i = (int)Math.Round(ly + lh + off.Item2);
+											hasBox = true;
+										}
+										else
+										{
+											var ga = getDetAabb(winIdx, detIdx, detObj, wrappers[winIdx]);
+											if (ga != null && ga.Length >= 4)
+											{
+												x1i = (int)Math.Round(ga[0]);
+												y1i = (int)Math.Round(ga[1]);
+												x2i = (int)Math.Round(ga[2]);
+												y2i = (int)Math.Round(ga[3]);
+												hasBox = true;
+											}
+											else
+											{
+												x1i = y1i = x2i = y2i = 0;
+											}
+										}
+
+										if (hasBox)
+										{
+											int bw = x2i - x1i;
+											int bh = y2i - y1i;
+											if (bw > 0 && bh > 0)
+											{
+												Mat working = srcMask;
+												Mat resized = null;
+												try
+												{
+													if (srcMask.Rows != bh || srcMask.Cols != bw)
+													{
+														resized = new Mat();
+														Cv2.Resize(srcMask, resized, new Size(bw, bh), 0, 0, InterpolationFlags.Linear);
+														working = resized;
+													}
+													var binMask = new Mat();
+													Cv2.Threshold(working, binMask, 127.0, 255.0, ThresholdTypes.Binary);
+													int fgArea = Cv2.CountNonZero(binMask);
+													created = new AlignedBinMaskInfo
+													{
+														BinMask = binMask,
+														FgArea = fgArea,
+														X1 = x1i,
+														Y1 = y1i,
+														X2 = x2i,
+														Y2 = y2i
+													};
+												}
+												finally
+												{
+													if (resized != null) resized.Dispose();
+												}
+											}
+										}
+									}
+									finally
+									{
+										srcMask.Dispose();
+									}
+								}
+
+								binMaskCache[key] = created;
+								return created;
+							}
+
+							bool checkPairMaskIoS(int winA, int detAIdx, JObject detA, int winB, int detBIdx, JObject detB)
+							{
+								var infoA = getAlignedBinMask(winA, detAIdx, detA);
+								var infoB = getAlignedBinMask(winB, detBIdx, detB);
+								if (infoA == null || infoB == null || infoA.BinMask == null || infoB.BinMask == null) return true;
+
+								int smaller = Math.Min(infoA.FgArea, infoB.FgArea);
+								if (smaller <= 0) return false;
+
+								int ix1 = Math.Max(infoA.X1, infoB.X1);
+								int iy1 = Math.Max(infoA.Y1, infoB.Y1);
+								int ix2 = Math.Min(infoA.X2, infoB.X2);
+								int iy2 = Math.Min(infoA.Y2, infoB.Y2);
+								if (ix2 <= ix1 || iy2 <= iy1) return false;
+
+								int aw = ix2 - ix1;
+								int ah = iy2 - iy1;
+								if ((double)aw * ah <= (double)smaller * iouTh) return false;
+
+								int aox = ix1 - infoA.X1;
+								int aoy = iy1 - infoA.Y1;
+								int box = ix1 - infoB.X1;
+								int boy = iy1 - infoB.Y1;
+								if (aox < 0 || aoy < 0 || box < 0 || boy < 0) return false;
+								if (aox + aw > infoA.BinMask.Cols || aoy + ah > infoA.BinMask.Rows) return false;
+								if (box + aw > infoB.BinMask.Cols || boy + ah > infoB.BinMask.Rows) return false;
+
+								int interPx;
+								using (var subA = new Mat(infoA.BinMask, new Rect(aox, aoy, aw, ah)))
+								using (var subB = new Mat(infoB.BinMask, new Rect(box, boy, aw, ah)))
+								using (var overlap = new Mat())
+								{
+									Cv2.BitwiseAnd(subA, subB, overlap);
+									interPx = Cv2.CountNonZero(overlap);
+								}
+								if (interPx <= 0) return false;
+								return ((double)interPx / smaller) > iouTh;
+							}
+
+							void unionOverlappingCandidates(int winA, int winB, List<int> indicesA, List<int> indicesB, bool checkCategory)
+							{
+								if (indicesA == null || indicesB == null || indicesA.Count == 0 || indicesB.Count == 0) return;
+								var detsA = windowDets[winA];
+								var detsB = windowDets[winB];
+								var geomsA = winGeoms[winA];
+								var geomsB = winGeoms[winB];
+								bool bothPureTrans = winIsPureTrans[winA] && winIsPureTrans[winB];
+
+								for (int ka = 0; ka < indicesA.Count; ka++)
+								{
+									int ia = indicesA[ka];
+									var geomA = geomsA[ia];
+									if (geomA == null) continue;
+									var aabbA = geomA.Aabb;
+									double ax1 = aabbA[0], ay1 = aabbA[1], ax2 = aabbA[2], ay2 = aabbA[3];
+									var rboxA = geomA.Rbox;
+									var da = detsA[ia];
+									var uidA = Tuple.Create(winA, ia);
+
+									for (int kb = 0; kb < indicesB.Count; kb++)
+									{
+										int ib = indicesB[kb];
+										var geomB = geomsB[ib];
+										if (geomB == null) continue;
+										var aabbB = geomB.Aabb;
+										if (ax2 <= aabbB[0] || aabbB[2] <= ax1 || ay2 <= aabbB[1] || aabbB[3] <= ay1) continue;
+
+										var uidB = Tuple.Create(winB, ib);
+										if (uf.AreConnected(uidA, uidB)) continue;
+
+										var db = detsB[ib];
+										if (checkCategory && !SameCategory(da, db)) continue;
+
+										var rboxB = geomB.Rbox;
+										double interR = ComputeRotatedIntersectionArea(rboxA, rboxB, out double areaA, out double areaB);
+										double minR = Math.Min(areaA, areaB);
+										if (minR <= 0.0 || (interR / minR) <= iouTh) continue;
+
+										if (geomA.HasMask && geomB.HasMask)
+										{
+											bool provenMaskOverlap = false;
+											if (bothPureTrans && geomA.FgInsideRbox > 0 && geomB.FgInsideRbox > 0 &&
+												geomA.GlobalBboxArea > 0 && geomB.GlobalBboxArea > 0)
+											{
+												double perimA = 2.0 * (rboxA[2] + rboxA[3]) + 8.0;
+												double perimB = 2.0 * (rboxB[2] + rboxB[3]) + 8.0;
+												double emptyA = Math.Max(0.0, areaA - geomA.FgInsideRbox) + perimA;
+												double emptyB = Math.Max(0.0, areaB - geomB.FgInsideRbox) + perimB;
+												double smallerUpper = Math.Min(geomA.GlobalBboxArea, geomB.GlobalBboxArea);
+												if ((interR - emptyA - emptyB) > (smallerUpper * iouTh))
+												{
+													provenMaskOverlap = true;
+												}
+											}
+											if (!provenMaskOverlap && !checkPairMaskIoS(winA, ia, da, winB, ib, db))
+											{
+												continue;
+											}
+										}
+
 										uf.Add(uidA);
 										uf.Add(uidB);
 										uf.Union(uidA, uidB);
 									}
 								}
 							}
+
+							foreach (var kv in gridToIdx)
+							{
+								int gx = kv.Key.Item1;
+								int gy = kv.Key.Item2;
+								int curIdx = kv.Value;
+								if (!winValidIndices.TryGetValue(curIdx, out List<int> validA) || validA.Count == 0) continue;
+								var bucketsA = winCatBuckets[curIdx];
+
+								foreach (var nbKey in new[] { Tuple.Create(gx + 1, gy), Tuple.Create(gx, gy + 1) })
+								{
+									if (!gridToIdx.TryGetValue(nbKey, out int nbIdx)) continue;
+									if (!winValidIndices.TryGetValue(nbIdx, out List<int> validB) || validB.Count == 0) continue;
+									var bucketsB = winCatBuckets[nbIdx];
+
+									if (mergeByCategory && bucketsA != null && bucketsB != null)
+									{
+										foreach (var catKv in bucketsA)
+										{
+											if (bucketsB.TryGetValue(catKv.Key, out List<int> idxBCat) && idxBCat.Count > 0)
+											{
+												unionOverlappingCandidates(curIdx, nbIdx, catKv.Value, idxBCat, false);
+											}
+										}
+									}
+									else
+									{
+										unionOverlappingCandidates(curIdx, nbIdx, validA, validB, mergeByCategory);
+									}
+								}
+							}
+						}
+						finally
+						{
+							foreach (var kv in binMaskCache)
+							{
+								if (kv.Value != null) kv.Value.Dispose();
+							}
+							binMaskCache.Clear();
 						}
 					}
 
@@ -576,10 +885,10 @@ namespace DlcvModules
 					var minAreaRootsInOrder = new List<Tuple<int, int>>();
 					foreach (int idx in idxList)
 					{
-						var dets = windowDets[idx];
-						for (int j = 0; j < dets.Count; j++)
+						if (!winValidIndices.TryGetValue(idx, out List<int> validIdx)) continue;
+						for (int k = 0; k < validIdx.Count; k++)
 						{
-							if (getDetRbox(idx, j, dets[j]) == null) continue;
+							int j = validIdx[k];
 							var uid = Tuple.Create(idx, j);
 							uf.Add(uid);
 							var root = uf.Find(uid);
@@ -600,14 +909,22 @@ namespace DlcvModules
 						double bestScore = -1.0;
 						double bestArea = -1.0;
 						double[] bestRbox = null;
+						var memberHulls = new List<Point2f[]>(members.Count);
+						int totalHullPts = 0;
 						var sliceIndexUnion = new HashSet<string>(StringComparer.Ordinal);
 						var sliceIndexTokens = new List<JToken>();
 
 						foreach (var uid in members)
 						{
 							var d = windowDets[uid.Item1][uid.Item2];
-							var rb = getDetRbox(uid.Item1, uid.Item2, d);
-							if (rb == null) continue;
+							var geomM = winGeoms[uid.Item1][uid.Item2];
+							if (geomM == null || geomM.Rbox == null) continue;
+							var rb = geomM.Rbox;
+							if (geomM.Hull != null && geomM.Hull.Length > 0)
+							{
+								memberHulls.Add(geomM.Hull);
+								totalHullPts += geomM.Hull.Length;
+							}
 							double sc = SafeDouble(d["score"]);
 							double ar = rb[2] * rb[3];
 							if (bestUid == null || sc > bestScore || (sc == bestScore && ar > bestArea))
@@ -627,8 +944,23 @@ namespace DlcvModules
 						}
 
 						if (bestUid == null || bestRbox == null) continue;
+						double[] mergedRbox = bestRbox;
+						if (memberHulls.Count > 1 && totalHullPts > 0)
+						{
+							var mergedPts = new Point2f[totalHullPts];
+							int offset = 0;
+							for (int hi = 0; hi < memberHulls.Count; hi++)
+							{
+								var hull = memberHulls[hi];
+								Array.Copy(hull, 0, mergedPts, offset, hull.Length);
+								offset += hull.Length;
+							}
+							var fitted = FitRBoxFromPoints(mergedPts);
+							if (fitted != null) mergedRbox = fitted;
+						}
+
 						var repDet = windowDets[bestUid.Item1][bestUid.Item2];
-						var outDet = BuildMinAreaRectOutputDet(repDet, bestRbox, sliceIndexTokens);
+						var outDet = BuildMinAreaRectOutputDet(repDet, mergedRbox, sliceIndexTokens);
 						if (outDet != null) minAreaOutItems.Add(outDet);
 					}
 					continue;
@@ -657,7 +989,7 @@ namespace DlcvModules
 							for (int ib = 0; ib < detsB.Count; ib++)
 							{
 								var db = detsB[ib];
-								if (!SameCategory(da, db)) continue;
+								if (mergeByCategory && !SameCategory(da, db)) continue;
 								var aabbB = getDetAabb(nbIdx, ib, db, wrappers[nbIdx]);
 								if (aabbB == null) continue;
 								bool bIsRot = IsRotatedDet(db);
@@ -753,6 +1085,7 @@ namespace DlcvModules
 				{
 					double[] unionAabb = null;
 					double mergedScore = 0.0;
+					double bestScore = -1.0;
 					JToken mergedCatId = null;
 					string mergedCatName = null;
 					var sliceIndexUnion = new HashSet<string>(StringComparer.Ordinal);
@@ -769,7 +1102,13 @@ namespace DlcvModules
 						if (seedDet == null) seedDet = det;
 						unionAabb = CombineAabb(unionAabb, aabb);
 						double score = SafeDouble(det["score"]);
-						if (score > mergedScore) mergedScore = score;
+						if (score > bestScore)
+						{
+							bestScore = score;
+							mergedScore = score;
+							if (det["category_id"] != null) mergedCatId = det["category_id"].DeepClone();
+							mergedCatName = det.Value<string>("category_name");
+						}
 						if (mergedCatId == null && det["category_id"] != null) mergedCatId = det["category_id"].DeepClone();
 						if (mergedCatName == null) mergedCatName = det.Value<string>("category_name");
 						if (HasMaskPayload(det))
@@ -1919,41 +2258,117 @@ namespace DlcvModules
 			return NormalizeRBoxLe90(ncx, ncy, w * Math.Max(scaleW, 1e-8), h * Math.Max(scaleH, 1e-8), Math.Atan2(tuxY, tuxX));
 		}
 
-		private static double[] ExtractLocalMinAreaRBox(JObject det)
+		private const double RadToDeg = 180.0 / Math.PI;
+
+		private static bool IsPureTranslationMatrix(double[] t)
 		{
-			if (det == null || IsRotatedDet(det)) return null;
+			if (t == null || t.Length != 6) return true;
+			return Math.Abs(t[0] - 1.0) <= 1e-9 &&
+				Math.Abs(t[1]) <= 1e-9 &&
+				Math.Abs(t[3]) <= 1e-9 &&
+				Math.Abs(t[4] - 1.0) <= 1e-9;
+		}
+
+		private static bool TryGetLocalBboxXywh(JObject det, out double bx, out double by, out double bw, out double bh)
+		{
+			bx = by = bw = bh = 0.0;
+			if (det == null || IsRotatedDet(det)) return false;
 			var bbox = det["bbox"] as JArray;
-			if (bbox == null || bbox.Count < 4) return null;
+			if (bbox == null || bbox.Count < 4) return false;
+			bx = SafeDouble(bbox[0]);
+			by = SafeDouble(bbox[1]);
+			bw = Math.Abs(SafeDouble(bbox[2]));
+			bh = Math.Abs(SafeDouble(bbox[3]));
+			return bw > 0.0 && bh > 0.0;
+		}
 
-			double bx = SafeDouble(bbox[0]);
-			double by = SafeDouble(bbox[1]);
-			double bwVal = Math.Abs(SafeDouble(bbox[2]));
-			double bhVal = Math.Abs(SafeDouble(bbox[3]));
-			if (bwVal <= 0.0 || bhVal <= 0.0) return null;
-
+		private static Mat DecodeDetMaskMat(JObject det)
+		{
+			if (det == null) return null;
 			Mat srcMask = null;
+			var maskRle = det["mask_rle"];
+			if (maskRle != null && maskRle.Type != JTokenType.Null)
+			{
+				srcMask = MaskRleUtils.MaskInfoToMat(maskRle);
+			}
+			if ((srcMask == null || srcMask.Empty()) && det["mask_array"] != null && det["mask_array"].Type != JTokenType.Null)
+			{
+				if (srcMask != null) srcMask.Dispose();
+				srcMask = TryParseMaskArrayToMat(det["mask_array"]);
+			}
+			if (srcMask != null && srcMask.Empty())
+			{
+				srcMask.Dispose();
+				return null;
+			}
+			return srcMask;
+		}
+
+		private static Point[] FlattenContours(Point[][] contours)
+		{
+			if (contours == null || contours.Length == 0) return null;
+			int total = 0;
+			int nonEmptyCount = 0;
+			int firstIdx = -1;
+			for (int i = 0; i < contours.Length; i++)
+			{
+				var c = contours[i];
+				if (c == null || c.Length == 0) continue;
+				if (firstIdx < 0) firstIdx = i;
+				total += c.Length;
+				nonEmptyCount++;
+			}
+			if (total <= 0 || firstIdx < 0) return null;
+			if (nonEmptyCount == 1) return contours[firstIdx];
+			var all = new Point[total];
+			int offset = 0;
+			for (int i = 0; i < contours.Length; i++)
+			{
+				var c = contours[i];
+				if (c == null || c.Length == 0) continue;
+				Array.Copy(c, 0, all, offset, c.Length);
+				offset += c.Length;
+			}
+			return all;
+		}
+
+		private static double[] FitRBoxFromPoints(Point2f[] pts)
+		{
+			if (pts == null || pts.Length == 0) return null;
+			var rr = Cv2.MinAreaRect(pts);
+			return NormalizeRBoxLe90(
+				rr.Center.X,
+				rr.Center.Y,
+				rr.Size.Width,
+				rr.Size.Height,
+				rr.Angle * Math.PI / 180.0);
+		}
+
+		private static Point2f[] RBoxToCorners(double[] rbox)
+		{
+			if (rbox == null || rbox.Length < 5) return null;
+			var rect = new RotatedRect(
+				new Point2f((float)rbox[0], (float)rbox[1]),
+				new Size2f((float)rbox[2], (float)rbox[3]),
+				(float)(rbox[4] * RadToDeg));
+			return Cv2.BoxPoints(rect);
+		}
+
+		private static MinAreaDetGeometry ExtractLocalMinAreaGeometry(JObject det, Mat sharedKernel2x2)
+		{
+			if (!TryGetLocalBboxXywh(det, out double bx, out double by, out double bwVal, out double bhVal)) return null;
+
+			Mat srcMask = DecodeDetMaskMat(det);
+			if (srcMask == null) return null;
+
+			Mat ownedKernel = null;
 			try
 			{
-				var maskRle = det["mask_rle"];
-				if (maskRle != null && maskRle.Type != JTokenType.Null)
-				{
-					srcMask = MaskRleUtils.MaskInfoToMat(maskRle);
-				}
-				if ((srcMask == null || srcMask.Empty()) && det["mask_array"] != null && det["mask_array"].Type != JTokenType.Null)
-				{
-					srcMask = TryParseMaskArrayToMat(det["mask_array"]);
-				}
-				if (srcMask == null || srcMask.Empty()) return null;
-
 				int bw = Math.Max(1, (int)Math.Round(bwVal));
 				int bh = Math.Max(1, (int)Math.Round(bhVal));
 
 				using (var resized = new Mat())
 				using (var bin = new Mat())
-				using (var labels = new Mat())
-				using (var stats = new Mat())
-				using (var centroids = new Mat())
-				using (var largest = new Mat())
 				{
 					Mat working = srcMask;
 					if (srcMask.Rows != bh || srcMask.Cols != bw)
@@ -1963,75 +2378,146 @@ namespace DlcvModules
 					}
 
 					Cv2.Threshold(working, bin, 153.0, 255.0, ThresholdTypes.Binary);
-					int count = Cv2.ConnectedComponentsWithStats(bin, labels, stats, centroids,
-						PixelConnectivity.Connectivity8, MatType.CV_32S);
-					RotatedRect rr;
-					bool foundRect = false;
-
-					if (count > 1)
+					int kernelSize = Math.Min(2, Math.Min(bw, bh) / 30);
+					Mat kernel2x2 = sharedKernel2x2;
+					if (kernelSize > 1 && kernel2x2 == null)
 					{
-						int maxLabel = 0;
-						int maxArea = 0;
-						for (int label = 1; label < count; label++)
+						ownedKernel = Cv2.GetStructuringElement(MorphShapes.Ellipse, new Size(2, 2));
+						kernel2x2 = ownedKernel;
+					}
+
+					Point[] ptsInt = null;
+					int fgInsideRbox = 0;
+
+					if (kernelSize > 1)
+					{
+						// 2x2 腐蚀对 8 连通分量满足可分配性：erode(A U B) == erode(A) U erode(B)。
+						// 腐蚀后若仅剩 1 条外轮廓且面积大于 100，可跳过腐蚀前 FindContours 与连通域筛选。
+						using (var eroded = new Mat())
 						{
-							int area = stats.At<int>(label, (int)ConnectedComponentsTypes.Area);
-							if (area > maxArea)
+							Cv2.Erode(bin, eroded, kernel2x2, iterations: 1);
+							Cv2.FindContours(eroded, out Point[][] erodedContours, out _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
+							if (erodedContours != null && erodedContours.Length == 1 &&
+								erodedContours[0] != null && erodedContours[0].Length > 0 &&
+								Cv2.ContourArea(erodedContours[0]) > 100.0)
 							{
-								maxArea = area;
-								maxLabel = label;
+								ptsInt = erodedContours[0];
+								fgInsideRbox = Cv2.CountNonZero(eroded);
 							}
 						}
-						if (maxLabel > 0)
+					}
+
+					if (ptsInt == null)
+					{
+						Cv2.FindContours(bin, out Point[][] contours, out _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
+						if (contours != null && contours.Length > 0)
 						{
-							Cv2.Compare(labels, Scalar.All(maxLabel), largest, CmpType.EQ);
-							int kernelSize = Math.Max(1, Math.Min(2, Math.Min(bw, bh) / 30));
-							if (maxArea > 100 && kernelSize > 1)
+							Point[] largest = null;
+							double bestArea = -1.0;
+							double bestPerim = -1.0;
+							int bestLen = -1;
+							if (contours.Length == 1)
 							{
-								using (var kernel = Cv2.GetStructuringElement(MorphShapes.Ellipse, new Size(kernelSize, kernelSize)))
-								using (var eroded = new Mat())
-								{
-									Cv2.Erode(largest, eroded, kernel, iterations: 1);
-									if (Cv2.CountNonZero(eroded) > 0)
-									{
-										foundRect = MaskRleUtils.TryComputeMinAreaRect(eroded, out rr);
-									}
-									else
-									{
-										foundRect = MaskRleUtils.TryComputeMinAreaRect(largest, out rr);
-									}
-								}
+								largest = contours[0];
+								bestArea = largest != null && largest.Length > 0 ? Cv2.ContourArea(largest) : 0.0;
 							}
 							else
 							{
-								foundRect = MaskRleUtils.TryComputeMinAreaRect(largest, out rr);
+								for (int ci = 0; ci < contours.Length; ci++)
+								{
+									var c = contours[ci];
+									if (c == null || c.Length == 0) continue;
+									double ca = Cv2.ContourArea(c);
+									double cp = Cv2.ArcLength(c, true);
+									if (largest == null || ca > bestArea ||
+										(ca == bestArea && (cp > bestPerim || (cp == bestPerim && c.Length > bestLen))))
+									{
+										largest = c;
+										bestArea = ca;
+										bestPerim = cp;
+										bestLen = c.Length;
+									}
+								}
 							}
 
-							if (foundRect)
+							if (largest != null && largest.Length > 0)
 							{
-								return NormalizeRBoxLe90(
-									bx + rr.Center.X,
-									by + rr.Center.Y,
-									rr.Size.Width,
-									rr.Size.Height,
-									rr.Angle * Math.PI / 180.0);
+								if (kernelSize > 1 && bestArea > 100.0)
+								{
+									Mat largestMask = bin;
+									Mat drawnMask = null;
+									try
+									{
+										if (contours.Length > 1)
+										{
+											drawnMask = new Mat(bh, bw, MatType.CV_8UC1, Scalar.Black);
+											Cv2.DrawContours(drawnMask, new[] { largest }, -1, Scalar.White, -1);
+											largestMask = drawnMask;
+										}
+										using (var eroded = new Mat())
+										{
+											Cv2.Erode(largestMask, eroded, kernel2x2, iterations: 1);
+											Cv2.FindContours(eroded, out Point[][] erodedContours, out _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
+											var flat = FlattenContours(erodedContours);
+											if (flat != null && flat.Length > 0)
+											{
+												ptsInt = flat;
+												fgInsideRbox = Cv2.CountNonZero(eroded);
+											}
+											else
+											{
+												ptsInt = largest;
+												fgInsideRbox = Cv2.CountNonZero(largestMask);
+											}
+										}
+									}
+									finally
+									{
+										if (drawnMask != null) drawnMask.Dispose();
+									}
+								}
+								else
+								{
+									ptsInt = largest;
+									if (contours.Length == 1) fgInsideRbox = Cv2.CountNonZero(bin);
+								}
+							}
+						}
+						else
+						{
+							using (var fallbackBin = new Mat())
+							{
+								Cv2.Threshold(working, fallbackBin, 127.0, 255.0, ThresholdTypes.Binary);
+								Cv2.FindContours(fallbackBin, out Point[][] fbContours, out _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
+								var flat = FlattenContours(fbContours);
+								if (flat != null && flat.Length > 0)
+								{
+									ptsInt = flat;
+									fgInsideRbox = Cv2.CountNonZero(fallbackBin);
+								}
 							}
 						}
 					}
 
-					using (var fallbackBin = new Mat())
+					if (ptsInt == null || ptsInt.Length == 0) return null;
+
+					Point[] hullInt = Cv2.ConvexHull(ptsInt);
+					if (hullInt == null || hullInt.Length == 0) return null;
+					var hullF = new Point2f[hullInt.Length];
+					for (int i = 0; i < hullInt.Length; i++)
 					{
-						Cv2.Threshold(working, fallbackBin, 127.0, 255.0, ThresholdTypes.Binary);
-						if (MaskRleUtils.TryComputeMinAreaRect(fallbackBin, out rr))
-						{
-							return NormalizeRBoxLe90(
-								bx + rr.Center.X,
-								by + rr.Center.Y,
-								rr.Size.Width,
-								rr.Size.Height,
-								rr.Angle * Math.PI / 180.0);
-						}
+						hullF[i] = new Point2f((float)(hullInt[i].X + bx), (float)(hullInt[i].Y + by));
 					}
-					return null;
+					var rbox = FitRBoxFromPoints(hullF);
+					if (rbox == null) return null;
+					return new MinAreaDetGeometry
+					{
+						Rbox = rbox,
+						Hull = hullF,
+						Aabb = PolyAabb(hullF),
+						FgInsideRbox = fgInsideRbox,
+						HasMask = true
+					};
 				}
 			}
 			catch
@@ -2040,20 +2526,63 @@ namespace DlcvModules
 			}
 			finally
 			{
-				if (srcMask != null) srcMask.Dispose();
+				if (ownedKernel != null) ownedKernel.Dispose();
+				srcMask.Dispose();
 			}
 		}
 
-		private static double[] ExtractGlobalMinAreaRBox(JObject det, ModuleImage wrap, double[] t, Point2f[] fallbackPoly)
+		private static MinAreaDetGeometry ExtractGlobalMinAreaGeometry(
+			JObject det,
+			ModuleImage wrap,
+			double[] t,
+			Point2f[] fallbackPoly,
+			Mat sharedKernel2x2)
 		{
 			if (det == null) return null;
 			if (t == null && wrap != null) t = BuildTC2O(wrap.TransformState);
 
-			var localRbox = ExtractLocalMinAreaRBox(det);
-			if (localRbox != null)
+			var localGeom = ExtractLocalMinAreaGeometry(det, sharedKernel2x2);
+			if (localGeom != null)
 			{
-				var globalFromMask = TransformLocalRBoxToGlobal(localRbox, t);
-				if (globalFromMask != null) return globalFromMask;
+				if (IsPureTranslationMatrix(t))
+				{
+					double tx = (t != null && t.Length >= 6) ? t[2] : 0.0;
+					double ty = (t != null && t.Length >= 6) ? t[5] : 0.0;
+					var hullG = localGeom.Hull;
+					for (int i = 0; i < hullG.Length; i++)
+					{
+						hullG[i] = new Point2f((float)(hullG[i].X + tx), (float)(hullG[i].Y + ty));
+					}
+					var rboxG = new[]
+					{
+						localGeom.Rbox[0] + tx,
+						localGeom.Rbox[1] + ty,
+						localGeom.Rbox[2],
+						localGeom.Rbox[3],
+						localGeom.Rbox[4]
+					};
+					return new MinAreaDetGeometry
+					{
+						Rbox = rboxG,
+						Hull = hullG,
+						Aabb = PolyAabb(hullG),
+						FgInsideRbox = localGeom.FgInsideRbox,
+						HasMask = true
+					};
+				}
+
+				var transformedHull = TransformPoints(t, localGeom.Hull);
+				if (transformedHull == null || transformedHull.Length == 0) return null;
+				var rboxMapped = TransformLocalRBoxToGlobal(localGeom.Rbox, t) ?? FitRBoxFromPoints(transformedHull);
+				if (rboxMapped == null) return null;
+				return new MinAreaDetGeometry
+				{
+					Rbox = rboxMapped,
+					Hull = transformedHull,
+					Aabb = PolyAabb(transformedHull),
+					FgInsideRbox = 0,
+					HasMask = true
+				};
 			}
 
 			if (IsRotatedDet(det))
@@ -2061,58 +2590,100 @@ namespace DlcvModules
 				var rboxG = RBoxLocalToGlobal(det, wrap, t);
 				if (rboxG != null && rboxG.Length >= 5)
 				{
-					return NormalizeRBoxLe90(rboxG[0], rboxG[1], rboxG[2], rboxG[3], rboxG[4]);
+					var rboxNorm = NormalizeRBoxLe90(rboxG[0], rboxG[1], rboxG[2], rboxG[3], rboxG[4]);
+					var corners = RBoxToCorners(rboxNorm);
+					if (corners != null && corners.Length > 0)
+					{
+						return new MinAreaDetGeometry
+						{
+							Rbox = rboxNorm,
+							Hull = corners,
+							Aabb = PolyAabb(corners),
+							FgInsideRbox = 0,
+							HasMask = false
+						};
+					}
 				}
 			}
 
 			if (fallbackPoly != null && fallbackPoly.Length > 0)
 			{
-				var rr = PolyMinAreaRect(fallbackPoly);
-				if (rr != null && rr.Length >= 5)
+				var rboxNorm = FitRBoxFromPoints(fallbackPoly);
+				if (rboxNorm != null)
 				{
-					return NormalizeRBoxLe90(rr[0], rr[1], rr[2], rr[3], rr[4]);
+					return new MinAreaDetGeometry
+					{
+						Rbox = rboxNorm,
+						Hull = fallbackPoly,
+						Aabb = PolyAabb(fallbackPoly),
+						FgInsideRbox = 0,
+						HasMask = false
+					};
 				}
 			}
 			return null;
 		}
 
-		private static double ComputeRotatedIoU(double[] rboxA, double[] rboxB)
+		private static double ComputeRotatedIntersectionArea(double[] rboxA, double[] rboxB, out double areaA, out double areaB)
 		{
+			areaA = 0.0;
+			areaB = 0.0;
 			if (rboxA == null || rboxB == null || rboxA.Length < 5 || rboxB.Length < 5) return 0.0;
-			double wa = Math.Max(0.0, rboxA[2]);
-			double ha = Math.Max(0.0, rboxA[3]);
-			double wb = Math.Max(0.0, rboxB[2]);
-			double hb = Math.Max(0.0, rboxB[3]);
-			double areaA = wa * ha;
-			double areaB = wb * hb;
-			if (areaA <= 0.0 || areaB <= 0.0) return 0.0;
 
-			var rectA = new RotatedRect(
-				new Point2f((float)rboxA[0], (float)rboxA[1]),
-				new Size2f((float)wa, (float)ha),
-				(float)(rboxA[4] * 180.0 / Math.PI));
-			var rectB = new RotatedRect(
-				new Point2f((float)rboxB[0], (float)rboxB[1]),
-				new Size2f((float)wb, (float)hb),
-				(float)(rboxB[4] * 180.0 / Math.PI));
+			double cx1 = rboxA[0], cy1 = rboxA[1], w1 = Math.Abs(rboxA[2]), h1 = Math.Abs(rboxA[3]), a1 = rboxA[4];
+			double cx2 = rboxB[0], cy2 = rboxB[1], w2 = Math.Abs(rboxB[2]), h2 = Math.Abs(rboxB[3]), a2 = rboxB[4];
+			if (w1 <= 0.0 || h1 <= 0.0 || w2 <= 0.0 || h2 <= 0.0) return 0.0;
 
-			Point2f[] ptsA = Cv2.BoxPoints(rectA);
-			Point2f[] ptsB = Cv2.BoxPoints(rectB);
-			double[] aabbA = PolyAabb(ptsA);
-			double[] aabbB = PolyAabb(ptsB);
-			if (IntersectionArea(aabbA, aabbB) <= 0.0) return 0.0;
+			areaA = w1 * h1;
+			areaB = w2 * h2;
+			double dx = cx2 - cx1;
+			double dy = cy2 - cy1;
 
+			double c1 = Math.Abs(Math.Cos(a1)), s1 = Math.Abs(Math.Sin(a1));
+			double hx1 = 0.5 * (w1 * c1 + h1 * s1);
+			double hy1 = 0.5 * (w1 * s1 + h1 * c1);
+			double c2 = Math.Abs(Math.Cos(a2)), s2 = Math.Abs(Math.Sin(a2));
+			double hx2 = 0.5 * (w2 * c2 + h2 * s2);
+			double hy2 = 0.5 * (w2 * s2 + h2 * c2);
+			if (Math.Abs(dx) >= (hx1 + hx2) || Math.Abs(dy) >= (hy1 + hy2)) return 0.0;
+
+			double minArea = Math.Min(areaA, areaB);
+			// 平移到 rboxA 中心原点，消除大坐标下 float32 共线边精度退化
+			var rectA = new RotatedRect(new Point2f(0f, 0f), new Size2f((float)w1, (float)h1), (float)(a1 * RadToDeg));
+			var rectB = new RotatedRect(new Point2f((float)dx, (float)dy), new Size2f((float)w2, (float)h2), (float)(a2 * RadToDeg));
 			try
 			{
-				float interAreaF = Cv2.IntersectConvexConvex(ptsA, ptsB, out _, handleNested: true);
-				double interArea = Math.Max(0.0, Math.Min((double)interAreaF, Math.Min(areaA, areaB)));
-				double unionArea = areaA + areaB - interArea;
-				return unionArea > 0.0 ? interArea / unionArea : 0.0;
+				var interType = Cv2.RotatedRectangleIntersection(rectA, rectB, out Point2f[] interPts);
+				if (interType == RectanglesIntersectTypes.None || interPts == null || interPts.Length < 3) return 0.0;
+				if (interType == RectanglesIntersectTypes.Full) return minArea;
+				if (interPts.Length > 3) interPts = Cv2.ConvexHull(interPts);
+				double interArea = Cv2.ContourArea(interPts);
+				if (interArea <= 0.0) return 0.0;
+				return interArea > minArea ? minArea : interArea;
 			}
 			catch
 			{
-				return 0.0;
+				double ix = Math.Min(hx1, dx + hx2) - Math.Max(-hx1, dx - hx2);
+				double iy = Math.Min(hy1, dy + hy2) - Math.Max(-hy1, dy - hy2);
+				double fallbackArea = Math.Max(0.0, ix) * Math.Max(0.0, iy);
+				return fallbackArea > minArea ? minArea : fallbackArea;
 			}
+		}
+
+		private static double ComputeRotatedIoU(double[] rboxA, double[] rboxB)
+		{
+			double interArea = ComputeRotatedIntersectionArea(rboxA, rboxB, out double areaA, out double areaB);
+			if (interArea <= 0.0) return 0.0;
+			double unionArea = areaA + areaB - interArea;
+			return unionArea > 0.0 ? interArea / unionArea : 0.0;
+		}
+
+		private static double ComputeRotatedIoS(double[] rboxA, double[] rboxB)
+		{
+			double interArea = ComputeRotatedIntersectionArea(rboxA, rboxB, out double areaA, out double areaB);
+			if (interArea <= 0.0) return 0.0;
+			double smallerArea = Math.Min(areaA, areaB);
+			return smallerArea > 0.0 ? interArea / smallerArea : 0.0;
 		}
 
 		private static JObject BuildMinAreaRectOutputDet(JObject repDet, double[] rbox, List<JToken> sliceIndexTokens)
