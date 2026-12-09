@@ -157,15 +157,19 @@ namespace DlcvModules
 				}
 			}
 
-			var transToSamples = new Dictionary<string, List<JObject>>(StringComparer.Ordinal);
-			var indexToSamples = new Dictionary<int, List<JObject>>();
-			var originToSamples = new Dictionary<int, List<JObject>>();
+			var matcher = MatchChannel(wrappers);
+			bool anyId = matcher.HasAnyIdMatch(results);
+			var windowDets = new Dictionary<int, List<JObject>>(wrappers.Count);
+			for (int i = 0; i < wrappers.Count; i++)
+			{
+				windowDets[i] = new List<JObject>();
+			}
 			var otherResults = new List<JToken>();
 
 			foreach (var token in results)
 			{
 				var entry = token as JObject;
-				if (entry == null || !string.Equals(entry.Value<string>("type"), "local", StringComparison.OrdinalIgnoreCase))
+				if (entry == null || !FlowIndex.IsLocalEntry(entry))
 				{
 					if (token != null) otherResults.Add(token);
 					continue;
@@ -174,58 +178,33 @@ namespace DlcvModules
 				var dets = entry["sample_results"] as JArray;
 				if (dets == null) continue;
 
-				string sig = SerializeTransform(entry["transform"] as JObject);
-				if (!string.IsNullOrEmpty(sig))
+				bool isFiltered = matcher.IsFilteredOther(entry, anyId);
+				var positions = matcher.MatchPositions(
+					entry,
+					strictId: isFiltered,
+					preferTransform: true,
+					transformExclusive: true,
+					indexExclusive: true);
+				if (positions.Count == 0)
 				{
-					AddSamplesRef(transToSamples, sig, dets);
+					if (!isFiltered && FlowIndex.ParsePositiveImageId(entry["image_id"]) <= 0 &&
+						FlowIndex.SerializeTransform(entry["transform"]) == null &&
+						SafeInt(entry["index"], -1) < 0 && SafeInt(entry["origin_index"], -1) < 0)
+					{
+						otherResults.Add(entry);
+					}
 					continue;
 				}
 
-				int idx = SafeInt(entry["index"], -1);
-				if (idx >= 0)
+				for (int pi = 0; pi < positions.Count; pi++)
 				{
-					AddSamplesRef(indexToSamples, idx, dets);
-					continue;
+					int srcIdx = matcher.SourcePositions[positions[pi]];
+					var bucket = windowDets[srcIdx];
+					foreach (var sample in dets)
+					{
+						if (sample is JObject obj) bucket.Add(obj);
+					}
 				}
-
-				int originIdx = SafeInt(entry["origin_index"], -1);
-				if (originIdx >= 0)
-				{
-					AddSamplesRef(originToSamples, originIdx, dets);
-					continue;
-				}
-
-				otherResults.Add(entry);
-			}
-
-#if DEBUG
-			if (LogSlidingMergeInternalPhases && swPhase != null)
-			{
-				swPhase.Stop();
-				GlobalDebug.Log($"[sliding_merge] parse resultList: {swPhase.Elapsed.TotalMilliseconds:F3}ms (locals={indexToSamples.Count + originToSamples.Count + transToSamples.Count})");
-				swPhase.Restart();
-			}
-#endif
-
-			var windowDets = new Dictionary<int, List<JObject>>();
-			for (int i = 0; i < wrappers.Count; i++)
-			{
-				var wrap = wrappers[i];
-				var dets = new List<JObject>();
-				string sig = SerializeTransform(wrap != null ? wrap.TransformState : null);
-				if (!string.IsNullOrEmpty(sig) && transToSamples.TryGetValue(sig, out List<JObject> byTransform))
-				{
-					dets = byTransform;
-				}
-				else if (indexToSamples.TryGetValue(i, out List<JObject> byIndex))
-				{
-					dets = byIndex;
-				}
-				else if (wrap != null && originToSamples.TryGetValue(wrap.OriginalIndex, out List<JObject> byOrigin))
-				{
-					dets = byOrigin;
-				}
-				windowDets[i] = dets;
 			}
 
 #if DEBUG
@@ -867,14 +846,13 @@ namespace DlcvModules
 					foreach (var item in items) dets.Add(item);
 				}
 
-				outResults.Add(new JObject
-				{
-					["type"] = "local",
-					["index"] = outIdx,
-					["origin_index"] = kv.Key,
-					["transform"] = null,
-					["sample_results"] = dets
-				});
+				outResults.Add(MakeLocalResult(
+					kv.Value,
+					dets,
+					index: outIdx,
+					originIndex: kv.Key,
+					transform: null,
+					hasTransformOverride: true));
 				outIdx += 1;
 			}
 
@@ -883,6 +861,7 @@ namespace DlcvModules
 				if (token != null) outResults.Add(token);
 			}
 
+			GetFlowRelations().RegisterImages(outImages);
 			return new ModuleIO(outImages, outResults);
 		}
 
@@ -916,7 +895,7 @@ namespace DlcvModules
 			return defaultValue;
 		}
 
-		private static ModuleImage BuildOriginWrap(ModuleImage wrap, int originIdx)
+		private ModuleImage BuildOriginWrap(ModuleImage wrap, int originIdx)
 		{
 			if (wrap == null) return null;
 			var origin = wrap.OriginalImage;
@@ -932,7 +911,18 @@ namespace DlcvModules
 			{
 				origin = new Mat(h0, w0, MatType.CV_8UC3, Scalar.Black);
 			}
-			return new ModuleImage(origin, origin, new TransformationState(w0, h0), originIdx);
+			var relations = GetFlowRelations();
+			long parentTarget = wrap.ParentImageId > 0 ? relations.ResolveTargetId(wrap.ParentImageId) : 0;
+			var originWrap = new ModuleImage(
+				origin,
+				origin,
+				new TransformationState(w0, h0),
+				originIdx,
+				imageId: 0,
+				parentImageId: 0,
+				targetId: parentTarget);
+			relations.RegisterImage(originWrap);
+			return originWrap;
 		}
 
 		private static JArray CloneJArray(JArray array)
@@ -981,7 +971,7 @@ namespace DlcvModules
 			return result;
 		}
 
-		private static bool TryProcessNoSlidingMetaInPlace(List<ModuleImage> wrappers, JArray results, out ModuleIO io)
+		private bool TryProcessNoSlidingMetaInPlace(List<ModuleImage> wrappers, JArray results, out ModuleIO io)
 		{
 			io = null;
 			if (wrappers == null || results == null || wrappers.Count == 0) return false;
@@ -991,7 +981,7 @@ namespace DlcvModules
 			for (int i = 0; i < results.Count; i++)
 			{
 				var token = results[i];
-				if (token is JObject entry && string.Equals(entry.Value<string>("type"), "local", StringComparison.OrdinalIgnoreCase))
+				if (token is JObject entry && FlowIndex.IsLocalEntry(entry))
 				{
 					localEntries.Add(entry);
 				}
@@ -1010,8 +1000,14 @@ namespace DlcvModules
 				var entry = localEntries[i];
 				if (wrap == null || entry == null) return false;
 
-				string wrapSig = SerializeTransform(wrap.TransformState);
-				string entrySig = SerializeTransform(entry["transform"] as JObject);
+				long eid = FlowIndex.ParsePositiveImageId(entry["image_id"]);
+				if (eid > 0 && wrap.ImageId > 0 && eid != wrap.ImageId)
+				{
+					return false;
+				}
+
+				string wrapSig = FlowIndex.SerializeTransform(wrap.TransformState);
+				string entrySig = FlowIndex.SerializeTransform(entry["transform"]);
 				if (!string.IsNullOrEmpty(wrapSig) && !string.IsNullOrEmpty(entrySig) && !string.Equals(wrapSig, entrySig, StringComparison.Ordinal))
 				{
 					return false;
@@ -1084,6 +1080,10 @@ namespace DlcvModules
 				plan.Entry["origin_index"] = plan.OriginIndex;
 				plan.Entry["transform"] = null;
 				plan.Entry["sample_results"] = mappedDets;
+				if (plan.OriginWrap.ImageId > 0)
+				{
+					plan.Entry["image_id"] = plan.OriginWrap.ImageId;
+				}
 
 				outImages.Add(plan.OriginWrap);
 				outResults.Add(plan.Entry);
@@ -1094,6 +1094,7 @@ namespace DlcvModules
 				outResults.Add(otherTokens[i]);
 			}
 
+			GetFlowRelations().RegisterImages(outImages);
 			io = new ModuleIO(outImages, outResults);
 			return true;
 		}
@@ -1378,34 +1379,6 @@ namespace DlcvModules
 			return ((long)(uint)winIdx << 32) | (uint)detIdx;
 		}
 
-		private static void AddSamplesRef<TKey>(Dictionary<TKey, List<JObject>> map, TKey key, JArray samples)
-		{
-			if (!map.TryGetValue(key, out List<JObject> list))
-			{
-				list = new List<JObject>();
-				map[key] = list;
-			}
-			if (samples == null) return;
-			foreach (var sample in samples)
-			{
-				if (sample is JObject obj) list.Add(obj);
-			}
-		}
-
-		private static void AddSamplesRef<TKey>(Dictionary<TKey, List<JObject>> map, TKey key, List<JObject> samples)
-		{
-			if (!map.TryGetValue(key, out List<JObject> list))
-			{
-				list = new List<JObject>();
-				map[key] = list;
-			}
-			if (samples == null) return;
-			foreach (var sample in samples)
-			{
-				if (sample != null) list.Add(sample);
-			}
-		}
-
 		private static void AddRange(Dictionary<int, List<JObject>> map, int originIdx, List<JObject> items)
 		{
 			if (!map.TryGetValue(originIdx, out List<JObject> list))
@@ -1414,84 +1387,6 @@ namespace DlcvModules
 				map[originIdx] = list;
 			}
 			if (items != null) list.AddRange(items);
-		}
-
-		private static string SerializeTransform(TransformationState st)
-		{
-			if (st == null || st.AffineMatrix2x3 == null || st.AffineMatrix2x3.Length < 6) return null;
-
-			int cbx = 0, cby = 0, cbw = 0, cbh = 0;
-			if (st.CropBox != null && st.CropBox.Length >= 4)
-			{
-				cbx = st.CropBox[0];
-				cby = st.CropBox[1];
-				cbw = st.CropBox[2];
-				cbh = st.CropBox[3];
-			}
-
-			int outW = 0, outH = 0;
-			if (st.OutputSize != null && st.OutputSize.Length >= 2)
-			{
-				outW = st.OutputSize[0];
-				outH = st.OutputSize[1];
-			}
-
-			return string.Format(
-				CultureInfo.InvariantCulture,
-				"cb:{0},{1},{2},{3}|os:{4},{5}|ori:{6},{7}|A:{8},{9},{10},{11},{12},{13}",
-				cbx, cby, cbw, cbh,
-				outW, outH,
-				st.OriginalWidth, st.OriginalHeight,
-				Round6(st.AffineMatrix2x3[0]), Round6(st.AffineMatrix2x3[1]), Round6(st.AffineMatrix2x3[2]),
-				Round6(st.AffineMatrix2x3[3]), Round6(st.AffineMatrix2x3[4]), Round6(st.AffineMatrix2x3[5]));
-		}
-
-		private static string SerializeTransform(JObject st)
-		{
-			if (st == null) return null;
-			try
-			{
-				int cbx = 0, cby = 0, cbw = 0, cbh = 0;
-				var crop = st["crop_box"] as JArray;
-				if (crop != null && crop.Count >= 4)
-				{
-					cbx = crop[0].Value<int>();
-					cby = crop[1].Value<int>();
-					cbw = crop[2].Value<int>();
-					cbh = crop[3].Value<int>();
-				}
-
-				int outW = 0, outH = 0;
-				var outputSize = st["output_size"] as JArray;
-				if (outputSize != null && outputSize.Count >= 2)
-				{
-					outW = outputSize[0].Value<int>();
-					outH = outputSize[1].Value<int>();
-				}
-
-				var a = st["affine_2x3"] as JArray;
-				if (a == null || a.Count < 6) return null;
-
-				return string.Format(
-					CultureInfo.InvariantCulture,
-					"cb:{0},{1},{2},{3}|os:{4},{5}|ori:{6},{7}|A:{8},{9},{10},{11},{12},{13}",
-					cbx, cby, cbw, cbh,
-					outW, outH,
-					st["original_width"]?.Value<int?>() ?? 0,
-					st["original_height"]?.Value<int?>() ?? 0,
-					Round6(SafeDouble(a[0])), Round6(SafeDouble(a[1])), Round6(SafeDouble(a[2])),
-					Round6(SafeDouble(a[3])), Round6(SafeDouble(a[4])), Round6(SafeDouble(a[5])));
-			}
-			catch
-			{
-				return null;
-			}
-		}
-
-		private static string Round6(double value)
-		{
-			try { return Math.Round(value, 6).ToString("0.######", CultureInfo.InvariantCulture); }
-			catch { return "0"; }
 		}
 
 		private static JToken ReadGlobalBbox(JObject det)

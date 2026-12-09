@@ -147,13 +147,10 @@ namespace DlcvModules
 					previewImages.Add(image);
 					continue;
 				}
-				previewImages.Add(new ModuleImage(image.AffineImage, image.OriginalImage, image.TransformState, image.OriginalIndex)
-				{
-					AffineImage = image.AffineImage,
-					UniqueId = image.UniqueId,
-					SlidingMeta = image.SlidingMeta != null ? (JObject)image.SlidingMeta.DeepClone() : null
-				});
+				var derived = image.DeriveTransform(image.AffineImage, copyAffine: true, copySlidingMeta: true);
+				previewImages.Add(derived);
 			}
+			GetFlowRelations().RegisterImages(previewImages);
 			return new ModuleIO(previewImages, resultList ?? new JArray());
 		}
 
@@ -301,9 +298,12 @@ namespace DlcvModules
             if (images.Count == 0 || images.Count != results.Count) return false;
             for (int i = 0; i < results.Count; i++)
             {
+                var wrap = images[i];
                 var entry = results[i] as JObject;
-                if (entry == null) return false;
-                if (!string.Equals(entry["type"]?.ToString(), "local", StringComparison.OrdinalIgnoreCase)) return false;
+                if (wrap == null || entry == null) return false;
+                if (!FlowIndex.IsLocalEntry(entry)) return false;
+                long eid = FlowIndex.ParsePositiveImageId(entry["image_id"]);
+                if (eid > 0 && wrap.ImageId > 0 && eid != wrap.ImageId) return false;
                 int idx = entry["index"]?.Value<int?>() ?? i;
                 if (idx != i) return false;
             }
@@ -328,46 +328,37 @@ namespace DlcvModules
             return byImage;
         }
 
-        private static List<Dictionary<string, object>> BuildByImageMapped(List<ModuleImage> images, JArray results, bool emitPoly, bool includeMask)
+        private List<Dictionary<string, object>> BuildByImageMapped(List<ModuleImage> images, JArray results, bool emitPoly, bool includeMask)
         {
             var byImage = new List<Dictionary<string, object>>(images != null ? images.Count : 0);
             if (images == null || results == null) return byImage;
 
-            // 建立 index/origin_index/transform -> dets 映射
-            // 说明：
-            // - transform 在“整图单位变换”等场景下很容易相同，若优先按 transform 匹配会导致跨图串结果/重复结果。
-            // - 因此这里优先使用 index（其次 origin_index），transform 仅作为兜底兼容旧流程。
-            var transToDets = new Dictionary<string, List<JObject>>(Math.Max(1, results.Count));
-            var indexToDets = new Dictionary<int, List<JObject>>(Math.Max(1, results.Count));
-            var originToDets = new Dictionary<int, List<JObject>>(Math.Max(1, results.Count));
-            var indexToMeta = new Dictionary<int, JObject>(Math.Max(1, results.Count));
-            var originToMeta = new Dictionary<int, JObject>(Math.Max(1, results.Count));
-            var transToMeta = new Dictionary<string, JObject>(Math.Max(1, results.Count));
+            var matcher = MatchChannel(images);
+            bool anyId = matcher.HasAnyIdMatch(results);
+            var posToDets = new Dictionary<int, List<JObject>>(Math.Max(1, results.Count));
+            var posToMeta = new Dictionary<int, JObject>(Math.Max(1, results.Count));
 
             foreach (var entryToken in results)
             {
                 var entry = entryToken as JObject;
-                if (entry == null || !string.Equals(entry["type"]?.ToString(), "local", StringComparison.OrdinalIgnoreCase)) continue;
+                if (entry == null || !FlowIndex.IsLocalEntry(entry)) continue;
 
-                var dets = entry["sample_results"] as JArray ?? new JArray();
-                int idx = entry["index"]?.Value<int?>() ?? -1;
-                int oidx = entry["origin_index"]?.Value<int?>() ?? -1;
-                string tSig = SerializeTransformKey(entry["transform"] as JObject);
-                if (idx >= 0) MergeMetadata(indexToMeta, idx, entry);
-                if (oidx >= 0) MergeMetadata(originToMeta, oidx, entry);
-                if (!string.IsNullOrEmpty(tSig)) MergeMetadata(transToMeta, tSig, entry);
-                List<JObject> idxBucket = idx >= 0 ? GetOrCreateDetBucket(indexToDets, idx) : null;
-                List<JObject> orgBucket = oidx >= 0 ? GetOrCreateDetBucket(originToDets, oidx) : null;
-                if (dets.Count == 0) continue;
-                List<JObject> transBucket = !string.IsNullOrEmpty(tSig) ? GetOrCreateDetBucket(transToDets, tSig) : null;
-
-                foreach (var d in dets)
+                var positions = matcher.MatchPositions(
+                    entry,
+                    strictId: matcher.IsFilteredOther(entry, anyId),
+                    foldIndices: false,
+                    allowOriginFallback: !anyId);
+                var dets = entry["sample_results"] as JArray;
+                for (int pi = 0; pi < positions.Count; pi++)
                 {
-                    var detObj = d as JObject;
-                    if (detObj == null) continue;
-                    idxBucket?.Add(detObj);
-                    orgBucket?.Add(detObj);
-                    transBucket?.Add(detObj);
+                    int srcPos = matcher.SourcePositions[positions[pi]];
+                    MergeMetadata(posToMeta, srcPos, entry);
+                    if (dets == null || dets.Count == 0) continue;
+                    var bucket = GetOrCreateDetBucket(posToDets, srcPos);
+                    foreach (var d in dets)
+                    {
+                        if (d is JObject detObj) bucket.Add(detObj);
+                    }
                 }
             }
 
@@ -376,25 +367,8 @@ namespace DlcvModules
                 var wrap = images[i];
                 if (wrap == null) continue;
 
-                List<JObject> dets = null;
-                JObject metadata = null;
-                if (!indexToDets.TryGetValue(i, out dets))
-                {
-                    if (!originToDets.TryGetValue(wrap.OriginalIndex, out dets))
-                    {
-                        string sig = SerializeTransformKey(wrap.TransformState);
-                        if (sig != null) transToDets.TryGetValue(sig, out dets);
-                    }
-                }
-                if (!indexToMeta.TryGetValue(i, out metadata))
-                {
-                    if (!originToMeta.TryGetValue(wrap.OriginalIndex, out metadata))
-                    {
-                        string sig = SerializeTransformKey(wrap.TransformState);
-                        if (sig != null) transToMeta.TryGetValue(sig, out metadata);
-                    }
-                }
-
+                posToDets.TryGetValue(i, out List<JObject> dets);
+                posToMeta.TryGetValue(i, out JObject metadata);
                 var outResults = BuildOutResults(wrap, dets, emitPoly, includeMask);
                 byImage.Add(BuildImageEntry(wrap, outResults, metadata));
             }
@@ -858,37 +832,6 @@ namespace DlcvModules
             return Math.Abs(t[1]) < 1e-8 && Math.Abs(t[3]) < 1e-8;
         }
 
-        private static string SerializeTransformKey(JObject stObj)
-        {
-            if (stObj == null) return null;
-            var affine = stObj["affine_2x3"] as JArray;
-            if (affine == null || affine.Count < 6) return null;
-
-            try
-            {
-                return string.Format(
-                    System.Globalization.CultureInfo.InvariantCulture,
-                    "T:{0:F4},{1:F4},{2:F2},{3:F4},{4:F4},{5:F2}",
-                    affine[0].Value<double>(),
-                    affine[1].Value<double>(),
-                    affine[2].Value<double>(),
-                    affine[3].Value<double>(),
-                    affine[4].Value<double>(),
-                    affine[5].Value<double>());
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        private static string SerializeTransformKey(TransformationState st)
-        {
-            if (st == null || st.AffineMatrix2x3 == null || st.AffineMatrix2x3.Length < 6) return null;
-            var a = st.AffineMatrix2x3;
-            return string.Format(System.Globalization.CultureInfo.InvariantCulture, "T:{0:F4},{1:F4},{2:F2},{3:F4},{4:F4},{5:F2}", a[0], a[1], a[2], a[3], a[4], a[5]);
-        }
-
         private static double[] BuildTC2O(TransformationState st)
         {
             // T_c2o = Inverse(AffineMatrix2x3)
@@ -977,36 +920,6 @@ namespace DlcvModules
             double nang = Math.Atan2(tux_y, tux_x);
 
             return new List<double> { ncx, ncy, nw, nh, nang };
-        }
-
-        private static Point2f[] BBoxPolyInOriginal(JArray bbox, double[] T)
-        {
-            // bbox: [x1, y1, x2, y2]
-            float x1 = bbox[0].Value<float>();
-            float y1 = bbox[1].Value<float>();
-            float x2 = bbox[2].Value<float>();
-            float y2 = bbox[3].Value<float>();
-
-            var pts = new Point2f[]
-            {
-                new Point2f(x1, y1), new Point2f(x2, y1),
-                new Point2f(x2, y2), new Point2f(x1, y2)
-            };
-            return TransformPoints(T, pts);
-        }
-
-        private static List<int> AABBFromPoly(Point2f[] poly)
-        {
-            float minx = float.MaxValue, miny = float.MaxValue;
-            float maxx = float.MinValue, maxy = float.MinValue;
-            foreach (var p in poly)
-            {
-                if (p.X < minx) minx = p.X;
-                if (p.X > maxx) maxx = p.X;
-                if (p.Y < miny) miny = p.Y;
-                if (p.Y > maxy) maxy = p.Y;
-            }
-            return new List<int> { (int)Math.Floor(minx), (int)Math.Floor(miny), (int)Math.Ceiling(maxx), (int)Math.Ceiling(maxy) };
         }
     }
 }

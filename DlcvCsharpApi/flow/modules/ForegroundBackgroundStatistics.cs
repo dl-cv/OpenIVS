@@ -133,6 +133,25 @@ namespace DlcvModules
 
         private static ModuleImage SelectImage(List<ModuleImage> images, JObject entry)
         {
+            long eid = FlowIndex.ParsePositiveImageId(entry["image_id"]);
+            if (eid > 0)
+            {
+                for (int i = 0; i < images.Count; i++)
+                {
+                    if (images[i] != null && images[i].ImageId == eid) return images[i];
+                }
+                ModuleImage targetMatch = null;
+                int targetCount = 0;
+                for (int i = 0; i < images.Count; i++)
+                {
+                    if (images[i] != null && images[i].TargetId == eid)
+                    {
+                        targetMatch = images[i];
+                        targetCount++;
+                    }
+                }
+                if (targetCount == 1 && targetMatch != null) return targetMatch;
+            }
             int? origin = ReadIndex(entry["origin_index"], "origin_index"), index = ReadIndex(entry["index"], "index");
             var candidates = new List<int>();
             var matching = new List<int>();

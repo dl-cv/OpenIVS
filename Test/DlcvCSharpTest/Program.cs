@@ -274,6 +274,11 @@ namespace DlcvCSharpTest
                     return DefectCheckSelfTest.Run();
                 }
 
+                if (args != null && args.Length >= 1 && string.Equals(args[0], "flow-index-selftest", StringComparison.OrdinalIgnoreCase))
+                {
+                    return FlowIndexSelfTest.Run();
+                }
+
                 if (args != null && args.Length >= 1 && string.Equals(args[0], "pad-post-process-selftest", StringComparison.OrdinalIgnoreCase))
                 {
                     return PadPostProcessSelfTest.Run();
@@ -1359,6 +1364,7 @@ namespace DlcvCSharpTest
                 new UnifiedTestCase("结果数量检查", RunCountResultsSelfTest),
                 new UnifiedTestCase("类别数量检查", RunCategoryCountCheckSelfTest),
                 new UnifiedTestCase("缺陷判定模块", DefectCheckSelfTest.Run),
+                new UnifiedTestCase("流程唯一索引与统一匹配层", FlowIndexSelfTest.Run),
                 new UnifiedTestCase("结果合并同源图复用", RunMergeResultsSharedSourceSelfTest),
                 new UnifiedTestCase("模板数量优先级", RunTemplateCountPrioritySelfTest),
                 new UnifiedTestCase("生成图扩展", RunImageGenerationExpandSelfTest),
@@ -8164,12 +8170,18 @@ namespace DlcvCSharpTest
                         new List<ModuleImage> { source },
                         new JArray { BuildCategoryCountEntry(0, 0, "字符") });
                     if (distinct.ImageList.Count != 2 ||
+                        distinct.ImageList[0].ImageId != source.ImageId ||
+                        distinct.ImageList[1].ImageId != secondSource.ImageId ||
                         distinct.ImageList[0].OriginalIndex != 0 ||
-                        distinct.ImageList[1].OriginalIndex != 1 ||
+                        distinct.ImageList[1].OriginalIndex != 0 ||
+                        distinct.ResultList[0].Value<int?>("index") != 0 ||
+                        distinct.ResultList[1].Value<int?>("index") != 1 ||
                         distinct.ResultList[0].Value<int?>("origin_index") != 0 ||
-                        distinct.ResultList[1].Value<int?>("origin_index") != 1)
+                        distinct.ResultList[1].Value<int?>("origin_index") != 0 ||
+                        distinct.ResultList[0].Value<long?>("image_id") != source.ImageId ||
+                        distinct.ResultList[1].Value<long?>("image_id") != secondSource.ImageId)
                     {
-                        throw new InvalidOperationException("不同源图合并后未保留独立编号");
+                        throw new InvalidOperationException("不同源图合并后未保留独立 ImageId/index 或错误改写了 origin_index");
                     }
                 }
 

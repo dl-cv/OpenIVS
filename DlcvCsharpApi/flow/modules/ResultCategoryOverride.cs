@@ -1,23 +1,17 @@
 using System;
 using System.Collections.Generic;
-using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
 namespace DlcvModules
 {
     /// <summary>
-    /// 模块名称：类别继承
-    /// 对齐 Python: post_process/result_category_override
-    ///
-    /// 行为：
-    /// - 主输入为当前 Process 的 image_list/result_list；
-    /// - 第二路输入取 ExtraInputsIn[0].ResultList（对应 Python 的 extra_inputs_in[1]）；
-    /// - 按图像索引一一对应匹配覆盖：index > origin_index > transform 签名；
-    /// - 若某条主结果找不到对应替换标签，保持原类别不变；
-    /// - 仅覆盖主路里原本为字符串类型的 category_name。
+    /// 模块名称：类别继承（post_process/result_category_override）
+    /// 按唯一图像索引与同源关系将第二路结果的类别名覆盖到主结果，保持原有界面与历史连法兼容。
     /// </summary>
     public class ResultCategoryOverride : BaseModule
     {
+        protected override bool PreserveInputImages { get { return true; } }
+
         static ResultCategoryOverride()
         {
             ModuleRegistry.Register("post_process/result_category_override", typeof(ResultCategoryOverride));
@@ -46,107 +40,29 @@ namespace DlcvModules
             var dets = entry["sample_results"] as JArray;
             if (dets == null) return null;
 
-            foreach (var detToken in dets)
+            for (int i = 0; i < dets.Count; i++)
             {
-                var det = detToken as JObject;
+                var det = dets[i] as JObject;
                 if (det == null) continue;
-
                 string detName = ValidCategoryName(det["category_name"]);
                 if (detName != null) return detName;
             }
-
             return null;
         }
 
-        private static void BuildOverrideMap(
-            JArray replaceResults,
-            out Dictionary<int, string> indexMap,
-            out Dictionary<int, string> originMap,
-            out Dictionary<string, string> transformMap
-        )
-        {
-            indexMap = new Dictionary<int, string>();
-            originMap = new Dictionary<int, string>();
-            transformMap = new Dictionary<string, string>();
-
-            if (replaceResults == null) return;
-
-            foreach (var token in replaceResults)
-            {
-                var entry = token as JObject;
-                if (entry == null) continue;
-                if (!string.Equals(entry.Value<string>("type"), "local", StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                string label = ExtractEntryCategoryName(entry);
-                if (string.IsNullOrWhiteSpace(label)) continue;
-
-                // index
-                int idx = SafeInt(entry["index"], -1);
-                if (idx >= 0 && !indexMap.ContainsKey(idx))
-                    indexMap[idx] = label;
-
-                // origin_index
-                int oidx = SafeInt(entry["origin_index"], -1);
-                if (oidx >= 0 && !originMap.ContainsKey(oidx))
-                    originMap[oidx] = label;
-
-                // transform
-                var transform = entry["transform"];
-                if (transform != null && transform.Type == JTokenType.Object)
-                {
-                    string tSig = transform.ToString(Formatting.None);
-                    if (!transformMap.ContainsKey(tSig))
-                        transformMap[tSig] = label;
-                }
-            }
-        }
-
-        private static string ResolveOverrideName(
-            JObject entry,
-            Dictionary<int, string> indexMap,
-            Dictionary<int, string> originMap,
-            Dictionary<string, string> transformMap
-        )
-        {
-            if (entry == null) return null;
-
-            // 1) index
-            int idx = SafeInt(entry["index"], -1);
-            if (idx >= 0 && indexMap.ContainsKey(idx))
-                return indexMap[idx];
-
-            // 2) origin_index
-            int oidx = SafeInt(entry["origin_index"], -1);
-            if (oidx >= 0 && originMap.ContainsKey(oidx))
-                return originMap[oidx];
-
-            // 3) transform
-            var transform = entry["transform"];
-            if (transform != null && transform.Type == JTokenType.Object)
-            {
-                string tSig = transform.ToString(Formatting.None);
-                if (transformMap.ContainsKey(tSig))
-                    return transformMap[tSig];
-            }
-
-            return null;
-        }
-
-        private static JArray OverrideSampleResults(JArray sampleResults, string overrideName, out bool changed)
+        private static List<JToken> OverrideSampleResults(List<JToken> sampleResults, string overrideName, out bool changed)
         {
             changed = false;
-            var newSampleResults = new JArray();
-
-            foreach (var detToken in sampleResults)
+            var newSampleResults = new List<JToken>(sampleResults.Count);
+            for (int i = 0; i < sampleResults.Count; i++)
             {
+                var detToken = sampleResults[i];
                 var det = detToken as JObject;
                 if (det == null)
                 {
                     newSampleResults.Add(detToken);
                     continue;
                 }
-
                 if (det["category_name"] != null && det["category_name"].Type == JTokenType.String)
                 {
                     var detCopy = (JObject)det.DeepClone();
@@ -159,97 +75,56 @@ namespace DlcvModules
                     newSampleResults.Add(det);
                 }
             }
-
             return newSampleResults;
         }
 
-        private static int SafeInt(JToken token, int defaultValue)
+        protected override List<FlowItem> ProcessItems(List<FlowItem> items)
         {
-            if (token == null) return defaultValue;
-            try
-            {
-                return token.Value<int>();
-            }
-            catch
-            {
-                return defaultValue;
-            }
-        }
-
-        public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
-        {
-            var images = imageList ?? new List<ModuleImage>();
-            var results = resultList ?? new JArray();
-
-            // Python 侧第二路来自 extra_inputs_in[1]；C# 执行器聚合后在 ExtraInputsIn[0]。
             var pair1 = (ExtraInputsIn != null && ExtraInputsIn.Count > 0) ? ExtraInputsIn[0] : null;
-            var replaceResults = pair1 != null ? (pair1.ResultList ?? new JArray()) : new JArray();
-
-            // 构建替换标签映射
-            Dictionary<int, string> indexMap;
-            Dictionary<int, string> originMap;
-            Dictionary<string, string> transformMap;
-            BuildOverrideMap(replaceResults, out indexMap, out originMap, out transformMap);
-
-            if (indexMap.Count == 0 && originMap.Count == 0 && transformMap.Count == 0)
+            var replaceResults = pair1?.ResultList;
+            if (replaceResults == null || replaceResults.Count == 0)
             {
-                return new ModuleIO(images, results);
+                return items;
             }
 
-            var newResults = new JArray();
-            foreach (var token in results)
+            var lookup = LookupResults(replaceResults, pair1.ImageList, allowParent: true);
+            var outItems = new List<FlowItem>(items.Count);
+            for (int i = 0; i < items.Count; i++)
             {
-                var entry = token as JObject;
-                if (entry == null)
+                var item = items[i];
+                if (!item.HasLocalEntry)
                 {
-                    newResults.Add(token);
+                    outItems.Add(item);
                     continue;
                 }
 
-                // 非 local 条目透传
-                if (!string.Equals(entry.Value<string>("type"), "local", StringComparison.OrdinalIgnoreCase))
+                string overrideName = null;
+                var matchedList = lookup.MatchEntries(item);
+                for (int mi = 0; mi < matchedList.Count; mi++)
                 {
-                    newResults.Add(entry);
-                    continue;
+                    overrideName = ExtractEntryCategoryName(matchedList[mi]);
+                    if (overrideName != null) break;
                 }
-
-                string overrideName = ResolveOverrideName(entry, indexMap, originMap, transformMap);
                 if (string.IsNullOrWhiteSpace(overrideName))
                 {
-                    newResults.Add(entry);
+                    outItems.Add(item);
                     continue;
                 }
 
                 bool changed = false;
-                JObject entryCopy = null;
-
-                if (entry["category_name"] != null && entry["category_name"].Type == JTokenType.String)
+                JObject metaUpdates = null;
+                if (item.Meta["category_name"] != null && item.Meta["category_name"].Type == JTokenType.String)
                 {
-                    entryCopy = (JObject)entry.DeepClone();
-                    entryCopy["category_name"] = overrideName;
+                    metaUpdates = new JObject { ["category_name"] = overrideName };
                     changed = true;
                 }
 
-                var sampleResults = entry["sample_results"] as JArray;
-                if (sampleResults != null)
-                {
-                    bool sampleChanged;
-                    var newSampleResults = OverrideSampleResults(sampleResults, overrideName, out sampleChanged);
-                    if (sampleChanged)
-                    {
-                        if (entryCopy == null)
-                        {
-                            entryCopy = (JObject)entry.DeepClone();
-                        }
-                        entryCopy["sample_results"] = newSampleResults;
-                        changed = true;
-                    }
-                }
+                var newSamples = OverrideSampleResults(item.Results, overrideName, out bool sampleChanged);
+                if (sampleChanged) changed = true;
 
-                newResults.Add(changed ? (JToken)entryCopy : entry);
+                outItems.Add(changed ? item.WithResults(newSamples, metaUpdates) : item);
             }
-
-            return new ModuleIO(images, newResults);
+            return outItems;
         }
     }
 }

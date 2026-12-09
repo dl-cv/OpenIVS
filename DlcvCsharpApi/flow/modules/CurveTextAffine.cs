@@ -41,13 +41,32 @@ namespace DlcvModules
                 ? BorderTypes.Constant
                 : BorderTypes.Reflect101;
 
+            var matcher = MatchChannel(images);
+            bool anyId = matcher.HasAnyIdMatch(results);
+            var posToEntry = new Dictionary<int, JObject>();
+            foreach (JToken token in results)
+            {
+                if (!(token is JObject entry) || !FlowIndex.IsLocalEntry(entry)) continue;
+                int pos = matcher.MatchPos(entry, strictId: matcher.IsFilteredOther(entry, anyId), foldIndices: true);
+                if (pos >= 0)
+                {
+                    int srcPos = matcher.SourcePositions[pos];
+                    if (!posToEntry.ContainsKey(srcPos)) posToEntry[srcPos] = entry;
+                }
+            }
+
             var outputImages = new List<ModuleImage>();
             var outputResults = new JArray();
             for (int imageIndex = 0; imageIndex < images.Count; imageIndex++)
             {
                 ModuleImage sourceImage = images[imageIndex];
                 if (sourceImage == null || sourceImage.ImageObject == null || sourceImage.ImageObject.Empty()) continue;
-                JObject sourceEntry = FindEntryForImage(results, imageIndex, sourceImage.OriginalIndex);
+                if (!posToEntry.TryGetValue(imageIndex, out JObject sourceEntry) &&
+                    !anyId && imageIndex < results.Count && results[imageIndex] is JObject fallbackObj &&
+                    FlowIndex.ParsePositiveImageId(fallbackObj["image_id"]) <= 0)
+                {
+                    sourceEntry = fallbackObj;
+                }
                 var detections = sourceEntry != null ? sourceEntry["sample_results"] as JArray : null;
                 if (detections == null) continue;
 
@@ -71,16 +90,8 @@ namespace DlcvModules
                         continue;
                     }
 
-                    var outputImage = new ModuleImage(
-                        sourceImage.ImageObject,
-                        sourceImage.OriginalImage,
-                        sourceImage.TransformState != null ? sourceImage.TransformState.Clone() : null,
-                        sourceImage.OriginalIndex)
-                    {
-                        UniqueId = sourceImage.UniqueId,
-                        SlidingMeta = sourceImage.SlidingMeta != null ? (JObject)sourceImage.SlidingMeta.DeepClone() : null,
-                        AffineImage = affine
-                    };
+                    var outputImage = sourceImage.DeriveTransform(sourceImage.ImageObject, copySlidingMeta: true);
+                    outputImage.AffineImage = affine;
                     outputImages.Add(outputImage);
 
                     var detectionOut = (JObject)detection.DeepClone();
@@ -89,6 +100,7 @@ namespace DlcvModules
                     entryOut["type"] = "local";
                     entryOut["index"] = outputImages.Count - 1;
                     entryOut["origin_index"] = sourceImage.OriginalIndex;
+                    entryOut["image_id"] = outputImage.ImageId;
                     entryOut["transform"] = sourceImage.TransformState != null ? JObject.FromObject(sourceImage.TransformState.ToDict()) : null;
                     entryOut["sample_results"] = new JArray(detectionOut);
                     entryOut["ok"] = true;
@@ -96,6 +108,7 @@ namespace DlcvModules
                     outputResults.Add(entryOut);
                 }
             }
+            GetFlowRelations().RegisterImages(outputImages);
             return new ModuleIO(outputImages, outputResults);
         }
 
@@ -124,24 +137,6 @@ namespace DlcvModules
                 try { return Convert.ToDouble(value); } catch { }
             }
             return defaultValue;
-        }
-
-        private static JObject FindEntryForImage(JArray results, int imageIndex, int originalIndex)
-        {
-            foreach (JToken token in results)
-            {
-                var entry = token as JObject;
-                if (entry == null || !string.Equals(entry.Value<string>("type"), "local", StringComparison.OrdinalIgnoreCase)) continue;
-                if ((entry.Value<int?>("index") ?? -1) == imageIndex) return entry;
-            }
-            if (imageIndex >= 0 && imageIndex < results.Count && results[imageIndex] is JObject) return (JObject)results[imageIndex];
-            foreach (JToken token in results)
-            {
-                var entry = token as JObject;
-                if (entry == null || !string.Equals(entry.Value<string>("type"), "local", StringComparison.OrdinalIgnoreCase)) continue;
-                if ((entry.Value<int?>("origin_index") ?? -1) == originalIndex) return entry;
-            }
-            return null;
         }
 
         private static List<Point2f> ExtractPolygon(JObject detection, int imageWidth, int imageHeight)

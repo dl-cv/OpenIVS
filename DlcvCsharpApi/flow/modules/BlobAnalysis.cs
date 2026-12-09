@@ -158,6 +158,7 @@ namespace DlcvModules
         private static JObject MakeEntry(int idx, int origIdx, ModuleImage wrap, JToken tf, JArray samples)
         {
             var e = new JObject { ["type"] = "local", ["index"] = idx, ["origin_index"] = origIdx, ["sample_results"] = samples, ["transform"] = tf.DeepClone() };
+            if (wrap != null && wrap.ImageId > 0) e["image_id"] = wrap.ImageId;
             if (!string.IsNullOrEmpty(wrap?.UniqueId)) e["unique_id"] = wrap.UniqueId;
             if (wrap?.SlidingMeta != null) e["sliding_meta"] = wrap.SlidingMeta.DeepClone();
             return e;

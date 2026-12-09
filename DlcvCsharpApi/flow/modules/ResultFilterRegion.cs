@@ -100,10 +100,13 @@ namespace DlcvModules
                 }
             }
 
+            var matcher = MatchChannel(images);
             bool maskMode = string.Equals(ReadString("filter_mode", "legacy"), "mask", StringComparison.OrdinalIgnoreCase);
             ModuleImage PickWrapForEntry(JObject entry, bool shapeAware = false)
             {
                 if (entry == null) return null;
+                int idPos = matcher.MatchIdPos(entry);
+                if (idPos >= 0) return matcher.Wrappers[idPos];
                 int originIndex = entry["origin_index"]?.Value<int?>() ?? -1;
                 int idx = entry["index"]?.Value<int?>() ?? -1;
                 if (maskMode || shapeAware || EntryHasPolygon(entry))
@@ -652,10 +655,10 @@ namespace DlcvModules
                     if (e2 != null)
                     {
                         e2["sample_results"] = inArr;
+                        if (wrap.ImageId > 0) e2["image_id"] = wrap.ImageId;
                         if (convertOutputToOriginal && useOriginal)
                         {
                             e2["transform"] = null;
-                            // 与 Python 一致：输出为原图坐标时，把 origin_index 绑定到该图（更稳定）
                             e2["origin_index"] = wrap.OriginalIndex;
                         }
                         insideEntries.Add(Tuple.Create(e2, oldIdx));
@@ -668,6 +671,7 @@ namespace DlcvModules
                     if (e3 != null)
                     {
                         e3["sample_results"] = outArr;
+                        if (wrap.ImageId > 0) e3["image_id"] = wrap.ImageId;
                         if (convertOutputToOriginal && useOriginal)
                         {
                             e3["transform"] = null;

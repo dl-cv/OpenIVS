@@ -98,22 +98,11 @@ namespace DlcvModules
                     var passthroughState = wrap != null && wrap.TransformState != null
                         ? wrap.TransformState.Clone()
                         : new TransformationState(W, H);
-                    var passthroughWrap = new ModuleImage(
-                        mat,
-                        wrap != null ? wrap.OriginalImage : mat,
-                        passthroughState,
-                        wrap != null ? wrap.OriginalIndex : i
-                    );
+                    var passthroughWrap = wrap != null
+                        ? wrap.DeriveTransform(mat, passthroughState)
+                        : new ModuleImage(mat, mat, passthroughState, i);
                     outImages.Add(passthroughWrap);
-
-                    outResults.Add(new JObject
-                    {
-                        ["type"] = "local",
-                        ["index"] = outIndex,
-                        ["origin_index"] = wrap != null ? wrap.OriginalIndex : i,
-                        ["transform"] = JObject.FromObject(passthroughState.ToDict()),
-                        ["sample_results"] = new JArray()
-                    });
+                    outResults.Add(MakeLocalResult(passthroughWrap, new JArray(), index: outIndex));
                     outIndex += 1;
                     continue;
                 }
@@ -160,30 +149,20 @@ namespace DlcvModules
                             ["h"] = endY - startY
                         };
 
-                        var childWrap = new ModuleImage(
-                            cropped,
-                            wrap != null ? wrap.OriginalImage : mat,
-                            childState,
-                            wrap != null ? wrap.OriginalIndex : i
-                        );
-                        childWrap.SlidingMeta = (JObject)slidingMeta.DeepClone();
-						outImages.Add(childWrap);
+                        var childWrap = wrap != null
+                            ? wrap.DeriveCrop(cropped, childState, slidingMeta: slidingMeta)
+                            : new ModuleImage(cropped, mat, childState, i) { SlidingMeta = (JObject)slidingMeta.DeepClone() };
+                        outImages.Add(childWrap);
 
-                        var entry = new JObject
-                        {
-                            ["type"] = "local",
-                            ["index"] = outIndex,
-                            ["origin_index"] = wrap != null ? wrap.OriginalIndex : i,
-                            ["transform"] = JObject.FromObject(childState.ToDict()),
-                            ["sample_results"] = new JArray(),
-                            ["sliding_meta"] = slidingMeta
-                        };
+                        var entry = MakeLocalResult(childWrap, new JArray(), index: outIndex);
+                        entry["sliding_meta"] = slidingMeta;
                         outResults.Add(entry);
 						outIndex += 1;
 					}
 				}
 			}
 
+			GetFlowRelations().RegisterImages(outImages);
 			return new ModuleIO(outImages, outResults);
 		}
 
