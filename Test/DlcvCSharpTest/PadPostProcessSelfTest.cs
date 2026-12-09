@@ -327,6 +327,231 @@ namespace DlcvCSharpTest
                             "第二路分类 index 优先、缺失回退 origin_index 匹配异常");
                 }
 
+                // 11. 跨分支 transform 匹配与隔离
+                using (var matC = new Mat(100, 100, MatType.CV_8UC3, Scalar.Black))
+                {
+                    Func<int, int, int, int, int, int, double, double, bool, bool, JObject> makeTf =
+                        (cx, cy, cw, ch, ow, oh, tx, ty, reverseOrder, negZero) =>
+                        {
+                            double z = negZero ? -0.0 : 0.0;
+                            if (!reverseOrder)
+                            {
+                                return new JObject
+                                {
+                                    ["original_width"] = ow,
+                                    ["original_height"] = oh,
+                                    ["crop_box"] = new JArray(cx, cy, cw, ch),
+                                    ["affine_2x3"] = new JArray(1.0, z, tx, z, 1.0, ty),
+                                    ["output_size"] = new JArray(cw, ch)
+                                };
+                            }
+                            return new JObject
+                            {
+                                ["output_size"] = new JArray(cw, ch),
+                                ["affine_2x3"] = new JArray(1.0, z, tx, z, 1.0, negZero ? -0.0 : ty),
+                                ["crop_box"] = new JArray(cx, cy, cw, ch),
+                                ["original_height"] = oh,
+                                ["original_width"] = ow
+                            };
+                        };
+
+                    var imgsC = new List<ModuleImage>
+                    {
+                        new ModuleImage(matC, matC, new TransformationState(100, 100), 0),
+                        new ModuleImage(matC, matC, new TransformationState(100, 100), 1)
+                    };
+
+                    // 11a. 过滤分流导致 index 重排错位 + 字段顺序与 -0.0 归一差异
+                    {
+                        var mod = new PadPostProcess(1, "PadPostProcess", new Dictionary<string, object>(), new ExecutionContext());
+                        var clsList = new JArray
+                        {
+                            new JObject
+                            {
+                                ["type"] = "local", ["index"] = 0, ["origin_index"] = 0,
+                                ["transform"] = makeTf(0, 0, 100, 100, 300, 300, 0.0, 0.0, false, true),
+                                ["sample_results"] = new JArray { new JObject { ["category_id"] = 0, ["category_name"] = "IC-SOT", ["score"] = 0.99 } }
+                            },
+                            new JObject
+                            {
+                                ["type"] = "local", ["index"] = 1, ["origin_index"] = 0,
+                                ["transform"] = makeTf(100, 0, 100, 100, 300, 300, -100.0, 0.0, false, true),
+                                ["sample_results"] = new JArray { new JObject { ["category_id"] = 1, ["category_name"] = "电阻", ["score"] = 0.99 } }
+                            },
+                            new JObject
+                            {
+                                ["type"] = "local", ["index"] = 2, ["origin_index"] = 0,
+                                ["transform"] = makeTf(200, 0, 100, 100, 300, 300, -200.0, 0.0, false, false),
+                                ["sample_results"] = new JArray { new JObject { ["category_id"] = 0, ["category_name"] = "IC-SOT", ["score"] = 0.99 } }
+                            }
+                        };
+                        var mainList = new JArray
+                        {
+                            new JObject
+                            {
+                                ["type"] = "local", ["index"] = 0, ["origin_index"] = 0,
+                                ["transform"] = makeTf(100, 0, 100, 100, 300, 300, -100.0, -0.0, true, false),
+                                ["sample_results"] = new JArray
+                                {
+                                    MakeRboxDet("noumenon", 50, 50, 40, 20, 0),
+                                    MakeRboxDet("pad", 24, 50, 12, 22, 0, 0.9, 2)
+                                }
+                            },
+                            new JObject
+                            {
+                                ["type"] = "local", ["index"] = 1, ["origin_index"] = 0,
+                                ["transform"] = makeTf(200, 0, 100, 100, 300, 300, -200.0, -0.0, true, true),
+                                ["sample_results"] = new JArray
+                                {
+                                    MakeRboxDet("noumenon", 50, 50, 40, 20, 0),
+                                    MakeRboxDet("pad", 24, 50, 12, 22, 0, 0.9, 2)
+                                }
+                            }
+                        };
+                        mod.ExtraInputsIn.Add(new ModuleChannel(imgsC, clsList));
+                        var ioOut = mod.Process(imgsC, mainList);
+                        Require(((JArray)ioOut.ResultList[0]["sample_results"]).Count == 3 &&
+                                ((JArray)ioOut.ResultList[1]["sample_results"]).Count == 2,
+                                "过滤重排后按 (origin_index, transform) 区分电阻与 IC-SOT 失败");
+                    }
+
+                    // 11b. 裁图级 cls_results 缺失对应 transform 时直接跳过不回退到 index/origin_index
+                    {
+                        var mod = new PadPostProcess(1, "PadPostProcess", new Dictionary<string, object>(), new ExecutionContext());
+                        var clsList = new JArray
+                        {
+                            new JObject
+                            {
+                                ["type"] = "local", ["index"] = 0, ["origin_index"] = 0,
+                                ["transform"] = makeTf(0, 0, 100, 100, 300, 300, 0.0, 0.0, false, false),
+                                ["sample_results"] = new JArray { new JObject { ["category_id"] = 1, ["category_name"] = "电阻", ["score"] = 0.99 } }
+                            }
+                        };
+                        var mainList = new JArray
+                        {
+                            new JObject
+                            {
+                                ["type"] = "local", ["index"] = 0, ["origin_index"] = 0,
+                                ["transform"] = makeTf(100, 100, 100, 100, 300, 300, -100.0, -100.0, false, false),
+                                ["sample_results"] = new JArray { MakeRboxDet("noumenon", 50, 50, 40, 20, 0) }
+                            }
+                        };
+                        mod.ExtraInputsIn.Add(new ModuleChannel(imgsC, clsList));
+                        var ioOut = mod.Process(imgsC, mainList);
+                        Require(((JArray)ioOut.ResultList[0]["sample_results"]).Count == 1,
+                                "裁图级分类缺失对应 transform 时不应回退到 index/origin_index");
+                    }
+
+                    // 11c. 多原图 batch 相同 transform 按 (origin_index, transform) 隔离不串图
+                    {
+                        var mod = new PadPostProcess(1, "PadPostProcess", new Dictionary<string, object>(), new ExecutionContext());
+                        var sameTf = makeTf(0, 0, 100, 100, 200, 200, 0.0, 0.0, false, false);
+                        var clsList = new JArray
+                        {
+                            new JObject
+                            {
+                                ["type"] = "local", ["index"] = 0, ["origin_index"] = 0,
+                                ["transform"] = sameTf.DeepClone(),
+                                ["sample_results"] = new JArray { new JObject { ["category_id"] = 0, ["category_name"] = "IC-SOT", ["score"] = 0.99 } }
+                            },
+                            new JObject
+                            {
+                                ["type"] = "local", ["index"] = 1, ["origin_index"] = 1,
+                                ["transform"] = sameTf.DeepClone(),
+                                ["sample_results"] = new JArray { new JObject { ["category_id"] = 1, ["category_name"] = "电阻", ["score"] = 0.99 } }
+                            }
+                        };
+                        var mainList = new JArray
+                        {
+                            new JObject
+                            {
+                                ["type"] = "local", ["index"] = 1, ["origin_index"] = 0,
+                                ["transform"] = sameTf.DeepClone(),
+                                ["sample_results"] = new JArray { MakeRboxDet("noumenon", 50, 50, 40, 20, 0) }
+                            },
+                            new JObject
+                            {
+                                ["type"] = "local", ["index"] = 0, ["origin_index"] = 1,
+                                ["transform"] = sameTf.DeepClone(),
+                                ["sample_results"] = new JArray { MakeRboxDet("noumenon", 50, 50, 40, 20, 0) }
+                            }
+                        };
+                        mod.ExtraInputsIn.Add(new ModuleChannel(imgsC, clsList));
+                        var ioOut = mod.Process(imgsC, mainList);
+                        Require(((JArray)ioOut.ResultList[0]["sample_results"]).Count == 1 &&
+                                ((JArray)ioOut.ResultList[1]["sample_results"]).Count == 3,
+                                "多原图 batch 相同 transform 应按 (origin_index, transform) 隔离");
+                    }
+
+                    // 11d. 整图单条无裁剪分类配合裁图子图主结果可正确继承整图分类
+                    {
+                        var mod = new PadPostProcess(1, "PadPostProcess", new Dictionary<string, object>(), new ExecutionContext());
+                        var clsList = new JArray
+                        {
+                            new JObject
+                            {
+                                ["type"] = "local", ["index"] = 0, ["origin_index"] = 0,
+                                ["transform"] = makeTf(0, 0, 200, 200, 200, 200, 0.0, 0.0, false, false),
+                                ["sample_results"] = new JArray { new JObject { ["category_id"] = 2, ["category_name"] = "电容", ["score"] = 0.99 } }
+                            }
+                        };
+                        var mainList = new JArray
+                        {
+                            new JObject
+                            {
+                                ["type"] = "local", ["index"] = 0, ["origin_index"] = 0,
+                                ["transform"] = makeTf(20, 20, 100, 100, 200, 200, -20.0, -20.0, false, false),
+                                ["sample_results"] = new JArray { MakeRboxDet("noumenon", 50, 50, 40, 20, 0) }
+                            }
+                        };
+                        mod.ExtraInputsIn.Add(new ModuleChannel(imgsC, clsList));
+                        var ioOut = mod.Process(imgsC, mainList);
+                        Require(((JArray)ioOut.ResultList[0]["sample_results"]).Count == 3,
+                                "整图单条无裁剪分类应由裁图子图正确继承");
+                    }
+
+                    // 11e. 同原图同 transform 多副本冲突时退回 index 区分
+                    {
+                        var mod = new PadPostProcess(1, "PadPostProcess", new Dictionary<string, object>(), new ExecutionContext());
+                        var sameTf = makeTf(0, 0, 100, 100, 200, 200, 0.0, 0.0, false, false);
+                        var clsList = new JArray
+                        {
+                            new JObject
+                            {
+                                ["type"] = "local", ["index"] = 0, ["origin_index"] = 0,
+                                ["transform"] = sameTf.DeepClone(),
+                                ["sample_results"] = new JArray { new JObject { ["category_id"] = 0, ["category_name"] = "IC-SOT", ["score"] = 0.99 } }
+                            },
+                            new JObject
+                            {
+                                ["type"] = "local", ["index"] = 1, ["origin_index"] = 0,
+                                ["transform"] = sameTf.DeepClone(),
+                                ["sample_results"] = new JArray { new JObject { ["category_id"] = 1, ["category_name"] = "电阻", ["score"] = 0.99 } }
+                            }
+                        };
+                        var mainList = new JArray
+                        {
+                            new JObject
+                            {
+                                ["type"] = "local", ["index"] = 0, ["origin_index"] = 0,
+                                ["transform"] = sameTf.DeepClone(),
+                                ["sample_results"] = new JArray { MakeRboxDet("noumenon", 50, 50, 40, 20, 0) }
+                            },
+                            new JObject
+                            {
+                                ["type"] = "local", ["index"] = 1, ["origin_index"] = 0,
+                                ["transform"] = sameTf.DeepClone(),
+                                ["sample_results"] = new JArray { MakeRboxDet("noumenon", 50, 50, 40, 20, 0) }
+                            }
+                        };
+                        mod.ExtraInputsIn.Add(new ModuleChannel(imgsC, clsList));
+                        var ioOut = mod.Process(imgsC, mainList);
+                        Require(((JArray)ioOut.ResultList[0]["sample_results"]).Count == 1 &&
+                                ((JArray)ioOut.ResultList[1]["sample_results"]).Count == 3,
+                                "同原图同 transform 多副本冲突时应退回 index 区分");
+                    }
+                }
+
                 // 13. FlowGraphModel 端到端流程图执行
                 RunFlowGraphCase();
 

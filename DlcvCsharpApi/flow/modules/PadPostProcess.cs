@@ -2,6 +2,8 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
 namespace DlcvModules
@@ -128,10 +130,103 @@ namespace DlcvModules
             return def;
         }
 
-        private static void BuildClsMaps(JArray clsResults, out Dictionary<int, string> indexMap, out Dictionary<int, string> originMap)
+        private sealed class ClsMaps
         {
-            indexMap = new Dictionary<int, string>();
-            originMap = new Dictionary<int, string>();
+            public readonly Dictionary<int, string> IndexMap = new Dictionary<int, string>();
+            public readonly Dictionary<int, string> OriginMap = new Dictionary<int, string>();
+            public readonly Dictionary<int, int> OriginCounts = new Dictionary<int, int>();
+            public readonly Dictionary<int, bool> OriginHasCrop = new Dictionary<int, bool>();
+            public readonly Dictionary<string, string> OriginTransformMap = new Dictionary<string, string>(StringComparer.Ordinal);
+            public readonly HashSet<string> AmbiguousOriginTransforms = new HashSet<string>(StringComparer.Ordinal);
+            public readonly Dictionary<string, string> TransformMap = new Dictionary<string, string>(StringComparer.Ordinal);
+            public readonly HashSet<string> AmbiguousTransforms = new HashSet<string>(StringComparer.Ordinal);
+            public bool HasClsTransform;
+        }
+
+        private static string MakeOriginTransformKey(int originIndex, string transformSig)
+        {
+            return originIndex.ToString(CultureInfo.InvariantCulture) + "\u0000" + transformSig;
+        }
+
+        private static JToken NormalizeTransformJson(JToken token)
+        {
+            if (token is JObject obj)
+            {
+                var normalized = new JObject();
+                foreach (var prop in obj.Properties().OrderBy(p => p.Name, StringComparer.Ordinal))
+                {
+                    normalized[prop.Name] = NormalizeTransformJson(prop.Value);
+                }
+                return normalized;
+            }
+            if (token is JArray arr)
+            {
+                var normalized = new JArray();
+                foreach (var item in arr)
+                {
+                    normalized.Add(NormalizeTransformJson(item));
+                }
+                return normalized;
+            }
+            if (token != null && token.Type == JTokenType.Float)
+            {
+                double v = token.Value<double>();
+                if (double.IsNaN(v) || double.IsInfinity(v)) return JValue.CreateNull();
+                double r = Math.Round(v, 6, MidpointRounding.AwayFromZero);
+                if (r == 0.0) r = 0.0;
+                return new JValue(r);
+            }
+            return token != null ? token.DeepClone() : JValue.CreateNull();
+        }
+
+        private static string SerializeTransformKey(JToken token)
+        {
+            if (!(token is JObject obj) || !obj.HasValues) return null;
+            try
+            {
+                return NormalizeTransformJson(obj).ToString(Formatting.None);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static bool HasEffectiveCrop(JObject transformObj)
+        {
+            if (transformObj == null) return false;
+            if (!(transformObj["crop_box"] is JArray cropBox) || cropBox.Count < 4) return false;
+            if (!SafeDouble(cropBox[0], out double x) || !SafeDouble(cropBox[1], out double y) ||
+                !SafeDouble(cropBox[2], out double w) || !SafeDouble(cropBox[3], out double h) ||
+                w <= 0.0 || h <= 0.0)
+            {
+                return false;
+            }
+            double ow = 0.0, oh = 0.0;
+            bool hasOrig = false;
+            if (transformObj["original_size"] is JArray origSize && origSize.Count >= 2 &&
+                SafeDouble(origSize[0], out ow) && SafeDouble(origSize[1], out oh) &&
+                ow > 0.0 && oh > 0.0)
+            {
+                hasOrig = true;
+            }
+            else if (SafeDouble(transformObj["original_width"], out ow) &&
+                     SafeDouble(transformObj["original_height"], out oh) &&
+                     ow > 0.0 && oh > 0.0)
+            {
+                hasOrig = true;
+            }
+            if (hasOrig && Math.Abs(x) <= 1e-6 && Math.Abs(y) <= 1e-6 &&
+                Math.Abs(w - ow) <= 1e-6 && Math.Abs(h - oh) <= 1e-6)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private static ClsMaps BuildClsMaps(JArray clsResults)
+        {
+            var maps = new ClsMaps();
             foreach (JToken t in clsResults)
             {
                 if (!(t is JObject entry) || !(entry["sample_results"] is JArray sr) || sr.Count == 0) continue;
@@ -148,9 +243,93 @@ namespace DlcvModules
                 if (bestLabel == null) continue;
                 int idx = SafeInt(entry["index"], -1);
                 int oidx = SafeInt(entry["origin_index"], -1);
-                if (idx >= 0) indexMap[idx] = bestLabel;
-                if (oidx >= 0 && !originMap.ContainsKey(oidx)) originMap[oidx] = bestLabel;
+                if (idx >= 0 && !maps.IndexMap.ContainsKey(idx)) maps.IndexMap[idx] = bestLabel;
+                if (oidx >= 0)
+                {
+                    if (!maps.OriginMap.ContainsKey(oidx)) maps.OriginMap[oidx] = bestLabel;
+                    maps.OriginCounts[oidx] = maps.OriginCounts.TryGetValue(oidx, out int c) ? (c + 1) : 1;
+                }
+                var transformObj = entry["transform"] as JObject;
+                string tSig = SerializeTransformKey(transformObj);
+                if (!string.IsNullOrEmpty(tSig))
+                {
+                    maps.HasClsTransform = true;
+                    if (oidx >= 0)
+                    {
+                        if (HasEffectiveCrop(transformObj)) maps.OriginHasCrop[oidx] = true;
+                        string otKey = MakeOriginTransformKey(oidx, tSig);
+                        if (!maps.AmbiguousOriginTransforms.Contains(otKey))
+                        {
+                            if (maps.OriginTransformMap.ContainsKey(otKey))
+                            {
+                                maps.OriginTransformMap.Remove(otKey);
+                                maps.AmbiguousOriginTransforms.Add(otKey);
+                            }
+                            else
+                            {
+                                maps.OriginTransformMap[otKey] = bestLabel;
+                            }
+                        }
+                    }
+                    if (!maps.AmbiguousTransforms.Contains(tSig))
+                    {
+                        if (maps.TransformMap.ContainsKey(tSig))
+                        {
+                            maps.TransformMap.Remove(tSig);
+                            maps.AmbiguousTransforms.Add(tSig);
+                        }
+                        else
+                        {
+                            maps.TransformMap[tSig] = bestLabel;
+                        }
+                    }
+                }
             }
+            return maps;
+        }
+
+        private static string ResolveClsLabel(JObject entry, List<ModuleImage> images, ClsMaps maps)
+        {
+            int idx = SafeInt(entry["index"], -1);
+            int oidx = SafeInt(entry["origin_index"], -1);
+            string tSig = SerializeTransformKey(entry["transform"]);
+            if (string.IsNullOrEmpty(tSig) && maps.HasClsTransform && idx >= 0 && idx < images.Count &&
+                images[idx]?.TransformState != null)
+            {
+                try
+                {
+                    tSig = SerializeTransformKey(JObject.FromObject(images[idx].TransformState.ToDict()));
+                }
+                catch { }
+            }
+
+            if (maps.HasClsTransform && !string.IsNullOrEmpty(tSig))
+            {
+                if (oidx >= 0)
+                {
+                    string otKey = MakeOriginTransformKey(oidx, tSig);
+                    if (maps.OriginTransformMap.TryGetValue(otKey, out string matchedOt)) return matchedOt;
+                    if (!maps.AmbiguousOriginTransforms.Contains(otKey))
+                    {
+                        bool singleUnCropped = maps.OriginCounts.TryGetValue(oidx, out int cnt) && cnt == 1 &&
+                                               (!maps.OriginHasCrop.TryGetValue(oidx, out bool hasCrop) || !hasCrop);
+                        if (singleUnCropped && maps.OriginMap.TryGetValue(oidx, out string originLabel))
+                        {
+                            return originLabel;
+                        }
+                        return null;
+                    }
+                }
+                else
+                {
+                    if (maps.TransformMap.TryGetValue(tSig, out string matchedT)) return matchedT;
+                    if (!maps.AmbiguousTransforms.Contains(tSig)) return null;
+                }
+            }
+
+            if (idx >= 0 && maps.IndexMap.TryGetValue(idx, out string s1)) return s1;
+            if (oidx >= 0 && maps.OriginMap.TryGetValue(oidx, out string s2)) return s2;
+            return null;
         }
 
         private static bool ResolveImageSize(JObject entry, List<ModuleImage> images, out int w, out int h)
@@ -463,9 +642,7 @@ namespace DlcvModules
             var pair1 = (ExtraInputsIn != null && ExtraInputsIn.Count > 0) ? ExtraInputsIn[0] : null;
             var clsResults = pair1?.ResultList ?? new JArray();
             bool hasCls = clsResults.Count > 0;
-            var indexMap = new Dictionary<int, string>();
-            var originMap = new Dictionary<int, string>();
-            if (hasCls) BuildClsMaps(clsResults, out indexMap, out originMap);
+            ClsMaps clsMaps = hasCls ? BuildClsMaps(clsResults) : null;
 
             var outResults = new JArray();
             foreach (JToken token in results)
@@ -477,11 +654,9 @@ namespace DlcvModules
                     outResults.Add(token);
                     continue;
                 }
-                if (targetSet.Count > 0 && hasCls)
+                if (targetSet.Count > 0 && clsMaps != null)
                 {
-                    int idx = SafeInt(entry["index"], -1);
-                    int oidx = SafeInt(entry["origin_index"], -1);
-                    string label = indexMap.TryGetValue(idx, out string s1) ? s1 : (originMap.TryGetValue(oidx, out string s2) ? s2 : null);
+                    string label = ResolveClsLabel(entry, images, clsMaps);
                     if (string.IsNullOrEmpty(label) || !targetSet.Contains(label.Trim()))
                     {
                         outResults.Add(entry);
