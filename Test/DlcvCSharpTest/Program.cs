@@ -254,6 +254,11 @@ namespace DlcvCSharpTest
                     return RunBBoxIoUDedupSelfTest();
                 }
 
+                if (args != null && args.Length >= 1 && string.Equals(args[0], "sliding-merge-selftest", StringComparison.OrdinalIgnoreCase))
+                {
+                    return RunSlidingMergeSelfTest();
+                }
+
                 if (args != null && args.Length >= 1 && string.Equals(args[0], "count-results-selftest", StringComparison.OrdinalIgnoreCase))
                 {
                     return RunCountResultsSelfTest();
@@ -8005,6 +8010,93 @@ namespace DlcvCSharpTest
                     Console.WriteLine("high_confidence 缺失或 bool 类型 score 排序校验失败");
                     return 1;
                 }
+
+                // 1) 倾斜相邻不重叠 5 元素旋转框（AABB 相交但真实旋转框 IoU=0），应全部保留
+                double ang45 = Math.PI / 4.0;
+                var rbox1 = new JArray(150.0, 150.0, 100.0, 24.0, ang45);
+                var rbox2 = new JArray(150.0 - 30.0 * Math.Sin(ang45), 150.0 + 30.0 * Math.Cos(ang45), 100.0, 24.0, ang45);
+                var tiltedMod = new BBoxIoUDedup(106, properties: new Dictionary<string, object> { ["metric"] = "iou" });
+                var ioTilted = tiltedMod.Process(images, new JArray
+                {
+                    new JObject
+                    {
+                        ["type"] = "local",
+                        ["index"] = 0,
+                        ["origin_index"] = 0,
+                        ["sample_results"] = new JArray
+                        {
+                            new JObject { ["category_id"] = 1, ["category_name"] = "resistor", ["score"] = 0.95, ["bbox"] = rbox1 },
+                            new JObject { ["category_id"] = 1, ["category_name"] = "resistor", ["score"] = 0.92, ["bbox"] = rbox2 }
+                        }
+                    }
+                });
+                if (CountBBoxDedupDetections(ioTilted.ResultList) != 2 || tiltedMod.ScalarOutputsByName["removed_count"].Equals(0) == false)
+                {
+                    Console.WriteLine("倾斜相邻不重叠旋转框不应被误删");
+                    return 1;
+                }
+
+                // 2) 旋转框 IoU/IoS 与 3 种保留策略（细长倾斜框 AABB 大但真实面积小 vs 短粗框真实面积大）
+                var slenderA = new JObject { ["category_id"] = 1, ["category_name"] = "c", ["score"] = 0.98, ["bbox"] = new JArray(200.0, 200.0, 160.0, 20.0, ang45) };
+                var thickB = new JObject { ["category_id"] = 1, ["category_name"] = "c", ["score"] = 0.65, ["bbox"] = new JArray(200.0, 200.0, 70.0, 60.0, 0.0) };
+                foreach (var item in new[] { new { S = "large_area", ExpectedScore = 0.65 }, new { S = "small_area", ExpectedScore = 0.98 }, new { S = "high_confidence", ExpectedScore = 0.98 } })
+                {
+                    var smod = new BBoxIoUDedup(107, properties: new Dictionary<string, object> { ["metric"] = "iou", ["iou_threshold"] = 0.2, ["keep_strategy"] = item.S });
+                    var ioS1 = smod.Process(images, new JArray { new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray { slenderA.DeepClone(), thickB.DeepClone() } } });
+                    var ioS2 = smod.Process(images, new JArray { new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray { thickB.DeepClone(), slenderA.DeepClone() } } });
+                    var d1 = ioS1.ResultList[0]["sample_results"] as JArray;
+                    var d2 = ioS2.ResultList[0]["sample_results"] as JArray;
+                    if (d1 == null || d1.Count != 1 || d2 == null || d2.Count != 1 ||
+                        Math.Abs(d1[0]["score"].Value<double>() - item.ExpectedScore) > 1e-6 ||
+                        Math.Abs(d2[0]["score"].Value<double>() - item.ExpectedScore) > 1e-6)
+                    {
+                        Console.WriteLine($"旋转框保留策略 {item.S} 校验失败");
+                        return 1;
+                    }
+                }
+
+                // IoS 包含校验
+                var rOuter = new JObject { ["category_id"] = 1, ["category_name"] = "c", ["score"] = 0.70, ["bbox"] = new JArray(200.0, 200.0, 140.0, 100.0, Math.PI / 6.0) };
+                var rInner = new JObject { ["category_id"] = 1, ["category_name"] = "c", ["score"] = 0.95, ["bbox"] = new JArray(200.0, 200.0, 30.0, 20.0, Math.PI / 6.0) };
+                var iosMod = new BBoxIoUDedup(108, properties: new Dictionary<string, object> { ["metric"] = "ios", ["iou_threshold"] = 0.5, ["keep_strategy"] = "large_area" });
+                var ioIos = iosMod.Process(images, new JArray { new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray { rInner, rOuter } } });
+                if (CountBBoxDedupDetections(ioIos.ResultList) != 1 || Math.Abs(ioIos.ResultList[0]["sample_results"][0]["score"].Value<double>() - 0.70) > 1e-6)
+                {
+                    Console.WriteLine("旋转框 IoS 去重校验失败");
+                    return 1;
+                }
+
+                // 3) per_category、cross_model 平移坐标映射、4元素旋转框/字典/混合/非法框透传
+                var cropTf = new JObject
+                {
+                    ["crop_box"] = new JArray(50, 50, 200, 200),
+                    ["affine_matrix"] = new JArray { new JArray(1.0, 0.0, 0.0), new JArray(0.0, 1.0, 0.0) },
+                    ["output_size"] = new JArray(200, 200)
+                };
+                var cmMod = new BBoxIoUDedup(109, properties: new Dictionary<string, object> { ["cross_model"] = true, ["iou_threshold"] = 0.2 });
+                var ioCm = cmMod.Process(images, new JArray
+                {
+                    new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["transform"] = null, ["sample_results"] = new JArray { new JObject { ["category_id"] = 1, ["category_name"] = "A", ["score"] = 0.9, ["bbox"] = new JArray(150.0, 150.0, 90.0, 30.0, Math.PI / 6.0) } } },
+                    new JObject { ["type"] = "local", ["index"] = 1, ["origin_index"] = 0, ["transform"] = cropTf, ["sample_results"] = new JArray { new JObject { ["category_id"] = 1, ["category_name"] = "A", ["score"] = 0.7, ["bbox"] = new JArray(100.0, 100.0, 80.0, 28.0, Math.PI / 6.0) } } }
+                });
+                if (CountBBoxDedupDetections(ioCm.ResultList) != 1)
+                {
+                    Console.WriteLine("cross_model 旋转框全局坐标去重校验失败");
+                    return 1;
+                }
+
+                var r4 = new JObject { ["category_id"] = 1, ["category_name"] = "A", ["score"] = 0.95, ["bbox"] = new JArray(200.0, 200.0, 80.0, 30.0), ["with_angle"] = true, ["angle"] = 0.0 };
+                var rDict = new JObject { ["category_id"] = 1, ["category_name"] = "A", ["score"] = 0.85, ["bbox"] = new JObject { ["cx"] = 200.0, ["cy"] = 200.0, ["w"] = 75.0, ["h"] = 28.0, ["angle"] = 0.0 } };
+                var hBox = new JObject { ["category_id"] = 1, ["category_name"] = "A", ["score"] = 0.80, ["bbox"] = new JArray(165.0, 188.0, 70.0, 24.0) };
+                var badRbox = new JObject { ["category_id"] = 1, ["category_name"] = "A", ["score"] = 0.50, ["bbox"] = new JArray(10.0, 10.0, 0.0, 20.0, 0.0) };
+                var mixMod = new BBoxIoUDedup(110, properties: new Dictionary<string, object> { ["iou_threshold"] = 0.2, ["keep_strategy"] = "large_area" });
+                var ioMix = mixMod.Process(images, new JArray { new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray { r4, rDict, hBox, badRbox } } });
+                var detsMix = ioMix.ResultList[0]["sample_results"] as JArray;
+                if (detsMix == null || detsMix.Count != 2 || Math.Abs(detsMix[0]["score"].Value<double>() - 0.95) > 1e-6 || Math.Abs(detsMix[1]["score"].Value<double>() - 0.50) > 1e-6)
+                {
+                    Console.WriteLine("4元素旋转框/字典/混合去重/非法框透传校验失败");
+                    return 1;
+                }
             }
 
             Console.WriteLine("BBOX IoU 去重自测通过");
@@ -10602,6 +10694,215 @@ namespace DlcvCSharpTest
             {
                 try { Directory.Delete(root, true); } catch { }
             }
+        }
+
+        private static Mat BuildTiltedMaskMat(int w, int h, double cx, double cy, double rw, double rh, double angleDeg)
+        {
+            var mat = new Mat(h, w, MatType.CV_8UC1, Scalar.Black);
+            var rr = new RotatedRect(new Point2f((float)cx, (float)cy), new Size2f((float)rw, (float)rh), (float)angleDeg);
+            var pts = Cv2.BoxPoints(rr).Select(p => new Point((int)Math.Round(p.X), (int)Math.Round(p.Y))).ToArray();
+            Cv2.FillConvexPoly(mat, pts, Scalar.White);
+            return mat;
+        }
+
+        private static JObject MakeSlidingSegDet(int catId, string catName, double score, int x, int y, int w, int h, Mat maskMat)
+        {
+            return new JObject
+            {
+                ["category_id"] = catId,
+                ["category_name"] = catName,
+                ["score"] = score,
+                ["bbox"] = new JArray(x, y, w, h),
+                ["with_bbox"] = true,
+                ["with_angle"] = false,
+                ["angle"] = -100.0,
+                ["with_mask"] = true,
+                ["mask_rle"] = MaskRleUtils.MatToMaskInfo(maskMat)
+            };
+        }
+
+        private static ModuleImage MakeSlidingWindowImg(Mat crop, Mat ori, int oriW, int oriH, int x0, int y0, int gx, int gy, int cols, int rows)
+        {
+            var st = new TransformationState(oriW, oriH).DeriveChild(new double[] { 1, 0, -x0, 0, 1, -y0 }, crop.Cols, crop.Rows);
+            return new ModuleImage(crop, ori, st, 0)
+            {
+                SlidingMeta = new JObject
+                {
+                    ["grid_x"] = gx,
+                    ["grid_y"] = gy,
+                    ["grid_cols"] = cols,
+                    ["grid_rows"] = rows,
+                    ["slice_index"] = new JArray(new JArray(gy, gx))
+                }
+            };
+        }
+
+        private static int RunSlidingMergeSelfTest()
+        {
+            int failures = 0;
+            void Check(string name, Action act)
+            {
+                try
+                {
+                    act();
+                    Console.WriteLine("PASS " + name);
+                }
+                catch (Exception ex)
+                {
+                    failures++;
+                    Console.WriteLine("FAIL " + name + ": " + ex.Message);
+                }
+            }
+
+            // 1. 老配置兼容 + px 像素阈值
+            Check("legacy-and-px-mode", () =>
+            {
+                using (var ori = new Mat(100, 120, MatType.CV_8UC3, Scalar.Black))
+                using (var winMat = new Mat(100, 80, MatType.CV_8UC3, Scalar.Black))
+                using (var mA = new Mat(30, 30, MatType.CV_8UC1, Scalar.Black))
+                using (var mB = new Mat(30, 30, MatType.CV_8UC1, Scalar.Black))
+                {
+                    // 在局部交叠带各自只有 2px 前景重合 (x=50..51, y=20)
+                    mA.Rectangle(new Rect(0, 0, 30, 10), Scalar.White, -1);
+                    mA.Set<byte>(20, 20, 255);
+                    mA.Set<byte>(20, 21, 255);
+                    mB.Rectangle(new Rect(0, 10, 30, 20), Scalar.White, -1);
+                    mB.Set<byte>(20, 0, 255);
+                    mB.Set<byte>(20, 1, 255);
+
+                    var w0 = MakeSlidingWindowImg(winMat, ori, 120, 100, 0, 0, 0, 0, 2, 1);
+                    var w1 = MakeSlidingWindowImg(winMat, ori, 120, 100, 40, 0, 1, 0, 2, 1);
+                    var d0 = MakeSlidingSegDet(1, "part", 0.8, 30, 10, 30, 30, mA);
+                    var d1 = MakeSlidingSegDet(1, "part", 0.9, 10, 10, 30, 30, mB);
+                    var entries = new JArray
+                    {
+                        new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray(d0) },
+                        new JObject { ["type"] = "local", ["index"] = 1, ["origin_index"] = 0, ["sample_results"] = new JArray(d1) }
+                    };
+
+                    // 老配置（无新字段）：默认 px=1，2px 重合即合并
+                    var outLegacy = new SlidingMergeResults(1, properties: new Dictionary<string, object> { ["iou_threshold"] = 0.2 }).Process(new List<ModuleImage> { w0, w1 }, entries);
+                    var detsLegacy = (JArray)outLegacy.ResultList[0]["sample_results"];
+                    if (detsLegacy.Count != 1) throw new Exception("legacy expected 1 merged, got " + detsLegacy.Count);
+
+                    // px=10：2px 不合并 -> 2 个
+                    var outPx10 = new SlidingMergeResults(2, properties: new Dictionary<string, object>
+                    {
+                        ["iou_threshold"] = 0.2,
+                        ["merge_mode"] = "bbox",
+                        ["mask_merge_mode"] = "px",
+                        ["mask_overlap_pixels"] = 10
+                    }).Process(new List<ModuleImage> { w0, w1 }, entries);
+                    var detsPx10 = (JArray)outPx10.ResultList[0]["sample_results"];
+                    if (detsPx10.Count != 2) throw new Exception("px=10 expected 2, got " + detsPx10.Count);
+                }
+            });
+
+            // 2. bbox + mask_merge_mode=ios (0.5)
+            Check("bbox-ios-threshold", () =>
+            {
+                using (var ori = new Mat(100, 120, MatType.CV_8UC3, Scalar.Black))
+                using (var winMat = new Mat(100, 80, MatType.CV_8UC3, Scalar.Black))
+                using (var mA = new Mat(40, 40, MatType.CV_8UC1, Scalar.Black))
+                using (var mB = new Mat(40, 40, MatType.CV_8UC1, Scalar.Black))
+                using (var mFull = new Mat(40, 40, MatType.CV_8UC1, Scalar.White))
+                {
+                    mA.Rectangle(new Rect(0, 0, 20, 20), Scalar.White, -1); // 400 px
+                    mA.Set<byte>(30, 30, 255);
+                    mA.Set<byte>(30, 31, 255);
+                    mB.Rectangle(new Rect(20, 20, 20, 20), Scalar.White, -1); // 400 px, 仅 2px 重合 => IoS=2/400=0.005
+                    mB.Set<byte>(30, 10, 255);
+                    mB.Set<byte>(30, 11, 255);
+
+                    var w0 = MakeSlidingWindowImg(winMat, ori, 120, 100, 0, 0, 0, 0, 2, 1);
+                    var w1 = MakeSlidingWindowImg(winMat, ori, 120, 100, 40, 0, 1, 0, 2, 1);
+                    var entriesLow = new JArray
+                    {
+                        new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray(MakeSlidingSegDet(1, "c", 0.8, 20, 10, 40, 40, mA)) },
+                        new JObject { ["type"] = "local", ["index"] = 1, ["origin_index"] = 0, ["sample_results"] = new JArray(MakeSlidingSegDet(1, "c", 0.9, 0, 10, 40, 40, mB)) }
+                    };
+                    var outLow = new SlidingMergeResults(3, properties: new Dictionary<string, object>
+                    {
+                        ["iou_threshold"] = 0.2,
+                        ["merge_mode"] = "bbox",
+                        ["mask_merge_mode"] = "ios",
+                        ["mask_ios_threshold"] = 0.5
+                    }).Process(new List<ModuleImage> { w0, w1 }, entriesLow);
+                    if (((JArray)outLow.ResultList[0]["sample_results"]).Count != 2)
+                        throw new Exception("ios=0.5 should not merge 2px corner overlap");
+
+                    var entriesHigh = new JArray
+                    {
+                        new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray(MakeSlidingSegDet(1, "c", 0.8, 20, 10, 40, 40, mFull)) },
+                        new JObject { ["type"] = "local", ["index"] = 1, ["origin_index"] = 0, ["sample_results"] = new JArray(MakeSlidingSegDet(1, "c", 0.9, 0, 10, 40, 40, mFull)) }
+                    };
+                    var outHigh = new SlidingMergeResults(4, properties: new Dictionary<string, object>
+                    {
+                        ["iou_threshold"] = 0.2,
+                        ["merge_mode"] = "bbox",
+                        ["mask_merge_mode"] = "ios",
+                        ["mask_ios_threshold"] = 0.5
+                    }).Process(new List<ModuleImage> { w0, w1 }, entriesHigh);
+                    if (((JArray)outHigh.ResultList[0]["sample_results"]).Count != 1)
+                        throw new Exception("ios=0.5 should merge full overlap");
+                }
+            });
+
+            // 3. min_area_rect 模式：跨窗合并并丢弃 mask，且相邻倾斜目标不误合并
+            Check("min-area-rect-mode", () =>
+            {
+                using (var ori = new Mat(200, 200, MatType.CV_8UC3, Scalar.Black))
+                using (var winMat = new Mat(120, 120, MatType.CV_8UC3, Scalar.Black))
+                using (var m1 = BuildTiltedMaskMat(60, 60, 30, 30, 40, 12, 35))
+                using (var m2 = BuildTiltedMaskMat(60, 60, 30, 30, 40, 12, 35))
+                {
+                    var w0 = MakeSlidingWindowImg(winMat, ori, 200, 200, 0, 0, 0, 0, 2, 1);
+                    var w1 = MakeSlidingWindowImg(winMat, ori, 200, 200, 40, 0, 1, 0, 2, 1);
+                    // 同目标在两窗（原图中心均为 80,80）+ 相邻偏移目标（原图中心 80,110，外接框重叠但旋转 IoU≈0）
+                    var d0a = MakeSlidingSegDet(1, "res", 0.75, 50, 50, 60, 60, m1);
+                    var d1a = MakeSlidingSegDet(1, "res", 0.92, 10, 50, 60, 60, m1);
+                    var d1b = MakeSlidingSegDet(1, "res", 0.85, 10, 80, 60, 60, m2);
+                    var entries = new JArray
+                    {
+                        new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray(d0a) },
+                        new JObject { ["type"] = "local", ["index"] = 1, ["origin_index"] = 0, ["sample_results"] = new JArray(d1a, d1b) }
+                    };
+
+                    var outMin = new SlidingMergeResults(5, properties: new Dictionary<string, object>
+                    {
+                        ["iou_threshold"] = 0.2,
+                        ["merge_mode"] = "min_area_rect"
+                    }).Process(new List<ModuleImage> { w0, w1 }, entries);
+                    var dets = (JArray)outMin.ResultList[0]["sample_results"];
+                    if (dets.Count != 2) throw new Exception("min_area_rect expected 2 rboxes, got " + dets.Count);
+                    foreach (JObject d in dets)
+                    {
+                        if (d["bbox"]?.Count() != 5) throw new Exception("expected 5-element rbox");
+                        if (!(d["with_angle"]?.Value<bool>() ?? false)) throw new Exception("with_angle must be true");
+                        if (d["with_mask"]?.Value<bool>() ?? true) throw new Exception("with_mask must be false");
+                        if (d["mask_rle"] != null || d["mask_array"] != null) throw new Exception("mask must be dropped");
+                    }
+                    if (Math.Abs((dets[0]["score"]?.Value<double>() ?? 0.0) - 0.92) > 1e-6)
+                        throw new Exception("expected highest score 0.92 representative");
+
+                    // 无 sliding_meta 直通路径下 min_area_rect 依然生效并丢弃 mask
+                    var noMetaImg = new ModuleImage(ori, ori, new TransformationState(200, 200), 0);
+                    var noMetaEntries = new JArray
+                    {
+                        new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray(d0a) }
+                    };
+                    var outNoMeta = new SlidingMergeResults(6, properties: new Dictionary<string, object>
+                    {
+                        ["merge_mode"] = "min_area_rect"
+                    }).Process(new List<ModuleImage> { noMetaImg }, noMetaEntries);
+                    var noMetaDets = (JArray)outNoMeta.ResultList[0]["sample_results"];
+                    if (noMetaDets.Count != 1 || noMetaDets[0]["bbox"]?.Count() != 5 || (noMetaDets[0]["with_mask"]?.Value<bool>() ?? true))
+                        throw new Exception("no-meta min_area_rect failed");
+                }
+            });
+
+            Console.WriteLine("Sliding merge selftest failures: " + failures);
+            return failures == 0 ? 0 : 1;
         }
 
         [DllImport("psapi.dll", SetLastError = true)]

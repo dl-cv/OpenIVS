@@ -2378,10 +2378,21 @@ class BBoxIoUDedupModule final : public BaseModule {
 public:
     using BaseModule::BaseModule;
 private:
+    struct BoxGeometry {
+        bool IsRotated = false;
+        std::array<double, 4> Xyxy = {0.0, 0.0, 0.0, 0.0};
+        std::vector<cv::Point2f> Polygon;
+        std::array<double, 4> Aabb = {0.0, 0.0, 0.0, 0.0};
+        double Area = 0.0;
+    };
+
     struct Candidate {
         int EntryIndex = -1;
         int DetIndex = -1;
-        std::array<double, 4> BBox = {0.0, 0.0, 0.0, 0.0};
+        bool IsRotated = false;
+        std::array<double, 4> Xyxy = {0.0, 0.0, 0.0, 0.0};
+        std::vector<cv::Point2f> Polygon;
+        std::array<double, 4> Aabb = {0.0, 0.0, 0.0, 0.0};
         double Area = 0.0;
         bool HasScore = false;
         double Score = 0.0;
@@ -2394,7 +2405,7 @@ public:
         const Json results = resultList.is_array() ? resultList : Json::array();
 
         std::string metric = NormalizeMetric(ReadString("metric", "iou"));
-        const double threshold = Clamp01(ReadDouble("iou_threshold", 0.5));
+        const double threshold = Clamp01(ReadDouble("iou_threshold", 0.2));
         const std::string keepStrategy = NormalizeKeepStrategy(ReadString("keep_strategy", "large_area"));
         const bool perCategory = ReadBool("per_category", true);
         const bool crossModel = ReadBool("cross_model", true);
@@ -2433,14 +2444,14 @@ public:
                 const Json& det = dets.at(static_cast<size_t>(detIdx));
                 if (!det.is_object()) continue;
 
-                std::array<double, 4> bbox = {0.0, 0.0, 0.0, 0.0};
-                if (!TryExtractBboxXyxy(det, bbox)) continue;
+                BoxGeometry geom;
+                if (!TryExtractBoxGeometry(det, geom)) continue;
                 if (crossModel) {
-                    bbox = BBoxToGlobalXyxy(bbox, entry.contains("transform") ? &entry.at("transform") : nullptr);
+                    geom = TransformGeometryToGlobal(geom, entry.contains("transform") ? &entry.at("transform") : nullptr);
                 }
 
-                const double area = BBoxArea(bbox);
-                if (area <= 0.0) continue;
+                const double area = geom.Area;
+                if (area <= 0.0 || !std::isfinite(area)) continue;
 
                 std::string groupKey;
                 if (perCategory) {
@@ -2453,7 +2464,9 @@ public:
 
                 double score = 0.0;
                 const bool hasScore = TryExtractScore(det, score);
-                grouped[groupKey].push_back(Candidate{entryIdx, detIdx, bbox, area, hasScore, score});
+                grouped[groupKey].push_back(Candidate{
+                    entryIdx, detIdx, geom.IsRotated, geom.Xyxy, std::move(geom.Polygon), geom.Aabb, area, hasScore, score
+                });
             }
         }
 
@@ -2473,11 +2486,11 @@ public:
                 return a.DetIndex < b.DetIndex;
             });
 
-            std::vector<std::array<double, 4>> keptBoxes;
+            std::vector<Candidate> keptItems;
             for (const auto& item : items) {
                 bool shouldDrop = false;
-                for (const auto& kept : keptBoxes) {
-                    if (IsOverlapExceeded(item.BBox, kept, threshold, metric)) {
+                for (const auto& kept : keptItems) {
+                    if (IsCandidateOverlapExceeded(item, kept, threshold, metric)) {
                         shouldDrop = true;
                         break;
                     }
@@ -2495,7 +2508,7 @@ public:
                     continue;
                 }
 
-                keptBoxes.push_back(item.BBox);
+                keptItems.push_back(item);
             }
         }
 
@@ -2622,6 +2635,128 @@ private:
         }
     }
 
+    static void EnsureClockwise(std::vector<cv::Point2f>& pts) {
+        if (pts.size() != 4) return;
+        double signedArea2 = 0.0;
+        for (size_t i = 0; i < 4; ++i) {
+            const size_t j = (i + 1) % 4;
+            signedArea2 += static_cast<double>(pts[i].x) * pts[j].y - static_cast<double>(pts[j].x) * pts[i].y;
+        }
+        if (signedArea2 < 0.0) {
+            std::reverse(pts.begin(), pts.end());
+        }
+    }
+
+    static std::vector<cv::Point2f> RBoxToPolygon(double cx, double cy, double w, double h, double angleRad) {
+        const double cosA = std::cos(angleRad);
+        const double sinA = std::sin(angleRad);
+        const double hw = w * 0.5;
+        const double hh = h * 0.5;
+        std::vector<cv::Point2f> pts = {
+            cv::Point2f(static_cast<float>(cx - hw * cosA + hh * sinA), static_cast<float>(cy - hw * sinA - hh * cosA)),
+            cv::Point2f(static_cast<float>(cx + hw * cosA + hh * sinA), static_cast<float>(cy + hw * sinA - hh * cosA)),
+            cv::Point2f(static_cast<float>(cx + hw * cosA - hh * sinA), static_cast<float>(cy + hw * sinA + hh * cosA)),
+            cv::Point2f(static_cast<float>(cx - hw * cosA - hh * sinA), static_cast<float>(cy - hw * sinA + hh * cosA))
+        };
+        EnsureClockwise(pts);
+        return pts;
+    }
+
+    static std::vector<cv::Point2f> XyxyToPolygon(const std::array<double, 4>& xyxy) {
+        return {
+            cv::Point2f(static_cast<float>(xyxy[0]), static_cast<float>(xyxy[1])),
+            cv::Point2f(static_cast<float>(xyxy[2]), static_cast<float>(xyxy[1])),
+            cv::Point2f(static_cast<float>(xyxy[2]), static_cast<float>(xyxy[3])),
+            cv::Point2f(static_cast<float>(xyxy[0]), static_cast<float>(xyxy[3]))
+        };
+    }
+
+    static std::array<double, 4> PolygonAabb(const std::vector<cv::Point2f>& pts) {
+        double minX = pts[0].x, minY = pts[0].y, maxX = pts[0].x, maxY = pts[0].y;
+        for (size_t i = 1; i < pts.size(); ++i) {
+            minX = std::min(minX, static_cast<double>(pts[i].x));
+            minY = std::min(minY, static_cast<double>(pts[i].y));
+            maxX = std::max(maxX, static_cast<double>(pts[i].x));
+            maxY = std::max(maxY, static_cast<double>(pts[i].y));
+        }
+        return {minX, minY, maxX, maxY};
+    }
+
+    static bool TryExtractBoxGeometry(const Json& det, BoxGeometry& geom) {
+        if (!det.is_object() || !det.contains("bbox")) return false;
+        const Json& bb = det.at("bbox");
+        if (bb.is_array()) {
+            if (bb.size() == 5) {
+                double cx = 0.0, cy = 0.0, w = 0.0, h = 0.0, ang = 0.0;
+                if (!TryReadDouble(bb.at(0), cx) || !TryReadDouble(bb.at(1), cy) ||
+                    !TryReadDouble(bb.at(2), w) || !TryReadDouble(bb.at(3), h) ||
+                    !TryReadDouble(bb.at(4), ang)) {
+                    return false;
+                }
+                if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(w) || !std::isfinite(h) || !std::isfinite(ang)) {
+                    return false;
+                }
+                if (w <= 0.0 || h <= 0.0) return false;
+                geom.IsRotated = true;
+                geom.Polygon = RBoxToPolygon(cx, cy, w, h, ang);
+                geom.Aabb = PolygonAabb(geom.Polygon);
+                geom.Area = w * h;
+                return true;
+            }
+            if (bb.size() == 4) {
+                const bool withAngle = det.contains("with_angle") && det.at("with_angle").is_boolean() && det.at("with_angle").get<bool>();
+                double ang = 0.0;
+                if (withAngle && det.contains("angle") && !det.at("angle").is_boolean() &&
+                    TryReadDouble(det.at("angle"), ang) && std::isfinite(ang) && ang > -99.0) {
+                    double cx = 0.0, cy = 0.0, w = 0.0, h = 0.0;
+                    if (!TryReadDouble(bb.at(0), cx) || !TryReadDouble(bb.at(1), cy) ||
+                        !TryReadDouble(bb.at(2), w) || !TryReadDouble(bb.at(3), h)) {
+                        return false;
+                    }
+                    if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(w) || !std::isfinite(h)) {
+                        return false;
+                    }
+                    if (w <= 0.0 || h <= 0.0) return false;
+                    geom.IsRotated = true;
+                    geom.Polygon = RBoxToPolygon(cx, cy, w, h, ang);
+                    geom.Aabb = PolygonAabb(geom.Polygon);
+                    geom.Area = w * h;
+                    return true;
+                }
+                std::array<double, 4> xyxy = {0.0, 0.0, 0.0, 0.0};
+                if (!TryExtractBboxXyxy(det, xyxy)) return false;
+                geom.IsRotated = false;
+                geom.Xyxy = xyxy;
+                geom.Aabb = xyxy;
+                geom.Area = BBoxArea(xyxy);
+                return true;
+            }
+            return false;
+        }
+        if (bb.is_object() && bb.contains("cx") && bb.contains("cy") && bb.contains("w") && bb.contains("h")) {
+            double cx = 0.0, cy = 0.0, w = 0.0, h = 0.0, ang = 0.0;
+            if (!TryReadDouble(bb.at("cx"), cx) || !TryReadDouble(bb.at("cy"), cy) ||
+                !TryReadDouble(bb.at("w"), w) || !TryReadDouble(bb.at("h"), h)) {
+                return false;
+            }
+            if (bb.contains("angle") && !bb.at("angle").is_null()) {
+                if (!TryReadDouble(bb.at("angle"), ang)) return false;
+            } else if (bb.contains("theta") && !bb.at("theta").is_null()) {
+                if (!TryReadDouble(bb.at("theta"), ang)) return false;
+            }
+            if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(w) || !std::isfinite(h) || !std::isfinite(ang)) {
+                return false;
+            }
+            if (w <= 0.0 || h <= 0.0) return false;
+            geom.IsRotated = true;
+            geom.Polygon = RBoxToPolygon(cx, cy, w, h, ang);
+            geom.Aabb = PolygonAabb(geom.Polygon);
+            geom.Area = w * h;
+            return true;
+        }
+        return false;
+    }
+
     static bool TryExtractBboxXyxy(const Json& det, std::array<double, 4>& bbox) {
         if (!det.is_object() || !det.contains("bbox") || !det.at("bbox").is_array()) return false;
         const Json& arr = det.at("bbox");
@@ -2630,6 +2765,9 @@ private:
         double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
         if (!TryReadDouble(arr.at(0), x) || !TryReadDouble(arr.at(1), y) ||
             !TryReadDouble(arr.at(2), w) || !TryReadDouble(arr.at(3), h)) {
+            return false;
+        }
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h)) {
             return false;
         }
 
@@ -2645,37 +2783,97 @@ private:
         return true;
     }
 
-    static std::array<double, 4> BBoxToGlobalXyxy(const std::array<double, 4>& bboxLocal, const Json* transform) {
-        if (transform == nullptr || transform->is_null() || IsIdentityTransform(*transform)) return bboxLocal;
+    static BoxGeometry TransformGeometryToGlobal(const BoxGeometry& geom, const Json* transform) {
+        if (transform == nullptr || transform->is_null() || IsIdentityTransform(*transform)) return geom;
 
-        std::array<double, 6> currentToOriginal = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
-        if (!TryBuildCurrentToOriginal(*transform, currentToOriginal)) return bboxLocal;
+        std::array<double, 6> t = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
+        if (!TryBuildCurrentToOriginal(*transform, t)) return geom;
 
-        auto mapPoint = [&currentToOriginal](double x, double y) -> std::pair<double, double> {
+        const bool hasRotOrShear = std::abs(t[1]) > 1e-6 || std::abs(t[3]) > 1e-6;
+        if (geom.IsRotated || hasRotOrShear) {
+            const std::vector<cv::Point2f> srcPoly = !geom.Polygon.empty() ? geom.Polygon : XyxyToPolygon(geom.Xyxy);
+            std::vector<cv::Point2f> dstPoly(4);
+            for (size_t i = 0; i < 4; ++i) {
+                const double gx = t[0] * srcPoly[i].x + t[1] * srcPoly[i].y + t[2];
+                const double gy = t[3] * srcPoly[i].x + t[4] * srcPoly[i].y + t[5];
+                dstPoly[i] = cv::Point2f(static_cast<float>(gx), static_cast<float>(gy));
+            }
+            EnsureClockwise(dstPoly);
+            const double area = cv::contourArea(dstPoly);
+            if (area <= 0.0 || !std::isfinite(area)) return geom;
+            BoxGeometry out;
+            out.IsRotated = true;
+            out.Polygon = std::move(dstPoly);
+            out.Aabb = PolygonAabb(out.Polygon);
+            out.Area = area;
+            return out;
+        }
+
+        auto mapPoint = [&t](double x, double y) -> std::pair<double, double> {
             return {
-                currentToOriginal[0] * x + currentToOriginal[1] * y + currentToOriginal[2],
-                currentToOriginal[3] * x + currentToOriginal[4] * y + currentToOriginal[5]
+                t[0] * x + t[1] * y + t[2],
+                t[3] * x + t[4] * y + t[5]
             };
         };
-
         const std::array<std::pair<double, double>, 4> points = {
-            mapPoint(bboxLocal[0], bboxLocal[1]),
-            mapPoint(bboxLocal[2], bboxLocal[1]),
-            mapPoint(bboxLocal[2], bboxLocal[3]),
-            mapPoint(bboxLocal[0], bboxLocal[3])
+            mapPoint(geom.Xyxy[0], geom.Xyxy[1]),
+            mapPoint(geom.Xyxy[2], geom.Xyxy[1]),
+            mapPoint(geom.Xyxy[2], geom.Xyxy[3]),
+            mapPoint(geom.Xyxy[0], geom.Xyxy[3])
         };
-
-        double minX = points[0].first;
-        double minY = points[0].second;
-        double maxX = points[0].first;
-        double maxY = points[0].second;
+        double minX = points[0].first, minY = points[0].second;
+        double maxX = points[0].first, maxY = points[0].second;
         for (size_t i = 1; i < points.size(); ++i) {
             minX = std::min(minX, points[i].first);
             minY = std::min(minY, points[i].second);
             maxX = std::max(maxX, points[i].first);
             maxY = std::max(maxY, points[i].second);
         }
-        return {minX, minY, maxX, maxY};
+        BoxGeometry out;
+        out.IsRotated = false;
+        out.Xyxy = {minX, minY, maxX, maxY};
+        out.Aabb = out.Xyxy;
+        out.Area = BBoxArea(out.Xyxy);
+        return out;
+    }
+
+    static bool IsCandidateOverlapExceeded(const Candidate& cand,
+                                           const Candidate& kept,
+                                           double threshold,
+                                           const std::string& metric) {
+        const auto& a1 = cand.Aabb;
+        const auto& a2 = kept.Aabb;
+        if (a1[2] <= a2[0] || a2[2] <= a1[0] || a1[3] <= a2[1] || a2[3] <= a1[1]) {
+            return false;
+        }
+
+        if (!cand.IsRotated && !kept.IsRotated) {
+            return IsOverlapExceeded(cand.Xyxy, kept.Xyxy, threshold, metric);
+        }
+
+        const std::vector<cv::Point2f> poly1 = !cand.Polygon.empty() ? cand.Polygon : XyxyToPolygon(cand.Xyxy);
+        const std::vector<cv::Point2f> poly2 = !kept.Polygon.empty() ? kept.Polygon : XyxyToPolygon(kept.Xyxy);
+        const double area1 = cand.Area;
+        const double area2 = kept.Area;
+        const double minArea = std::min(area1, area2);
+        if (minArea <= 0.0) return false;
+
+        double interArea = 0.0;
+        try {
+            std::vector<cv::Point2f> interPoly;
+            interArea = cv::intersectConvexConvex(poly1, poly2, interPoly);
+            if (!std::isfinite(interArea)) interArea = 0.0;
+            interArea = std::max(0.0, std::min(interArea, minArea));
+        } catch (...) {
+            return IsOverlapExceeded(a1, a2, threshold, metric);
+        }
+
+        if (metric == "ios") {
+            return (interArea / minArea) > threshold;
+        }
+        const double unionArea = area1 + area2 - interArea;
+        if (unionArea <= 0.0) return false;
+        return (interArea / unionArea) > threshold;
     }
 
     static bool TryBuildCurrentToOriginal(const Json& transform, std::array<double, 6>& currentToOriginal) {
