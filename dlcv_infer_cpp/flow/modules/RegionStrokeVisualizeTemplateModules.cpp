@@ -109,30 +109,31 @@ protected:
             resultRegionMode = "any_bbox";
         }
 
-        std::unordered_map<int, int> originToWrapIndex;
-        std::unordered_map<std::string, int> sigToWrapIndex;
-        for (int i = 0; i < static_cast<int>(images.size()); i++) {
-            const ModuleImage& wrap = images[static_cast<size_t>(i)];
-            originToWrapIndex[wrap.OriginalIndex] = i;
-            const std::string sig = SerializeTransformSig(wrap.TransformState);
-            if (!sig.empty()) sigToWrapIndex[sig] = i;
-        }
+        const ChannelMatcher matcher = MatchChannel(images);
+        const bool hasAnyId = matcher.HasAnyIdMatch(results);
 
         const bool maskMode = ToLowerCopy(ReadString("filter_mode", "legacy")) == "mask";
         const auto pickWrapIndexForEntry = [&](const Json& entry, bool shapeAware = false) -> int {
             if (!entry.is_object()) return -1;
+            const std::int64_t eid = ParseEntryImageId(entry);
+            if (eid > 0) {
+                ChannelMatchOptions idOpts;
+                idOpts.StrictId = true;
+                const int idPos = matcher.MatchPos(entry, idOpts);
+                if (idPos >= 0) return idPos;
+            }
             if (maskMode || shapeAware || EntryHasPolygon(entry)) {
                 // Limit by original image before transform/index; branch indices may have been reassigned.
                 const bool hasOrigin = entry.contains("origin_index") && !entry.at("origin_index").is_null();
                 const int origin = hasOrigin ? entry.at("origin_index").get<int>() : -1;
                 const int indexed = entry.value("index", -1);
                 const std::string sig = entry.contains("transform") && entry.at("transform").is_object()
-                    ? SerializeTransformSig(entry.at("transform")) : "";
+                    ? SerializeTransformSignature(entry.at("transform")) : "";
                 std::vector<int> candidates, matching;
                 for (int i = 0; i < static_cast<int>(images.size()); ++i) {
                     if (hasOrigin && images[i].OriginalIndex != origin) continue;
                     candidates.push_back(i);
-                    if (!sig.empty() && SerializeTransformSig(images[i].TransformState) == sig) matching.push_back(i);
+                    if (!sig.empty() && SerializeTransformSignature(images[i].TransformState) == sig) matching.push_back(i);
                 }
                 if (candidates.empty()) return -1;
                 if (std::find(matching.begin(), matching.end(), indexed) != matching.end()) return indexed;
@@ -143,23 +144,11 @@ protected:
                 return -1;
             }
 
-            try {
-                if (entry.contains("transform") && entry.at("transform").is_object()) {
-                    const std::string sig = SerializeTransformSig(entry.at("transform"));
-                    auto itSig = sigToWrapIndex.find(sig);
-                    if (!sig.empty() && itSig != sigToWrapIndex.end()) return itSig->second;
-                }
-            } catch (...) {}
-
-            int idx = -1;
-            try { idx = entry.value("index", -1); } catch (...) { idx = -1; }
-            if (idx >= 0 && idx < static_cast<int>(images.size())) return idx;
-
-            int originIdx = -1;
-            try { originIdx = entry.value("origin_index", -1); } catch (...) { originIdx = -1; }
-            auto itOrigin = originToWrapIndex.find(originIdx);
-            if (originIdx >= 0 && itOrigin != originToWrapIndex.end()) return itOrigin->second;
-            return -1;
+            ChannelMatchOptions opts;
+            opts.StrictId = hasAnyId;
+            opts.PreferTransform = true;
+            opts.AllowOriginFallback = !hasAnyId;
+            return matcher.MatchPos(entry, opts);
         };
 
         if (maskMode) {
@@ -607,115 +596,6 @@ private:
             }
         } catch (...) {}
         return false;
-    }
-
-    static std::string Round6(double v) {
-        if (std::isnan(v) || std::isinf(v)) return "0";
-        std::ostringstream oss;
-        oss << std::fixed << std::setprecision(6) << v;
-        std::string s = oss.str();
-        while (!s.empty() && s.back() == '0') s.pop_back();
-        if (!s.empty() && s.back() == '.') s.pop_back();
-        return s.empty() ? "0" : s;
-    }
-
-    static std::string SerializeTransformSig(const TransformationState& st) {
-        if (st.AffineMatrix2x3.size() < 6) return std::string();
-        int cbx = 0, cby = 0, cbw = 0, cbh = 0;
-        if (st.CropBox.size() >= 4) {
-            cbx = st.CropBox[0];
-            cby = st.CropBox[1];
-            cbw = st.CropBox[2];
-            cbh = st.CropBox[3];
-        }
-        int outW = 0, outH = 0;
-        if (st.OutputSize.size() >= 2) {
-            outW = st.OutputSize[0];
-            outH = st.OutputSize[1];
-        }
-        const std::vector<double>& a = st.AffineMatrix2x3;
-        std::ostringstream oss;
-        oss << "cb:" << cbx << "," << cby << "," << cbw << "," << cbh
-            << "|os:" << outW << "," << outH
-            << "|ori:" << st.OriginalWidth << "," << st.OriginalHeight
-            << "|A:" << Round6(a[0]) << "," << Round6(a[1]) << "," << Round6(a[2]) << ","
-            << Round6(a[3]) << "," << Round6(a[4]) << "," << Round6(a[5]);
-        return oss.str();
-    }
-
-    static bool TryGetAffine2x3FromJson(const Json& transformObj, std::array<double, 6>& outAffine) {
-        try {
-            if (transformObj.contains("affine_2x3") && transformObj.at("affine_2x3").is_array()) {
-                const Json& a23 = transformObj.at("affine_2x3");
-                if (a23.size() >= 6) {
-                    for (int i = 0; i < 6; i++) {
-                        double v = 0.0;
-                        if (!TryToDouble(a23.at(static_cast<size_t>(i)), v)) return false;
-                        outAffine[static_cast<size_t>(i)] = v;
-                    }
-                    return true;
-                }
-            }
-            if (transformObj.contains("affine_matrix") && transformObj.at("affine_matrix").is_array()) {
-                const Json& amat = transformObj.at("affine_matrix");
-                if (amat.size() >= 2 && amat.at(0).is_array() && amat.at(1).is_array() &&
-                    amat.at(0).size() >= 3 && amat.at(1).size() >= 3) {
-                    for (int r = 0; r < 2; r++) {
-                        for (int c = 0; c < 3; c++) {
-                            double v = 0.0;
-                            if (!TryToDouble(amat.at(static_cast<size_t>(r)).at(static_cast<size_t>(c)), v)) return false;
-                            outAffine[static_cast<size_t>(r * 3 + c)] = v;
-                        }
-                    }
-                    return true;
-                }
-            }
-        } catch (...) {}
-        return false;
-    }
-
-    static std::string SerializeTransformSig(const Json& transformObj) {
-        if (!transformObj.is_object()) return std::string();
-        try {
-            int cbx = 0, cby = 0, cbw = 0, cbh = 0;
-            if (transformObj.contains("crop_box") && transformObj.at("crop_box").is_array() &&
-                transformObj.at("crop_box").size() >= 4) {
-                cbx = transformObj.at("crop_box").at(0).get<int>();
-                cby = transformObj.at("crop_box").at(1).get<int>();
-                cbw = transformObj.at("crop_box").at(2).get<int>();
-                cbh = transformObj.at("crop_box").at(3).get<int>();
-            }
-
-            int outW = 0, outH = 0;
-            if (transformObj.contains("output_size") && transformObj.at("output_size").is_array() &&
-                transformObj.at("output_size").size() >= 2) {
-                outW = transformObj.at("output_size").at(0).get<int>();
-                outH = transformObj.at("output_size").at(1).get<int>();
-            }
-
-            int ow = 0, oh = 0;
-            if (transformObj.contains("original_size") && transformObj.at("original_size").is_array() &&
-                transformObj.at("original_size").size() >= 2) {
-                ow = transformObj.at("original_size").at(0).get<int>();
-                oh = transformObj.at("original_size").at(1).get<int>();
-            } else {
-                try { ow = transformObj.value("original_width", 0); } catch (...) { ow = 0; }
-                try { oh = transformObj.value("original_height", 0); } catch (...) { oh = 0; }
-            }
-
-            std::array<double, 6> affine{};
-            if (!TryGetAffine2x3FromJson(transformObj, affine)) return std::string();
-
-            std::ostringstream oss;
-            oss << "cb:" << cbx << "," << cby << "," << cbw << "," << cbh
-                << "|os:" << outW << "," << outH
-                << "|ori:" << ow << "," << oh
-                << "|A:" << Round6(affine[0]) << "," << Round6(affine[1]) << "," << Round6(affine[2]) << ","
-                << Round6(affine[3]) << "," << Round6(affine[4]) << "," << Round6(affine[5]);
-            return oss.str();
-        } catch (...) {
-            return std::string();
-        }
     }
 
     static Box ClampXYXY(double x1, double y1, double x2, double y2, int W, int H) {
@@ -1721,16 +1601,29 @@ public:
         const double fontScale = ReadDouble("font_scale", 0.5);
         const int fontThickness = std::max(1, ReadInt("font_thickness", 1));
 
+        const ChannelMatcher matcher = MatchChannel(images);
+        const bool hasAnyId = matcher.HasAnyIdMatch(results);
+        std::vector<std::vector<const Json*>> entriesByImage(images.size());
+        for (const auto& token : results) {
+            if (!token.is_object() || token.value("type", "") != "local") continue;
+            ChannelMatchOptions opts;
+            opts.StrictId = hasAnyId;
+            opts.AllowOriginFallback = !hasAnyId;
+            for (int pos : matcher.MatchPositions(token, opts)) {
+                if (pos >= 0 && static_cast<size_t>(pos) < images.size()) {
+                    entriesByImage[static_cast<size_t>(pos)].push_back(&token);
+                }
+            }
+        }
+
         std::vector<ModuleImage> outImages;
         for (int i = 0; i < static_cast<int>(images.size()); i++) {
             const ModuleImage& wrap = images[static_cast<size_t>(i)];
             if (wrap.ImageObject.empty()) continue;
             cv::Mat canvas = wrap.ImageObject.clone();
-            for (const auto& token : results) {
-                if (!token.is_object()) continue;
-                const Json& entry = token;
-                if (entry.value("type", "") != "local") continue;
-                if (entry.value("index", -1) != i) continue;
+            for (const Json* entryPtr : entriesByImage[static_cast<size_t>(i)]) {
+                if (entryPtr == nullptr) continue;
+                const Json& entry = *entryPtr;
                 if (!entry.contains("sample_results") || !entry.at("sample_results").is_array()) continue;
                 for (const auto& s : entry.at("sample_results")) {
                     if (!s.is_object()) continue;
@@ -1787,9 +1680,9 @@ public:
                     }
                 }
             }
-            ModuleImage out(canvas, wrap.OriginalImage.empty() ? wrap.ImageObject : wrap.OriginalImage, wrap.TransformState, wrap.OriginalIndex);
-            outImages.push_back(out);
+            outImages.push_back(wrap.DeriveTransform(canvas, wrap.TransformState));
         }
+        GetFlowRelations()->RegisterImages(outImages);
         return ModuleIO(std::move(outImages), results, Json::array());
     }
 };

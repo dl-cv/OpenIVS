@@ -59,18 +59,6 @@ static std::string GetFileNameWithoutExt(const std::string& path) {
     return name.substr(0, dot);
 }
 
-static std::string SerializeTransformKeyFromAffine2x3(const std::vector<double>& a) {
-    if (a.size() < 6) return std::string();
-    char buf[256] = {0};
-    std::snprintf(buf, sizeof(buf), "T:%.4f,%.4f,%.2f,%.4f,%.4f,%.2f", a[0], a[1], a[2], a[3], a[4], a[5]);
-    return std::string(buf);
-}
-
-static std::string SerializeTransformKey(const TransformationState& st) {
-    if (st.AffineMatrix2x3.size() < 6) return std::string();
-    return SerializeTransformKeyFromAffine2x3(st.AffineMatrix2x3);
-}
-
 static std::vector<double> BuildTC2O(const TransformationState& st) {
     // T_c2o = Inverse(AffineMatrix2x3), where AffineMatrix2x3 is Original -> Current
     if (st.AffineMatrix2x3.size() != 6) return {1,0,0, 0,1,0};
@@ -187,21 +175,29 @@ public:
             try { EnsureDirExists(saveDir); } catch (...) {}
         }
 
+        const ChannelMatcher matcher = MatchChannel(images);
+        const bool hasAnyId = matcher.HasAnyIdMatch(results);
+        std::vector<std::string> baseNameByImage(images.size());
+        ChannelMatchOptions nameOpts;
+        nameOpts.StrictId = hasAnyId;
+        nameOpts.AllowOriginFallback = !hasAnyId;
+        for (const auto& r : results) {
+            if (!r.is_object() || !r.contains("filename") || !r.at("filename").is_string()) continue;
+            const std::string fn = GetFileNameWithoutExt(r.at("filename").get<std::string>());
+            if (fn.empty()) continue;
+            const int pos = matcher.MatchPos(r, nameOpts);
+            if (pos >= 0 && static_cast<size_t>(pos) < images.size() && baseNameByImage[static_cast<size_t>(pos)].empty()) {
+                baseNameByImage[static_cast<size_t>(pos)] = fn;
+            }
+        }
+
         for (size_t i = 0; i < images.size(); i++) {
             const cv::Mat& mat = saveAffineImage && !images[i].AffineImage.empty()
                 ? images[i].AffineImage
                 : images[i].ImageObject;
             if (mat.empty()) continue;
 
-            std::string baseName;
-            try {
-                if (i < results.size() && results.at(i).is_object()) {
-                    const Json& r = results.at(i);
-                    if (r.contains("filename") && r.at("filename").is_string()) {
-                        baseName = GetFileNameWithoutExt(r.at("filename").get<std::string>());
-                    }
-                }
-            } catch (...) {}
+            std::string baseName = baseNameByImage[i];
             if (baseName.empty()) baseName = NowTimestamp();
 
             const std::string fileName = baseName + suffix + "." + (fmt.empty() ? "png" : fmt);
@@ -257,11 +253,13 @@ static bool CanUseAlignedFastPath(const std::vector<ModuleImage>& images, const 
         if (!entry.is_object()) return false;
         if (!entry.contains("type") || !entry.at("type").is_string()) return false;
         if (entry.at("type").get<std::string>() != "local") return false;
-        int idx = static_cast<int>(i);
-        try {
-            if (entry.contains("index")) idx = entry.at("index").get<int>();
-        } catch (...) {}
-        if (idx != static_cast<int>(i)) return false;
+        const std::int64_t eid = ParseEntryImageId(entry);
+        if (eid > 0) {
+            if (images[i].ImageId != eid && images[i].TargetId != eid) return false;
+        } else {
+            const int idx = ParseEntryIndex(entry, static_cast<int>(i));
+            if (idx != static_cast<int>(i)) return false;
+        }
     }
     return true;
 }
@@ -597,104 +595,60 @@ private:
                 payload.ByImage.push_back(std::move(byImageEntry));
             }
         } else {
-            // 建立 index/origin_index/transform -> dets 映射
-            std::unordered_map<std::string, std::vector<const Json*>> transToDets;
-            std::unordered_map<const Json*, const Json*> polygonEntries;
-            std::unordered_map<int, std::vector<const Json*>> indexToDets;
-            std::unordered_map<int, std::vector<const Json*>> originToDets;
-            std::unordered_map<std::string, FlowInspectionStatus> transToStatus;
-            std::unordered_map<int, FlowInspectionStatus> indexToStatus;
-            std::unordered_map<int, FlowInspectionStatus> originToStatus;
+            const ChannelMatcher matcher = MatchChannel(images);
+            const bool hasAnyId = matcher.HasAnyIdMatch(results);
 
-            for (const auto& entryToken : results) {
-                if (!entryToken.is_object()) continue;
-                const Json& entry = entryToken;
-                if (!entry.contains("type") || !entry.at("type").is_string()) continue;
-                if (entry.at("type").get<std::string>() != "local") continue;
+            std::vector<std::vector<const Json*>> detsByImage(images.size());
+            std::vector<FlowInspectionStatus> statusByImage(images.size());
+            std::vector<bool> hasStatusByImage(images.size(), false);
+            std::unordered_map<const Json*, const Json*> polygonEntries;
+
+            for (const auto& entry : results) {
+                if (!entry.is_object() || entry.value("type", std::string()) != "local") continue;
+                const bool isFiltered = matcher.IsFilteredOther(entry, hasAnyId);
+                ChannelMatchOptions opts;
+                opts.StrictId = isFiltered;
+                opts.PreferTransform = false;
+                opts.FoldIndices = false;
+                opts.AllowOriginFallback = !hasAnyId;
+                const std::vector<int> matchedPositions = matcher.MatchPositions(entry, opts);
+                if (matchedPositions.empty()) continue;
 
                 const FlowInspectionStatus status = ReadInspectionStatus(entry);
-                int statusIndex = -1;
-                int statusOriginIndex = -1;
-                try { statusIndex = entry.contains("index") ? entry.at("index").get<int>() : -1; } catch (...) {}
-                try { statusOriginIndex = entry.contains("origin_index") ? entry.at("origin_index").get<int>() : -1; } catch (...) {}
-                if (statusIndex >= 0) MergeInspectionStatus(indexToStatus[statusIndex], status);
-                if (statusOriginIndex >= 0) MergeInspectionStatus(originToStatus[statusOriginIndex], status);
-                try {
-                    if (entry.contains("transform") && entry.at("transform").is_object()) {
-                        const std::string statusSig = SerializeTransformKey(TransformationState::FromJson(entry.at("transform")));
-                        if (!statusSig.empty()) MergeInspectionStatus(transToStatus[statusSig], status);
-                    }
-                } catch (...) {}
-
-                if (!entry.contains("sample_results") || !entry.at("sample_results").is_array()) continue;
-
+                const bool hasSamples = entry.contains("sample_results") && entry.at("sample_results").is_array();
                 std::vector<const Json*> detList;
-                detList.reserve(entry.at("sample_results").size());
-                for (const auto& d : entry.at("sample_results")) {
-                    if (!d.is_object()) continue;
-                    detList.push_back(&d);
-                    if (HasResultPolygon(d) && !HasResultMask(d)) polygonEntries.emplace(&d, &entry);
-                }
-                const int idx = entry.contains("index") ? entry.at("index").get<int>() : -1;
-                if (idx >= 0) {
-                    auto& v = indexToDets[idx];
-                    v.insert(v.end(), detList.begin(), detList.end());
-                }
-                const int oidx = entry.contains("origin_index") ? entry.at("origin_index").get<int>() : -1;
-                if (oidx >= 0) {
-                    auto& v = originToDets[oidx];
-                    v.insert(v.end(), detList.begin(), detList.end());
-                }
-                if (detList.empty()) continue;
-
-                // transform 兜底兼容
-                try {
-                    if (entry.contains("transform") && entry.at("transform").is_object()) {
-                        TransformationState st = TransformationState::FromJson(entry.at("transform"));
-                        const std::string sig = SerializeTransformKey(st);
-                        if (!sig.empty()) {
-                            auto& v = transToDets[sig];
-                            v.insert(v.end(), detList.begin(), detList.end());
-                        }
+                if (hasSamples) {
+                    detList.reserve(entry.at("sample_results").size());
+                    for (const auto& d : entry.at("sample_results")) {
+                        if (!d.is_object()) continue;
+                        detList.push_back(&d);
+                        if (HasResultPolygon(d) && !HasResultMask(d)) polygonEntries.emplace(&d, &entry);
                     }
-                } catch (...) {}
+                }
+
+                for (int pos : matchedPositions) {
+                    if (pos < 0 || static_cast<size_t>(pos) >= images.size()) continue;
+                    const size_t idxPos = static_cast<size_t>(pos);
+                    MergeInspectionStatus(statusByImage[idxPos], status);
+                    hasStatusByImage[idxPos] = true;
+                    if (!detList.empty()) {
+                        auto& dst = detsByImage[idxPos];
+                        dst.insert(dst.end(), detList.begin(), detList.end());
+                    }
+                }
             }
 
             // 遍历图像，还原坐标
             for (size_t i = 0; i < images.size(); i++) {
                 const ModuleImage& wrap = images[i];
-                const std::string sig = SerializeTransformKey(wrap.TransformState);
-
-                const std::vector<const Json*>* dets = nullptr;
-                auto itIdx = indexToDets.find(static_cast<int>(i));
-                if (itIdx != indexToDets.end()) dets = &itIdx->second;
-                if (dets == nullptr) {
-                    auto itOrg = originToDets.find(wrap.OriginalIndex);
-                    if (itOrg != originToDets.end()) dets = &itOrg->second;
-                }
-                if (dets == nullptr && !sig.empty()) {
-                    auto itT = transToDets.find(sig);
-                    if (itT != transToDets.end()) dets = &itT->second;
-                }
-
                 FlowByImageEntry byImageEntry;
                 InitializeByImageEntry(wrap, byImageEntry);
-                if (dets != nullptr) {
-                    byImageEntry.Results = BuildOutResultItemsTyped(wrap, *dets, includePolygon, polygonEntries);
+                if (!detsByImage[i].empty()) {
+                    byImageEntry.Results = BuildOutResultItemsTyped(wrap, detsByImage[i], includePolygon, polygonEntries);
                 }
-
-                const FlowInspectionStatus* status = nullptr;
-                auto itStatusIdx = indexToStatus.find(static_cast<int>(i));
-                if (itStatusIdx != indexToStatus.end()) status = &itStatusIdx->second;
-                if (status == nullptr) {
-                    auto itStatusOrg = originToStatus.find(wrap.OriginalIndex);
-                    if (itStatusOrg != originToStatus.end()) status = &itStatusOrg->second;
+                if (hasStatusByImage[i]) {
+                    ApplyInspectionStatus(statusByImage[i], byImageEntry);
                 }
-                if (status == nullptr && !sig.empty()) {
-                    auto itStatusTransform = transToStatus.find(sig);
-                    if (itStatusTransform != transToStatus.end()) status = &itStatusTransform->second;
-                }
-                if (status != nullptr) ApplyInspectionStatus(*status, byImageEntry);
                 payload.ByImage.push_back(std::move(byImageEntry));
             }
         }

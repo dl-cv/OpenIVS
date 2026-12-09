@@ -480,24 +480,6 @@ static Json PolygonToJson(const std::vector<cv::Point2f>& polygon) {
     return result;
 }
 
-static const Json* FindEntryForImage(const Json& results, size_t imageIndex, int originalIndex) {
-    if (!results.is_array()) return nullptr;
-    for (const auto& entry : results) {
-        if (!entry.is_object() || entry.value("type", std::string()) != "local") continue;
-        try {
-            if (entry.contains("index") && entry.at("index").get<int>() == static_cast<int>(imageIndex)) return &entry;
-        } catch (...) {}
-    }
-    if (imageIndex < results.size() && results.at(imageIndex).is_object()) return &results.at(imageIndex);
-    for (const auto& entry : results) {
-        if (!entry.is_object() || entry.value("type", std::string()) != "local") continue;
-        try {
-            if (entry.contains("origin_index") && entry.at("origin_index").get<int>() == originalIndex) return &entry;
-        } catch (...) {}
-    }
-    return nullptr;
-}
-
 class CurveTextAffineModule final : public BaseModule {
 public:
     using BaseModule::BaseModule;
@@ -512,12 +494,34 @@ public:
         const std::string borderName = ReadString("border_mode", "reflect101");
         const int borderMode = (borderName == "constant" || borderName == "const") ? cv::BORDER_CONSTANT : cv::BORDER_REFLECT101;
 
+        const ChannelMatcher matcher = MatchChannel(imageList);
+        const bool hasAnyId = matcher.HasAnyIdMatch(resultList);
+        std::vector<const Json*> entryByImage(imageList.size(), nullptr);
+        if (resultList.is_array()) {
+            for (const auto& entry : resultList) {
+                if (!entry.is_object() || entry.value("type", std::string()) != "local") continue;
+                ChannelMatchOptions opts;
+                opts.StrictId = matcher.IsFilteredOther(entry, hasAnyId);
+                opts.AllowOriginFallback = !hasAnyId;
+                const int pos = matcher.MatchPos(entry, opts);
+                if (pos >= 0 && static_cast<size_t>(pos) < imageList.size() && entryByImage[static_cast<size_t>(pos)] == nullptr) {
+                    entryByImage[static_cast<size_t>(pos)] = &entry;
+                }
+            }
+        }
+
         std::vector<ModuleImage> outputImages;
         Json outputResults = Json::array();
         for (size_t imageIndex = 0; imageIndex < imageList.size(); imageIndex++) {
             const ModuleImage& base = imageList[imageIndex];
             if (base.ImageObject.empty()) continue;
-            const Json* sourceEntry = FindEntryForImage(resultList, imageIndex, base.OriginalIndex);
+            const Json* sourceEntry = entryByImage[imageIndex];
+            if (sourceEntry == nullptr && !hasAnyId && resultList.is_array() && imageIndex < resultList.size()) {
+                const Json& fallbackEntry = resultList.at(imageIndex);
+                if (fallbackEntry.is_object() && ParseEntryImageId(fallbackEntry) <= 0) {
+                    sourceEntry = &fallbackEntry;
+                }
+            }
             if (sourceEntry == nullptr || !sourceEntry->contains("sample_results") || !sourceEntry->at("sample_results").is_array()) continue;
 
             for (const auto& detection : sourceEntry->at("sample_results")) {
@@ -534,8 +538,9 @@ public:
                 cv::Mat affine = UnwrapByRemap(base.ImageObject, centers, lefts, rights, outputHeight, maxWidth, borderMode);
                 if (affine.empty()) continue;
 
-                ModuleImage output = base;
+                ModuleImage output = base.DeriveCrop(base.ImageObject, base.TransformState);
                 output.AffineImage = affine;
+                const std::int64_t outputImageId = output.ImageId;
                 outputImages.push_back(std::move(output));
 
                 Json detectionOut = detection;
@@ -545,12 +550,14 @@ public:
                 entryOut["index"] = static_cast<int>(outputImages.size() - 1);
                 entryOut["origin_index"] = base.OriginalIndex;
                 entryOut["transform"] = base.TransformState.ToJson();
+                entryOut["image_id"] = outputImageId;
                 entryOut["sample_results"] = Json::array({std::move(detectionOut)});
                 entryOut["ok"] = true;
                 entryOut["reason"] = nullptr;
                 outputResults.push_back(std::move(entryOut));
             }
         }
+        GetFlowRelations()->RegisterImages(outputImages);
         return ModuleIO(std::move(outputImages), std::move(outputResults), Json::array());
     }
 };

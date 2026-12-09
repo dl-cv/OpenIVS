@@ -53,6 +53,7 @@
 #include "RegionMaskSelfTest.h"
 #include "MaskAreaSelfTest.h"
 #include "SlidingMergeSelfTest.h"
+#include "FlowIndexSelfTest.h"
 #include "AlgorithmModulesSelfTest.h"
 #include "Demo2ParallelSelfTest.h"
 #include "../common/NativeSharedIndexTestHelper.h"
@@ -6994,6 +6995,10 @@ int wmain(int argc, wchar_t* argv[]) {
         return RunCrossModelLabelMergeSelfTest();
     }
 
+    if (argc >= 2 && std::wstring(argv[1]) == L"flow-index-selftest") {
+        return dlcv_flow_index_test::RunFlowIndexSelfTest();
+    }
+
     if (argc >= 2 && std::wstring(argv[1]) == L"load-three-models") {
         return RunThreeModelLoadTiming(argc, argv);
     }
@@ -7158,6 +7163,7 @@ int wmain(int argc, wchar_t* argv[]) {
     std::cout << "  demo2-parallel-selftest\n";
     std::cout << "  image-generation-expand-selftest\n";
     std::cout << "  cross-model-label-merge-selftest\n";
+    std::cout << "  flow-index-selftest\n";
     std::cout << "  load-three-models <extractModelPath> <componentModelPath> <icModelPath>\n";
     std::cout << "  barcode-selftest <manifest.json> <flow.json> <output.json>\n";
     std::cout << "  foreground-background-statistics-selftest\n";

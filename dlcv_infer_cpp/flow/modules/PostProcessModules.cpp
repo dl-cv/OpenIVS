@@ -67,13 +67,24 @@ public:
             throw std::invalid_argument("小数位数必须是 0～2 的整数");
         const int places = placesValue.get<int>();
         Json output = resultList.is_array() ? resultList : Json::array();
+        const ChannelMatcher matcher = MatchChannel(imageList);
         for (auto& entry : output) {
             if (!entry.is_object() || !entry.contains("type") || entry.at("type") != "local" ||
                 !entry.contains("sample_results") || !entry.at("sample_results").is_array() || entry.at("sample_results").empty()) continue;
-            if (!entry.contains("index") || !entry.at("index").is_number_integer() ||
-                entry.at("index") < 0 || entry.at("index") >= imageList.size())
-                throw std::invalid_argument("获取图像角度：结果 index 无法定位输入图像");
-            const auto label = AngleLabel(imageList.at(entry.at("index").get<size_t>()), places);
+            int imgPos = -1;
+            const std::int64_t eid = ParseEntryImageId(entry);
+            if (eid > 0) {
+                ChannelMatchOptions idOpts;
+                idOpts.StrictId = true;
+                imgPos = matcher.MatchPos(entry, idOpts);
+            }
+            if (imgPos < 0) {
+                if (!entry.contains("index") || !entry.at("index").is_number_integer() ||
+                    entry.at("index") < 0 || entry.at("index") >= imageList.size())
+                    throw std::invalid_argument("获取图像角度：结果 index 无法定位输入图像");
+                imgPos = entry.at("index").get<int>();
+            }
+            const auto label = AngleLabel(imageList.at(static_cast<size_t>(imgPos)), places);
             for (auto& detection : entry["sample_results"])
                 if (detection.is_object()) detection["category_name"] = label;
             if (entry.contains("category_name")) entry["category_name"] = label;
@@ -138,29 +149,6 @@ private:
 };
 
 DLCV_FLOW_REGISTER_MODULE("post_process/category_block", CategoryBlockModule);
-
-static std::string FormatAffineKey(const std::vector<double>& a) {
-    if (a.size() < 6) return std::string();
-    char buf[256] = {0};
-    std::snprintf(buf, sizeof(buf), "T:%.4f,%.4f,%.2f,%.4f,%.4f,%.2f", a[0], a[1], a[2], a[3], a[4], a[5]);
-    return std::string(buf);
-}
-
-static std::string SerializeTransform(const TransformationState* st, int index, int originIndex) {
-    if (st == nullptr || st->AffineMatrix2x3.size() < 6) {
-        return "idx:" + std::to_string(index) + "|org:" + std::to_string(originIndex) + "|T:null";
-    }
-    return "idx:" + std::to_string(index) + "|org:" + std::to_string(originIndex) + "|" + FormatAffineKey(st->AffineMatrix2x3);
-}
-
-static std::string SerializeTransformSigFromJson(const Json& tObj) {
-    if (!tObj.is_object() || !tObj.contains("affine_2x3") || !tObj.at("affine_2x3").is_array()) return std::string();
-    const Json& a = tObj.at("affine_2x3");
-    if (a.size() < 6) return std::string();
-    std::vector<double> v(6, 0.0);
-    for (size_t i = 0; i < 6; i++) { try { v[i] = a.at(i).get<double>(); } catch (...) { v[i] = 0.0; } }
-    return FormatAffineKey(v);
-}
 
 static std::vector<std::string> ReadStringList(const Json& props, const std::string& key) {
     std::vector<std::string> out;
@@ -404,24 +392,6 @@ public:
 
 private:
     ModuleIO ProcessCore(const std::vector<ModuleImage>& imageList, const Json& resultList, Json* movableMainResults) {
-        struct LocalResultIndex final {
-            bool IsLocal = false;
-            int Index = -1;
-            int OriginIndex = -1;
-        };
-
-        auto readLocalResultIndex = [](const Json& token) -> LocalResultIndex {
-            LocalResultIndex out;
-            if (!token.is_object()) return out;
-            if (token.value("type", "") != "local") return out;
-            out.IsLocal = true;
-            out.Index = token.contains("index") ? SafeIntFromJson(token.at("index"), -1) : -1;
-            out.OriginIndex = token.contains("origin_index")
-                ? SafeIntFromJson(token.at("origin_index"), out.Index)
-                : out.Index;
-            return out;
-        };
-
         struct GroupRef final {
             const std::vector<ModuleImage>* Images;
             const Json* Results;
@@ -436,15 +406,13 @@ private:
             groups.push_back(GroupRef{ &ch.ImageList, &ch.ResultList, mutableResults });
         }
 
+        // 按 image_id 去重保留各自图像帧，不改写 ModuleImage.OriginalIndex 与 entry.origin_index；
+        // 仅刷新兼容 index 到合并后图像位置，并在缺失时补齐 image_id / origin_index。
         std::vector<ModuleImage> mergedImages;
         Json mergedResults = Json::array();
         auto& mergedResultsArr = mergedResults.get_ref<Json::array_t&>();
-        std::unordered_map<std::string, int> globalIndexBySource;
-        const auto sourceKey = [](const ModuleImage& image) {
-            // 按包装器实例去重：同一包装器出现在分类、OCR 等分支时复用编号，
-            // 不同包装器即使共用底层原图也保持独立，避免合并后套用其它分支的变换。
-            return std::to_string(image.InstanceId);
-        };
+        std::unordered_map<std::int64_t, int> globalIndexByImageId;
+        std::unordered_map<std::uint64_t, int> globalIndexByInstance;
 
         size_t estimatedImageCount = 0;
         size_t estimatedResultCount = 0;
@@ -461,52 +429,67 @@ private:
             const Json* res = (g.Results != nullptr && g.Results->is_array()) ? g.Results : nullptr;
 
             std::vector<int> localToGlobal(imgs.size(), -1);
-
-            for (int i = 0; i < static_cast<int>(imgs.size()); i++) {
-                const ModuleImage& im = imgs[static_cast<size_t>(i)];
+            for (size_t i = 0; i < imgs.size(); i++) {
+                const ModuleImage& im = imgs[i];
                 if (im.ImageObject.empty()) continue;
 
-                const std::string key = sourceKey(im);
                 int globalIdx = -1;
-                auto found = globalIndexBySource.find(key);
-                if (found != globalIndexBySource.end()) {
-                    globalIdx = found->second;
-                } else {
-                    globalIdx = static_cast<int>(mergedImages.size());
-                    globalIndexBySource.emplace(key, globalIdx);
-
-                    // 同一源图可能在分类、OCR 等分支中重复出现。这里只追加一次并复用编号，
-                    // 避免下游按 origin_index 聚合时把同一原图拆成多张逻辑原图。
-                    ModuleImage newWrap(im.ImageObject, im.OriginalImage, im.TransformState, globalIdx);
-                    newWrap.UniqueId = im.UniqueId;
-                    mergedImages.push_back(newWrap);
+                if (im.ImageId > 0) {
+                    auto itId = globalIndexByImageId.find(im.ImageId);
+                    if (itId != globalIndexByImageId.end()) globalIdx = itId->second;
                 }
-                localToGlobal[static_cast<size_t>(i)] = globalIdx;
+                if (globalIdx < 0 && im.InstanceId > 0) {
+                    auto itInst = globalIndexByInstance.find(im.InstanceId);
+                    if (itInst != globalIndexByInstance.end()) globalIdx = itInst->second;
+                }
+                if (globalIdx < 0) {
+                    globalIdx = static_cast<int>(mergedImages.size());
+                    if (im.ImageId > 0) globalIndexByImageId.emplace(im.ImageId, globalIdx);
+                    if (im.InstanceId > 0) globalIndexByInstance.emplace(im.InstanceId, globalIdx);
+                    mergedImages.push_back(im);
+                }
+                localToGlobal[i] = globalIdx;
             }
             if (res == nullptr) continue;
 
             auto appendMappedToken = [&](Json token) {
                 if (!token.is_object()) return;
-                const LocalResultIndex localIndex = readLocalResultIndex(token);
-                if (!localIndex.IsLocal) {
+                if (token.value("type", "") != "local") {
                     mergedResultsArr.push_back(std::move(token));
                     return;
                 }
-                int idx = localIndex.Index;
-                int oidx = localIndex.OriginIndex;
-                Json& r2 = token;
 
-                if (imgs.size() == 1 && !localToGlobal.empty() && localToGlobal[0] >= 0) {
-                    r2["index"] = localToGlobal[0];
-                    r2["origin_index"] = localToGlobal[0];
-                } else {
-                    if (idx >= 0 && idx < static_cast<int>(localToGlobal.size()) && localToGlobal[static_cast<size_t>(idx)] >= 0) {
-                        r2["index"] = localToGlobal[static_cast<size_t>(idx)];
+                const std::int64_t eid = ParseEntryImageId(token);
+                const ModuleImage* mappedImg = nullptr;
+                int mappedPos = -1;
+                if (eid > 0) {
+                    auto itId = globalIndexByImageId.find(eid);
+                    if (itId != globalIndexByImageId.end()) {
+                        mappedPos = itId->second;
                     }
-                    if (oidx >= 0 && oidx < static_cast<int>(localToGlobal.size()) && localToGlobal[static_cast<size_t>(oidx)] >= 0) {
-                        r2["origin_index"] = localToGlobal[static_cast<size_t>(oidx)];
+                }
+                if (mappedPos < 0) {
+                    const int idx = ParseEntryIndex(token, -1);
+                    if (idx >= 0 && static_cast<size_t>(idx) < localToGlobal.size() && localToGlobal[static_cast<size_t>(idx)] >= 0) {
+                        mappedPos = localToGlobal[static_cast<size_t>(idx)];
+                    } else if (imgs.size() == 1 && !localToGlobal.empty() && localToGlobal[0] >= 0) {
+                        mappedPos = localToGlobal[0];
                     }
-                    if (!r2.contains("origin_index") && r2.contains("index")) r2["origin_index"] = r2["index"];
+                }
+                if (mappedPos >= 0 && static_cast<size_t>(mappedPos) < mergedImages.size()) {
+                    mappedImg = &mergedImages[static_cast<size_t>(mappedPos)];
+                    token["index"] = mappedPos;
+                    if (eid <= 0 && mappedImg->ImageId > 0) {
+                        token["image_id"] = mappedImg->ImageId;
+                    }
+                }
+                if (!token.contains("origin_index") || token.at("origin_index").is_null()) {
+                    if (mappedImg != nullptr) {
+                        token["origin_index"] = mappedImg->OriginalIndex;
+                    } else {
+                        const int fallbackIdx = ParseEntryIndex(token, -1);
+                        if (fallbackIdx >= 0) token["origin_index"] = fallbackIdx;
+                    }
                 }
                 mergedResultsArr.push_back(std::move(token));
             };
@@ -524,6 +507,7 @@ private:
             }
         }
 
+        GetFlowRelations()->RegisterImages(mergedImages);
         return ModuleIO(std::move(mergedImages), std::move(mergedResults), Json::array());
     }
 };
@@ -544,88 +528,39 @@ public:
     }
 
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
-        const std::vector<ModuleImage>& inImages = imageList;
         const Json emptyResults = Json::array();
         const Json& inResults = resultList.is_array() ? resultList : emptyResults;
-
         const auto& keepSet = _keepSet;
 
-        std::vector<ModuleImage> mainImages;
-        Json mainResults = Json::array();
-        std::vector<ModuleImage> altImages;
-        Json altResults = Json::array();
+        const PackedFlowChannel packed = PackItems(imageList, inResults, false);
+        std::vector<FlowItem> passItems;
+        std::vector<FlowItem> failItems;
 
-        // image key map
-        std::unordered_map<std::string, ModuleImage> keyToImage;
-        for (int i = 0; i < static_cast<int>(inImages.size()); i++) {
-            const ModuleImage& wrap = inImages[static_cast<size_t>(i)];
-            if (wrap.ImageObject.empty()) continue;
-            const std::string key = SerializeTransform(&wrap.TransformState, i, wrap.OriginalIndex);
-            keyToImage[key] = wrap;
+        for (const auto& item : packed.Items) {
+            if (!item.HasImage || item.Image.ImageObject.empty() || !item.HasLocalEntry) continue;
+            Json sKeep = Json::array();
+            Json sAlt = Json::array();
+            for (const auto& s : item.Results) {
+                if (!s.is_object()) continue;
+                const std::string cat = s.value("category_name", "");
+                if (keepSet.empty() || keepSet.count(cat)) sKeep.push_back(s);
+                else sAlt.push_back(s);
+            }
+            if (!sKeep.empty()) passItems.push_back(item.WithResults(std::move(sKeep)));
+            if (!sAlt.empty()) failItems.push_back(item.WithResults(std::move(sAlt)));
         }
 
-        for (const auto& t : inResults) {
-            if (!t.is_object()) continue;
-            const Json& r = t;
-            const int idx = r.contains("index") ? r.at("index").get<int>() : -1;
-            const int originIndex = r.contains("origin_index") ? r.at("origin_index").get<int>() : idx;
-            TransformationState st;
-            try { if (r.contains("transform") && r.at("transform").is_object()) st = TransformationState::FromJson(r.at("transform")); } catch (...) {}
-            const std::string key = SerializeTransform(&st, idx, originIndex);
-
-            std::vector<Json> sKeep;
-            std::vector<Json> sAlt;
-            if (r.contains("sample_results") && r.at("sample_results").is_array()) {
-                for (const auto& s : r.at("sample_results")) {
-                    if (!s.is_object()) continue;
-                    const std::string cat = s.value("category_name", "");
-                    if (keepSet.empty() || keepSet.count(cat)) sKeep.push_back(s);
-                    else sAlt.push_back(s);
-                }
-            }
-
-            auto itImg = keyToImage.find(key);
-            if (itImg == keyToImage.end()) continue;
-            const ModuleImage imgObj = itImg->second;
-
-            if (!sKeep.empty() || !r.contains("sample_results")) {
-                mainImages.push_back(imgObj);
-                Json e = Json::object();
-                e["type"] = "local";
-                e["index"] = static_cast<int>(mainResults.size());
-                e["origin_index"] = originIndex;
-                e["transform"] = st.ToJson();
-                Json arr = Json::array();
-                for (const auto& x : sKeep) arr.push_back(x);
-                e["sample_results"] = arr;
-                mainResults.push_back(e);
-            }
-            if (!sAlt.empty()) {
-                altImages.push_back(imgObj);
-                Json e2 = Json::object();
-                e2["type"] = "local";
-                e2["index"] = static_cast<int>(altResults.size());
-                e2["origin_index"] = originIndex;
-                e2["transform"] = st.ToJson();
-                Json arr2 = Json::array();
-                for (const auto& x : sAlt) arr2.push_back(x);
-                e2["sample_results"] = arr2;
-                altResults.push_back(e2);
-            }
-        }
-
-        // extra output
-        this->ExtraOutputs.push_back(ModuleChannel(altImages, altResults));
-
+        SetExtraItems(0, failItems, nullptr);
+        ModuleIO mainIo = UnpackItems(passItems, nullptr);
         bool hasPositive = false;
-        for (const auto& t : mainResults) {
+        for (const auto& t : mainIo.ResultList) {
             if (t.is_object() && t.contains("sample_results") && t.at("sample_results").is_array() && !t.at("sample_results").empty()) {
                 hasPositive = true;
                 break;
             }
         }
         this->ScalarOutputsByName["has_positive"] = hasPositive;
-        return ModuleIO(std::move(mainImages), std::move(mainResults), Json::array());
+        return mainIo;
     }
 
 private:
@@ -666,50 +601,16 @@ public:
             return ModuleIO(imageList, Json(inResults), Json::array());
         }
 
-        const int imageCount = static_cast<int>(imageList.size());
-
-        // 构建图像索引映射（与 Python 侧 _pick_wrapper_index 一致）
-        std::unordered_map<int, int> indexToWrapperIndex;  // folded index -> wrapper index
-        std::unordered_map<int, int> originToWrapperIndex; // folded origin -> wrapper index
-        std::unordered_map<std::string, std::vector<int>> sigToIndices;
-        for (int i = 0; i < imageCount; i++) {
-            const auto& wrap = imageList[static_cast<size_t>(i)];
-            const int idxFolded = FoldAliasIndex(i, imageCount);
-            const int originFolded = FoldAliasIndex(wrap.OriginalIndex, imageCount);
-            indexToWrapperIndex[idxFolded] = i;
-            originToWrapperIndex[originFolded] = i;
-
-            const std::string sig = SerializeTransformKey(wrap.TransformState);
-            if (!sig.empty()) {
-                sigToIndices[sig].push_back(i);
-            }
-        }
-
-        // 为每个类别和 others 准备桶
-        std::vector<std::vector<std::pair<Json, int>>> categoryBuckets(categories.size());
-        std::vector<std::pair<Json, int>> othersBucket;
-        std::vector<Json> nonLocalOthers;
-
+        const PackedFlowChannel packed = PackItems(imageList, inResults, false, true);
+        std::vector<std::vector<FlowItem>> categoryBuckets(categories.size());
+        std::vector<FlowItem> othersBucket;
         const auto& catLowerMap = _catLowerMap;
 
-        for (const auto& entry : inResults) {
-            if (!entry.is_object()) continue;
-            if (!entry.contains("type") || !entry.at("type").is_string() ||
-                entry.at("type").get<std::string>() != "local") {
-                nonLocalOthers.push_back(entry);
-                continue;
-            }
-            if (!entry.contains("sample_results") || !entry.at("sample_results").is_array()) {
-                nonLocalOthers.push_back(entry);
-                continue;
-            }
-            const auto& sampleResults = entry.at("sample_results");
-
-            const int wrapperIndex = PickWrapperIndex(entry, imageCount, indexToWrapperIndex, originToWrapperIndex, sigToIndices);
-
-            std::unordered_map<int, std::vector<Json>> catDets;
-            std::vector<Json> uncategorizedDets;
-            for (const auto& d : sampleResults) {
+        for (const auto& item : packed.Items) {
+            if (!item.HasLocalEntry) continue;
+            std::unordered_map<int, Json> catDets;
+            Json uncategorizedDets = Json::array();
+            for (const auto& d : item.Results) {
                 if (!d.is_object()) continue;
                 std::string cn;
                 if (d.contains("category_name") && d.at("category_name").is_string()) {
@@ -726,50 +627,31 @@ public:
                     uncategorizedDets.push_back(d);
                     continue;
                 }
-                catDets[it->second].push_back(d);
+                auto& bucketArr = catDets[it->second];
+                if (!bucketArr.is_array()) bucketArr = Json::array();
+                bucketArr.push_back(d);
             }
 
-            for (const auto& kv : catDets) {
-                Json e = entry;
-                e["sample_results"] = Json(kv.second);
-                categoryBuckets[kv.first].emplace_back(std::move(e), wrapperIndex);
+            for (auto& kv : catDets) {
+                categoryBuckets[static_cast<size_t>(kv.first)].push_back(item.WithResults(std::move(kv.second)));
             }
-
             if (!uncategorizedDets.empty()) {
-                Json e = entry;
-                e["sample_results"] = Json(uncategorizedDets);
-                othersBucket.emplace_back(std::move(e), wrapperIndex);
+                othersBucket.push_back(item.WithResults(std::move(uncategorizedDets)));
             }
         }
 
-        // 构建每个类别的输出
-        std::vector<std::pair<std::vector<ModuleImage>, Json>> categoryOutputs;
-        categoryOutputs.reserve(categories.size());
-        for (int i = 0; i < static_cast<int>(categories.size()); i++) {
-            categoryOutputs.push_back(BuildImagesAndResults(categoryBuckets[i], imageList, imageCount, nonLocalOthers));
-        }
-        auto othersOutput = BuildImagesAndResults(othersBucket, imageList, imageCount, nonLocalOthers);
-
-        auto& mainOutput = categoryOutputs[0];
-
-        // ExtraOutputs = 其他类别
-        for (int i = 1; i < static_cast<int>(categoryOutputs.size()); i++) {
-            ExtraOutputs.push_back(ModuleChannel(std::move(categoryOutputs[i].first), std::move(categoryOutputs[i].second)));
-        }
-        // others 放在最后一个 pair
-        ExtraOutputs.push_back(ModuleChannel(std::move(othersOutput.first), std::move(othersOutput.second)));
-
-        // 标量输出：是否存在任何匹配
         bool hasAny = false;
-        for (const auto& out : categoryOutputs) {
-            if (out.second.is_array() && !out.second.empty()) {
-                hasAny = true;
-                break;
-            }
-        }
-        ScalarOutputsByName["has_positive"] = hasAny;
+        ModuleIO mainIo = UnpackItems(categoryBuckets[0], &packed);
+        if (!categoryBuckets[0].empty()) hasAny = true;
 
-        return ModuleIO(std::move(mainOutput.first), std::move(mainOutput.second), Json::array());
+        for (size_t i = 1; i < categories.size(); ++i) {
+            if (!categoryBuckets[i].empty()) hasAny = true;
+            SetExtraItems(i - 1, categoryBuckets[i], &packed);
+        }
+        SetExtraItems(categories.size() - 1, othersBucket, &packed);
+
+        ScalarOutputsByName["has_positive"] = hasAny;
+        return mainIo;
     }
 
 private:
@@ -797,7 +679,6 @@ private:
                 std::string s;
                 if (it.is_string()) s = it.get<std::string>();
                 else s = it.dump();
-                // trim
                 size_t start = s.find_first_not_of(" \t\r\n");
                 if (start == std::string::npos) continue;
                 size_t end = s.find_last_not_of(" \t\r\n");
@@ -806,160 +687,6 @@ private:
             }
         } catch (...) {}
         return out;
-    }
-
-    static int FoldAliasIndex(int rawIndex, int imageCount) {
-        if (imageCount <= 0) return rawIndex >= 0 ? rawIndex : 0;
-        if (rawIndex < 0) return 0;
-        return rawIndex % imageCount;
-    }
-
-    static int FoldIndex(const Json& value, int imageCount) {
-        if (imageCount <= 0 || value.is_boolean()) return -1;
-        try {
-            int iv = -1;
-            if (value.is_number_integer()) iv = value.get<int>();
-            else if (value.is_number()) iv = static_cast<int>(std::llround(value.get<double>()));
-            else if (value.is_string()) iv = std::stoi(value.get<std::string>());
-            else return -1;
-            if (iv < 0) return -1;
-            return iv % imageCount;
-        } catch (...) { return -1; }
-    }
-
-    static std::string SerializeTransformKey(const TransformationState& st) {
-        return SerializeTransformKey(st.ToJson());
-    }
-
-    static std::string SerializeTransformKey(const Json& tObj) {
-        if (!tObj.is_object()) return std::string();
-        try {
-            Json normalized = Json::object();
-            std::vector<std::string> keys;
-            for (auto it = tObj.begin(); it != tObj.end(); ++it) keys.push_back(it.key());
-            std::sort(keys.begin(), keys.end());
-            for (const auto& k : keys) normalized[k] = NormalizeTransformJson(tObj.at(k));
-            return normalized.dump();
-        } catch (...) {
-            return tObj.dump();
-        }
-    }
-
-    static Json NormalizeTransformJson(const Json& token) {
-        if (token.is_object()) {
-            Json normalized = Json::object();
-            std::vector<std::string> keys;
-            for (auto it = token.begin(); it != token.end(); ++it) keys.push_back(it.key());
-            std::sort(keys.begin(), keys.end());
-            for (const auto& k : keys) normalized[k] = NormalizeTransformJson(token.at(k));
-            return normalized;
-        }
-        if (token.is_array()) {
-            Json normalized = Json::array();
-            for (const auto& item : token) normalized.push_back(NormalizeTransformJson(item));
-            return normalized;
-        }
-        if (token.is_number_float()) {
-            return Json(std::round(token.get<double>() * 1e6) / 1e6);
-        }
-        return token;
-    }
-
-    static int PickWrapperIndex(
-        const Json& entry,
-        int imageCount,
-        const std::unordered_map<int, int>& indexToWrapperIndex,
-        const std::unordered_map<int, int>& originToWrapperIndex,
-        const std::unordered_map<std::string, std::vector<int>>& sigToIndices) {
-        int idx = FoldIndex(entry.value("index", Json()), imageCount);
-        if (idx >= 0 && indexToWrapperIndex.find(idx) != indexToWrapperIndex.end()) return idx;
-
-        int oidx = FoldIndex(entry.value("origin_index", Json()), imageCount);
-        if (oidx >= 0) {
-            auto it = originToWrapperIndex.find(oidx);
-            if (it != originToWrapperIndex.end()) return it->second;
-        }
-
-        if (entry.contains("transform") && entry.at("transform").is_object()) {
-            const std::string sig = SerializeTransformKey(entry.at("transform"));
-            if (!sig.empty()) {
-                auto it = sigToIndices.find(sig);
-                if (it != sigToIndices.end() && it->second.size() == 1) return it->second[0];
-            }
-        }
-        return -1;
-    }
-
-    static std::pair<std::vector<ModuleImage>, Json> BuildImagesAndResults(
-        const std::vector<std::pair<Json, int>>& bucket,
-        const std::vector<ModuleImage>& wrappers,
-        int imageCount,
-        const std::vector<Json>& nonLocalOthers) {
-
-        std::vector<bool> flags(wrappers.size(), false);
-        std::unordered_set<std::string> transFlags;
-        std::unordered_set<int> indexFlags;
-        std::unordered_set<int> originFlags;
-
-        for (const auto& t : bucket) {
-            const Json& e = t.first;
-            const int wi = t.second;
-            if (wi >= 0) {
-                flags[static_cast<size_t>(wi)] = true;
-                continue;
-            }
-
-            if (e.contains("transform") && e.at("transform").is_object()) {
-                const std::string sig = SerializeTransformKey(e.at("transform"));
-                if (!sig.empty()) {
-                    transFlags.insert(sig);
-                    continue;
-                }
-            }
-
-            const int idx = FoldIndex(e.value("index", Json()), imageCount);
-            if (idx >= 0) {
-                indexFlags.insert(idx);
-                continue;
-            }
-            const int oidx = FoldIndex(e.value("origin_index", Json()), imageCount);
-            if (oidx >= 0) originFlags.insert(oidx);
-        }
-
-        for (size_t i = 0; i < wrappers.size(); i++) {
-            if (flags[i]) continue;
-            const auto& wrap = wrappers[i];
-            const std::string sig = SerializeTransformKey(wrap.TransformState);
-            const int wrappedOrigin = FoldAliasIndex(wrap.OriginalIndex, imageCount);
-            if (!sig.empty() && transFlags.count(sig)) flags[i] = true;
-            else if (indexFlags.count(static_cast<int>(i))) flags[i] = true;
-            else if (originFlags.count(wrappedOrigin)) flags[i] = true;
-        }
-
-        std::vector<ModuleImage> outImages;
-        std::unordered_map<int, int> reindex;
-        for (size_t i = 0; i < wrappers.size(); i++) {
-            if (flags[i]) {
-                reindex[static_cast<int>(i)] = static_cast<int>(outImages.size());
-                outImages.push_back(wrappers[i]);
-            }
-        }
-
-        Json outResults = Json::array();
-        for (const auto& t : bucket) {
-            Json e = t.first;
-            const int wi = t.second;
-            if (wi >= 0) {
-                auto it = reindex.find(wi);
-                if (it != reindex.end()) e["index"] = it->second;
-            }
-            outResults.push_back(std::move(e));
-        }
-        for (const auto& e : nonLocalOthers) {
-            outResults.push_back(e);
-        }
-
-        return std::make_pair(std::move(outImages), std::move(outResults));
     }
 };
 
@@ -1041,21 +768,7 @@ private:
             return ModuleIO(inImages, inResults, Json::array());
         }
 
-        std::vector<ModuleImage> mainImages;
-        Json mainResults = Json::array();
-        std::vector<ModuleImage> altImages;
-        Json altResults = Json::array();
         std::unordered_map<const Json*, double> maskAreaCache;
-
-        // map entry->image by (idx, origin, transform sig)
-        std::unordered_map<int, int> originToIdx;
-        std::unordered_map<std::string, int> sigToIdx;
-        for (int i = 0; i < static_cast<int>(inImages.size()); i++) {
-            originToIdx[inImages[static_cast<size_t>(i)].OriginalIndex] = i;
-            if (inImages[static_cast<size_t>(i)].TransformState.AffineMatrix2x3.size() >= 6) {
-                sigToIdx[FormatAffineKey(inImages[static_cast<size_t>(i)].TransformState.AffineMatrix2x3)] = i;
-            }
-        }
 
         auto passOne = [&](const Json& so) -> bool {
             if (!so.is_object()) return false;
@@ -1114,11 +827,12 @@ private:
             alignedLocalFastPath = true;
             for (size_t i = 0; i < inResults.size(); i++) {
                 const Json& obj = inResults.at(i);
-                if (!obj.is_object()) {
+                if (!obj.is_object() || obj.value("type", "") != "local") {
                     alignedLocalFastPath = false;
                     break;
                 }
-                if (obj.value("type", "") != "local") {
+                const std::int64_t eid = ParseEntryImageId(obj);
+                if (eid > 0 && inImages[i].ImageId != eid && inImages[i].TargetId != eid) {
                     alignedLocalFastPath = false;
                     break;
                 }
@@ -1130,6 +844,10 @@ private:
         }
 
         if (alignedLocalFastPath) {
+            std::vector<ModuleImage> mainImages;
+            Json mainResults = Json::array();
+            std::vector<ModuleImage> altImages;
+            Json altResults = Json::array();
             for (size_t i = 0; i < inImages.size(); i++) {
                 const ModuleImage& imgObj = inImages[i];
                 if (imgObj.ImageObject.empty()) continue;
@@ -1195,24 +913,22 @@ private:
 
                 if (!hasSampleResults || !passArr.empty()) {
                     mainImages.push_back(imgObj);
-                    Json e = Json::object();
-                    e["type"] = "local";
-                    e["index"] = static_cast<int>(mainResults.size());
-                    e["origin_index"] = originIndex;
-                    e["transform"] = transformOut;
-                    e["sample_results"] = hasSampleResults ? std::move(passArr) : Json::array();
-                    mainResults.push_back(std::move(e));
+                    mainResults.push_back(MakeLocalResult(
+                        static_cast<int>(mainResults.size()),
+                        &imgObj,
+                        hasSampleResults ? std::move(passArr) : Json::array(),
+                        &transformOut,
+                        originIndex));
                 }
 
                 if (emitFailBranch && hasSampleResults && !failArr.empty()) {
                     altImages.push_back(imgObj);
-                    Json e2 = Json::object();
-                    e2["type"] = "local";
-                    e2["index"] = static_cast<int>(altResults.size());
-                    e2["origin_index"] = originIndex;
-                    e2["transform"] = transformOut;
-                    e2["sample_results"] = std::move(failArr);
-                    altResults.push_back(std::move(e2));
+                    altResults.push_back(MakeLocalResult(
+                        static_cast<int>(altResults.size()),
+                        &imgObj,
+                        std::move(failArr),
+                        &transformOut,
+                        originIndex));
                 }
             }
 
@@ -1230,121 +946,35 @@ private:
             return ModuleIO(std::move(mainImages), std::move(mainResults), Json::array());
         }
 
-        std::vector<bool> passFlags(inImages.size(), false);
-        std::vector<bool> failFlags(inImages.size(), false);
-        std::vector<Json> passEntries;
-        std::vector<Json> failEntries;
-
-        for (const auto& token : inResults) {
-            if (!token.is_object()) continue;
-            const Json& entry = token;
-            if (entry.value("type", "") != "local") continue;
-
-            int idx = entry.contains("index") ? entry.at("index").get<int>() : -1;
-            int originIndex = entry.contains("origin_index") ? entry.at("origin_index").get<int>() : idx;
-            std::string sig;
-            try { if (entry.contains("transform") && entry.at("transform").is_object()) sig = SerializeTransformSigFromJson(entry.at("transform")); } catch (...) {}
-            int imgIdx = (idx >= 0 && idx < static_cast<int>(inImages.size())) ? idx : -1;
-            if (imgIdx < 0 && originToIdx.count(originIndex)) imgIdx = originToIdx[originIndex];
-            if (imgIdx < 0 && !sig.empty() && sigToIdx.count(sig)) imgIdx = sigToIdx[sig];
-            if (imgIdx < 0 || imgIdx >= static_cast<int>(inImages.size())) continue;
-
+        const PackedFlowChannel packed = PackItems(inImages, inResults, false);
+        std::vector<FlowItem> passItems;
+        std::vector<FlowItem> failItems;
+        for (const auto& item : packed.Items) {
+            if (!item.HasImage || !item.HasLocalEntry) continue;
             Json passArr = Json::array();
             Json failArr = emitFailBranch ? Json::array() : Json();
-            if (entry.contains("sample_results") && entry.at("sample_results").is_array()) {
-                const Json& samples = entry.at("sample_results");
-                auto& passVec = passArr.get_ref<Json::array_t&>();
-                passVec.reserve(samples.size());
-                Json::array_t* failVec = nullptr;
-                if (emitFailBranch) {
-                    failVec = &failArr.get_ref<Json::array_t&>();
-                    failVec->reserve(samples.size());
-                }
-                for (const auto& s : entry.at("sample_results")) {
-                    if (!s.is_object()) continue;
-                    if (noFilter || passOne(s)) passVec.push_back(s);
-                    else if (failVec != nullptr) failVec->push_back(s);
-                }
+            for (const auto& s : item.Results) {
+                if (!s.is_object()) continue;
+                if (noFilter || passOne(s)) passArr.push_back(s);
+                else if (emitFailBranch) failArr.push_back(s);
             }
-
-            Json transformOut = Json();
-            if (entry.contains("transform") && entry.at("transform").is_object()) {
-                transformOut = entry.at("transform");
-            }
-
-            if (!passArr.empty()) {
-                passFlags[imgIdx] = true;
-                Json e = Json::object();
-                e["type"] = "local";
-                e["index"] = imgIdx;
-                e["origin_index"] = originIndex;
-                e["transform"] = transformOut;
-                e["sample_results"] = std::move(passArr);
-                passEntries.push_back(std::move(e));
-            }
-            if (emitFailBranch && !failArr.empty()) {
-                failFlags[imgIdx] = true;
-                Json e2 = Json::object();
-                e2["type"] = "local";
-                e2["index"] = imgIdx;
-                e2["origin_index"] = originIndex;
-                e2["transform"] = transformOut;
-                e2["sample_results"] = std::move(failArr);
-                failEntries.push_back(std::move(e2));
-            }
-        }
-
-        auto buildReindexMap = [](const std::vector<bool>& flags) -> std::unordered_map<int, int> {
-            std::unordered_map<int, int> mp;
-            int newIdx = 0;
-            for (int i = 0; i < static_cast<int>(flags.size()); ++i) {
-                if (flags[i]) {
-                    mp[i] = newIdx++;
-                }
-            }
-            return mp;
-        };
-
-        auto passReindex = buildReindexMap(passFlags);
-        auto failReindex = buildReindexMap(failFlags);
-
-        for (int i = 0; i < static_cast<int>(inImages.size()); ++i) {
-            if (passFlags[i]) mainImages.push_back(inImages[i]);
-            if (failFlags[i]) altImages.push_back(inImages[i]);
-        }
-
-        for (auto& e : passEntries) {
-            int imgIdx = -1;
-            try { if (e.contains("index")) imgIdx = e.at("index").get<int>(); } catch (...) {}
-            if (imgIdx >= 0) {
-                auto it = passReindex.find(imgIdx);
-                if (it != passReindex.end()) {
-                    e["index"] = it->second;
-                }
-            }
-            mainResults.push_back(std::move(e));
-        }
-        for (auto& e : failEntries) {
-            int imgIdx = -1;
-            try { if (e.contains("index")) imgIdx = e.at("index").get<int>(); } catch (...) {}
-            if (imgIdx >= 0) {
-                auto it = failReindex.find(imgIdx);
-                if (it != failReindex.end()) {
-                    e["index"] = it->second;
-                }
-            }
-            altResults.push_back(std::move(e));
+            if (!passArr.empty()) passItems.push_back(item.WithResults(std::move(passArr)));
+            if (emitFailBranch && !failArr.empty()) failItems.push_back(item.WithResults(std::move(failArr)));
         }
 
         if (emitFailBranch) {
-            this->ExtraOutputs.push_back(ModuleChannel(std::move(altImages), std::move(altResults)));
+            SetExtraItems(0, failItems, nullptr);
         }
+        ModuleIO mainIo = UnpackItems(passItems, nullptr);
         bool hasPositive = false;
-        for (const auto& t : mainResults) {
-            if (t.is_object() && t.contains("sample_results") && t.at("sample_results").is_array() && !t.at("sample_results").empty()) { hasPositive = true; break; }
+        for (const auto& t : mainIo.ResultList) {
+            if (t.is_object() && t.contains("sample_results") && t.at("sample_results").is_array() && !t.at("sample_results").empty()) {
+                hasPositive = true;
+                break;
+            }
         }
         this->ScalarOutputsByName["has_positive"] = hasPositive;
-        return ModuleIO(std::move(mainImages), std::move(mainResults), Json::array());
+        return mainIo;
     }
 };
 
@@ -1427,87 +1057,73 @@ private:
 };
 
 /// post_process/result_category_override, features/result_category_override
-/// 行为：按图像索引将第二路结果的类别名一一对应覆盖主结果。
-/// 匹配优先级：index > origin_index > transform 签名。
-/// 若某条主结果找不到对应替换标签，保持原类别不变。
+/// 行为：按统一 FlowResultLookup 将第二路结果的类别名覆盖主结果。
 class ResultCategoryOverrideModule final : public BaseModule {
 public:
     using BaseModule::BaseModule;
 
-    ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
-        const std::vector<ModuleImage>& images = imageList;
-        const Json results = resultList.is_array() ? resultList : Json::array();
+    bool UsesFlowItems() const override { return true; }
+    bool PreserveInputImages() const override { return true; }
 
-        // Python: extra_inputs_in[1]["result_list"]；C++ 执行器聚合后对应 ExtraInputsIn[0].ResultList。
-        Json replaceResults = Json::array();
-        if (!ExtraInputsIn.empty() && ExtraInputsIn[0].ResultList.is_array()) {
-            replaceResults = ExtraInputsIn[0].ResultList;
+    std::vector<FlowItem> ProcessItems(const std::vector<FlowItem>& items) override {
+        if (ExtraInputsIn.empty() || !ExtraInputsIn[0].ResultList.is_array() || ExtraInputsIn[0].ResultList.empty()) {
+            return items;
         }
 
-        // 构建替换标签映射
-        std::map<int, std::string> indexMap;
-        std::map<int, std::string> originMap;
-        std::map<std::string, std::string> transformMap;
-        BuildOverrideMap(replaceResults, indexMap, originMap, transformMap);
-        if (indexMap.empty() && originMap.empty() && transformMap.empty()) {
-            return ModuleIO(images, results, Json::array());
-        }
+        const FlowResultLookup lookup = LookupResults(
+            ExtraInputsIn[0].ResultList, ExtraInputsIn[0].ImageList, true, true);
+        if (lookup.Empty()) return items;
 
-        Json outResults = Json::array();
-        for (const auto& token : results) {
-            if (!token.is_object()) {
-                outResults.push_back(token);
+        std::vector<FlowItem> outItems;
+        outItems.reserve(items.size());
+        for (size_t i = 0; i < items.size(); ++i) {
+            const FlowItem& item = items[i];
+            if (!item.HasLocalEntry) {
+                outItems.push_back(item);
                 continue;
             }
 
-            const Json& entry = token;
-            // 非 local 条目透传
-            if (!entry.contains("type") || entry.at("type") != "local") {
-                outResults.push_back(entry);
-                continue;
+            std::string overrideName;
+            for (const Json* matched : lookup.MatchEntries(item, static_cast<int>(i))) {
+                if (matched == nullptr) continue;
+                overrideName = ExtractEntryCategoryName(*matched);
+                if (!overrideName.empty()) break;
             }
-
-            const std::string overrideName = ResolveOverrideName(entry, indexMap, originMap, transformMap);
             if (overrideName.empty()) {
-                outResults.push_back(entry);
+                outItems.push_back(item);
                 continue;
             }
 
             bool changed = false;
-            Json entryCopy = entry;
-
-            if (entry.contains("category_name") && entry.at("category_name").is_string()) {
-                entryCopy["category_name"] = overrideName;
+            Json metaUpdates = Json::object();
+            if (item.Meta.is_object() && item.Meta.contains("category_name") && item.Meta.at("category_name").is_string()) {
+                metaUpdates["category_name"] = overrideName;
                 changed = true;
             }
 
-            if (entry.contains("sample_results") && entry.at("sample_results").is_array()) {
-                bool sampleChanged = false;
-                Json newSampleResults = OverrideSampleResults(entry.at("sample_results"), overrideName, sampleChanged);
-                if (sampleChanged) {
-                    entryCopy["sample_results"] = std::move(newSampleResults);
-                    changed = true;
-                }
+            bool sampleChanged = false;
+            Json newSampleResults = OverrideSampleResults(item.Results, overrideName, sampleChanged);
+            if (sampleChanged) changed = true;
+
+            if (changed) {
+                outItems.push_back(item.WithResults(
+                    sampleChanged ? std::move(newSampleResults) : item.Results,
+                    metaUpdates.empty() ? nullptr : &metaUpdates));
+            } else {
+                outItems.push_back(item);
             }
-
-            outResults.push_back(changed ? entryCopy : entry);
         }
-
-        return ModuleIO(images, outResults, Json::array());
+        return outItems;
     }
 
 private:
     static std::string NormalizeCategoryName(const Json& token) {
         if (!token.is_string()) return std::string();
-        std::string s = token.get<std::string>();
-        bool hasNonSpace = false;
+        const std::string s = token.get<std::string>();
         for (char c : s) {
-            if (!std::isspace(static_cast<unsigned char>(c))) {
-                hasNonSpace = true;
-                break;
-            }
+            if (!std::isspace(static_cast<unsigned char>(c))) return s;
         }
-        return hasNonSpace ? s : std::string();
+        return std::string();
     }
 
     static std::string ExtractEntryCategoryName(const Json& entry) {
@@ -1520,88 +1136,10 @@ private:
             return std::string();
         }
         for (const auto& detToken : entry.at("sample_results")) {
-            if (!detToken.is_object()) continue;
-            const Json& det = detToken;
-            if (!det.contains("category_name")) continue;
-            const std::string detName = NormalizeCategoryName(det.at("category_name"));
+            if (!detToken.is_object() || !detToken.contains("category_name")) continue;
+            const std::string detName = NormalizeCategoryName(detToken.at("category_name"));
             if (!detName.empty()) return detName;
         }
-        return std::string();
-    }
-
-    static void BuildOverrideMap(
-        const Json& replaceResults,
-        std::map<int, std::string>& indexMap,
-        std::map<int, std::string>& originMap,
-        std::map<std::string, std::string>& transformMap
-    ) {
-        if (!replaceResults.is_array()) return;
-        for (const auto& token : replaceResults) {
-            if (!token.is_object()) continue;
-            const Json& entry = token;
-            if (!entry.contains("type") || entry.at("type") != "local") continue;
-
-            const std::string label = ExtractEntryCategoryName(entry);
-            if (label.empty()) continue;
-
-            if (entry.contains("index") && entry.at("index").is_number()) {
-                try {
-                    int idx = entry.at("index").get<int>();
-                    if (idx >= 0) indexMap[idx] = label;
-                } catch (...) {}
-            }
-            if (entry.contains("origin_index") && entry.at("origin_index").is_number()) {
-                try {
-                    int oidx = entry.at("origin_index").get<int>();
-                    if (oidx >= 0) originMap[oidx] = label;
-                } catch (...) {}
-            }
-            if (entry.contains("transform") && entry.at("transform").is_object()) {
-                try {
-                    transformMap[entry.at("transform").dump()] = label;
-                } catch (...) {}
-            }
-        }
-    }
-
-    static std::string ResolveOverrideName(
-        const Json& entry,
-        const std::map<int, std::string>& indexMap,
-        const std::map<int, std::string>& originMap,
-        const std::map<std::string, std::string>& transformMap
-    ) {
-        if (!entry.is_object()) return std::string();
-
-        // 1) index
-        if (entry.contains("index") && entry.at("index").is_number()) {
-            try {
-                int idx = entry.at("index").get<int>();
-                if (idx >= 0) {
-                    auto it = indexMap.find(idx);
-                    if (it != indexMap.end()) return it->second;
-                }
-            } catch (...) {}
-        }
-
-        // 2) origin_index
-        if (entry.contains("origin_index") && entry.at("origin_index").is_number()) {
-            try {
-                int oidx = entry.at("origin_index").get<int>();
-                if (oidx >= 0) {
-                    auto it = originMap.find(oidx);
-                    if (it != originMap.end()) return it->second;
-                }
-            } catch (...) {}
-        }
-
-        // 3) transform
-        if (entry.contains("transform") && entry.at("transform").is_object()) {
-            try {
-                auto it = transformMap.find(entry.at("transform").dump());
-                if (it != transformMap.end()) return it->second;
-            } catch (...) {}
-        }
-
         return std::string();
     }
 
@@ -1615,14 +1153,13 @@ private:
                 out.push_back(detToken);
                 continue;
             }
-            const Json& det = detToken;
-            if (det.contains("category_name") && det.at("category_name").is_string()) {
-                Json detCopy = det;
+            if (detToken.contains("category_name") && detToken.at("category_name").is_string()) {
+                Json detCopy = detToken;
                 detCopy["category_name"] = overrideName;
                 out.push_back(std::move(detCopy));
                 changed = true;
             } else {
-                out.push_back(det);
+                out.push_back(detToken);
             }
         }
         return out;
@@ -2240,19 +1777,25 @@ public:
 
         const int fillVal = ReadInt("fill_value", 0);
 
-        // 先按 index 建立 entry 列表
-        std::unordered_map<int, std::vector<Json>> imgIdxToEntries;
+        auto relations = GetFlowRelations();
+        relations->RegisterImages(images);
+        const ChannelMatcher matcher(images, relations);
+        const bool hasAnyId = matcher.HasAnyIdMatch(results);
+        ChannelMatchOptions matchOpts;
+        matchOpts.StrictId = hasAnyId;
+        matchOpts.AllowOriginFallback = !hasAnyId;
+
+        std::unordered_map<int, std::vector<const Json*>> imgIdxToEntries;
         for (const auto& token : results) {
-            if (!token.is_object()) continue;
-            const Json& e = token;
-            if (e.value("type", "") != "local") continue;
-            const int idx = e.value("index", -1);
-            if (idx >= 0) imgIdxToEntries[idx].push_back(e);
+            if (!token.is_object() || token.value("type", "") != "local") continue;
+            const int idx = matcher.MatchPos(token, matchOpts);
+            if (idx >= 0) imgIdxToEntries[idx].push_back(&token);
         }
 
         std::vector<ModuleImage> outImages;
         outImages.reserve(images.size());
 
+        std::unordered_map<int, int> inIdxToOutIdx;
         std::unordered_map<int, std::vector<double>> imgA;
         std::unordered_map<int, TransformationState> imgState;
 
@@ -2264,10 +1807,10 @@ public:
             bool found = false;
             auto it = imgIdxToEntries.find(i);
             if (it != imgIdxToEntries.end()) {
-                for (const auto& entry : it->second) {
-                    if (!entry.contains("transform") || !entry.at("transform").is_object()) continue;
+                for (const Json* entryPtr : it->second) {
+                    if (entryPtr == nullptr || !entryPtr->contains("transform") || !entryPtr->at("transform").is_object()) continue;
                     try {
-                        const Json& a23 = entry.at("transform").at("affine_2x3");
+                        const Json& a23 = entryPtr->at("transform").at("affine_2x3");
                         if (a23.is_array() && a23.size() >= 6) {
                             const double a = a23.at(0).get<double>();
                             const double c = a23.at(3).get<double>();
@@ -2279,6 +1822,7 @@ public:
                 }
             }
             if (!found) {
+                inIdxToOutIdx[i] = static_cast<int>(outImages.size());
                 outImages.push_back(wrap);
                 continue;
             }
@@ -2305,13 +1849,11 @@ public:
             imgA[i] = A;
             imgState[i] = childState;
 
-            ModuleImage child(rotated,
-                              wrap.OriginalImage.empty() ? baseImg : wrap.OriginalImage,
-                              childState,
-                              wrap.OriginalIndex);
-            child.UniqueId = wrap.UniqueId;
-            outImages.push_back(child);
+            inIdxToOutIdx[i] = static_cast<int>(outImages.size());
+            outImages.push_back(wrap.DeriveTransform(rotated, childState));
         }
+
+        relations->RegisterImages(outImages);
 
         // 更新结果坐标（只做 bbox 坐标变换；mask 不再保证一致，移除）
         Json outResults = Json::array();
@@ -2319,10 +1861,16 @@ public:
             if (!token.is_object()) { outResults.push_back(token); continue; }
             Json entry = token;
             if (entry.value("type", "") != "local") { outResults.push_back(entry); continue; }
-            const int idx = entry.value("index", -1);
+            const int idx = matcher.MatchPos(entry, matchOpts);
             if (idx < 0 || !imgA.count(idx) || !imgState.count(idx)) { outResults.push_back(entry); continue; }
             const std::vector<double>& A = imgA[idx];
             entry["transform"] = imgState[idx].ToJson();
+            auto itOut = inIdxToOutIdx.find(idx);
+            if (itOut != inIdxToOutIdx.end() && itOut->second >= 0 &&
+                static_cast<size_t>(itOut->second) < outImages.size()) {
+                entry["index"] = itOut->second;
+                entry["image_id"] = outImages[static_cast<size_t>(itOut->second)].ImageId;
+            }
             if (entry.contains("sample_results") && entry.at("sample_results").is_array()) {
                 Json newSrs = Json::array();
                 for (auto so : entry.at("sample_results")) {
@@ -3022,122 +2570,106 @@ class CrossModelLabelMergeModule final : public BaseModule {
 public:
     using BaseModule::BaseModule;
 
-    ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
-        const std::vector<ModuleImage>& baseImages = imageList;
-        const Json baseResults = resultList.is_array() ? resultList : Json::array();
+    bool UsesFlowItems() const override { return true; }
+    bool PreserveInputImages() const override { return true; }
 
-        std::vector<std::pair<const std::vector<ModuleImage>*, const Json*>> groups;
-        groups.reserve(1 + ExtraInputsIn.size());
-        groups.push_back({ &baseImages, &baseResults });
+    std::vector<FlowItem> ProcessItems(const std::vector<FlowItem>& items) override {
+        if (ExtraInputsIn.empty()) return items;
+
+        std::vector<FlowResultLookup> otherLookups;
+        otherLookups.reserve(ExtraInputsIn.size());
         for (const auto& ch : ExtraInputsIn) {
-            groups.push_back({ &ch.ImageList, ch.ResultList.is_array() ? &ch.ResultList : nullptr });
+            if (!ch.ResultList.is_array()) continue;
+            otherLookups.push_back(LookupResults(ch.ResultList, ch.ImageList, true, false));
         }
-
-        if (groups.empty()) {
-            return ModuleIO(std::vector<ModuleImage>(), Json::array(), Json::array());
-        }
+        if (otherLookups.empty()) return items;
 
         const std::string fixedText = ReadString("fixed_text", std::string());
+        std::vector<FlowItem> outItems;
+        outItems.reserve(items.size());
 
-        std::vector<std::unordered_map<std::string, Json>> groupMaps;
-        groupMaps.reserve(groups.size());
-        for (const auto& g : groups) {
-            groupMaps.push_back(BuildUidToResultMap(g.first, g.second));
-        }
-
-        Json outResults = Json::array();
-        for (const auto& token : baseResults) {
-            if (!token.is_object() || token.value("type", "") != "local") {
-                outResults.push_back(token);
+        for (size_t i = 0; i < items.size(); ++i) {
+            const FlowItem& item = items[i];
+            if (!item.HasLocalEntry) {
+                outItems.push_back(item);
                 continue;
             }
 
-            Json entry = token;
-            const std::string baseLabel = ExtractFirstCategoryName(entry);
+            std::string baseLabel;
+            if (item.Meta.is_object() && item.Meta.contains("category_name")) {
+                baseLabel = NormalizeCategoryName(item.Meta.at("category_name"));
+            }
             if (baseLabel.empty()) {
-                outResults.push_back(entry);
-                continue;
+                for (const auto& det : item.Results) {
+                    if (!det.is_object() || !det.contains("category_name")) continue;
+                    baseLabel = NormalizeCategoryName(det.at("category_name"));
+                    if (!baseLabel.empty()) break;
+                }
             }
-
-            std::string entryUid;
-            if (entry.contains("index") && entry.at("index").is_number()) {
-                try {
-                    int idx = entry.at("index").get<int>();
-                    if (idx >= 0 && idx < static_cast<int>(baseImages.size())) {
-                        entryUid = baseImages[static_cast<size_t>(idx)].UniqueId;
-                    }
-                } catch (...) {}
-            }
-
-            if (entryUid.empty()) {
-                outResults.push_back(entry);
+            if (baseLabel.empty()) {
+                outItems.push_back(item);
                 continue;
             }
 
             std::vector<std::string> suffixes;
-            for (size_t i = 1; i < groupMaps.size(); ++i) {
-                auto it = groupMaps[i].find(entryUid);
-                if (it == groupMaps[i].end()) continue;
-                const std::string suffix = ExtractFirstCategoryName(it->second);
-                if (!suffix.empty()) suffixes.push_back(suffix);
+            for (const auto& lookup : otherLookups) {
+                for (const Json* matched : lookup.MatchEntries(item, static_cast<int>(i))) {
+                    if (matched == nullptr) continue;
+                    const std::string suffix = ExtractFirstCategoryName(*matched);
+                    if (!suffix.empty()) {
+                        suffixes.push_back(suffix);
+                        break;
+                    }
+                }
             }
-
             if (suffixes.empty()) {
-                outResults.push_back(entry);
+                outItems.push_back(item);
                 continue;
             }
 
             const std::string mergedLabel = MergeCategoryNames(baseLabel, suffixes, fixedText);
-
             bool changed = false;
-            Json entryCopy = entry;
-
-            if (entry.contains("category_name") && entry.at("category_name").is_string()) {
-                entryCopy["category_name"] = mergedLabel;
+            Json metaUpdates = Json::object();
+            if (item.Meta.is_object() && item.Meta.contains("category_name") && item.Meta.at("category_name").is_string()) {
+                metaUpdates["category_name"] = mergedLabel;
                 changed = true;
             }
 
-            if (entry.contains("sample_results") && entry.at("sample_results").is_array()) {
-                bool sampleChanged = false;
-                Json newSampleResults = Json::array();
-                for (const auto& detToken : entry.at("sample_results")) {
-                    if (!detToken.is_object()) {
-                        newSampleResults.push_back(detToken);
-                        continue;
-                    }
-                    Json det = detToken;
-                    if (det.contains("category_name") && det.at("category_name").is_string()) {
-                        det["category_name"] = mergedLabel;
-                        newSampleResults.push_back(std::move(det));
-                        sampleChanged = true;
-                    } else {
-                        newSampleResults.push_back(detToken);
-                    }
+            Json newSampleResults = Json::array();
+            bool sampleChanged = false;
+            for (const auto& detToken : item.Results) {
+                if (!detToken.is_object()) {
+                    newSampleResults.push_back(detToken);
+                    continue;
                 }
-                if (sampleChanged) {
-                    entryCopy["sample_results"] = std::move(newSampleResults);
-                    changed = true;
+                if (detToken.contains("category_name") && detToken.at("category_name").is_string()) {
+                    Json det = detToken;
+                    det["category_name"] = mergedLabel;
+                    newSampleResults.push_back(std::move(det));
+                    sampleChanged = true;
+                } else {
+                    newSampleResults.push_back(detToken);
                 }
             }
+            if (sampleChanged) changed = true;
 
-            outResults.push_back(changed ? entryCopy : entry);
+            outItems.push_back(changed
+                ? item.WithResults(sampleChanged ? std::move(newSampleResults) : item.Results,
+                                   metaUpdates.empty() ? nullptr : &metaUpdates)
+                : item);
         }
 
-        return ModuleIO(baseImages, outResults, Json::array());
+        return outItems;
     }
 
 private:
     static std::string NormalizeCategoryName(const Json& token) {
         if (!token.is_string()) return std::string();
-        std::string s = token.get<std::string>();
-        bool hasNonSpace = false;
+        const std::string s = token.get<std::string>();
         for (char c : s) {
-            if (!std::isspace(static_cast<unsigned char>(c))) {
-                hasNonSpace = true;
-                break;
-            }
+            if (!std::isspace(static_cast<unsigned char>(c))) return s;
         }
-        return hasNonSpace ? s : std::string();
+        return std::string();
     }
 
     static std::string ExtractFirstCategoryName(const Json& entry) {
@@ -3150,62 +2682,11 @@ private:
             return std::string();
         }
         for (const auto& detToken : entry.at("sample_results")) {
-            if (!detToken.is_object()) continue;
-            const Json& det = detToken;
-            if (!det.contains("category_name")) continue;
-            const std::string detName = NormalizeCategoryName(det.at("category_name"));
+            if (!detToken.is_object() || !detToken.contains("category_name")) continue;
+            const std::string detName = NormalizeCategoryName(detToken.at("category_name"));
             if (!detName.empty()) return detName;
         }
         return std::string();
-    }
-
-    static std::unordered_map<std::string, Json> BuildUidToResultMap(
-        const std::vector<ModuleImage>* images,
-        const Json* results
-    ) {
-        std::unordered_map<std::string, Json> uidToEntry;
-        if (images == nullptr || results == nullptr || !results->is_array()) {
-            return uidToEntry;
-        }
-
-        std::unordered_map<int, std::string> indexToUid;
-        std::unordered_map<int, std::string> originToUid;
-        for (int i = 0; i < static_cast<int>(images->size()); ++i) {
-            const std::string& uid = (*images)[static_cast<size_t>(i)].UniqueId;
-            if (!uid.empty()) {
-                indexToUid[i] = uid;
-                originToUid[(*images)[static_cast<size_t>(i)].OriginalIndex] = uid;
-            }
-        }
-
-        for (const auto& token : *results) {
-            if (!token.is_object()) continue;
-            const Json& entry = token;
-            if (entry.value("type", "") != "local") continue;
-
-            std::string matchedUid;
-            if (entry.contains("index") && entry.at("index").is_number()) {
-                try {
-                    int idx = entry.at("index").get<int>();
-                    auto it = indexToUid.find(idx);
-                    if (it != indexToUid.end()) matchedUid = it->second;
-                } catch (...) {}
-            }
-
-            if (matchedUid.empty() && entry.contains("origin_index") && entry.at("origin_index").is_number()) {
-                try {
-                    int oidx = entry.at("origin_index").get<int>();
-                    auto it = originToUid.find(oidx);
-                    if (it != originToUid.end()) matchedUid = it->second;
-                } catch (...) {}
-            }
-
-            if (!matchedUid.empty() && uidToEntry.find(matchedUid) == uidToEntry.end()) {
-                uidToEntry[matchedUid] = entry;
-            }
-        }
-
-        return uidToEntry;
     }
 
     static std::string MergeCategoryNames(
@@ -3787,15 +3268,9 @@ private:
             if (groups.find(originIndex) != groups.end() || groups.find(static_cast<int>(i)) != groups.end()) {
                 continue;
             }
-            Json emptyEntry = Json::object({
-                {"type", "local"},
-                {"index", static_cast<int>(i)},
-                {"origin_index", originIndex},
-                {"transform", wrap.TransformState.ToJson()},
-                {"sample_results", Json::array()},
-                {"ok", Json()},
-                {"reason", Json()}
-            });
+            const Json extra = Json::object({{"ok", Json()}, {"reason", Json()}});
+            Json emptyEntry = MakeLocalResult(
+                static_cast<int>(i), &wrap, Json::array(), nullptr, originIndex, &extra);
             const size_t newIndex = results.size();
             results.push_back(std::move(emptyEntry));
             groups[originIndex].push_back(newIndex);
@@ -3941,51 +3416,55 @@ class PadPostProcessModule final : public BaseModule {
 public:
     using BaseModule::BaseModule;
 
-    ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
-        const std::vector<ModuleImage>& images = imageList;
-        const Json results = resultList.is_array() ? resultList : Json::array();
+    bool UsesFlowItems() const override { return true; }
+    bool PreserveInputImages() const override { return true; }
+
+    std::vector<FlowItem> ProcessItems(const std::vector<FlowItem>& items) override {
         const auto targetSet = ParseTargetCategories();
         const std::string bodyCat = ReadNonEmptyString("body_category", "noumenon");
         const std::string padCat = ReadNonEmptyString("pad_category", "pad");
         const double heightRatio = ReadPositiveDouble("height_ratio", 1.1);
         const double widthRatio = ReadPositiveDouble("width_ratio", 0.29);
 
+        const std::vector<ModuleImage> emptyClsImages;
+        const std::vector<ModuleImage>& clsImages = ExtraInputsIn.empty() ? emptyClsImages : ExtraInputsIn[0].ImageList;
         const Json clsResults = (!ExtraInputsIn.empty() && ExtraInputsIn[0].ResultList.is_array())
             ? ExtraInputsIn[0].ResultList : Json::array();
         const bool hasCls = !clsResults.empty();
-        ClsMaps clsMaps;
-        if (hasCls) BuildClsMaps(clsResults, clsMaps);
+        std::unique_ptr<FlowResultLookup> clsLookup;
+        if (hasCls) {
+            clsLookup.reset(new FlowResultLookup(LookupResults(clsResults, clsImages, true, true)));
+        }
 
-        Json outResults = Json::array();
-        for (const auto& entry : results) {
-            if (!entry.is_object() || entry.value("type", std::string()) != "local" ||
-                !entry.contains("sample_results") || !entry.at("sample_results").is_array() ||
-                entry.at("sample_results").empty()) {
-                outResults.push_back(entry);
+        std::vector<FlowItem> outItems;
+        outItems.reserve(items.size());
+        for (size_t i = 0; i < items.size(); ++i) {
+            const FlowItem& item = items[i];
+            if (!item.HasLocalEntry || !item.Results.is_array() || item.Results.empty()) {
+                outItems.push_back(item);
                 continue;
             }
-            if (!targetSet.empty() && hasCls) {
-                const std::string labelKey = ResolveClsLabel(entry, images, clsMaps);
+            if (!targetSet.empty() && clsLookup) {
+                const std::string labelKey = SafeNormalize(clsLookup->Top1Label(item, static_cast<int>(i)));
                 if (labelKey.empty() || targetSet.count(labelKey) == 0) {
-                    outResults.push_back(entry);
+                    outItems.push_back(item);
                     continue;
                 }
             }
             int imgW = 0, imgH = 0;
-            const bool hasSize = ResolveImageSize(entry, images, imgW, imgH);
+            const bool hasSize = item.HasImage && !item.Image.ImageObject.empty() &&
+                                 item.Image.ImageObject.cols > 0 && item.Image.ImageObject.rows > 0;
+            if (hasSize) {
+                imgW = item.Image.ImageObject.cols;
+                imgH = item.Image.ImageObject.rows;
+            }
             bool changed = false;
             Json newDets = ProcessSampleResults(
-                entry.at("sample_results"), SafeNormalize(bodyCat), SafeNormalize(padCat),
+                item.Results, SafeNormalize(bodyCat), SafeNormalize(padCat),
                 padCat, heightRatio, widthRatio, hasSize, imgW, imgH, changed);
-            if (!changed) {
-                outResults.push_back(entry);
-                continue;
-            }
-            Json copy = entry;
-            copy["sample_results"] = std::move(newDets);
-            outResults.push_back(std::move(copy));
+            outItems.push_back(changed ? item.WithResults(std::move(newDets)) : item);
         }
-        return ModuleIO(images, std::move(outResults), Json::array());
+        return outItems;
     }
 
 private:
@@ -4083,201 +3562,6 @@ private:
             const double d = v.is_number() ? v.get<double>() : (v.is_string() ? std::stod(v.get<std::string>()) : -1.0);
             return (std::isfinite(d) && d > 0.0) ? d : def;
         } catch (...) { return def; }
-    }
-
-    struct ClsMaps {
-        std::map<int, std::string> indexMap;
-        std::map<int, std::string> originMap;
-        std::map<int, int> originCounts;
-        std::map<int, bool> originHasCrop;
-        std::unordered_map<std::string, std::string> originTransformMap;
-        std::unordered_set<std::string> ambiguousOriginTransforms;
-        std::unordered_map<std::string, std::string> transformMap;
-        std::unordered_set<std::string> ambiguousTransforms;
-        bool hasClsTransform = false;
-    };
-
-    static std::string MakeOriginTransformKey(int originIndex, const std::string& transformSig) {
-        return std::to_string(originIndex) + '\0' + transformSig;
-    }
-
-    static Json NormalizePadTransformJson(const Json& token) {
-        if (token.is_object()) {
-            Json normalized = Json::object();
-            std::vector<std::string> keys;
-            keys.reserve(token.size());
-            for (auto it = token.begin(); it != token.end(); ++it) keys.push_back(it.key());
-            std::sort(keys.begin(), keys.end());
-            for (const auto& k : keys) normalized[k] = NormalizePadTransformJson(token.at(k));
-            return normalized;
-        }
-        if (token.is_array()) {
-            Json normalized = Json::array();
-            for (const auto& item : token) normalized.push_back(NormalizePadTransformJson(item));
-            return normalized;
-        }
-        if (token.is_number_float()) {
-            const double v = token.get<double>();
-            if (!std::isfinite(v)) return Json(nullptr);
-            double r = std::round(v * 1e6) / 1e6;
-            if (r == 0.0) r = 0.0;
-            return Json(r);
-        }
-        return token;
-    }
-
-    static std::string SerializePadTransformKey(const Json& tObj) {
-        if (!tObj.is_object() || tObj.empty()) return std::string();
-        try {
-            return NormalizePadTransformJson(tObj).dump();
-        } catch (...) {
-            return std::string();
-        }
-    }
-
-    static bool HasEffectiveCrop(const Json& transformObj) {
-        if (!transformObj.is_object() || !transformObj.contains("crop_box") || !transformObj.at("crop_box").is_array()) {
-            return false;
-        }
-        const Json& cropBox = transformObj.at("crop_box");
-        if (cropBox.size() < 4) return false;
-        double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
-        if (!SafeDouble(cropBox.at(0), x) || !SafeDouble(cropBox.at(1), y) ||
-            !SafeDouble(cropBox.at(2), w) || !SafeDouble(cropBox.at(3), h) ||
-            w <= 0.0 || h <= 0.0) {
-            return false;
-        }
-        double ow = 0.0, oh = 0.0;
-        bool hasOrig = false;
-        if (transformObj.contains("original_size") && transformObj.at("original_size").is_array() &&
-            transformObj.at("original_size").size() >= 2 &&
-            SafeDouble(transformObj.at("original_size").at(0), ow) &&
-            SafeDouble(transformObj.at("original_size").at(1), oh) &&
-            ow > 0.0 && oh > 0.0) {
-            hasOrig = true;
-        } else if (transformObj.contains("original_width") && transformObj.contains("original_height") &&
-                   SafeDouble(transformObj.at("original_width"), ow) &&
-                   SafeDouble(transformObj.at("original_height"), oh) &&
-                   ow > 0.0 && oh > 0.0) {
-            hasOrig = true;
-        }
-        if (hasOrig && std::abs(x) <= 1e-6 && std::abs(y) <= 1e-6 &&
-            std::abs(w - ow) <= 1e-6 && std::abs(h - oh) <= 1e-6) {
-            return false;
-        }
-        return true;
-    }
-
-    static void BuildClsMaps(const Json& clsResults, ClsMaps& maps) {
-        if (!clsResults.is_array()) return;
-        for (const auto& entry : clsResults) {
-            if (!entry.is_object() || !entry.contains("sample_results") || !entry.at("sample_results").is_array()) continue;
-            std::string bestKey;
-            double bestSc = -std::numeric_limits<double>::infinity();
-            for (const auto& item : entry.at("sample_results")) {
-                if (!item.is_object() || !item.contains("category_name") || !item.at("category_name").is_string()) continue;
-                const std::string k = SafeNormalize(item.at("category_name").get<std::string>());
-                if (k.empty()) continue;
-                const double sc = SafeScore(item, 0.0);
-                if (bestKey.empty() || sc > bestSc) { bestSc = sc; bestKey = k; }
-            }
-            if (bestKey.empty()) continue;
-            const int idx = entry.contains("index") ? SafeInt(entry.at("index"), -1) : -1;
-            const int oidx = entry.contains("origin_index") ? SafeInt(entry.at("origin_index"), -1) : -1;
-            if (idx >= 0 && maps.indexMap.find(idx) == maps.indexMap.end()) maps.indexMap[idx] = bestKey;
-            if (oidx >= 0) {
-                if (maps.originMap.find(oidx) == maps.originMap.end()) maps.originMap[oidx] = bestKey;
-                maps.originCounts[oidx] += 1;
-            }
-            if (entry.contains("transform") && entry.at("transform").is_object()) {
-                const Json& tObj = entry.at("transform");
-                const std::string tSig = SerializePadTransformKey(tObj);
-                if (!tSig.empty()) {
-                    maps.hasClsTransform = true;
-                    if (oidx >= 0) {
-                        if (HasEffectiveCrop(tObj)) maps.originHasCrop[oidx] = true;
-                        const std::string otKey = MakeOriginTransformKey(oidx, tSig);
-                        if (maps.ambiguousOriginTransforms.count(otKey) == 0) {
-                            auto it = maps.originTransformMap.find(otKey);
-                            if (it != maps.originTransformMap.end()) {
-                                maps.originTransformMap.erase(it);
-                                maps.ambiguousOriginTransforms.insert(otKey);
-                            } else {
-                                maps.originTransformMap.emplace(otKey, bestKey);
-                            }
-                        }
-                    }
-                    if (maps.ambiguousTransforms.count(tSig) == 0) {
-                        auto it = maps.transformMap.find(tSig);
-                        if (it != maps.transformMap.end()) {
-                            maps.transformMap.erase(it);
-                            maps.ambiguousTransforms.insert(tSig);
-                        } else {
-                            maps.transformMap.emplace(tSig, bestKey);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    static std::string ResolveClsLabel(const Json& entry, const std::vector<ModuleImage>& images, const ClsMaps& maps) {
-        const int idx = entry.contains("index") ? SafeInt(entry.at("index"), -1) : -1;
-        const int oidx = entry.contains("origin_index") ? SafeInt(entry.at("origin_index"), -1) : -1;
-        std::string tSig;
-        if (entry.contains("transform") && entry.at("transform").is_object()) {
-            tSig = SerializePadTransformKey(entry.at("transform"));
-        }
-        if (tSig.empty() && maps.hasClsTransform && idx >= 0 && static_cast<size_t>(idx) < images.size()) {
-            tSig = SerializePadTransformKey(images[static_cast<size_t>(idx)].TransformState.ToJson());
-        }
-
-        if (maps.hasClsTransform && !tSig.empty()) {
-            if (oidx >= 0) {
-                const std::string otKey = MakeOriginTransformKey(oidx, tSig);
-                auto it = maps.originTransformMap.find(otKey);
-                if (it != maps.originTransformMap.end()) return it->second;
-                if (maps.ambiguousOriginTransforms.count(otKey) == 0) {
-                    auto cntIt = maps.originCounts.find(oidx);
-                    auto cropIt = maps.originHasCrop.find(oidx);
-                    const bool singleUnCropped = (cntIt != maps.originCounts.end() && cntIt->second == 1) &&
-                                                 (cropIt == maps.originHasCrop.end() || !cropIt->second);
-                    if (singleUnCropped) {
-                        auto orgIt = maps.originMap.find(oidx);
-                        if (orgIt != maps.originMap.end()) return orgIt->second;
-                    }
-                    return std::string();
-                }
-            } else {
-                auto it = maps.transformMap.find(tSig);
-                if (it != maps.transformMap.end()) return it->second;
-                if (maps.ambiguousTransforms.count(tSig) == 0) return std::string();
-            }
-        }
-
-        auto it1 = maps.indexMap.find(idx);
-        if (it1 != maps.indexMap.end()) return it1->second;
-        auto it2 = maps.originMap.find(oidx);
-        if (it2 != maps.originMap.end()) return it2->second;
-        return std::string();
-    }
-
-    static bool ResolveImageSize(const Json& entry, const std::vector<ModuleImage>& images, int& outW, int& outH) {
-        outW = 0; outH = 0;
-        if (images.empty() || !entry.is_object()) return false;
-        const ModuleImage* m = nullptr;
-        const int idx = entry.contains("index") ? SafeInt(entry.at("index"), -1) : -1;
-        if (idx >= 0 && static_cast<size_t>(idx) < images.size()) m = &images[static_cast<size_t>(idx)];
-        else {
-            const int oidx = entry.contains("origin_index") ? SafeInt(entry.at("origin_index"), -1) : -1;
-            if (oidx >= 0) {
-                for (const auto& img : images) { if (img.OriginalIndex == oidx) { m = &img; break; } }
-                if (m == nullptr && static_cast<size_t>(oidx) < images.size()) m = &images[static_cast<size_t>(oidx)];
-            }
-        }
-        if (m == nullptr || m->ImageObject.empty()) return false;
-        outW = m->ImageObject.cols; outH = m->ImageObject.rows;
-        return outW > 0 && outH > 0;
     }
 
     static bool ParseBox(const Json& det, double& cx, double& cy, double& w, double& h, double& ang, bool& isRbox) {
