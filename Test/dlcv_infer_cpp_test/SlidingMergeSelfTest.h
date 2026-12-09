@@ -359,6 +359,221 @@ static int RunSlidingMergeSelfTest() {
         }
     });
 
+    check("min-area-rect-long-vertical-span-and-stub", [&] {
+        cv::Mat ori(400, 300, CV_8UC3, cv::Scalar::all(0));
+        cv::Mat w0Mat(70, 300, CV_8UC3, cv::Scalar::all(0));
+        cv::Mat w1Mat(190, 300, CV_8UC3, cv::Scalar::all(0));
+        cv::Mat w2Mat(220, 300, CV_8UC3, cv::Scalar::all(0));
+
+        const ModuleImage w0 = SlidingMergeSelfTestWindowXY(w0Mat, ori, 0, 0, 0, 0, 1, 3);
+        const ModuleImage w1 = SlidingMergeSelfTestWindowXY(w1Mat, ori, 0, 30, 0, 1, 1, 3);
+        const ModuleImage w2 = SlidingMergeSelfTestWindowXY(w2Mat, ori, 0, 140, 0, 2, 1, 3);
+
+        cv::Mat mStub(30, 60, CV_8UC1, cv::Scalar(255));
+        cv::Mat mTop(180, 60, CV_8UC1, cv::Scalar(255));
+        cv::Mat mBot(180, 60, CV_8UC1, cv::Scalar(255));
+
+        const Json d0 = SlidingMergeSelfTestSegDet(1, "long_part", 0.85, 100, 40, 60, 30, mStub);
+        const Json d1 = SlidingMergeSelfTestSegDet(1, "long_part", 0.98, 100, 10, 60, 180, mTop);
+        const Json d2 = SlidingMergeSelfTestSegDet(1, "long_part", 0.92, 100, 0, 60, 180, mBot);
+
+        const ModuleIO out = RunSlidingMergeSelfTestModule(
+            { w0, w1, w2 },
+            { Json::array({ d0 }), Json::array({ d1 }), Json::array({ d2 }) },
+            Json::object({ {"iou_threshold", 0.2}, {"merge_mode", "min_area_rect"}, {"merge_by_category", true} }));
+        const Json& dets = SlidingMergeSelfTestSamples(out);
+        if (dets.size() != 1) throw std::runtime_error("expected 1 merged vertical rbox, got " + std::to_string(dets.size()));
+        const Json& rb = dets.at(0).at("bbox");
+        const double cx = rb.at(0).get<double>();
+        const double cy = rb.at(1).get<double>();
+        const double rw = rb.at(2).get<double>();
+        const double rh = rb.at(3).get<double>();
+        const double ang = rb.at(4).get<double>();
+        if (std::abs(dets.at(0).value("score", 0.0) - 0.98) > 1e-6) throw std::runtime_error("score mismatch");
+        if (std::abs(cx - 130.0) > 3.0 || std::abs(cy - 180.0) > 3.0 ||
+            std::abs(rw - 280.0) > 6.0 || std::abs(rh - 60.0) > 6.0 ||
+            std::abs(std::abs(ang) - CV_PI / 2.0) > 0.05) {
+            throw std::runtime_error("merged vertical rbox span mismatch: " + rb.dump());
+        }
+    });
+
+    check("min-area-rect-2x2-truncated-block", [&] {
+        cv::Mat ori(320, 320, CV_8UC3, cv::Scalar::all(0));
+        cv::Mat tile(160, 160, CV_8UC3, cv::Scalar::all(0));
+        const ModuleImage w00 = SlidingMergeSelfTestWindowXY(tile, ori, 0, 0, 0, 0, 2, 2);
+        const ModuleImage w10 = SlidingMergeSelfTestWindowXY(tile, ori, 100, 0, 1, 0, 2, 2);
+        const ModuleImage w01 = SlidingMergeSelfTestWindowXY(tile, ori, 0, 100, 0, 1, 2, 2);
+        const ModuleImage w11 = SlidingMergeSelfTestWindowXY(tile, ori, 100, 100, 1, 1, 2, 2);
+
+        const Json d00 = SlidingMergeSelfTestSegDet(1, "block", 0.97, 80, 80, 80, 80, cv::Mat(80, 80, CV_8UC1, cv::Scalar(255)));
+        const Json d10 = SlidingMergeSelfTestSegDet(1, "block", 0.93, 0, 80, 120, 80, cv::Mat(80, 120, CV_8UC1, cv::Scalar(255)));
+        const Json d01 = SlidingMergeSelfTestSegDet(1, "block", 0.94, 80, 0, 80, 100, cv::Mat(100, 80, CV_8UC1, cv::Scalar(255)));
+        const Json d11 = SlidingMergeSelfTestSegDet(1, "block", 0.95, 0, 0, 120, 100, cv::Mat(100, 120, CV_8UC1, cv::Scalar(255)));
+
+        const ModuleIO out = RunSlidingMergeSelfTestModule(
+            { w00, w10, w01, w11 },
+            { Json::array({ d00 }), Json::array({ d10 }), Json::array({ d01 }), Json::array({ d11 }) },
+            Json::object({ {"iou_threshold", 0.2}, {"merge_mode", "min_area_rect"} }));
+        const Json& dets = SlidingMergeSelfTestSamples(out);
+        if (dets.size() != 1) throw std::runtime_error("expected 1 merged 2x2 block");
+        const Json& rb = dets.at(0).at("bbox");
+        if (std::abs(rb.at(0).get<double>() - 150.0) > 3.0 ||
+            std::abs(rb.at(1).get<double>() - 140.0) > 3.0 ||
+            std::abs(rb.at(2).get<double>() - 140.0) > 6.0 ||
+            std::abs(rb.at(3).get<double>() - 120.0) > 6.0) {
+            throw std::runtime_error("merged 2x2 block span mismatch: " + rb.dump());
+        }
+    });
+
+    check("min-area-rect-concave-corner-neighbor-separate", [&] {
+        cv::Mat ori(200, 300, CV_8UC3, cv::Scalar::all(0));
+        cv::Mat tile(200, 200, CV_8UC3, cv::Scalar::all(0));
+        const ModuleImage w0 = SlidingMergeSelfTestWindowXY(tile, ori, 0, 0, 0, 0, 2, 1);
+        const ModuleImage w1 = SlidingMergeSelfTestWindowXY(tile, ori, 50, 0, 1, 0, 2, 1);
+
+        cv::Mat smallMask(40, 20, CV_8UC1, cv::Scalar(255));
+        cv::Mat bigMask(100, 160, CV_8UC1, cv::Scalar(255));
+        bigMask(cv::Rect(0, 0, 40, 40)).setTo(0);
+
+        const Json d0 = SlidingMergeSelfTestSegDet(1, "part", 0.91, 60, 40, 20, 40, smallMask);
+        const Json d1 = SlidingMergeSelfTestSegDet(1, "part", 0.96, 10, 60, 160, 100, bigMask);
+
+        const ModuleIO out = RunSlidingMergeSelfTestModule(
+            { w0, w1 },
+            { Json::array({ d0 }), Json::array({ d1 }) },
+            Json::object({ {"iou_threshold", 0.2}, {"merge_mode", "min_area_rect"} }));
+        if (SlidingMergeSelfTestSamples(out).size() != 2) {
+            throw std::runtime_error("concave corner neighbor with zero mask overlap must stay separate");
+        }
+    });
+
+    check("min-area-rect-dense-diagonal-row", [&] {
+        cv::Mat ori(500, 500, CV_8UC3, cv::Scalar::all(0));
+        cv::Mat tile(500, 320, CV_8UC3, cv::Scalar::all(0));
+        const ModuleImage w0 = SlidingMergeSelfTestWindowXY(tile, ori, 0, 0, 0, 0, 2, 1);
+        const ModuleImage w1 = SlidingMergeSelfTestWindowXY(tile, ori, 160, 0, 1, 0, 2, 1);
+
+        const double angDeg = -45.0;
+        const double angRad = angDeg * CV_PI / 180.0;
+        const double nx = -std::sin(angRad);
+        const double ny = std::cos(angRad);
+
+        auto buildTileDets = [&](int x0, double baseScore) {
+            Json arr = Json::array();
+            for (int k = 0; k < 6; k++) {
+                const float cx = static_cast<float>(190.0 + k * 30.0 * nx - static_cast<double>(x0));
+                const float cy = static_cast<float>(170.0 + k * 30.0 * ny);
+                cv::Mat canvas = SlidingMergeBuildTiltedMask(320, 500, cx, cy, 80.0f, 24.0f, static_cast<float>(angDeg));
+                std::vector<cv::Point> nz;
+                cv::findNonZero(canvas, nz);
+                if (nz.empty()) continue;
+                const cv::Rect rc = cv::boundingRect(nz);
+                arr.push_back(SlidingMergeSelfTestSegDet(
+                    2, "small_part", baseScore, rc.x, rc.y, rc.width, rc.height, canvas(rc).clone()));
+            }
+            return arr;
+        };
+
+        const ModuleIO out = RunSlidingMergeSelfTestModule(
+            { w0, w1 },
+            { buildTileDets(0, 0.92), buildTileDets(160, 0.94) },
+            Json::object({ {"iou_threshold", 0.2}, {"merge_mode", "min_area_rect"}, {"merge_by_category", true} }));
+        if (SlidingMergeSelfTestSamples(out).size() != 6) {
+            throw std::runtime_error("dense diagonal row expected 6 separate rboxes");
+        }
+    });
+
+    check("min-area-rect-large-coord-vertical-precision", [&] {
+        cv::Mat ori(64, 64, CV_8UC3, cv::Scalar::all(0));
+        cv::Mat tile(64, 64, CV_8UC3, cv::Scalar::all(0));
+        TransformationState st0(25000, 15000);
+        st0 = st0.DeriveChild({ 1.0, 0.0, -20000.0, 0.0, 1.0, -12000.0 }, 500, 500);
+        TransformationState st1(25000, 15000);
+        st1 = st1.DeriveChild({ 1.0, 0.0, -20000.0, 0.0, 1.0, -12100.0 }, 500, 500);
+
+        ModuleImage w0(tile, ori, st0, 0);
+        w0.SlidingMeta = { true, 0, 0, 1, 2, 20000, 12000, 500, 500 };
+        ModuleImage w1(tile, ori, st1, 0);
+        w1.SlidingMeta = { true, 0, 1, 1, 2, 20000, 12100, 500, 500 };
+
+        // 两个完全重合的垂直旋转框（-pi/2）位于大坐标 (20150.56, 12351.12)
+        const double negHalfPi = -CV_PI / 2.0;
+        const Json d0 = Json::object({
+            {"category_id", 1}, {"category_name", "v"}, {"score", 0.91},
+            {"bbox", Json::array({ 150.56, 351.12, 230.0, 102.0, negHalfPi })},
+            {"with_bbox", true}, {"with_angle", true}, {"angle", negHalfPi}
+        });
+        const Json d1 = Json::object({
+            {"category_id", 1}, {"category_name", "v"}, {"score", 0.95},
+            {"bbox", Json::array({ 150.56, 251.12, 230.0, 102.0, negHalfPi })},
+            {"with_bbox", true}, {"with_angle", true}, {"angle", negHalfPi}
+        });
+
+        const ModuleIO out = RunSlidingMergeSelfTestModule(
+            { w0, w1 },
+            { Json::array({ d0 }), Json::array({ d1 }) },
+            Json::object({ {"iou_threshold", 0.95}, {"merge_mode", "min_area_rect"} }));
+        const Json& dets = SlidingMergeSelfTestSamples(out);
+        if (dets.size() != 1) {
+            throw std::runtime_error("identical vertical rbox at large coords must merge at iou_th=0.95");
+        }
+    });
+
+    check("min-area-rect-bbox-only-union", [&] {
+        cv::Mat ori(120, 260, CV_8UC3, cv::Scalar::all(0));
+        cv::Mat tile(120, 150, CV_8UC3, cv::Scalar::all(0));
+        const ModuleImage w0 = SlidingMergeSelfTestWindowXY(tile, ori, 0, 0, 0, 0, 2, 1);
+        const ModuleImage w1 = SlidingMergeSelfTestWindowXY(tile, ori, 80, 0, 1, 0, 2, 1);
+
+        const Json d0 = SlidingMergeSelfTestDet(1, "box", 0.95, 40, 20, 110, 60);
+        const Json d1 = SlidingMergeSelfTestDet(1, "box", 0.90, 0, 20, 140, 60);
+
+        const ModuleIO out = RunSlidingMergeSelfTestModule(
+            { w0, w1 },
+            { Json::array({ d0 }), Json::array({ d1 }) },
+            Json::object({ {"iou_threshold", 0.2}, {"merge_mode", "min_area_rect"} }));
+        const Json& dets = SlidingMergeSelfTestSamples(out);
+        if (dets.size() != 1) throw std::runtime_error("bbox-only min_area_rect expected 1 merged rbox");
+        const Json& rb = dets.at(0).at("bbox");
+        if (std::abs(rb.at(0).get<double>() - 130.0) > 1.5 ||
+            std::abs(rb.at(1).get<double>() - 50.0) > 1.5 ||
+            std::abs(rb.at(2).get<double>() - 180.0) > 2.0 ||
+            std::abs(rb.at(3).get<double>() - 60.0) > 2.0) {
+            throw std::runtime_error("bbox-only merged span mismatch: " + rb.dump());
+        }
+    });
+
+    check("merge-by-category-toggle", [&] {
+        cv::Mat ori(128, 128, CV_8UC3, cv::Scalar::all(0));
+        cv::Mat tile(64, 64, CV_8UC3, cv::Scalar::all(0));
+        const ModuleImage w0 = SlidingMergeSelfTestWindowXY(tile, ori, 0, 0, 0, 0, 2, 1);
+        const ModuleImage w1 = SlidingMergeSelfTestWindowXY(tile, ori, 10, 0, 1, 0, 2, 1);
+        cv::Mat fullMask(20, 20, CV_8UC1, cv::Scalar(255));
+
+        const Json dA = SlidingMergeSelfTestSegDet(1, "A", 0.65, 20, 20, 20, 20, fullMask);
+        const Json dB = SlidingMergeSelfTestSegDet(2, "B", 0.92, 10, 20, 20, 20, fullMask);
+
+        for (const std::string& mode : { std::string("bbox"), std::string("min_area_rect") }) {
+            const ModuleIO outSep = RunSlidingMergeSelfTestModule(
+                { w0, w1 }, { Json::array({ dA }), Json::array({ dB }) },
+                Json::object({ {"iou_threshold", 0.2}, {"merge_mode", mode}, {"merge_by_category", true} }));
+            if (SlidingMergeSelfTestSamples(outSep).size() != 2) {
+                throw std::runtime_error("merge_by_category=true should keep different categories separate in " + mode);
+            }
+
+            const ModuleIO outMerged = RunSlidingMergeSelfTestModule(
+                { w0, w1 }, { Json::array({ dA }), Json::array({ dB }) },
+                Json::object({ {"iou_threshold", 0.2}, {"merge_mode", mode}, {"merge_by_category", false} }));
+            const Json& merged = SlidingMergeSelfTestSamples(outMerged);
+            if (merged.size() != 1 ||
+                merged.at(0).value("category_id", 0) != 2 ||
+                merged.at(0).value("category_name", std::string()) != "B" ||
+                std::abs(merged.at(0).value("score", 0.0) - 0.92) > 1e-6) {
+                throw std::runtime_error("merge_by_category=false failed in " + mode);
+            }
+        }
+    });
+
     if (failures != 0) {
         std::cout << "Sliding merge selftest failed: " << failures << std::endl;
         return 1;
