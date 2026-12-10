@@ -10622,12 +10622,12 @@ namespace DlcvCSharpTest
                     var info = res["detail"]?["template_match_info"] as JObject;
                     var ocr = res["detail"]?["ocr_results"] as JArray;
                     RequireTemplateCountPriority(res.Value<bool>("ok") && info?.Value<int>("perfect_matches") == 2 && info?.Value<int>("over_detections") == 0 && info?.Value<int>("missing_components") == 0 && info["error_reason"] == null &&
-                        ocr?.Count == 3 && ocr[0]?["match_status"]?.ToString() == "Correct" && ocr[1]?["match_status"]?.ToString() == "Ignored" && ocr[1]?["text"]?.ToString() == " LOGO " && ocr[1]?.Value<int>("x") == 25 && ocr[2]?["match_status"]?.ToString() == "Correct", "ignore check_position=" + cp);
+                        ocr?.Count == 3 && ocr[0]?["match_status"]?.ToString() == "Correct" && ocr[1]?["match_status"]?.ToString() == "Correct" && ocr[1]?["text"]?.ToString() == " LOGO " && ocr[1]?.Value<int>("x") == 25 && ocr[2]?["match_status"]?.ToString() == "Correct", "ignore check_position=" + cp);
                 }
 
                 var blockO = RunMatch(new SimpleTemplate { OCRResults = new List<SimpleOcrItem> { MakeTemplateSelfTestItem("0", 0, 0) } },
                     new List<SimpleOcrItem> { MakeTemplateSelfTestItem("O", 0, 0), MakeTemplateSelfTestItem("0", 0, 0) }, new Dictionary<string, object> { { "ignore_categories", new JArray("O") } });
-                RequireTemplateCountPriority(blockO.Value<bool>("ok") && blockO["detail"]?["ocr_results"]?[0]?["match_status"]?.ToString() == "Ignored", "blocking O must not block 0");
+                RequireTemplateCountPriority(blockO.Value<bool>("ok") && blockO["detail"]?["ocr_results"]?[0]?["match_status"]?.ToString() == "Correct", "blocking O must not block 0");
 
                 var mismatch = RunMatch(new SimpleTemplate { OCRResults = new List<SimpleOcrItem> { MakeTemplateSelfTestItem("A", 0, 0), MakeTemplateSelfTestItem("B", 40, 0) } },
                     new List<SimpleOcrItem> { MakeTemplateSelfTestItem("A", 0, 0), MakeTemplateSelfTestItem("LOGO", 20, 0), MakeTemplateSelfTestItem("C", 80, 0) }, new Dictionary<string, object> { { "ignore_categories", new[] { "LOGO" } } });
@@ -10635,16 +10635,17 @@ namespace DlcvCSharpTest
 
                 var cpOk = RunMatch(golden, new List<SimpleOcrItem> { MakeTemplateSelfTestItem("PASS", 100, 100), MakeTemplateSelfTestItem("LOGO", 120, 100), MakeTemplateSelfTestItem("OK", 140, 100) },
                     new Dictionary<string, object> { { "count_priority", true }, { "ignore_categories", new JArray("NOTE", "LOGO") } });
-                RequireTemplateCountPriority(cpOk.Value<bool>("ok") && cpOk["detail"]?.Value<int>("expected_count") == 2 && cpOk["detail"]?.Value<int>("detected_count") == 2 && cpOk["detail"]?["ocr_results"]?[1]?["match_status"]?.ToString() == "Ignored", "cp consistent");
+                RequireTemplateCountPriority(cpOk.Value<bool>("ok") && cpOk["detail"]?.Value<int>("expected_count") == 2 && cpOk["detail"]?.Value<int>("detected_count") == 2 && cpOk["detail"]?["ocr_results"]?[1]?["match_status"]?.ToString() == "Correct", "cp consistent");
 
                 var cpNg = RunMatch(golden, new List<SimpleOcrItem> { MakeTemplateSelfTestItem("OK", 0, 0), MakeTemplateSelfTestItem("LOGO", 20, 0), MakeTemplateSelfTestItem("OK", 40, 0) },
                     new Dictionary<string, object> { { "count_priority", true }, { "ignore_categories", new List<string> { "NOTE", "LOGO" } } });
                 RequireTemplateCountPriority(!cpNg.Value<bool>("ok") && cpNg["detail"]?["template_match_info"]?["error_reason"]?.ToString() == "缺：PASS×1；多：OK×1；误判：模版 PASS→检测 OK×1", "cp fallback");
 
-                var ulGolden = new SimpleTemplate { OCRResults = new List<SimpleOcrItem> { MakeTemplateSelfTestItem("Ui", 0, 0) } };
-                RequireTemplateCountPriority(!RunMatch(ulGolden, new List<SimpleOcrItem> { MakeTemplateSelfTestItem("UL", 0, 0) }, null).Value<bool>("ok"), "UL mismatch");
-                foreach (var fmt in new object[] { new JObject { ["UL"] = "UI" }, new Dictionary<string, string> { { "UL", "UI" } }, "{\"UL\":\"UI\"}", new JArray { new JObject { ["from"] = "UL", ["to"] = "UI" } } })
-                    RequireTemplateCountPriority(RunMatch(ulGolden, new List<SimpleOcrItem> { MakeTemplateSelfTestItem("UL", 0, 0) }, new Dictionary<string, object> { { "char_mappings", fmt } }).Value<bool>("ok"), "char_mappings format");
+                var uiGolden = new SimpleTemplate { OCRResults = new List<SimpleOcrItem> { MakeTemplateSelfTestItem("Ui", 0, 0) } };
+                RequireTemplateCountPriority(RunMatch(uiGolden, new List<SimpleOcrItem> { MakeTemplateSelfTestItem("Ul", 0, 0) }, null).Value<bool>("ok"), "lowercase Ul should match Ui via built-in l->I");
+                RequireTemplateCountPriority(!RunMatch(uiGolden, new List<SimpleOcrItem> { MakeTemplateSelfTestItem("Vi", 0, 0) }, null).Value<bool>("ok"), "Vi should fail without char_mappings");
+                foreach (var fmt in new object[] { new JObject { ["Vi"] = "Ui" }, new Dictionary<string, string> { { "Vi", "Ui" } }, "{\"Vi\":\"Ui\"}", new JArray { new JObject { ["from"] = "Vi", ["to"] = "Ui" } } })
+                    RequireTemplateCountPriority(RunMatch(uiGolden, new List<SimpleOcrItem> { MakeTemplateSelfTestItem("Vi", 0, 0) }, new Dictionary<string, object> { { "char_mappings", fmt } }).Value<bool>("ok"), "char_mappings format");
                 RequireTemplateCountPriority(RunMatch(new SimpleTemplate { OCRResults = new List<SimpleOcrItem> { MakeTemplateSelfTestItem("DK", 0, 0), MakeTemplateSelfTestItem("MK2", 40, 0) } },
                     new List<SimpleOcrItem> { MakeTemplateSelfTestItem("OK", 0, 0), MakeTemplateSelfTestItem("MK-II", 40, 0) },
                     new Dictionary<string, object> { { "char_mappings", "{\"O\":\"D\",\"-\":\"\",\"MKII\":\"MK2\"}" } }).Value<bool>("ok"), "O->D override");
@@ -10659,21 +10660,21 @@ namespace DlcvCSharpTest
                 {
                     var ctx = new DlcvModules.ExecutionContext();
                     ctx.Set("templates_dir", tmpDir); ctx.Set("barcode_text", "BC123"); ctx.Set("face", "A");
-                    var sharedProps = new Dictionary<string, object> { { "product_type", "MODEL-X" }, { "check_position", true }, { "min_confidence_threshold", 0.5 }, { "ignore_categories", new List<string> { "LOGO" } }, { "char_mappings", "{\"UL\":\"UI\"}" } };
+                    var sharedProps = new Dictionary<string, object> { { "product_type", "MODEL-X" }, { "check_position", true }, { "min_confidence_threshold", 0.5 }, { "ignore_categories", new List<string> { "LOGO" } }, { "char_mappings", "{\"Vi\":\"Ui\"}" } };
                     var ptmB = new PrintedTemplateMatch(9202, properties: sharedProps, context: ctx);
                     var bIn = MakeLocal(new List<SimpleOcrItem> { MakeTemplateSelfTestItem("Ui", 0, 0), MakeTemplateSelfTestItem("LOGO", 30, 0) });
                     var bOut = ptmB.Process(new List<ModuleImage>(), (JArray)bIn.DeepClone());
-                    RequireTemplateCountPriority(Convert.ToBoolean(ptmB.ScalarOutputsByName["ok"]) && JObject.Parse(Convert.ToString(ptmB.ScalarOutputsByName["detail"]))["ocr_results"]?[1]?["match_status"]?.ToString() == "Ignored" && JToken.DeepEquals(bOut.ResultList, bIn), "PTM B");
+                    RequireTemplateCountPriority(Convert.ToBoolean(ptmB.ScalarOutputsByName["ok"]) && JObject.Parse(Convert.ToString(ptmB.ScalarOutputsByName["detail"]))["ocr_results"]?[1]?["match_status"]?.ToString() == "Correct" && JToken.DeepEquals(bOut.ResultList, bIn), "PTM B");
 
                     var ptmC = new PrintedTemplateMatch(9203, properties: sharedProps, context: ctx);
-                    ptmC.Process(new List<ModuleImage>(), MakeLocal(new List<SimpleOcrItem> { MakeTemplateSelfTestItem("UL", 0, 0), MakeTemplateSelfTestItem("LOGO", 80, 80) }));
-                    RequireTemplateCountPriority(Convert.ToBoolean(ptmC.ScalarOutputsByName["ok"]) && JObject.Parse(Convert.ToString(ptmC.ScalarOutputsByName["detail"]))["ocr_results"]?[1]?["match_status"]?.ToString() == "Ignored", "PTM C");
+                    ptmC.Process(new List<ModuleImage>(), MakeLocal(new List<SimpleOcrItem> { MakeTemplateSelfTestItem("Vi", 0, 0), MakeTemplateSelfTestItem("LOGO", 80, 80) }));
+                    RequireTemplateCountPriority(Convert.ToBoolean(ptmC.ScalarOutputsByName["ok"]) && JObject.Parse(Convert.ToString(ptmC.ScalarOutputsByName["detail"]))["ocr_results"]?[1]?["match_status"]?.ToString() == "Correct", "PTM C");
 
                     var nbCtx = new DlcvModules.ExecutionContext(); nbCtx.Set("templates_dir", tmpDir); nbCtx.Set("barcode_text", "NG");
                     var ptmNb = new PrintedTemplateMatch(9204, properties: sharedProps, context: nbCtx);
                     ptmNb.Process(new List<ModuleImage>(), MakeLocal(new List<SimpleOcrItem> { MakeTemplateSelfTestItem("Ui", 0, 0), MakeTemplateSelfTestItem("LOGO", 30, 0) }));
                     var nbDetail = JObject.Parse(Convert.ToString(ptmNb.ScalarOutputsByName["detail"]));
-                    RequireTemplateCountPriority(Convert.ToBoolean(ptmNb.ScalarOutputsByName["ok"]) && nbDetail["ocr_results"]?[1]?["match_status"]?.ToString() == "Ignored" && nbDetail["template_match_info"]?.Value<int>("perfect_matches") == 1, "PTM noBarcode");
+                    RequireTemplateCountPriority(Convert.ToBoolean(ptmNb.ScalarOutputsByName["ok"]) && nbDetail["ocr_results"]?[1]?["match_status"]?.ToString() == "Correct" && nbDetail["template_match_info"]?.Value<int>("perfect_matches") == 1, "PTM noBarcode");
                 }
                 finally { try { Directory.Delete(tmpDir, true); } catch { } }
 

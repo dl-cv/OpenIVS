@@ -20,12 +20,13 @@ static int RunTemplateMatchSelfTest() {
         };
         const Json ig = run(Json::array({item("OK", 0, 0), item("NOTE", 20, 0), item("PASS", 40, 0)}),
             Json::array({item("OK", 0, 0), item(" LOGO ", 25, 5), item("PASS", 40, 0)}), Json{{"ignore_categories", Json::array({"note", " logo "})}});
-        check(ig.at("ok").get<bool>() && ig["detail"]["matched"] == 2 && ig["detail"]["over"] == 0 && ig["detail"]["ocr_results"][1]["match_status"] == "Ignored", "cpp ignore");
+        check(ig.at("ok").get<bool>() && ig["detail"]["matched"] == 2 && ig["detail"]["over"] == 0 && ig["detail"]["ocr_results"][1]["match_status"] == "Correct", "cpp ignore");
         const Json blockO = run(Json::array({item("0", 0, 0)}), Json::array({item("O", 0, 0), item("0", 0, 0)}), Json{{"ignore_categories", "O"}});
-        check(blockO.at("ok").get<bool>() && blockO["detail"]["ocr_results"][0]["match_status"] == "Ignored", "cpp O vs 0");
-        check(!run(Json::array({item("Ui", 0, 0)}), Json::array({item("UL", 0, 0)}), Json::object()).at("ok").get<bool>(), "cpp UL mismatch");
-        for (const auto& fmt : {Json{{"UL", "UI"}}, Json("{\"UL\":\"UI\"}"), Json::array({Json{{"from", "UL"}, {"to", "UI"}}})})
-            check(run(Json::array({item("Ui", 0, 0)}), Json::array({item("UL", 0, 0)}), Json{{"char_mappings", fmt}}).at("ok").get<bool>(), "cpp map");
+        check(blockO.at("ok").get<bool>() && blockO["detail"]["ocr_results"][0]["match_status"] == "Correct", "cpp O vs 0");
+        check(run(Json::array({item("Ui", 0, 0)}), Json::array({item("Ul", 0, 0)}), Json::object()).at("ok").get<bool>(), "cpp Ul built-in match");
+        check(!run(Json::array({item("Ui", 0, 0)}), Json::array({item("Vi", 0, 0)}), Json::object()).at("ok").get<bool>(), "cpp Vi mismatch");
+        for (const auto& fmt : {Json{{"Vi", "Ui"}}, Json("{\"Vi\":\"Ui\"}"), Json::array({Json{{"from", "Vi"}, {"to", "Ui"}}})})
+            check(run(Json::array({item("Ui", 0, 0)}), Json::array({item("Vi", 0, 0)}), Json{{"char_mappings", fmt}}).at("ok").get<bool>(), "cpp map");
         check(run(Json::array({item("DK", 0, 0)}), Json::array({item("OK", 0, 0)}), Json{{"char_mappings", Json{{"O", "D"}}}}).at("ok").get<bool>(), "cpp O->D");
         check(!run(Json::array({item("0K", 0, 0)}), Json::array({item("OK", 0, 0)}), Json{{"char_mappings", Json{{"O", "D"}}}}).at("ok").get<bool>(), "cpp O->D vs 0K");
         std::cout << "template match selftest passed" << std::endl;

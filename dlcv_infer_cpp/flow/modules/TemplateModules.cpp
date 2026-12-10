@@ -431,7 +431,7 @@ public:
         Json ocrResults = Json::array();
         for (size_t i = 0; i < validDetItems.size(); ++i) {
             Json o = validDetItems[i];
-            o["match_status"] = isIgnoredDet[i] ? "Ignored" : (matchedDet[i] ? "Correct" : "OverDetection");
+            o["match_status"] = (isIgnoredDet[i] || matchedDet[i]) ? "Correct" : "OverDetection";
             ocrResults.push_back(std::move(o));
         }
 

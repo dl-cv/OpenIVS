@@ -677,7 +677,7 @@ namespace DlcvModules
 
 			if (countPriority && categoryCountsMatch)
 			{
-				return BuildCountPrioritySuccess(golden, validDetectionsAll, activeDetections.Count, expectedCount, ignoredDetections);
+				return BuildCountPrioritySuccess(golden, validDetectionsAll, activeDetections.Count, expectedCount);
 			}
 			
 			// 不检查位置时：只按文本内容和数量匹配
@@ -828,8 +828,7 @@ namespace DlcvModules
 				{
 					var d = validDetectionsAll[i];
 					string status;
-					if (ignoredDetections.Contains(d)) status = "Ignored";
-					else if (correctPairs.Any(p => ReferenceEquals(p.Item2, d))) status = "Correct";
+					if (ignoredDetections.Contains(d) || correctPairs.Any(p => ReferenceEquals(p.Item2, d))) status = "Correct";
 					else if (deviationPairs.Any(p => ReferenceEquals(p.Item2, d))) status = "PositionDeviation";
 					else if (misjudgmentPairs.Any(p => ReferenceEquals(p.Item2, d))) status = "Misjudgment";
 					else status = "OverDetection";
@@ -950,14 +949,12 @@ namespace DlcvModules
 			SimpleTemplate golden,
 			List<SimpleOcrItem> validDetectionsAll,
 			int activeDetectedCount,
-			int expectedCount,
-			HashSet<SimpleOcrItem> ignoredDetections = null)
+			int expectedCount)
 		{
 			var ocrArray = new JArray();
 			foreach (var item in validDetectionsAll)
 			{
-				string status = (ignoredDetections != null && ignoredDetections.Contains(item)) ? "Ignored" : "Correct";
-				ocrArray.Add(BuildOcrResultObject(item, status));
+				ocrArray.Add(BuildOcrResultObject(item, "Correct"));
 			}
 
 			return new JObject
@@ -1340,10 +1337,9 @@ namespace DlcvModules
 			var ocrArray = new JArray();
 			foreach (var d in validDetectionsAll)
 			{
-				string status;
-				if (ignoredDetections != null && ignoredDetections.Contains(d)) status = "Ignored";
-				else if (correctList.Any(c => ReferenceEquals(c, d))) status = "Correct";
-				else status = "OverDetection";
+				string status = ((ignoredDetections != null && ignoredDetections.Contains(d)) || correctList.Any(c => ReferenceEquals(c, d)))
+					? "Correct"
+					: "OverDetection";
 				ocrArray.Add(BuildOcrResultObject(d, status));
 			}
 			root["ocr_results"] = ocrArray;
@@ -1487,7 +1483,7 @@ namespace DlcvModules
 						string txt = it.Text ?? string.Empty;
 						bool isIgnored = SimpleTemplateUtils.IsIgnoredCategory(txt, ignoreCategories);
 						bool isNgText = !isIgnored && txt.IndexOf("NG", StringComparison.OrdinalIgnoreCase) >= 0;
-						string status = isIgnored ? "Ignored" : (isNgText ? "OverDetection" : "Correct");
+						string status = isNgText ? "OverDetection" : "Correct";
 						var o = new JObject
 						{
 							["text"] = txt,
