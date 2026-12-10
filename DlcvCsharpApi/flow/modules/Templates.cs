@@ -59,12 +59,6 @@ namespace DlcvModules
 		public List<JObject> MisjudgmentPairs { get; set; } = new List<JObject>();
 	}
 
-	internal struct CharMappingRule
-	{
-		public string From;
-		public string To;
-	}
-
 	internal static class SimpleTemplateUtils
 	{
 		public static string NormalizeText(string text)
@@ -79,255 +73,73 @@ namespace DlcvModules
 		public static HashSet<string> ParseIgnoreCategories(Dictionary<string, object> properties, string key = "ignore_categories")
 		{
 			var set = new HashSet<string>(StringComparer.Ordinal);
-			if (properties == null || !properties.TryGetValue(key, out object raw) || raw == null)
-			{
-				return set;
-			}
-
-			void AddTokenText(string text)
-			{
-				if (string.IsNullOrWhiteSpace(text)) return;
-				string normalized = text.Trim().ToLowerInvariant();
-				if (normalized.Length > 0) set.Add(normalized);
-			}
-
-			bool IsScalarNonBool(JToken token)
-			{
-				return token != null && (token.Type == JTokenType.String || token.Type == JTokenType.Integer || token.Type == JTokenType.Float);
-			}
-
-			if (raw is JArray jArr)
-			{
-				foreach (var item in jArr)
-				{
-					if (IsScalarNonBool(item)) AddTokenText(item.ToString());
-				}
-				return set;
-			}
-
+			if (properties == null || !properties.TryGetValue(key, out object raw) || raw == null) return set;
 			if (raw is string rawStr)
 			{
 				string trimmed = rawStr.Trim();
-				if (trimmed.StartsWith("[", StringComparison.Ordinal) && trimmed.EndsWith("]", StringComparison.Ordinal))
+				if (trimmed.StartsWith("[", StringComparison.Ordinal))
 				{
-					try
+					try { raw = JArray.Parse(trimmed); } catch { }
+				}
+				if (raw is string)
+				{
+					foreach (var part in rawStr.Split(new[] { '\r', '\n', ',' }, StringSplitOptions.RemoveEmptyEntries))
 					{
-						var parsed = JArray.Parse(trimmed);
-						foreach (var item in parsed)
-						{
-							if (IsScalarNonBool(item)) AddTokenText(item.ToString());
-						}
-						return set;
+						string norm = part.Trim().ToLowerInvariant();
+						if (norm.Length > 0) set.Add(norm);
 					}
-					catch { }
+					return set;
 				}
-				foreach (var part in rawStr.Split(new[] { '\r', '\n', ',', '，' }, StringSplitOptions.RemoveEmptyEntries))
-				{
-					AddTokenText(part);
-				}
-				return set;
 			}
-
-			if (raw is System.Collections.IEnumerable enumerable && !(raw is System.Collections.IDictionary) && !(raw is JToken))
+			if (raw is System.Collections.IEnumerable seq && !(raw is System.Collections.IDictionary))
 			{
-				foreach (var item in enumerable)
+				foreach (var item in seq)
 				{
 					if (item == null || item is bool) continue;
-					if (item is JToken jt)
-					{
-						if (IsScalarNonBool(jt)) AddTokenText(jt.ToString());
-					}
-					else
-					{
-						AddTokenText(item.ToString());
-					}
-				}
-				return set;
-			}
-
-			if (raw is JToken scalarToken && IsScalarNonBool(scalarToken))
-			{
-				foreach (var part in scalarToken.ToString().Split(new[] { '\r', '\n', ',', '，' }, StringSplitOptions.RemoveEmptyEntries))
-				{
-					AddTokenText(part);
+					if (item is JValue jv && jv.Type == JTokenType.Boolean) continue;
+					string norm = item.ToString().Trim().ToLowerInvariant();
+					if (norm.Length > 0) set.Add(norm);
 				}
 			}
-
 			return set;
 		}
 
 		public static bool IsIgnoredCategory(string text, HashSet<string> ignoreCategories)
 		{
-			if (ignoreCategories == null || ignoreCategories.Count == 0 || string.IsNullOrWhiteSpace(text))
-			{
-				return false;
-			}
-			return ignoreCategories.Contains(text.Trim().ToLowerInvariant());
+			return ignoreCategories != null && ignoreCategories.Count > 0 &&
+				!string.IsNullOrWhiteSpace(text) && ignoreCategories.Contains(text.Trim().ToLowerInvariant());
 		}
 
-		public static List<CharMappingRule> ParseCharMappings(Dictionary<string, object> properties, string key = "char_mappings")
+		public static List<KeyValuePair<string, string>> ParseCharMappings(Dictionary<string, object> properties, string key = "char_mappings")
 		{
-			var list = new List<CharMappingRule>();
-			if (properties == null || !properties.TryGetValue(key, out object raw) || raw == null)
-			{
-				return list;
-			}
-
-			void AddRule(string rawFrom, string rawTo)
-			{
-				string from = rawFrom != null ? rawFrom.Trim() : string.Empty;
-				if (string.IsNullOrEmpty(from)) return;
-				string to = rawTo != null ? rawTo.Trim() : string.Empty;
-				list.Add(new CharMappingRule { From = from, To = to });
-			}
-
-			void ParseLine(string line)
-			{
-				if (string.IsNullOrWhiteSpace(line)) return;
-				string trimmed = line.Trim();
-				int arrowIdx = trimmed.IndexOf("->", StringComparison.Ordinal);
-				if (arrowIdx >= 0)
-				{
-					AddRule(trimmed.Substring(0, arrowIdx), trimmed.Substring(arrowIdx + 2));
-					return;
-				}
-				int fatArrowIdx = trimmed.IndexOf("=>", StringComparison.Ordinal);
-				if (fatArrowIdx >= 0)
-				{
-					AddRule(trimmed.Substring(0, fatArrowIdx), trimmed.Substring(fatArrowIdx + 2));
-					return;
-				}
-				var parts = trimmed.Split(new[] { ' ', '\t' }, 2, StringSplitOptions.RemoveEmptyEntries);
-				if (parts.Length >= 2)
-				{
-					AddRule(parts[0], parts[1]);
-				}
-			}
-
-			string ScalarToString(JToken token)
-			{
-				if (token == null || token.Type == JTokenType.Null) return string.Empty;
-				if (token.Type == JTokenType.String || token.Type == JTokenType.Integer || token.Type == JTokenType.Float)
-				{
-					return token.ToString();
-				}
-				return string.Empty;
-			}
-
-			void ParseJToken(JToken token)
-			{
-				if (token == null || token.Type == JTokenType.Null) return;
-				if (token is JArray jArr)
-				{
-					foreach (var item in jArr)
-					{
-						if (item is JObject jObj)
-						{
-							var fromTok = jObj.GetValue("from", StringComparison.OrdinalIgnoreCase);
-							var toTok = jObj.GetValue("to", StringComparison.OrdinalIgnoreCase);
-							AddRule(ScalarToString(fromTok), ScalarToString(toTok));
-						}
-						else if (item is JArray pair && pair.Count >= 2)
-						{
-							AddRule(ScalarToString(pair[0]), ScalarToString(pair[1]));
-						}
-						else if (item != null && item.Type == JTokenType.String)
-						{
-							ParseLine(item.Value<string>());
-						}
-					}
-				}
-				else if (token is JObject jDict)
-				{
-					foreach (var prop in jDict.Properties())
-					{
-						AddRule(prop.Name, ScalarToString(prop.Value));
-					}
-				}
-				else if (token.Type == JTokenType.String)
-				{
-					foreach (var line in token.Value<string>().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
-					{
-						ParseLine(line);
-					}
-				}
-			}
-
-			if (raw is JToken jToken)
-			{
-				ParseJToken(jToken);
-				return list;
-			}
-
+			var list = new List<KeyValuePair<string, string>>();
+			if (properties == null || !properties.TryGetValue(key, out object raw) || raw == null) return list;
 			if (raw is string rawStr)
 			{
 				string trimmed = rawStr.Trim();
-				if ((trimmed.StartsWith("[", StringComparison.Ordinal) && trimmed.EndsWith("]", StringComparison.Ordinal)) ||
-					(trimmed.StartsWith("{", StringComparison.Ordinal) && trimmed.EndsWith("}", StringComparison.Ordinal)))
-				{
-					try
-					{
-						ParseJToken(JToken.Parse(trimmed));
-						return list;
-					}
-					catch { }
-				}
-				foreach (var line in rawStr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
-				{
-					ParseLine(line);
-				}
-				return list;
+				if (!trimmed.StartsWith("{", StringComparison.Ordinal) && !trimmed.StartsWith("[", StringComparison.Ordinal)) return list;
+				try { raw = JToken.Parse(trimmed); } catch { return list; }
 			}
-
-			if (raw is System.Collections.IDictionary dict)
+			void AddPair(string fromVal, string toVal)
 			{
-				foreach (System.Collections.DictionaryEntry entry in dict)
-				{
-					AddRule(entry.Key != null ? entry.Key.ToString() : string.Empty, entry.Value != null ? entry.Value.ToString() : string.Empty);
-				}
-				return list;
+				string from = fromVal != null ? fromVal.Trim() : string.Empty;
+				if (from.Length > 0) list.Add(new KeyValuePair<string, string>(from, toVal != null ? toVal.Trim() : string.Empty));
 			}
-
-			if (raw is System.Collections.IEnumerable enumerable)
+			if (raw is JObject jObj)
 			{
-				foreach (var item in enumerable)
+				foreach (var prop in jObj.Properties()) AddPair(prop.Name, prop.Value != null && prop.Value.Type != JTokenType.Null ? prop.Value.ToString() : string.Empty);
+			}
+			else if (raw is System.Collections.IDictionary dict)
+			{
+				foreach (System.Collections.DictionaryEntry entry in dict) AddPair(entry.Key?.ToString(), entry.Value?.ToString());
+			}
+			else if (raw is JArray jArr)
+			{
+				foreach (var item in jArr.OfType<JObject>())
 				{
-					if (item == null) continue;
-					if (item is JToken itemTok)
-					{
-						ParseJToken(new JArray(itemTok));
-					}
-					else if (item is System.Collections.IDictionary itemDict)
-					{
-						string fromVal = null;
-						string toVal = null;
-						foreach (System.Collections.DictionaryEntry de in itemDict)
-						{
-							string k = de.Key != null ? de.Key.ToString() : string.Empty;
-							if (string.Equals(k, "from", StringComparison.OrdinalIgnoreCase)) fromVal = de.Value != null ? de.Value.ToString() : string.Empty;
-							else if (string.Equals(k, "to", StringComparison.OrdinalIgnoreCase)) toVal = de.Value != null ? de.Value.ToString() : string.Empty;
-						}
-						AddRule(fromVal, toVal);
-					}
-					else if (item is KeyValuePair<string, string> kvStr)
-					{
-						AddRule(kvStr.Key, kvStr.Value);
-					}
-					else if (item is KeyValuePair<string, object> kvObj)
-					{
-						AddRule(kvObj.Key, kvObj.Value != null ? kvObj.Value.ToString() : string.Empty);
-					}
-					else if (item is System.Collections.IList pairList && pairList.Count >= 2)
-					{
-						AddRule(pairList[0] != null ? pairList[0].ToString() : string.Empty, pairList[1] != null ? pairList[1].ToString() : string.Empty);
-					}
-					else if (item is string lineStr)
-					{
-						ParseLine(lineStr);
-					}
+					AddPair(item.GetValue("from", StringComparison.OrdinalIgnoreCase)?.ToString(), item.GetValue("to", StringComparison.OrdinalIgnoreCase)?.ToString());
 				}
 			}
-
 			return list;
 		}
 
@@ -748,7 +560,7 @@ namespace DlcvModules
 				return new ModuleIO(new List<ModuleImage>(), new JArray(), new List<SimpleTemplate>());
 			}
 
-			private static string NormalizeTextPM(string text, IReadOnlyList<CharMappingRule> charMappings = null)
+			private static string NormalizeTextPM(string text, IReadOnlyList<KeyValuePair<string, string>> charMappings = null)
 			{
 				if (string.IsNullOrWhiteSpace(text)) return string.Empty;
 				string s = text.Replace("\t", "").Replace("\r", "").Replace("\n", "");
@@ -759,9 +571,7 @@ namespace DlcvModules
 				{
 					for (int i = 0; i < charMappings.Count; i++)
 					{
-						var rule = charMappings[i];
-						if (string.IsNullOrEmpty(rule.From)) continue;
-						s = SimpleTemplateUtils.ReplaceOrdinalIgnoreCase(s, rule.From, rule.To ?? string.Empty);
+						s = SimpleTemplateUtils.ReplaceOrdinalIgnoreCase(s, charMappings[i].Key, charMappings[i].Value);
 					}
 				}
 				// PrintMatch 对易混字符与符号的归一
@@ -838,7 +648,7 @@ namespace DlcvModules
 			bool checkPosition,
 			bool countPriority,
 			HashSet<string> ignoreCategories = null,
-			IReadOnlyList<CharMappingRule> charMappings = null)
+			IReadOnlyList<KeyValuePair<string, string>> charMappings = null)
 		{
 			if (golden == null) return new JObject();
 			var templateItems = (golden.OCRResults ?? new List<SimpleOcrItem>())
@@ -1129,7 +939,7 @@ namespace DlcvModules
 				: category.Trim();
 		}
 
-		private static string GetMatchCategoryKey(string category, bool useExactCategory, IReadOnlyList<CharMappingRule> charMappings = null)
+		private static string GetMatchCategoryKey(string category, bool useExactCategory, IReadOnlyList<KeyValuePair<string, string>> charMappings = null)
 		{
 			return useExactCategory
 				? NormalizeCategoryName(category)
@@ -1468,7 +1278,7 @@ namespace DlcvModules
 			List<SimpleOcrItem> activeDetections,
 			List<SimpleOcrItem> templateItems,
 			bool useExactCategory,
-			IReadOnlyList<CharMappingRule> charMappings = null,
+			IReadOnlyList<KeyValuePair<string, string>> charMappings = null,
 			HashSet<SimpleOcrItem> ignoredDetections = null)
 		{
 			var tplTextCount = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);

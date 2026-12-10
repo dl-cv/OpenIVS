@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <functional>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -62,113 +61,56 @@ static std::string NormalizeTextSimple(std::string s) {
     return out;
 }
 
-struct CharMappingRule {
-    std::string from;
-    std::string to;
-};
-
-static std::string ReplaceAllAscii(std::string text, const std::string& from, const std::string& to) {
-    if (from.empty()) return text;
-    size_t pos = 0;
-    while ((pos = text.find(from, pos)) != std::string::npos) {
-        text.replace(pos, from.size(), to);
-        pos += to.size();
-    }
-    return text;
-}
-
 static std::string ReplaceAsciiIgnoreCase(const std::string& input, const std::string& from, const std::string& to) {
     if (input.empty() || from.empty() || input.size() < from.size()) return input;
     std::string out;
     out.reserve(input.size());
-    const size_t n = input.size();
-    const size_t m = from.size();
     size_t i = 0;
-    while (i + m <= n) {
+    while (i + from.size() <= input.size()) {
         bool match = true;
-        for (size_t j = 0; j < m; ++j) {
-            const auto ca = static_cast<unsigned char>(input[i + j]);
-            const auto cb = static_cast<unsigned char>(from[j]);
-            if (std::tolower(ca) != std::tolower(cb)) {
-                match = false;
-                break;
-            }
+        for (size_t j = 0; j < from.size(); ++j) {
+            if (std::tolower(static_cast<unsigned char>(input[i + j])) != std::tolower(static_cast<unsigned char>(from[j]))) { match = false; break; }
         }
-        if (match) {
-            out.append(to);
-            i += m;
-        } else {
-            out.push_back(input[i]);
-            ++i;
-        }
+        if (match) { out.append(to); i += from.size(); }
+        else out.push_back(input[i++]);
     }
-    if (i < n) out.append(input.substr(i));
+    if (i < input.size()) out.append(input.substr(i));
     return out;
 }
 
-static std::string JsonScalarToString(const Json& token) {
-    if (token.is_string()) return token.get<std::string>();
-    if (token.is_number_integer()) return std::to_string(token.get<long long>());
-    if (token.is_number_float()) {
-        std::ostringstream oss;
-        oss << token.get<double>();
-        return oss.str();
-    }
-    return std::string();
+static std::string ScalarStr(const Json& t) {
+    if (t.is_string()) return t.get<std::string>();
+    if (t.is_number_integer()) return std::to_string(t.get<long long>());
+    if (t.is_number_float()) { std::ostringstream oss; oss << t.get<double>(); return oss.str(); }
+    return {};
 }
 
 static std::unordered_set<std::string> ParseIgnoreCategories(const Json& props) {
     std::unordered_set<std::string> set;
     if (!props.is_object() || !props.contains("ignore_categories")) return set;
-    const Json& raw = props.at("ignore_categories");
-    if (raw.is_null()) return set;
-
-    auto addItem = [&](const std::string& val) {
-        const std::string norm = ToLowerAsciiCopy(TrimCopy(val));
-        if (!norm.empty()) set.insert(norm);
-    };
-
-    auto splitAndAdd = [&](std::string s) {
-        s = ReplaceAllAscii(std::move(s), "\xef\xbc\x8c", ",");
-        std::string cur;
-        for (char c : s) {
-            if (c == '\r' || c == '\n' || c == ',') {
-                addItem(cur);
-                cur.clear();
-            } else {
-                cur.push_back(c);
+    Json raw = props.at("ignore_categories");
+    try {
+        if (raw.is_string()) {
+            const std::string s = TrimCopy(raw.get<std::string>());
+            if (!s.empty() && s.front() == '[') raw = Json::parse(s);
+            else {
+                std::istringstream iss(s);
+                for (std::string tok; std::getline(iss, tok, ','); ) {
+                    std::istringstream ls(tok);
+                    for (std::string line; std::getline(ls, line); ) {
+                        const std::string k = ToLowerAsciiCopy(TrimCopy(line));
+                        if (!k.empty()) set.insert(k);
+                    }
+                }
+                return set;
             }
         }
-        addItem(cur);
-    };
-
-    try {
         if (raw.is_array()) {
             for (const auto& item : raw) {
                 if (item.is_boolean() || item.is_null()) continue;
-                const std::string s = JsonScalarToString(item);
-                if (!s.empty()) addItem(s);
+                const std::string k = ToLowerAsciiCopy(TrimCopy(ScalarStr(item)));
+                if (!k.empty()) set.insert(k);
             }
-            return set;
-        }
-        if (raw.is_string()) {
-            const std::string s = raw.get<std::string>();
-            const std::string trimmed = TrimCopy(s);
-            if (!trimmed.empty() && trimmed.front() == '[' && trimmed.back() == ']') {
-                try {
-                    Json parsed = Json::parse(trimmed);
-                    if (parsed.is_array()) {
-                        for (const auto& item : parsed) {
-                            if (item.is_boolean() || item.is_null()) continue;
-                            const std::string itemStr = JsonScalarToString(item);
-                            if (!itemStr.empty()) addItem(itemStr);
-                        }
-                        return set;
-                    }
-                } catch (...) {}
-            }
-            splitAndAdd(s);
-            return set;
         }
     } catch (...) {}
     return set;
@@ -180,100 +122,33 @@ static bool IsIgnoredCategory(const std::string& text, const std::unordered_set<
     return !norm.empty() && ignoreSet.find(norm) != ignoreSet.end();
 }
 
-static std::vector<CharMappingRule> ParseCharMappings(const Json& props) {
-    std::vector<CharMappingRule> rules;
+static std::vector<std::pair<std::string, std::string>> ParseCharMappings(const Json& props) {
+    std::vector<std::pair<std::string, std::string>> rules;
     if (!props.is_object() || !props.contains("char_mappings")) return rules;
-    const Json& raw = props.at("char_mappings");
-    if (raw.is_null()) return rules;
-
-    auto addRule = [&](const std::string& rawFrom, const std::string& rawTo) {
-        const std::string from = TrimCopy(rawFrom);
-        if (from.empty()) return;
-        rules.push_back(CharMappingRule{from, TrimCopy(rawTo)});
+    Json raw = props.at("char_mappings");
+    auto add = [&](const std::string& f, const std::string& t) {
+        const std::string from = TrimCopy(f);
+        if (!from.empty()) rules.emplace_back(from, TrimCopy(t));
     };
-
-    auto parseLine = [&](const std::string& line) {
-        const std::string trimmed = TrimCopy(line);
-        if (trimmed.empty()) return;
-        const size_t arrowPos = trimmed.find("->");
-        if (arrowPos != std::string::npos) {
-            addRule(trimmed.substr(0, arrowPos), trimmed.substr(arrowPos + 2));
-            return;
-        }
-        const size_t fatArrowPos = trimmed.find("=>");
-        if (fatArrowPos != std::string::npos) {
-            addRule(trimmed.substr(0, fatArrowPos), trimmed.substr(fatArrowPos + 2));
-            return;
-        }
-        size_t sep = std::string::npos;
-        for (size_t i = 0; i < trimmed.size(); ++i) {
-            if (trimmed[i] == ' ' || trimmed[i] == '\t') {
-                sep = i;
-                break;
-            }
-        }
-        if (sep != std::string::npos) {
-            addRule(trimmed.substr(0, sep), trimmed.substr(sep + 1));
-        }
-    };
-
-    std::function<void(const Json&)> parseJsonValue = [&](const Json& val) {
-        if (val.is_array()) {
-            for (const auto& item : val) {
-                if (item.is_object()) {
-                    std::string fromVal;
-                    std::string toVal;
-                    if (item.contains("from")) fromVal = JsonScalarToString(item.at("from"));
-                    if (item.contains("to")) toVal = JsonScalarToString(item.at("to"));
-                    addRule(fromVal, toVal);
-                } else if (item.is_array() && item.size() >= 2) {
-                    addRule(JsonScalarToString(item.at(0)), JsonScalarToString(item.at(1)));
-                } else if (item.is_string()) {
-                    parseLine(item.get<std::string>());
-                }
-            }
-        } else if (val.is_object()) {
-            for (auto it = val.begin(); it != val.end(); ++it) {
-                addRule(it.key(), JsonScalarToString(it.value()));
-            }
-        } else if (val.is_string()) {
-            std::istringstream iss(val.get<std::string>());
-            std::string line;
-            while (std::getline(iss, line)) {
-                parseLine(line);
-            }
-        }
-    };
-
     try {
         if (raw.is_string()) {
-            const std::string s = raw.get<std::string>();
-            const std::string trimmed = TrimCopy(s);
-            if (trimmed.size() >= 2 &&
-                ((trimmed.front() == '[' && trimmed.back() == ']') ||
-                 (trimmed.front() == '{' && trimmed.back() == '}'))) {
-                try {
-                    parseJsonValue(Json::parse(trimmed));
-                    return rules;
-                } catch (...) {}
-            }
+            const std::string s = TrimCopy(raw.get<std::string>());
+            if (!s.empty() && (s.front() == '{' || s.front() == '[')) raw = Json::parse(s);
         }
-        parseJsonValue(raw);
+        if (raw.is_object()) {
+            for (auto it = raw.begin(); it != raw.end(); ++it) add(it.key(), ScalarStr(it.value()));
+        } else if (raw.is_array()) {
+            for (const auto& it : raw) if (it.is_object()) add(it.contains("from") ? ScalarStr(it.at("from")) : "", it.contains("to") ? ScalarStr(it.at("to")) : "");
+        }
     } catch (...) {}
     return rules;
 }
 
-static std::string NormalizeTextWithMappings(const std::string& text, const std::vector<CharMappingRule>& rules) {
+static std::string NormalizeTextWithMappings(const std::string& text, const std::vector<std::pair<std::string, std::string>>& rules) {
     std::string s;
     s.reserve(text.size());
-    for (char c : text) {
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
-        s.push_back(c);
-    }
-    for (const auto& rule : rules) {
-        if (rule.from.empty()) continue;
-        s = ReplaceAsciiIgnoreCase(s, rule.from, rule.to);
-    }
+    for (char c : text) if (c != ' ' && c != '\t' && c != '\r' && c != '\n') s.push_back(c);
+    for (const auto& r : rules) s = ReplaceAsciiIgnoreCase(s, r.first, r.second);
     return NormalizeTextSimple(std::move(s));
 }
 
@@ -555,19 +430,9 @@ public:
 
         Json ocrResults = Json::array();
         for (size_t i = 0; i < validDetItems.size(); ++i) {
-            const Json& d = validDetItems[i];
-            const std::string status = isIgnoredDet[i]
-                ? "Ignored"
-                : (matchedDet[i] ? "Correct" : "OverDetection");
-            ocrResults.push_back(Json::object({
-                {"text", d.value("text", "")},
-                {"x", d.value("x", 0)},
-                {"y", d.value("y", 0)},
-                {"width", d.value("width", 0)},
-                {"height", d.value("height", 0)},
-                {"confidence", d.value("confidence", 0.0)},
-                {"match_status", status}
-            }));
+            Json o = validDetItems[i];
+            o["match_status"] = isIgnoredDet[i] ? "Ignored" : (matchedDet[i] ? "Correct" : "OverDetection");
+            ocrResults.push_back(std::move(o));
         }
 
         const int totalTpl = static_cast<int>(tplItems.size());
