@@ -56,6 +56,7 @@
 #include "FlowIndexSelfTest.h"
 #include "AlgorithmModulesSelfTest.h"
 #include "Demo2ParallelSelfTest.h"
+#include "TemplateMatchSelfTest.h"
 #include "../common/NativeSharedIndexTestHelper.h"
 
 namespace {
@@ -6979,6 +6980,10 @@ int wmain(int argc, wchar_t* argv[]) {
         return RunCategoryCountCheckSelfTest();
     }
 
+    if (argc >= 2 && std::wstring(argv[1]) == L"template-match-selftest") {
+        return RunTemplateMatchSelfTest();
+    }
+
     if (argc >= 2 && std::wstring(argv[1]) == L"defect-check-selftest") {
         return RunDefectCheckSelfTest();
     }
@@ -7159,6 +7164,7 @@ int wmain(int argc, wchar_t* argv[]) {
     std::cout << "  poly-filter-selftest\n";
     std::cout << "  count-results-selftest\n";
     std::cout << "  category-count-check-selftest\n";
+    std::cout << "  template-match-selftest\n";
     std::cout << "  algorithm-modules-selftest\n";
     std::cout << "  demo2-parallel-selftest\n";
     std::cout << "  image-generation-expand-selftest\n";

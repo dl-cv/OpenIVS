@@ -294,6 +294,11 @@ namespace DlcvCSharpTest
                     return RunTemplateCountPrioritySelfTest();
                 }
 
+                if (args != null && args.Length >= 1 && string.Equals(args[0], "template-block-char-map-selftest", StringComparison.OrdinalIgnoreCase))
+                {
+                    return RunTemplateBlockAndCharMapSelfTest();
+                }
+
                 if (args != null && args.Length >= 1 && string.Equals(args[0], "image-generation-expand-selftest", StringComparison.OrdinalIgnoreCase))
                 {
                     return RunImageGenerationExpandSelfTest();
@@ -1367,6 +1372,7 @@ namespace DlcvCSharpTest
                 new UnifiedTestCase("流程唯一索引与统一匹配层", FlowIndexSelfTest.Run),
                 new UnifiedTestCase("结果合并同源图复用", RunMergeResultsSharedSourceSelfTest),
                 new UnifiedTestCase("模板数量优先级", RunTemplateCountPrioritySelfTest),
+                new UnifiedTestCase("模板类别屏蔽与字符映射", RunTemplateBlockAndCharMapSelfTest),
                 new UnifiedTestCase("生成图扩展", RunImageGenerationExpandSelfTest),
                 new UnifiedTestCase("跨模型标签合并", RunCrossModelLabelMergeSelfTest),
                 new UnifiedTestCase("矩形图像矫正", RunRectImageCorrectionSelfTest),
@@ -10585,6 +10591,411 @@ namespace DlcvCSharpTest
             catch (Exception ex)
             {
                 Console.WriteLine("template count priority selftest failed: " + ex.Message);
+                return 1;
+            }
+        }
+
+        private static int RunTemplateBlockAndCharMapSelfTest()
+        {
+            try
+            {
+                JObject RunTemplateMatchWithProps(
+                    SimpleTemplate goldenTpl,
+                    List<SimpleOcrItem> detections,
+                    Dictionary<string, object> extraProps)
+                {
+                    var props = new Dictionary<string, object>
+                    {
+                        { "min_confidence_threshold", 0.5 },
+                        { "check_position", true },
+                        { "count_priority", false }
+                    };
+                    if (extraProps != null)
+                    {
+                        foreach (var kv in extraProps) props[kv.Key] = kv.Value;
+                    }
+                    var module = new TemplateMatch(9201, properties: props);
+                    module.MainTemplateList = new List<SimpleTemplate>
+                    {
+                        new SimpleTemplate { OCRResults = detections }
+                    };
+                    module.ExtraInputsIn.Add(new ModuleChannel(
+                        new List<ModuleImage>(),
+                        new JArray(),
+                        new List<SimpleTemplate> { goldenTpl }));
+                    module.Process(new List<ModuleImage>(), new JArray());
+                    bool ok = module.ScalarOutputsByName.ContainsKey("ok") &&
+                        Convert.ToBoolean(module.ScalarOutputsByName["ok"]);
+                    string detailText = module.ScalarOutputsByName.ContainsKey("detail")
+                        ? Convert.ToString(module.ScalarOutputsByName["detail"])
+                        : string.Empty;
+                    return new JObject
+                    {
+                        ["ok"] = ok,
+                        ["detail"] = string.IsNullOrWhiteSpace(detailText) ? new JObject() : JObject.Parse(detailText)
+                    };
+                }
+
+                JArray MakeLocalResultsFromItems(List<SimpleOcrItem> items)
+                {
+                    var samples = new JArray();
+                    foreach (var it in items)
+                    {
+                        samples.Add(new JObject
+                        {
+                            ["category_name"] = it.Text,
+                            ["score"] = it.Confidence,
+                            ["bbox"] = new JArray(it.X, it.Y, it.Width, it.Height),
+                            ["with_angle"] = false,
+                            ["angle"] = -100.0
+                        });
+                    }
+                    return new JArray
+                    {
+                        new JObject
+                        {
+                            ["type"] = "local",
+                            ["index"] = 0,
+                            ["origin_index"] = 0,
+                            ["sample_results"] = samples
+                        }
+                    };
+                }
+
+                // 1. ignore_categories: 黄金模板含屏蔽项，检测含屏蔽项（保留原始顺序与字段，match_status=Ignored）
+                var ignoreGolden = new SimpleTemplate
+                {
+                    TemplateName = "IGNORE-BASE",
+                    ProductName = "IGNORE-BASE",
+                    OCRResults = new List<SimpleOcrItem>
+                    {
+                        MakeTemplateSelfTestItem("OK", 0, 0),
+                        MakeTemplateSelfTestItem("NOTE", 20, 0),
+                        MakeTemplateSelfTestItem("PASS", 40, 0)
+                    }
+                };
+                var ignoreDets = new List<SimpleOcrItem>
+                {
+                    MakeTemplateSelfTestItem("OK", 0, 0),
+                    new SimpleOcrItem { Text = " LOGO ", X = 25, Y = 5, Width = 14, Height = 12, Confidence = 0.88f },
+                    MakeTemplateSelfTestItem("PASS", 40, 0)
+                };
+
+                foreach (bool checkPos in new[] { true, false })
+                {
+                    var resIgnore = RunTemplateMatchWithProps(
+                        ignoreGolden,
+                        ignoreDets,
+                        new Dictionary<string, object>
+                        {
+                            { "check_position", checkPos },
+                            { "ignore_categories", new List<string> { "note", " logo " } }
+                        });
+                    var detail = resIgnore["detail"] as JObject;
+                    var info = detail?["template_match_info"] as JObject;
+                    var ocr = detail?["ocr_results"] as JArray;
+                    RequireTemplateCountPriority(
+                        resIgnore.Value<bool>("ok") &&
+                        info?.Value<bool>("is_match") == true &&
+                        info?.Value<int>("perfect_matches") == 2 &&
+                        info?.Value<int>("position_deviations") == 0 &&
+                        info?.Value<int>("over_detections") == 0 &&
+                        info?.Value<int>("missing_components") == 0 &&
+                        info?.Value<int>("misjudgments") == 0 &&
+                        info["error_reason"] == null &&
+                        Math.Abs((info?.Value<double>("match_score") ?? 0.0) - 1.0) < 1e-6 &&
+                        ocr != null && ocr.Count == 3 &&
+                        ocr[0]?["match_status"]?.ToString() == "Correct" &&
+                        ocr[1]?["match_status"]?.ToString() == "Ignored" &&
+                        ocr[1]?["text"]?.ToString() == " LOGO " &&
+                        ocr[1]?.Value<int>("x") == 25 &&
+                        ocr[1]?.Value<int>("y") == 5 &&
+                        ocr[1]?.Value<int>("width") == 14 &&
+                        ocr[1]?.Value<int>("height") == 12 &&
+                        Math.Abs((ocr[1]?.Value<double>("confidence") ?? 0.0) - 0.88) < 1e-5 &&
+                        ocr[2]?["match_status"]?.ToString() == "Correct",
+                        "ignore_categories failed for check_position=" + checkPos);
+                }
+
+                // 2. ignore_categories 在错误场景中不进入 error_reason，且匹配不走 OCR 字符归一（屏蔽 O 不屏蔽 0）
+                var blockOGolden = new SimpleTemplate
+                {
+                    TemplateName = "IGNORE-EXACT-O",
+                    OCRResults = new List<SimpleOcrItem>
+                    {
+                        MakeTemplateSelfTestItem("0", 0, 0)
+                    }
+                };
+                var blockODetMatch = RunTemplateMatchWithProps(
+                    blockOGolden,
+                    new List<SimpleOcrItem>
+                    {
+                        MakeTemplateSelfTestItem("O", 0, 0),
+                        MakeTemplateSelfTestItem("0", 0, 0)
+                    },
+                    new Dictionary<string, object>
+                    {
+                        { "ignore_categories", "O" }
+                    });
+                RequireTemplateCountPriority(
+                    blockODetMatch.Value<bool>("ok") &&
+                    blockODetMatch["detail"]?["ocr_results"]?[0]?["match_status"]?.ToString() == "Ignored" &&
+                    blockODetMatch["detail"]?["ocr_results"]?[1]?["match_status"]?.ToString() == "Correct",
+                    "blocking 'O' must not block '0'");
+
+                var ignoreMismatch = RunTemplateMatchWithProps(
+                    new SimpleTemplate
+                    {
+                        TemplateName = "IGNORE-MISMATCH",
+                        OCRResults = new List<SimpleOcrItem>
+                        {
+                            MakeTemplateSelfTestItem("A", 0, 0),
+                            MakeTemplateSelfTestItem("B", 40, 0)
+                        }
+                    },
+                    new List<SimpleOcrItem>
+                    {
+                        MakeTemplateSelfTestItem("A", 0, 0),
+                        MakeTemplateSelfTestItem("LOGO", 20, 0),
+                        MakeTemplateSelfTestItem("C", 80, 0)
+                    },
+                    new Dictionary<string, object>
+                    {
+                        { "ignore_categories", "NOTE, LOGO\nSTAMP，BAD" }
+                    });
+                var ignoreMismatchReason = ignoreMismatch["detail"]?["template_match_info"]?["error_reason"]?.ToString() ?? string.Empty;
+                RequireTemplateCountPriority(
+                    !ignoreMismatch.Value<bool>("ok") &&
+                    ignoreMismatch["detail"]?["template_match_info"]?["over_detections"]?.Value<int>() == 1 &&
+                    ignoreMismatch["detail"]?["template_match_info"]?["missing_components"]?.Value<int>() == 1 &&
+                    ignoreMismatch["detail"]?["ocr_results"]?[1]?["match_status"]?.ToString() == "Ignored" &&
+                    ignoreMismatchReason == "缺：B×1；多：C×1" &&
+                    ignoreMismatchReason.IndexOf("LOGO", StringComparison.OrdinalIgnoreCase) < 0,
+                    "Ignored items must not appear as OverDetection or enter error_reason");
+
+                // 3. ignore_categories + count_priority=true 一致与回退分支
+                var cpConsistent = RunTemplateMatchWithProps(
+                    ignoreGolden,
+                    new List<SimpleOcrItem>
+                    {
+                        MakeTemplateSelfTestItem("PASS", 100, 100),
+                        MakeTemplateSelfTestItem("LOGO", 120, 100),
+                        MakeTemplateSelfTestItem("OK", 140, 100)
+                    },
+                    new Dictionary<string, object>
+                    {
+                        { "count_priority", true },
+                        { "ignore_categories", new JArray("NOTE", "LOGO") }
+                    });
+                RequireTemplateCountPriority(
+                    cpConsistent.Value<bool>("ok") &&
+                    cpConsistent["detail"]?.Value<int>("expected_count") == 2 &&
+                    cpConsistent["detail"]?.Value<int>("detected_count") == 2 &&
+                    cpConsistent["detail"]?["template_match_info"]?.Value<int>("perfect_matches") == 2 &&
+                    cpConsistent["detail"]?["ocr_results"]?[0]?["match_status"]?.ToString() == "Correct" &&
+                    cpConsistent["detail"]?["ocr_results"]?[1]?["match_status"]?.ToString() == "Ignored" &&
+                    cpConsistent["detail"]?["ocr_results"]?[2]?["match_status"]?.ToString() == "Correct",
+                    "count_priority=true consistent branch should ignore blocked categories and preserve Ignored status");
+
+                var cpFallback = RunTemplateMatchWithProps(
+                    ignoreGolden,
+                    new List<SimpleOcrItem>
+                    {
+                        MakeTemplateSelfTestItem("OK", 0, 0),
+                        MakeTemplateSelfTestItem("LOGO", 20, 0),
+                        MakeTemplateSelfTestItem("OK", 40, 0)
+                    },
+                    new Dictionary<string, object>
+                    {
+                        { "count_priority", true },
+                        { "ignore_categories", new List<string> { "NOTE", "LOGO" } }
+                    });
+                var cpFallbackReason = cpFallback["detail"]?["template_match_info"]?["error_reason"]?.ToString() ?? string.Empty;
+                RequireTemplateCountPriority(
+                    !cpFallback.Value<bool>("ok") &&
+                    cpFallback["detail"]?.Value<int>("expected_count") == 2 &&
+                    cpFallback["detail"]?.Value<int>("detected_count") == 2 &&
+                    cpFallback["detail"]?["ocr_results"]?[1]?["match_status"]?.ToString() == "Ignored" &&
+                    cpFallbackReason == "缺：PASS×1；多：OK×1；误判：模版 PASS→检测 OK×1" &&
+                    cpFallbackReason.IndexOf("LOGO", StringComparison.OrdinalIgnoreCase) < 0,
+                    "count_priority=true fallback branch should exclude ignored items from error_reason");
+
+                // 4. char_mappings: Ui vs UL, 多字符映射, 覆盖内置映射 (O->D), 多种格式与顺序执行
+                var ulGolden = new SimpleTemplate
+                {
+                    TemplateName = "CHAR-MAP-UL",
+                    OCRResults = new List<SimpleOcrItem>
+                    {
+                        MakeTemplateSelfTestItem("Ui", 0, 0)
+                    }
+                };
+                var ulWithoutMap = RunTemplateMatchWithProps(
+                    ulGolden,
+                    new List<SimpleOcrItem> { MakeTemplateSelfTestItem("UL", 0, 0) },
+                    null);
+                RequireTemplateCountPriority(
+                    !ulWithoutMap.Value<bool>("ok"),
+                    "without char_mappings, UL should not match Ui");
+
+                var ulFormats = new object[]
+                {
+                    new JArray { new JObject { ["from"] = "UL", ["to"] = "UI" } },
+                    new JArray { new JArray("ul", "ui") },
+                    new Dictionary<string, string> { { "UL", "UI" } },
+                    new JObject { ["UL"] = "UI" },
+                    "UL->UI",
+                    "ul ui",
+                    "[{\"from\":\"UL\",\"to\":\"UI\"}]"
+                };
+                foreach (var fmt in ulFormats)
+                {
+                    var mappedRes = RunTemplateMatchWithProps(
+                        ulGolden,
+                        new List<SimpleOcrItem> { MakeTemplateSelfTestItem("UL", 0, 0) },
+                        new Dictionary<string, object> { { "char_mappings", fmt } });
+                    RequireTemplateCountPriority(
+                        mappedRes.Value<bool>("ok"),
+                        "char_mappings format failed: " + fmt.GetType().Name);
+                }
+
+                // 覆盖内置基础映射：O -> D 应在 O -> 0 之前生效，且支持多字符与顺序替换及空字符串删除
+                var overrideGolden = new SimpleTemplate
+                {
+                    TemplateName = "CHAR-MAP-OVERRIDE",
+                    OCRResults = new List<SimpleOcrItem>
+                    {
+                        MakeTemplateSelfTestItem("DK", 0, 0),
+                        MakeTemplateSelfTestItem("MK2", 40, 0)
+                    }
+                };
+                var overrideOk = RunTemplateMatchWithProps(
+                    overrideGolden,
+                    new List<SimpleOcrItem>
+                    {
+                        MakeTemplateSelfTestItem("OK", 0, 0),
+                        MakeTemplateSelfTestItem("MK-II", 40, 0)
+                    },
+                    new Dictionary<string, object>
+                    {
+                        { "char_mappings", "O->D\n- -> \nMKII=>MK2" }
+                    });
+                RequireTemplateCountPriority(
+                    overrideOk.Value<bool>("ok"),
+                    "char_mappings should override O->0 with O->D and support sequential multi-char & empty deletion");
+
+                // 覆盖 O->D 后，O 不应再匹配 0
+                var overrideNoZero = RunTemplateMatchWithProps(
+                    new SimpleTemplate
+                    {
+                        TemplateName = "CHAR-MAP-NO-ZERO",
+                        OCRResults = new List<SimpleOcrItem> { MakeTemplateSelfTestItem("0K", 0, 0) }
+                    },
+                    new List<SimpleOcrItem> { MakeTemplateSelfTestItem("OK", 0, 0) },
+                    new Dictionary<string, object>
+                    {
+                        { "char_mappings", new Dictionary<string, string> { { "O", "D" } } }
+                    });
+                RequireTemplateCountPriority(
+                    !overrideNoZero.Value<bool>("ok"),
+                    "when O->D is configured, OK must become DK and not collapse to 0K");
+
+                // count_priority=true 回退分支仍保留精确类别比较（不受 O->D 映射影响）
+                var cpExactWithMap = RunTemplateMatchWithProps(
+                    new SimpleTemplate
+                    {
+                        TemplateName = "CP-EXACT-WITH-MAP",
+                        OCRResults = new List<SimpleOcrItem> { MakeTemplateSelfTestItem("DK", 0, 0) }
+                    },
+                    new List<SimpleOcrItem> { MakeTemplateSelfTestItem("OK", 0, 0) },
+                    new Dictionary<string, object>
+                    {
+                        { "count_priority", true },
+                        { "char_mappings", new Dictionary<string, string> { { "O", "D" } } }
+                    });
+                RequireTemplateCountPriority(
+                    !cpExactWithMap.Value<bool>("ok"),
+                    "count_priority=true must keep exact category comparison even when char_mappings is set");
+
+                // 5. PrintedTemplateMatch 透传 ignore_categories 与 char_mappings（分支 B 自匹配、分支 C 匹配与无条码分支）
+                var tmpDir = Path.Combine(Path.GetTempPath(), "DlcvPrintedTplBlockMap_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(tmpDir);
+                try
+                {
+                    var ctx = new DlcvModules.ExecutionContext();
+                    ctx.Set("templates_dir", tmpDir);
+                    ctx.Set("barcode_text", "BC123");
+                    ctx.Set("face", "A");
+
+                    var sharedProps = new Dictionary<string, object>
+                    {
+                        { "product_type", "MODEL-X" },
+                        { "check_position", true },
+                        { "min_confidence_threshold", 0.5 },
+                        { "ignore_categories", new List<string> { "LOGO" } },
+                        { "char_mappings", new JArray { new JObject { ["from"] = "UL", ["to"] = "UI" } } }
+                    };
+
+                    var ptmCreate = new PrintedTemplateMatch(9202, properties: sharedProps, context: ctx);
+                    var createInputResults = MakeLocalResultsFromItems(new List<SimpleOcrItem>
+                    {
+                        MakeTemplateSelfTestItem("Ui", 0, 0),
+                        MakeTemplateSelfTestItem("LOGO", 30, 0)
+                    });
+                    var createSnapshot = (JArray)createInputResults.DeepClone();
+                    var createOut = ptmCreate.Process(new List<ModuleImage>(), createInputResults);
+                    var createDetail = JObject.Parse(Convert.ToString(ptmCreate.ScalarOutputsByName["detail"]));
+                    RequireTemplateCountPriority(
+                        Convert.ToBoolean(ptmCreate.ScalarOutputsByName["ok"]) &&
+                        createDetail["ocr_results"]?[0]?["match_status"]?.ToString() == "Correct" &&
+                        createDetail["ocr_results"]?[1]?["match_status"]?.ToString() == "Ignored" &&
+                        JToken.DeepEquals(createOut.ResultList, createSnapshot),
+                        "PrintedTemplateMatch Branch B should forward ignore_categories and preserve results");
+
+                    var ptmMatch = new PrintedTemplateMatch(9203, properties: sharedProps, context: ctx);
+                    var matchInputResults = MakeLocalResultsFromItems(new List<SimpleOcrItem>
+                    {
+                        MakeTemplateSelfTestItem("UL", 0, 0),
+                        MakeTemplateSelfTestItem("LOGO", 80, 80)
+                    });
+                    var matchOut = ptmMatch.Process(new List<ModuleImage>(), matchInputResults);
+                    var matchDetail = JObject.Parse(Convert.ToString(ptmMatch.ScalarOutputsByName["detail"]));
+                    RequireTemplateCountPriority(
+                        Convert.ToBoolean(ptmMatch.ScalarOutputsByName["ok"]) &&
+                        matchDetail["ocr_results"]?[0]?["match_status"]?.ToString() == "Correct" &&
+                        matchDetail["ocr_results"]?[1]?["match_status"]?.ToString() == "Ignored" &&
+                        matchDetail["template_match_info"]?.Value<int>("over_detections") == 0 &&
+                        matchDetail["template_match_info"]?.Value<int>("perfect_matches") == 1,
+                        "PrintedTemplateMatch Branch C should forward ignore_categories and char_mappings");
+
+                    var noBarcodeCtx = new DlcvModules.ExecutionContext();
+                    noBarcodeCtx.Set("templates_dir", tmpDir);
+                    noBarcodeCtx.Set("barcode_text", "NG");
+                    var ptmNoBarcode = new PrintedTemplateMatch(9204, properties: sharedProps, context: noBarcodeCtx);
+                    ptmNoBarcode.Process(new List<ModuleImage>(), MakeLocalResultsFromItems(new List<SimpleOcrItem>
+                    {
+                        MakeTemplateSelfTestItem("Ui", 0, 0),
+                        MakeTemplateSelfTestItem("LOGO", 30, 0)
+                    }));
+                    var noBarcodeDetail = JObject.Parse(Convert.ToString(ptmNoBarcode.ScalarOutputsByName["detail"]));
+                    RequireTemplateCountPriority(
+                        Convert.ToBoolean(ptmNoBarcode.ScalarOutputsByName["ok"]) &&
+                        noBarcodeDetail["ocr_results"]?[0]?["match_status"]?.ToString() == "Correct" &&
+                        noBarcodeDetail["ocr_results"]?[1]?["match_status"]?.ToString() == "Ignored" &&
+                        noBarcodeDetail["template_match_info"]?.Value<int>("perfect_matches") == 1 &&
+                        noBarcodeDetail["template_match_info"]?.Value<int>("over_detections") == 0,
+                        "PrintedTemplateMatch isNoBarcode branch should mark ignored items and exclude from counts");
+                }
+                finally
+                {
+                    try { Directory.Delete(tmpDir, true); } catch { }
+                }
+
+                Console.WriteLine("template block and char map selftest passed");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("template block and char map selftest failed: " + ex.Message);
                 return 1;
             }
         }

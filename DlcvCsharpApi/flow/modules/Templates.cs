@@ -59,6 +59,12 @@ namespace DlcvModules
 		public List<JObject> MisjudgmentPairs { get; set; } = new List<JObject>();
 	}
 
+	internal struct CharMappingRule
+	{
+		public string From;
+		public string To;
+	}
+
 	internal static class SimpleTemplateUtils
 	{
 		public static string NormalizeText(string text)
@@ -68,6 +74,280 @@ namespace DlcvModules
 			s = s.Replace(" ", "");
 			s = s.Replace('l', 'I').Replace('O', '0').Replace('o', '0').Replace('1', 'I');
 			return s.ToUpperInvariant();
+		}
+
+		public static HashSet<string> ParseIgnoreCategories(Dictionary<string, object> properties, string key = "ignore_categories")
+		{
+			var set = new HashSet<string>(StringComparer.Ordinal);
+			if (properties == null || !properties.TryGetValue(key, out object raw) || raw == null)
+			{
+				return set;
+			}
+
+			void AddTokenText(string text)
+			{
+				if (string.IsNullOrWhiteSpace(text)) return;
+				string normalized = text.Trim().ToLowerInvariant();
+				if (normalized.Length > 0) set.Add(normalized);
+			}
+
+			bool IsScalarNonBool(JToken token)
+			{
+				return token != null && (token.Type == JTokenType.String || token.Type == JTokenType.Integer || token.Type == JTokenType.Float);
+			}
+
+			if (raw is JArray jArr)
+			{
+				foreach (var item in jArr)
+				{
+					if (IsScalarNonBool(item)) AddTokenText(item.ToString());
+				}
+				return set;
+			}
+
+			if (raw is string rawStr)
+			{
+				string trimmed = rawStr.Trim();
+				if (trimmed.StartsWith("[", StringComparison.Ordinal) && trimmed.EndsWith("]", StringComparison.Ordinal))
+				{
+					try
+					{
+						var parsed = JArray.Parse(trimmed);
+						foreach (var item in parsed)
+						{
+							if (IsScalarNonBool(item)) AddTokenText(item.ToString());
+						}
+						return set;
+					}
+					catch { }
+				}
+				foreach (var part in rawStr.Split(new[] { '\r', '\n', ',', '，' }, StringSplitOptions.RemoveEmptyEntries))
+				{
+					AddTokenText(part);
+				}
+				return set;
+			}
+
+			if (raw is System.Collections.IEnumerable enumerable && !(raw is System.Collections.IDictionary) && !(raw is JToken))
+			{
+				foreach (var item in enumerable)
+				{
+					if (item == null || item is bool) continue;
+					if (item is JToken jt)
+					{
+						if (IsScalarNonBool(jt)) AddTokenText(jt.ToString());
+					}
+					else
+					{
+						AddTokenText(item.ToString());
+					}
+				}
+				return set;
+			}
+
+			if (raw is JToken scalarToken && IsScalarNonBool(scalarToken))
+			{
+				foreach (var part in scalarToken.ToString().Split(new[] { '\r', '\n', ',', '，' }, StringSplitOptions.RemoveEmptyEntries))
+				{
+					AddTokenText(part);
+				}
+			}
+
+			return set;
+		}
+
+		public static bool IsIgnoredCategory(string text, HashSet<string> ignoreCategories)
+		{
+			if (ignoreCategories == null || ignoreCategories.Count == 0 || string.IsNullOrWhiteSpace(text))
+			{
+				return false;
+			}
+			return ignoreCategories.Contains(text.Trim().ToLowerInvariant());
+		}
+
+		public static List<CharMappingRule> ParseCharMappings(Dictionary<string, object> properties, string key = "char_mappings")
+		{
+			var list = new List<CharMappingRule>();
+			if (properties == null || !properties.TryGetValue(key, out object raw) || raw == null)
+			{
+				return list;
+			}
+
+			void AddRule(string rawFrom, string rawTo)
+			{
+				string from = rawFrom != null ? rawFrom.Trim() : string.Empty;
+				if (string.IsNullOrEmpty(from)) return;
+				string to = rawTo != null ? rawTo.Trim() : string.Empty;
+				list.Add(new CharMappingRule { From = from, To = to });
+			}
+
+			void ParseLine(string line)
+			{
+				if (string.IsNullOrWhiteSpace(line)) return;
+				string trimmed = line.Trim();
+				int arrowIdx = trimmed.IndexOf("->", StringComparison.Ordinal);
+				if (arrowIdx >= 0)
+				{
+					AddRule(trimmed.Substring(0, arrowIdx), trimmed.Substring(arrowIdx + 2));
+					return;
+				}
+				int fatArrowIdx = trimmed.IndexOf("=>", StringComparison.Ordinal);
+				if (fatArrowIdx >= 0)
+				{
+					AddRule(trimmed.Substring(0, fatArrowIdx), trimmed.Substring(fatArrowIdx + 2));
+					return;
+				}
+				var parts = trimmed.Split(new[] { ' ', '\t' }, 2, StringSplitOptions.RemoveEmptyEntries);
+				if (parts.Length >= 2)
+				{
+					AddRule(parts[0], parts[1]);
+				}
+			}
+
+			string ScalarToString(JToken token)
+			{
+				if (token == null || token.Type == JTokenType.Null) return string.Empty;
+				if (token.Type == JTokenType.String || token.Type == JTokenType.Integer || token.Type == JTokenType.Float)
+				{
+					return token.ToString();
+				}
+				return string.Empty;
+			}
+
+			void ParseJToken(JToken token)
+			{
+				if (token == null || token.Type == JTokenType.Null) return;
+				if (token is JArray jArr)
+				{
+					foreach (var item in jArr)
+					{
+						if (item is JObject jObj)
+						{
+							var fromTok = jObj.GetValue("from", StringComparison.OrdinalIgnoreCase);
+							var toTok = jObj.GetValue("to", StringComparison.OrdinalIgnoreCase);
+							AddRule(ScalarToString(fromTok), ScalarToString(toTok));
+						}
+						else if (item is JArray pair && pair.Count >= 2)
+						{
+							AddRule(ScalarToString(pair[0]), ScalarToString(pair[1]));
+						}
+						else if (item != null && item.Type == JTokenType.String)
+						{
+							ParseLine(item.Value<string>());
+						}
+					}
+				}
+				else if (token is JObject jDict)
+				{
+					foreach (var prop in jDict.Properties())
+					{
+						AddRule(prop.Name, ScalarToString(prop.Value));
+					}
+				}
+				else if (token.Type == JTokenType.String)
+				{
+					foreach (var line in token.Value<string>().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+					{
+						ParseLine(line);
+					}
+				}
+			}
+
+			if (raw is JToken jToken)
+			{
+				ParseJToken(jToken);
+				return list;
+			}
+
+			if (raw is string rawStr)
+			{
+				string trimmed = rawStr.Trim();
+				if ((trimmed.StartsWith("[", StringComparison.Ordinal) && trimmed.EndsWith("]", StringComparison.Ordinal)) ||
+					(trimmed.StartsWith("{", StringComparison.Ordinal) && trimmed.EndsWith("}", StringComparison.Ordinal)))
+				{
+					try
+					{
+						ParseJToken(JToken.Parse(trimmed));
+						return list;
+					}
+					catch { }
+				}
+				foreach (var line in rawStr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+				{
+					ParseLine(line);
+				}
+				return list;
+			}
+
+			if (raw is System.Collections.IDictionary dict)
+			{
+				foreach (System.Collections.DictionaryEntry entry in dict)
+				{
+					AddRule(entry.Key != null ? entry.Key.ToString() : string.Empty, entry.Value != null ? entry.Value.ToString() : string.Empty);
+				}
+				return list;
+			}
+
+			if (raw is System.Collections.IEnumerable enumerable)
+			{
+				foreach (var item in enumerable)
+				{
+					if (item == null) continue;
+					if (item is JToken itemTok)
+					{
+						ParseJToken(new JArray(itemTok));
+					}
+					else if (item is System.Collections.IDictionary itemDict)
+					{
+						string fromVal = null;
+						string toVal = null;
+						foreach (System.Collections.DictionaryEntry de in itemDict)
+						{
+							string k = de.Key != null ? de.Key.ToString() : string.Empty;
+							if (string.Equals(k, "from", StringComparison.OrdinalIgnoreCase)) fromVal = de.Value != null ? de.Value.ToString() : string.Empty;
+							else if (string.Equals(k, "to", StringComparison.OrdinalIgnoreCase)) toVal = de.Value != null ? de.Value.ToString() : string.Empty;
+						}
+						AddRule(fromVal, toVal);
+					}
+					else if (item is KeyValuePair<string, string> kvStr)
+					{
+						AddRule(kvStr.Key, kvStr.Value);
+					}
+					else if (item is KeyValuePair<string, object> kvObj)
+					{
+						AddRule(kvObj.Key, kvObj.Value != null ? kvObj.Value.ToString() : string.Empty);
+					}
+					else if (item is System.Collections.IList pairList && pairList.Count >= 2)
+					{
+						AddRule(pairList[0] != null ? pairList[0].ToString() : string.Empty, pairList[1] != null ? pairList[1].ToString() : string.Empty);
+					}
+					else if (item is string lineStr)
+					{
+						ParseLine(lineStr);
+					}
+				}
+			}
+
+			return list;
+		}
+
+		public static string ReplaceOrdinalIgnoreCase(string input, string oldValue, string newValue)
+		{
+			if (string.IsNullOrEmpty(input) || string.IsNullOrEmpty(oldValue)) return input ?? string.Empty;
+			int index = input.IndexOf(oldValue, StringComparison.OrdinalIgnoreCase);
+			if (index < 0) return input;
+			var sb = new System.Text.StringBuilder(input.Length);
+			int previous = 0;
+			string replacement = newValue ?? string.Empty;
+			while (index >= 0)
+			{
+				sb.Append(input, previous, index - previous);
+				sb.Append(replacement);
+				previous = index + oldValue.Length;
+				index = input.IndexOf(oldValue, previous, StringComparison.OrdinalIgnoreCase);
+			}
+			sb.Append(input, previous, input.Length - previous);
+			return sb.ToString();
 		}
 
 		public static double Distance(int x1, int y1, int x2, int y2)
@@ -438,12 +718,14 @@ namespace DlcvModules
 					return new ModuleIO(images, results);
 				}
 				
-				// 读取容差与阈值
+				// 读取容差、阈值与屏蔽/字符映射配置
 				double posTolX = ReadDoubleOr("position_tolerance_x", 20.0);
 				double posTolY = ReadDoubleOr("position_tolerance_y", 20.0);
 				double minConf = ReadDoubleOr("min_confidence_threshold", 0.5);
 				bool checkPosition = ReadBoolOr("check_position", true);
 				bool countPriority = ReadBoolOr("count_priority", false);
+				var ignoreCategories = SimpleTemplateUtils.ParseIgnoreCategories(Properties);
+				var charMappings = SimpleTemplateUtils.ParseCharMappings(Properties);
 				
 				// 使用与 PrintMatch 一致的匹配逻辑与输出结构
 				var pmDetail = MatchAsPrintMatch(
@@ -453,7 +735,9 @@ namespace DlcvModules
 					posTolY,
 					minConf,
 					checkPosition,
-					countPriority);
+					countPriority,
+					ignoreCategories,
+					charMappings);
 				bool ok = pmDetail?["template_match_info"] != null && pmDetail["template_match_info"]["is_match"] != null && pmDetail["template_match_info"]["is_match"].Value<bool>();
 				try
 				{
@@ -464,12 +748,22 @@ namespace DlcvModules
 				return new ModuleIO(new List<ModuleImage>(), new JArray(), new List<SimpleTemplate>());
 			}
 
-			private static string NormalizeTextPM(string text)
+			private static string NormalizeTextPM(string text, IReadOnlyList<CharMappingRule> charMappings = null)
 			{
 				if (string.IsNullOrWhiteSpace(text)) return string.Empty;
 				string s = text.Replace("\t", "").Replace("\r", "").Replace("\n", "");
 				// 去空白
 				s = s.Replace(" ", "");
+				// 按顺序执行自定义字符映射（大小写不敏感纯字面替换）
+				if (charMappings != null && charMappings.Count > 0)
+				{
+					for (int i = 0; i < charMappings.Count; i++)
+					{
+						var rule = charMappings[i];
+						if (string.IsNullOrEmpty(rule.From)) continue;
+						s = SimpleTemplateUtils.ReplaceOrdinalIgnoreCase(s, rule.From, rule.To ?? string.Empty);
+					}
+				}
 				// PrintMatch 对易混字符与符号的归一
 				s = s
 					.Replace('l', 'I')
@@ -521,6 +815,20 @@ namespace DlcvModules
 				return !(ax2 < d.X || bx2 < t.X || ay2 < d.Y || by2 < t.Y);
 			}
 
+		private static JObject BuildOcrResultObject(SimpleOcrItem item, string status)
+		{
+			return new JObject
+			{
+				["text"] = item.Text ?? string.Empty,
+				["x"] = item.X,
+				["y"] = item.Y,
+				["width"] = item.Width,
+				["height"] = item.Height,
+				["confidence"] = (double)item.Confidence,
+				["match_status"] = status
+			};
+		}
+
 		private static JObject MatchAsPrintMatch(
 			SimpleTemplate golden,
 			List<SimpleOcrItem> det,
@@ -528,19 +836,38 @@ namespace DlcvModules
 			double posTolYVal,
 			double minConf,
 			bool checkPosition,
-			bool countPriority)
+			bool countPriority,
+			HashSet<string> ignoreCategories = null,
+			IReadOnlyList<CharMappingRule> charMappings = null)
 		{
 			if (golden == null) return new JObject();
-			var templateItems = (golden.OCRResults ?? new List<SimpleOcrItem>()).Where(r => r != null && !string.IsNullOrWhiteSpace(r.Text)).ToList();
+			var templateItems = (golden.OCRResults ?? new List<SimpleOcrItem>())
+				.Where(r => r != null && !string.IsNullOrWhiteSpace(r.Text) && !SimpleTemplateUtils.IsIgnoredCategory(r.Text, ignoreCategories))
+				.ToList();
 			var detectionItemsAll = (det ?? new List<SimpleOcrItem>()).Where(r => r != null && !string.IsNullOrWhiteSpace(r.Text)).ToList();
 			// 置信度过滤（与 PrintMatch 一致）
-			var validDetections = detectionItemsAll.Where(r => r.Confidence >= (float)minConf && r.Width > 0 && r.Height > 0).ToList();
+			var validDetectionsAll = detectionItemsAll.Where(r => r.Confidence >= (float)minConf && r.Width > 0 && r.Height > 0).ToList();
+			var ignoredDetections = new HashSet<SimpleOcrItem>();
+			var activeDetections = new List<SimpleOcrItem>(validDetectionsAll.Count);
+			for (int i = 0; i < validDetectionsAll.Count; i++)
+			{
+				var item = validDetectionsAll[i];
+				if (SimpleTemplateUtils.IsIgnoredCategory(item.Text, ignoreCategories))
+				{
+					ignoredDetections.Add(item);
+				}
+				else
+				{
+					activeDetections.Add(item);
+				}
+			}
+
 			var expectedCount = templateItems.Count;
-			var categoryCountsMatch = HaveSameCategoryCounts(templateItems, validDetections);
+			var categoryCountsMatch = HaveSameCategoryCounts(templateItems, activeDetections);
 
 			if (countPriority && categoryCountsMatch)
 			{
-				return BuildCountPrioritySuccess(golden, validDetections, expectedCount);
+				return BuildCountPrioritySuccess(golden, validDetectionsAll, activeDetections.Count, expectedCount, ignoredDetections);
 			}
 			
 			// 不检查位置时：只按文本内容和数量匹配
@@ -548,13 +875,16 @@ namespace DlcvModules
 			{
 				var textCountResult = MatchByTextAndCountOnly(
 					golden,
-					validDetections,
+					validDetectionsAll,
+					activeDetections,
 					templateItems,
-					countPriority);
+					countPriority,
+					charMappings,
+					ignoredDetections);
 				AppendCountPrioritySummary(
 					textCountResult,
 					countPriority,
-					validDetections.Count,
+					activeDetections.Count,
 					expectedCount);
 				return textCountResult;
 			}
@@ -565,17 +895,17 @@ namespace DlcvModules
 				var detGroups = new Dictionary<string, List<SimpleOcrItem>>(StringComparer.OrdinalIgnoreCase);
 				for (int i = 0; i < templateItems.Count; i++)
 				{
-					string key = GetMatchCategoryKey(templateItems[i].Text, countPriority);
+					string key = GetMatchCategoryKey(templateItems[i].Text, countPriority, charMappings);
 					allTexts.Add(key);
 					if (!tplGroups.ContainsKey(key)) tplGroups[key] = new List<SimpleOcrItem>();
 					tplGroups[key].Add(templateItems[i]);
 				}
-				for (int i = 0; i < validDetections.Count; i++)
+				for (int i = 0; i < activeDetections.Count; i++)
 				{
-					string key = GetMatchCategoryKey(validDetections[i].Text, countPriority);
+					string key = GetMatchCategoryKey(activeDetections[i].Text, countPriority, charMappings);
 					allTexts.Add(key);
 					if (!detGroups.ContainsKey(key)) detGroups[key] = new List<SimpleOcrItem>();
-					detGroups[key].Add(validDetections[i]);
+					detGroups[key].Add(activeDetections[i]);
 				}
 				
 				var overDetectionsGlobal = new List<SimpleOcrItem>();
@@ -684,24 +1014,16 @@ namespace DlcvModules
 				var root = new JObject();
 				// ocr_results
 				var ocrArray = new JArray();
-				for (int i = 0; i < validDetections.Count; i++)
+				for (int i = 0; i < validDetectionsAll.Count; i++)
 				{
-					var d = validDetections[i];
-					string status = "OverDetection";
-					if (correctPairs.Any(p => ReferenceEquals(p.Item2, d))) status = "Correct";
+					var d = validDetectionsAll[i];
+					string status;
+					if (ignoredDetections.Contains(d)) status = "Ignored";
+					else if (correctPairs.Any(p => ReferenceEquals(p.Item2, d))) status = "Correct";
 					else if (deviationPairs.Any(p => ReferenceEquals(p.Item2, d))) status = "PositionDeviation";
 					else if (misjudgmentPairs.Any(p => ReferenceEquals(p.Item2, d))) status = "Misjudgment";
-					var o = new JObject
-					{
-						["text"] = d.Text ?? string.Empty,
-						["x"] = d.X,
-						["y"] = d.Y,
-						["width"] = d.Width,
-						["height"] = d.Height,
-						["confidence"] = (double)d.Confidence,
-						["match_status"] = status
-					};
-					ocrArray.Add(o);
+					else status = "OverDetection";
+					ocrArray.Add(BuildOcrResultObject(d, status));
 				}
 				root["ocr_results"] = ocrArray;
 				// missing_template_items
@@ -772,7 +1094,7 @@ namespace DlcvModules
 				AppendCountPrioritySummary(
 					root,
 					countPriority,
-					validDetections.Count,
+					activeDetections.Count,
 					expectedCount);
 				return root;
 			}
@@ -807,31 +1129,25 @@ namespace DlcvModules
 				: category.Trim();
 		}
 
-		private static string GetMatchCategoryKey(string category, bool useExactCategory)
+		private static string GetMatchCategoryKey(string category, bool useExactCategory, IReadOnlyList<CharMappingRule> charMappings = null)
 		{
 			return useExactCategory
 				? NormalizeCategoryName(category)
-				: NormalizeTextPM(category);
+				: NormalizeTextPM(category, charMappings);
 		}
 
 		private static JObject BuildCountPrioritySuccess(
 			SimpleTemplate golden,
-			List<SimpleOcrItem> validDetections,
-			int expectedCount)
+			List<SimpleOcrItem> validDetectionsAll,
+			int activeDetectedCount,
+			int expectedCount,
+			HashSet<SimpleOcrItem> ignoredDetections = null)
 		{
 			var ocrArray = new JArray();
-			foreach (var item in validDetections)
+			foreach (var item in validDetectionsAll)
 			{
-				ocrArray.Add(new JObject
-				{
-					["text"] = item.Text ?? string.Empty,
-					["x"] = item.X,
-					["y"] = item.Y,
-					["width"] = item.Width,
-					["height"] = item.Height,
-					["confidence"] = (double)item.Confidence,
-					["match_status"] = "Correct"
-				});
+				string status = (ignoredDetections != null && ignoredDetections.Contains(item)) ? "Ignored" : "Correct";
+				ocrArray.Add(BuildOcrResultObject(item, status));
 			}
 
 			return new JObject
@@ -840,7 +1156,7 @@ namespace DlcvModules
 				["missing_template_items"] = new JArray(),
 				["deviation_template_items"] = new JArray(),
 				["misjudgment_pairs"] = new JArray(),
-				["detected_count"] = validDetections.Count,
+				["detected_count"] = activeDetectedCount,
 				["expected_count"] = expectedCount,
 				["image_level_status"] = "OK",
 				["template_match_info"] = new JObject
@@ -849,7 +1165,7 @@ namespace DlcvModules
 					["product_name"] = golden.ProductName ?? string.Empty,
 					["is_match"] = true,
 					["match_score"] = 1.0,
-					["perfect_matches"] = validDetections.Count,
+					["perfect_matches"] = activeDetectedCount,
 					["position_deviations"] = 0,
 					["over_detections"] = 0,
 					["missing_components"] = 0,
@@ -1110,6 +1426,24 @@ namespace DlcvModules
 			return detail;
 		}
 
+		private Dictionary<string, object> BuildTemplateMatchProperties(bool checkPos)
+		{
+			var props = new Dictionary<string, object>
+			{
+				["position_tolerance_x"] = ReadDoubleOr("position_tolerance_x", 20.0),
+				["position_tolerance_y"] = ReadDoubleOr("position_tolerance_y", 20.0),
+				["min_confidence_threshold"] = ReadDoubleOr("min_confidence_threshold", 0.5),
+				["check_position"] = checkPos,
+				["count_priority"] = ReadBoolOr("count_priority", false)
+			};
+			if (Properties != null)
+			{
+				if (Properties.TryGetValue("ignore_categories", out object ignoreVal)) props["ignore_categories"] = ignoreVal;
+				if (Properties.TryGetValue("char_mappings", out object mapVal)) props["char_mappings"] = mapVal;
+			}
+			return props;
+		}
+
 		private double ReadDoubleOr(string key, double dv)
 		{
 			if (Properties != null && Properties.TryGetValue(key, out object v) && v != null)
@@ -1130,23 +1464,26 @@ namespace DlcvModules
 
 		private static JObject MatchByTextAndCountOnly(
 			SimpleTemplate golden,
-			List<SimpleOcrItem> validDetections,
+			List<SimpleOcrItem> validDetectionsAll,
+			List<SimpleOcrItem> activeDetections,
 			List<SimpleOcrItem> templateItems,
-			bool useExactCategory)
+			bool useExactCategory,
+			IReadOnlyList<CharMappingRule> charMappings = null,
+			HashSet<SimpleOcrItem> ignoredDetections = null)
 		{
 			var tplTextCount = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 			var detTextCount = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 			
 			foreach (var t in templateItems)
 			{
-				string key = GetMatchCategoryKey(t.Text, useExactCategory);
+				string key = GetMatchCategoryKey(t.Text, useExactCategory, charMappings);
 				if (!tplTextCount.ContainsKey(key)) tplTextCount[key] = 0;
 				tplTextCount[key]++;
 			}
 			
-			foreach (var d in validDetections)
+			foreach (var d in activeDetections)
 			{
-				string key = GetMatchCategoryKey(d.Text, useExactCategory);
+				string key = GetMatchCategoryKey(d.Text, useExactCategory, charMappings);
 				if (!detTextCount.ContainsKey(key)) detTextCount[key] = 0;
 				detTextCount[key]++;
 			}
@@ -1171,17 +1508,17 @@ namespace DlcvModules
 				if (detCount > tplCount)
 				{
 					overCount += (detCount - tplCount);
-					var items = validDetections.Where(d => string.Equals(GetMatchCategoryKey(d.Text, useExactCategory), text, StringComparison.OrdinalIgnoreCase)).ToList();
+					var items = activeDetections.Where(d => string.Equals(GetMatchCategoryKey(d.Text, useExactCategory, charMappings), text, StringComparison.OrdinalIgnoreCase)).ToList();
 					for (int i = matched; i < items.Count; i++) overList.Add(items[i]);
 				}
 				else if (tplCount > detCount)
 				{
 					missCount += (tplCount - detCount);
-					var items = templateItems.Where(t => string.Equals(GetMatchCategoryKey(t.Text, useExactCategory), text, StringComparison.OrdinalIgnoreCase)).ToList();
+					var items = templateItems.Where(t => string.Equals(GetMatchCategoryKey(t.Text, useExactCategory, charMappings), text, StringComparison.OrdinalIgnoreCase)).ToList();
 					for (int i = matched; i < items.Count; i++) missList.Add(items[i]);
 				}
 				
-				var matchedDet = validDetections.Where(d => string.Equals(GetMatchCategoryKey(d.Text, useExactCategory), text, StringComparison.OrdinalIgnoreCase)).Take(matched).ToList();
+				var matchedDet = activeDetections.Where(d => string.Equals(GetMatchCategoryKey(d.Text, useExactCategory, charMappings), text, StringComparison.OrdinalIgnoreCase)).Take(matched).ToList();
 				correctList.AddRange(matchedDet);
 			}
 			
@@ -1191,21 +1528,13 @@ namespace DlcvModules
 			
 			var root = new JObject();
 			var ocrArray = new JArray();
-			foreach (var d in validDetections)
+			foreach (var d in validDetectionsAll)
 			{
-				string status = "OverDetection";
-				if (correctList.Any(c => ReferenceEquals(c, d))) status = "Correct";
-				var o = new JObject
-				{
-					["text"] = d.Text ?? string.Empty,
-					["x"] = d.X,
-					["y"] = d.Y,
-					["width"] = d.Width,
-					["height"] = d.Height,
-					["confidence"] = (double)d.Confidence,
-					["match_status"] = status
-				};
-				ocrArray.Add(o);
+				string status;
+				if (ignoredDetections != null && ignoredDetections.Contains(d)) status = "Ignored";
+				else if (correctList.Any(c => ReferenceEquals(c, d))) status = "Correct";
+				else status = "OverDetection";
+				ocrArray.Add(BuildOcrResultObject(d, status));
 			}
 			root["ocr_results"] = ocrArray;
 			
@@ -1337,6 +1666,7 @@ namespace DlcvModules
 
 				if (isNoBarcode)
 				{
+					var ignoreCategories = SimpleTemplateUtils.ParseIgnoreCategories(Properties);
 					var ocrArray = new JArray();
 					int correctCount = 0;
 					int overCount = 0;
@@ -1345,7 +1675,9 @@ namespace DlcvModules
 					{
 						var it = list[i]; if (it == null) continue;
 						string txt = it.Text ?? string.Empty;
-						bool isNgText = txt.IndexOf("NG", StringComparison.OrdinalIgnoreCase) >= 0;
+						bool isIgnored = SimpleTemplateUtils.IsIgnoredCategory(txt, ignoreCategories);
+						bool isNgText = !isIgnored && txt.IndexOf("NG", StringComparison.OrdinalIgnoreCase) >= 0;
+						string status = isIgnored ? "Ignored" : (isNgText ? "OverDetection" : "Correct");
 						var o = new JObject
 						{
 							["text"] = txt,
@@ -1354,9 +1686,12 @@ namespace DlcvModules
 							["width"] = it.Width,
 							["height"] = it.Height,
 							["confidence"] = (double)it.Confidence,
-							["match_status"] = isNgText ? "OverDetection" : "Correct"
+							["match_status"] = status
 						};
-						if (isNgText) overCount++; else correctCount++;
+						if (!isIgnored)
+						{
+							if (isNgText) overCount++; else correctCount++;
+						}
 						ocrArray.Add(o);
 					}
 
@@ -1488,14 +1823,7 @@ namespace DlcvModules
 				}
 				goldenListSelf = loSelf.TemplateList;
 				bool checkPosSelf = false; try { if (Properties != null && Properties.ContainsKey("check_position") && Properties["check_position"] != null) { bool.TryParse(Properties["check_position"].ToString(), out checkPosSelf); } } catch { }
-				var matcherSelf = new TemplateMatch(NodeId * 10 + 5, context: this.Context, properties: new Dictionary<string, object>
-				{
-					["position_tolerance_x"] = ReadDoubleOr("position_tolerance_x", 20.0),
-					["position_tolerance_y"] = ReadDoubleOr("position_tolerance_y", 20.0),
-					["min_confidence_threshold"] = ReadDoubleOr("min_confidence_threshold", 0.5),
-					["check_position"] = checkPosSelf,
-					["count_priority"] = ReadBoolOr("count_priority", false)
-				});
+				var matcherSelf = new TemplateMatch(NodeId * 10 + 5, context: this.Context, properties: BuildTemplateMatchProperties(checkPosSelf));
 				matcherSelf.MainTemplateList = new List<SimpleTemplate> { tpl };
 				matcherSelf.ExtraInputsIn.Add(new ModuleChannel(new List<ModuleImage>(), new JArray(), goldenListSelf));
 				try { matcherSelf.Process(images, results); } catch { }
@@ -1519,14 +1847,7 @@ namespace DlcvModules
 			List<SimpleTemplate> goldenList = lo.TemplateList;
 
 			bool checkPos = false; try { if (Properties != null && Properties.ContainsKey("check_position") && Properties["check_position"] != null) { bool.TryParse(Properties["check_position"].ToString(), out checkPos); } } catch { }
-			var matcher = new TemplateMatch(NodeId * 10 + 5, context: this.Context, properties: new Dictionary<string, object>
-			{
-				["position_tolerance_x"] = ReadDoubleOr("position_tolerance_x", 20.0),
-				["position_tolerance_y"] = ReadDoubleOr("position_tolerance_y", 20.0),
-				["min_confidence_threshold"] = ReadDoubleOr("min_confidence_threshold", 0.5),
-				["check_position"] = checkPos,
-				["count_priority"] = ReadBoolOr("count_priority", false)
-			});
+			var matcher = new TemplateMatch(NodeId * 10 + 5, context: this.Context, properties: BuildTemplateMatchProperties(checkPos));
 			matcher.MainTemplateList = new List<SimpleTemplate> { tpl };
 			matcher.ExtraInputsIn.Add(new ModuleChannel(new List<ModuleImage>(), new JArray(), goldenList));
 			try { matcher.Process(images, results); } catch { }
@@ -1536,6 +1857,24 @@ namespace DlcvModules
 			try { if (matcher.ScalarOutputsByName != null && matcher.ScalarOutputsByName.ContainsKey("detail")) detailObj = matcher.ScalarOutputsByName["detail"]; } catch { }
 			try { this.ScalarOutputsByName["ok"] = okObj; this.ScalarOutputsByName["detail"] = detailObj; } catch { }
 			return new ModuleIO(images, results, new List<SimpleTemplate>());
+		}
+
+		private Dictionary<string, object> BuildTemplateMatchProperties(bool checkPos)
+		{
+			var props = new Dictionary<string, object>
+			{
+				["position_tolerance_x"] = ReadDoubleOr("position_tolerance_x", 20.0),
+				["position_tolerance_y"] = ReadDoubleOr("position_tolerance_y", 20.0),
+				["min_confidence_threshold"] = ReadDoubleOr("min_confidence_threshold", 0.5),
+				["check_position"] = checkPos,
+				["count_priority"] = ReadBoolOr("count_priority", false)
+			};
+			if (Properties != null)
+			{
+				if (Properties.TryGetValue("ignore_categories", out object ignoreVal)) props["ignore_categories"] = ignoreVal;
+				if (Properties.TryGetValue("char_mappings", out object mapVal)) props["char_mappings"] = mapVal;
+			}
+			return props;
 		}
 
 		private double ReadDoubleOr(string key, double dv)

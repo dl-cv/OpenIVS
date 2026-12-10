@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -59,6 +60,221 @@ static std::string NormalizeTextSimple(std::string s) {
         out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
     }
     return out;
+}
+
+struct CharMappingRule {
+    std::string from;
+    std::string to;
+};
+
+static std::string ReplaceAllAscii(std::string text, const std::string& from, const std::string& to) {
+    if (from.empty()) return text;
+    size_t pos = 0;
+    while ((pos = text.find(from, pos)) != std::string::npos) {
+        text.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+    return text;
+}
+
+static std::string ReplaceAsciiIgnoreCase(const std::string& input, const std::string& from, const std::string& to) {
+    if (input.empty() || from.empty() || input.size() < from.size()) return input;
+    std::string out;
+    out.reserve(input.size());
+    const size_t n = input.size();
+    const size_t m = from.size();
+    size_t i = 0;
+    while (i + m <= n) {
+        bool match = true;
+        for (size_t j = 0; j < m; ++j) {
+            const auto ca = static_cast<unsigned char>(input[i + j]);
+            const auto cb = static_cast<unsigned char>(from[j]);
+            if (std::tolower(ca) != std::tolower(cb)) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            out.append(to);
+            i += m;
+        } else {
+            out.push_back(input[i]);
+            ++i;
+        }
+    }
+    if (i < n) out.append(input.substr(i));
+    return out;
+}
+
+static std::string JsonScalarToString(const Json& token) {
+    if (token.is_string()) return token.get<std::string>();
+    if (token.is_number_integer()) return std::to_string(token.get<long long>());
+    if (token.is_number_float()) {
+        std::ostringstream oss;
+        oss << token.get<double>();
+        return oss.str();
+    }
+    return std::string();
+}
+
+static std::unordered_set<std::string> ParseIgnoreCategories(const Json& props) {
+    std::unordered_set<std::string> set;
+    if (!props.is_object() || !props.contains("ignore_categories")) return set;
+    const Json& raw = props.at("ignore_categories");
+    if (raw.is_null()) return set;
+
+    auto addItem = [&](const std::string& val) {
+        const std::string norm = ToLowerAsciiCopy(TrimCopy(val));
+        if (!norm.empty()) set.insert(norm);
+    };
+
+    auto splitAndAdd = [&](std::string s) {
+        s = ReplaceAllAscii(std::move(s), "\xef\xbc\x8c", ",");
+        std::string cur;
+        for (char c : s) {
+            if (c == '\r' || c == '\n' || c == ',') {
+                addItem(cur);
+                cur.clear();
+            } else {
+                cur.push_back(c);
+            }
+        }
+        addItem(cur);
+    };
+
+    try {
+        if (raw.is_array()) {
+            for (const auto& item : raw) {
+                if (item.is_boolean() || item.is_null()) continue;
+                const std::string s = JsonScalarToString(item);
+                if (!s.empty()) addItem(s);
+            }
+            return set;
+        }
+        if (raw.is_string()) {
+            const std::string s = raw.get<std::string>();
+            const std::string trimmed = TrimCopy(s);
+            if (!trimmed.empty() && trimmed.front() == '[' && trimmed.back() == ']') {
+                try {
+                    Json parsed = Json::parse(trimmed);
+                    if (parsed.is_array()) {
+                        for (const auto& item : parsed) {
+                            if (item.is_boolean() || item.is_null()) continue;
+                            const std::string itemStr = JsonScalarToString(item);
+                            if (!itemStr.empty()) addItem(itemStr);
+                        }
+                        return set;
+                    }
+                } catch (...) {}
+            }
+            splitAndAdd(s);
+            return set;
+        }
+    } catch (...) {}
+    return set;
+}
+
+static bool IsIgnoredCategory(const std::string& text, const std::unordered_set<std::string>& ignoreSet) {
+    if (ignoreSet.empty()) return false;
+    const std::string norm = ToLowerAsciiCopy(TrimCopy(text));
+    return !norm.empty() && ignoreSet.find(norm) != ignoreSet.end();
+}
+
+static std::vector<CharMappingRule> ParseCharMappings(const Json& props) {
+    std::vector<CharMappingRule> rules;
+    if (!props.is_object() || !props.contains("char_mappings")) return rules;
+    const Json& raw = props.at("char_mappings");
+    if (raw.is_null()) return rules;
+
+    auto addRule = [&](const std::string& rawFrom, const std::string& rawTo) {
+        const std::string from = TrimCopy(rawFrom);
+        if (from.empty()) return;
+        rules.push_back(CharMappingRule{from, TrimCopy(rawTo)});
+    };
+
+    auto parseLine = [&](const std::string& line) {
+        const std::string trimmed = TrimCopy(line);
+        if (trimmed.empty()) return;
+        const size_t arrowPos = trimmed.find("->");
+        if (arrowPos != std::string::npos) {
+            addRule(trimmed.substr(0, arrowPos), trimmed.substr(arrowPos + 2));
+            return;
+        }
+        const size_t fatArrowPos = trimmed.find("=>");
+        if (fatArrowPos != std::string::npos) {
+            addRule(trimmed.substr(0, fatArrowPos), trimmed.substr(fatArrowPos + 2));
+            return;
+        }
+        size_t sep = std::string::npos;
+        for (size_t i = 0; i < trimmed.size(); ++i) {
+            if (trimmed[i] == ' ' || trimmed[i] == '\t') {
+                sep = i;
+                break;
+            }
+        }
+        if (sep != std::string::npos) {
+            addRule(trimmed.substr(0, sep), trimmed.substr(sep + 1));
+        }
+    };
+
+    std::function<void(const Json&)> parseJsonValue = [&](const Json& val) {
+        if (val.is_array()) {
+            for (const auto& item : val) {
+                if (item.is_object()) {
+                    std::string fromVal;
+                    std::string toVal;
+                    if (item.contains("from")) fromVal = JsonScalarToString(item.at("from"));
+                    if (item.contains("to")) toVal = JsonScalarToString(item.at("to"));
+                    addRule(fromVal, toVal);
+                } else if (item.is_array() && item.size() >= 2) {
+                    addRule(JsonScalarToString(item.at(0)), JsonScalarToString(item.at(1)));
+                } else if (item.is_string()) {
+                    parseLine(item.get<std::string>());
+                }
+            }
+        } else if (val.is_object()) {
+            for (auto it = val.begin(); it != val.end(); ++it) {
+                addRule(it.key(), JsonScalarToString(it.value()));
+            }
+        } else if (val.is_string()) {
+            std::istringstream iss(val.get<std::string>());
+            std::string line;
+            while (std::getline(iss, line)) {
+                parseLine(line);
+            }
+        }
+    };
+
+    try {
+        if (raw.is_string()) {
+            const std::string s = raw.get<std::string>();
+            const std::string trimmed = TrimCopy(s);
+            if (trimmed.size() >= 2 &&
+                ((trimmed.front() == '[' && trimmed.back() == ']') ||
+                 (trimmed.front() == '{' && trimmed.back() == '}'))) {
+                try {
+                    parseJsonValue(Json::parse(trimmed));
+                    return rules;
+                } catch (...) {}
+            }
+        }
+        parseJsonValue(raw);
+    } catch (...) {}
+    return rules;
+}
+
+static std::string NormalizeTextWithMappings(const std::string& text, const std::vector<CharMappingRule>& rules) {
+    std::string s;
+    s.reserve(text.size());
+    for (char c : text) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        s.push_back(c);
+    }
+    for (const auto& rule : rules) {
+        if (rule.from.empty()) continue;
+        s = ReplaceAsciiIgnoreCase(s, rule.from, rule.to);
+    }
+    return NormalizeTextSimple(std::move(s));
 }
 
 // -------------------- Templates (简化版) --------------------
@@ -271,6 +487,8 @@ public:
         const double minConf = ReadDouble("min_confidence_threshold", 0.5);
         const bool checkPos = ReadBool("check_position", true);
         const double errTh = std::sqrt(posTolX * posTolX + posTolY * posTolY);
+        const auto ignoreSet = ParseIgnoreCategories(Properties);
+        const auto charMappings = ParseCharMappings(Properties);
 
         auto getItems = [&](const Json& tpl) -> std::vector<Json> {
             std::vector<Json> v;
@@ -282,27 +500,44 @@ public:
             return v;
         };
 
-        auto tplItems = getItems(golden);
+        auto tplItemsAll = getItems(golden);
+        std::vector<Json> tplItems;
+        tplItems.reserve(tplItemsAll.size());
+        for (const auto& it : tplItemsAll) {
+            const std::string text = it.value("text", "");
+            if (TrimCopy(text).empty() || IsIgnoredCategory(text, ignoreSet)) continue;
+            tplItems.push_back(it);
+        }
+
         auto detItemsAll = getItems(toCheck);
-        std::vector<Json> detItems;
+        std::vector<Json> validDetItems;
+        std::vector<bool> isIgnoredDet;
+        std::vector<size_t> activeDetIndices;
         for (const auto& it : detItemsAll) {
+            const std::string text = it.value("text", "");
+            if (TrimCopy(text).empty()) continue;
             const double conf = it.value("confidence", 0.0);
             const int w = it.value("width", 0);
             const int h = it.value("height", 0);
-            if (conf >= minConf && w > 0 && h > 0) detItems.push_back(it);
+            if (conf >= minConf && w > 0 && h > 0) {
+                const size_t idx = validDetItems.size();
+                const bool ignored = IsIgnoredCategory(text, ignoreSet);
+                validDetItems.push_back(it);
+                isIgnoredDet.push_back(ignored);
+                if (!ignored) activeDetIndices.push_back(idx);
+            }
         }
 
         int matched = 0;
-        std::vector<bool> used(detItems.size(), false);
+        std::vector<bool> matchedDet(validDetItems.size(), false);
         for (const auto& t : tplItems) {
-            const std::string tText = NormalizeTextSimple(t.value("text", ""));
+            const std::string tText = NormalizeTextWithMappings(t.value("text", ""), charMappings);
             const double tcx = t.value("x", 0) + t.value("width", 0) / 2.0;
             const double tcy = t.value("y", 0) + t.value("height", 0) / 2.0;
-            bool okOne = false;
-            for (size_t di = 0; di < detItems.size(); di++) {
-                if (used[di]) continue;
-                const Json& d = detItems[di];
-                const std::string dText = NormalizeTextSimple(d.value("text", ""));
+            for (const size_t detIdx : activeDetIndices) {
+                if (matchedDet[detIdx]) continue;
+                const Json& d = validDetItems[detIdx];
+                const std::string dText = NormalizeTextWithMappings(d.value("text", ""), charMappings);
                 if (tText != dText) continue;
                 if (checkPos) {
                     const double dcx = d.value("x", 0) + d.value("width", 0) / 2.0;
@@ -312,21 +547,33 @@ public:
                     const double dist = std::sqrt(dx * dx + dy * dy);
                     if (dist > errTh) continue;
                 }
-                used[di] = true;
-                okOne = true;
+                matchedDet[detIdx] = true;
                 matched++;
                 break;
             }
-            if (!okOne) {
-                // continue, count missed later
-            }
+        }
+
+        Json ocrResults = Json::array();
+        for (size_t i = 0; i < validDetItems.size(); ++i) {
+            const Json& d = validDetItems[i];
+            const std::string status = isIgnoredDet[i]
+                ? "Ignored"
+                : (matchedDet[i] ? "Correct" : "OverDetection");
+            ocrResults.push_back(Json::object({
+                {"text", d.value("text", "")},
+                {"x", d.value("x", 0)},
+                {"y", d.value("y", 0)},
+                {"width", d.value("width", 0)},
+                {"height", d.value("height", 0)},
+                {"confidence", d.value("confidence", 0.0)},
+                {"match_status", status}
+            }));
         }
 
         const int totalTpl = static_cast<int>(tplItems.size());
-        int usedCount = 0;
-        for (bool u : used) if (u) usedCount++;
+        const int activeDetCount = static_cast<int>(activeDetIndices.size());
         const int missed = totalTpl - matched;
-        const int over = static_cast<int>(detItems.size()) - usedCount;
+        const int over = activeDetCount - matched;
         const bool ok = (missed == 0 && over == 0);
         const double score = (totalTpl > 0) ? (static_cast<double>(matched) / static_cast<double>(totalTpl)) : 1.0;
 
@@ -337,7 +584,8 @@ public:
             {"missed", missed},
             {"over", over},
             {"total_template", totalTpl},
-            {"total_detection", static_cast<int>(detItems.size())}
+            {"total_detection", activeDetCount},
+            {"ocr_results", std::move(ocrResults)}
         });
 
         this->ScalarOutputsByName["ok"] = ok;
