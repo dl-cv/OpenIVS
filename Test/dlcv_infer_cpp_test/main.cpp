@@ -54,6 +54,7 @@
 #include "MaskAreaSelfTest.h"
 #include "SlidingMergeSelfTest.h"
 #include "FlowIndexSelfTest.h"
+#include "ContourSmoothSelfTest.h"
 #include "AlgorithmModulesSelfTest.h"
 #include "Demo2ParallelSelfTest.h"
 #include "TemplateMatchSelfTest.h"
@@ -6990,6 +6991,10 @@ int wmain(int argc, wchar_t* argv[]) {
 
     if (argc >= 2 && std::wstring(argv[1]) == L"pad-post-process-selftest") {
         return RunPadPostProcessSelfTest();
+    }
+
+    if (argc >= 2 && std::wstring(argv[1]) == L"contour-smooth-selftest") {
+        return dlcv_contour_smooth_test::RunContourSmoothSelfTest();
     }
 
     if (argc >= 2 && std::wstring(argv[1]) == L"image-generation-expand-selftest") {

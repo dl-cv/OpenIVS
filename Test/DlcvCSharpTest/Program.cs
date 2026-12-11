@@ -284,6 +284,11 @@ namespace DlcvCSharpTest
                     return PadPostProcessSelfTest.Run();
                 }
 
+                if (args != null && args.Length >= 1 && string.Equals(args[0], "contour-smooth-selftest", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ContourSmoothSelfTest.Run();
+                }
+
                 if (args != null && args.Length >= 1 && string.Equals(args[0], "merge-results-shared-source-selftest", StringComparison.OrdinalIgnoreCase))
                 {
                     return RunMergeResultsSharedSourceSelfTest();
@@ -1369,6 +1374,7 @@ namespace DlcvCSharpTest
                 new UnifiedTestCase("结果数量检查", RunCountResultsSelfTest),
                 new UnifiedTestCase("类别数量检查", RunCategoryCountCheckSelfTest),
                 new UnifiedTestCase("缺陷判定模块", DefectCheckSelfTest.Run),
+                new UnifiedTestCase("轮廓平滑模块", ContourSmoothSelfTest.Run),
                 new UnifiedTestCase("流程唯一索引与统一匹配层", FlowIndexSelfTest.Run),
                 new UnifiedTestCase("结果合并同源图复用", RunMergeResultsSharedSourceSelfTest),
                 new UnifiedTestCase("模板数量优先级", RunTemplateCountPrioritySelfTest),

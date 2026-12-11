@@ -126,6 +126,7 @@
     <Compile Include="DefectCheckSelfTest.cs" />
     <Compile Include="FlowIndexSelfTest.cs" />
     <Compile Include="PadPostProcessSelfTest.cs" />
+    <Compile Include="ContourSmoothSelfTest.cs" />
     <Compile Include="BarcodeReaderSelfTest.cs" />
     <Compile Include="DpmSelfTest.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
