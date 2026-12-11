@@ -186,6 +186,7 @@
     <ClInclude Include="ImageViewerWidget.h" />
     <ClInclude Include="CliRunner.h" />
     <ClInclude Include="ImageFileReader.h" />
+    <ClInclude Include="..\dlcv_infer_cpp_qt_demo\QtUiFont.h" />
   </ItemGroup>
 
   <ItemGroup>

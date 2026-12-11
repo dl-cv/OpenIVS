@@ -197,6 +197,7 @@
   <ItemGroup>
     <ClInclude Include="MainWindow.h" />
     <ClInclude Include="ImageViewerWidget.h" />
+    <ClInclude Include="QtUiFont.h" />
   </ItemGroup>
 
   <ItemGroup>
