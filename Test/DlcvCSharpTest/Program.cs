@@ -10897,8 +10897,8 @@ namespace DlcvCSharpTest
                         new JObject { ["type"] = "local", ["index"] = 1, ["origin_index"] = 0, ["sample_results"] = new JArray(d1) }
                     };
 
-                    // 老配置（无新字段）：默认 px=1，2px 重合即合并
-                    var outLegacy = new SlidingMergeResults(1, properties: new Dictionary<string, object> { ["iou_threshold"] = 0.2 }).Process(new List<ModuleImage> { w0, w1 }, entries);
+                    // 检测框模式（bbox + px=1）：2px 重合即合并
+                    var outLegacy = new SlidingMergeResults(1, properties: new Dictionary<string, object> { ["iou_threshold"] = 0.2, ["merge_mode"] = "bbox" }).Process(new List<ModuleImage> { w0, w1 }, entries);
                     var detsLegacy = (JArray)outLegacy.ResultList[0]["sample_results"];
                     if (detsLegacy.Count != 1) throw new Exception("legacy expected 1 merged, got " + detsLegacy.Count);
 
@@ -11210,6 +11210,113 @@ namespace DlcvCSharpTest
                         throw new Exception("expected non-empty merged output");
                     if (sw.ElapsedMilliseconds > 500)
                         throw new Exception("min_area_rect large-mask perf too slow: " + sw.ElapsedMilliseconds + "ms");
+                }
+            });
+
+            // 9. 默认 iou 模式：重叠区域内计算 mask IoU，大目标微弱擦边小目标保持分离且保留跨窗完整范围
+            Check("iou-default-large-small-separate", () =>
+            {
+                using (var ori = new Mat(260, 460, MatType.CV_8UC3, Scalar.Black))
+                using (var winMat = new Mat(260, 260, MatType.CV_8UC3, Scalar.Black))
+                using (var mBig0 = new Mat(140, 220, MatType.CV_8UC1, Scalar.White))
+                using (var mSmall = new Mat(40, 40, MatType.CV_8UC1, Scalar.White))
+                using (var mBig1 = new Mat(140, 200, MatType.CV_8UC1, Scalar.White))
+                {
+                    var w0 = MakeSlidingWindowImg(winMat, ori, 460, 260, 0, 0, 0, 0, 2, 1);
+                    var w1 = MakeSlidingWindowImg(winMat, ori, 460, 260, 140, 0, 1, 0, 2, 1);
+                    // 窗0：大目标 [20..240, 40..180]（重叠区 x=140..240），相邻小目标 [160..200, 90..130] 完全位于其内但在重叠区 IoU 仅为 (40*40)/(100*140)=0.114 < 0.2
+                    var dBig0 = MakeSlidingSegDet(1, "comp", 0.96, 20, 40, 220, 140, mBig0);
+                    var dSmall = MakeSlidingSegDet(1, "comp", 0.91, 160, 90, 40, 40, mSmall);
+                    // 窗1：大目标 [140..340, 40..180]，全局 [140..340] -> 局部 [0..200]
+                    var dBig1 = MakeSlidingSegDet(1, "comp", 0.94, 0, 40, 200, 140, mBig1);
+                    var entries = new JArray
+                    {
+                        new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray(dBig0, dSmall) },
+                        new JObject { ["type"] = "local", ["index"] = 1, ["origin_index"] = 0, ["sample_results"] = new JArray(dBig1) }
+                    };
+
+                    var outIou = new SlidingMergeResults(14, properties: new Dictionary<string, object> { ["iou_threshold"] = 0.2 }).Process(new List<ModuleImage> { w0, w1 }, entries);
+                    var dets = (JArray)outIou.ResultList[0]["sample_results"];
+                    if (dets.Count != 2) throw new Exception("default iou mode expected 2 separate dets, got " + dets.Count);
+                    double maxW = dets.Max(d => d["bbox"][2].Value<double>());
+                    if (Math.Abs(maxW - 320.0) > 2.0) throw new Exception("expected merged big span 320, got " + maxW);
+                }
+            });
+
+            // 10. 默认 iou 模式：长条横向目标整图 IoU 低于 0.2 时，在重叠带内仍完整合并（mask / rbox / bbox）
+            Check("iou-default-long-horizontal-bar", () =>
+            {
+                using (var ori = new Mat(200, 600, MatType.CV_8UC3, Scalar.Black))
+                using (var winMat = new Mat(200, 320, MatType.CV_8UC3, Scalar.Black))
+                using (var mHalf = new Mat(30, 300, MatType.CV_8UC1, Scalar.White))
+                {
+                    var w0 = MakeSlidingWindowImg(winMat, ori, 600, 200, 0, 0, 0, 0, 2, 1);
+                    var w1 = MakeSlidingWindowImg(winMat, ori, 600, 200, 260, 0, 1, 0, 2, 1);
+
+                    var maskEntries = new JArray
+                    {
+                        new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray(MakeSlidingSegDet(1, "bar", 0.90, 20, 80, 300, 30, mHalf)) },
+                        new JObject { ["type"] = "local", ["index"] = 1, ["origin_index"] = 0, ["sample_results"] = new JArray(MakeSlidingSegDet(1, "bar", 0.93, 0, 80, 300, 30, mHalf)) }
+                    };
+                    var outMask = new SlidingMergeResults(15, properties: new Dictionary<string, object> { ["iou_threshold"] = 0.2 }).Process(new List<ModuleImage> { w0, w1 }, maskEntries);
+                    var detsMask = (JArray)outMask.ResultList[0]["sample_results"];
+                    if (detsMask.Count != 1 || Math.Abs(detsMask[0]["bbox"][2].Value<double>() - 540.0) > 2.0)
+                        throw new Exception("long bar mask failed to merge across overlap");
+
+                    var boxEntries = new JArray
+                    {
+                        new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray(new JObject { ["category_id"] = 1, ["category_name"] = "bar", ["score"] = 0.90, ["bbox"] = new JArray { 20, 80, 300, 30 }, ["with_bbox"] = true }) },
+                        new JObject { ["type"] = "local", ["index"] = 1, ["origin_index"] = 0, ["sample_results"] = new JArray(new JObject { ["category_id"] = 1, ["category_name"] = "bar", ["score"] = 0.93, ["bbox"] = new JArray { 0, 80, 300, 30 }, ["with_bbox"] = true }) }
+                    };
+                    var outBox = new SlidingMergeResults(16, properties: new Dictionary<string, object> { ["iou_threshold"] = 0.2 }).Process(new List<ModuleImage> { w0, w1 }, boxEntries);
+                    if (((JArray)outBox.ResultList[0]["sample_results"]).Count != 1)
+                        throw new Exception("long bar bbox failed to merge across overlap");
+
+                    var rboxEntries = new JArray
+                    {
+                        new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray(new JObject { ["category_id"] = 1, ["category_name"] = "bar", ["score"] = 0.90, ["bbox"] = new JArray { 170.0, 95.0, 300.0, 30.0 }, ["with_bbox"] = true, ["with_angle"] = true, ["angle"] = 0.0 }) },
+                        new JObject { ["type"] = "local", ["index"] = 1, ["origin_index"] = 0, ["sample_results"] = new JArray(new JObject { ["category_id"] = 1, ["category_name"] = "bar", ["score"] = 0.93, ["bbox"] = new JArray { 150.0, 95.0, 300.0, 30.0 }, ["with_bbox"] = true, ["with_angle"] = true, ["angle"] = 0.0 }) }
+                    };
+                    var outRbox = new SlidingMergeResults(17, properties: new Dictionary<string, object> { ["iou_threshold"] = 0.2 }).Process(new List<ModuleImage> { w0, w1 }, rboxEntries);
+                    var detsRbox = (JArray)outRbox.ResultList[0]["sample_results"];
+                    if (detsRbox.Count != 1 || !detsRbox[0].Value<bool>("with_angle"))
+                        throw new Exception("long bar rbox failed to merge as rotated box");
+
+                    // 4元素旋转框附带空(0x0) mask_rle 时应保留旋转输出而不退化为轴对齐框
+                    var emptyMaskRot = new JArray
+                    {
+                        new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray(new JObject { ["category_id"] = 1, ["category_name"] = "bar", ["score"] = 0.90, ["bbox"] = new JArray { 290.0, 100.0, 240.0, 30.0 }, ["with_bbox"] = true, ["with_angle"] = true, ["angle"] = 0.25, ["mask_rle"] = new JObject { ["width"] = 0, ["height"] = 0, ["runs"] = new JArray() } }) },
+                        new JObject { ["type"] = "local", ["index"] = 1, ["origin_index"] = 0, ["sample_results"] = new JArray(new JObject { ["category_id"] = 1, ["category_name"] = "bar", ["score"] = 0.93, ["bbox"] = new JArray { 30.0, 100.0, 240.0, 30.0 }, ["with_bbox"] = true, ["with_angle"] = true, ["angle"] = 0.25, ["mask_rle"] = new JObject { ["width"] = 0, ["height"] = 0, ["runs"] = new JArray() } }) }
+                    };
+                    var outEmptyRot = new SlidingMergeResults(18, properties: new Dictionary<string, object> { ["iou_threshold"] = 0.2 }).Process(new List<ModuleImage> { w0, w1 }, emptyMaskRot);
+                    var detsEmptyRot = (JArray)outEmptyRot.ResultList[0]["sample_results"];
+                    if (detsEmptyRot.Count != 1 || !detsEmptyRot[0].Value<bool>("with_angle"))
+                        throw new Exception("empty mask_rle on rotated det should keep rotated output");
+                }
+            });
+
+            // 11. 同窗互斥保护：窗0两个相邻检测即使通过窗1同个桥梁均可重叠，也不传递合体
+            Check("iou-default-same-window-disjoint-guard", () =>
+            {
+                using (var ori = new Mat(240, 400, MatType.CV_8UC3, Scalar.Black))
+                using (var winMat = new Mat(240, 240, MatType.CV_8UC3, Scalar.Black))
+                using (var mBig0 = new Mat(160, 120, MatType.CV_8UC1, Scalar.White))
+                using (var mSmall0 = new Mat(60, 40, MatType.CV_8UC1, Scalar.White))
+                using (var mBridge1 = new Mat(160, 105, MatType.CV_8UC1, Scalar.White))
+                {
+                    var w0 = MakeSlidingWindowImg(winMat, ori, 400, 240, 0, 0, 0, 0, 2, 1);
+                    var w1 = MakeSlidingWindowImg(winMat, ori, 400, 240, 80, 0, 1, 0, 2, 1);
+                    var dBig0 = MakeSlidingSegDet(0, "comp", 0.98, 60, 40, 120, 160, mBig0);
+                    var dSmall0 = MakeSlidingSegDet(0, "comp", 0.96, 170, 80, 40, 60, mSmall0);
+                    var dBridge1 = MakeSlidingSegDet(0, "comp", 0.95, 0, 40, 105, 160, mBridge1);
+                    var entries = new JArray
+                    {
+                        new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray(dBig0, dSmall0) },
+                        new JObject { ["type"] = "local", ["index"] = 1, ["origin_index"] = 0, ["sample_results"] = new JArray(dBridge1) }
+                    };
+                    var outDisjoint = new SlidingMergeResults(19, properties: new Dictionary<string, object> { ["iou_threshold"] = 0.2 }).Process(new List<ModuleImage> { w0, w1 }, entries);
+                    if (((JArray)outDisjoint.ResultList[0]["sample_results"]).Count != 2)
+                        throw new Exception("same-window pair should remain disjoint");
                 }
             });
 
