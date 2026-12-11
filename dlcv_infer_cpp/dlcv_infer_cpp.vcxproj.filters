@@ -45,6 +45,7 @@
     <ClCompile Include="flow\modules\BBoxIoUDedupModule.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
     <ClCompile Include="flow\modules\PolyFilterModule.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
     <ClCompile Include="flow\modules\PadPostProcessModule.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
+    <ClCompile Include="flow\modules\ContourSmoothModule.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
     <ClCompile Include="flow\modules\ResultFilterRegionModule.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
     <ClCompile Include="flow\modules\StrokeToPointsModule.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>
     <ClCompile Include="flow\modules\VisualizeModules.cpp"><Filter>源文件\flow\modules</Filter></ClCompile>

@@ -575,7 +575,7 @@ auto nodes = dlcv_infer::Model::GetLastFlowNodeTimings();
 | Flow 节点实现 | `flow/modules/ModelModules.cpp` | `model/*` 节点、模型池、批量推理调用 |
 | Flow 节点实现 | `flow/modules/OutputModules.cpp` | 图片保存、预览透传、`return_json` 前端结果回写 |
 | Flow 节点实现 | `flow/modules/SlidingModules.cpp` | 滑窗切图、滑窗结果回写与合并 |
-| Flow 节点实现 | `flow/modules/ImageGenerationModule.cpp`、`ImageRotateByClsModule.cpp`、`BBoxIoUDedupModule.cpp`、`PolyFilterModule.cpp`、`PadPostProcessModule.cpp`、`ResultFilterRegionModule.cpp`、`StrokeToPointsModule.cpp`、`VisualizeModules.cpp`、`TemplateModules.cpp` | 独立大模块（图像生成、按分类旋转、BBOX 去重、多边形过滤、焊盘补全、区域筛选、描边转点、可视化、模板匹配） |
+| Flow 节点实现 | `flow/modules/ImageGenerationModule.cpp`、`ImageRotateByClsModule.cpp`、`BBoxIoUDedupModule.cpp`、`PolyFilterModule.cpp`、`PadPostProcessModule.cpp`、`ContourSmoothModule.cpp`、`ResultFilterRegionModule.cpp`、`StrokeToPointsModule.cpp`、`VisualizeModules.cpp`、`TemplateModules.cpp` | 独立大模块（图像生成、按分类旋转、BBOX 去重、多边形过滤、焊盘补全、轮廓平滑、区域筛选、描边转点、可视化、模板匹配） |
 | Flow 节点实现 | `flow/modules/ImageTransformModules.cpp`、`ResultFilterModules.cpp`、`MergeModules.cpp`、`BoxModules.cpp`、`CheckModules.cpp` | 小模块按域分组（图像变换、结果筛选、合并与标签、框几何、判定检查） |
 
 ---
@@ -709,7 +709,7 @@ auto nodes = dlcv_infer::Model::GetLastFlowNodeTimings();
 
 ### 22.6 已注册 Flow 节点
 
-C++ Flow 节点实现位于 `flow/modules/InputModules.cpp`、`flow/modules/ModelModules.cpp`、`flow/modules/OutputModules.cpp`、`flow/modules/SlidingModules.cpp`、`flow/modules/ImageGenerationModule.cpp`、`flow/modules/ImageRotateByClsModule.cpp`、`flow/modules/BBoxIoUDedupModule.cpp`、`flow/modules/PolyFilterModule.cpp`、`flow/modules/PadPostProcessModule.cpp`、`flow/modules/ResultFilterRegionModule.cpp`、`flow/modules/StrokeToPointsModule.cpp`、`flow/modules/VisualizeModules.cpp`、`flow/modules/TemplateModules.cpp`、`flow/modules/ImageTransformModules.cpp`、`flow/modules/ResultFilterModules.cpp`、`flow/modules/MergeModules.cpp`、`flow/modules/BoxModules.cpp`、`flow/modules/CheckModules.cpp`。当前注册集覆盖输入、模型、预处理/特征、后处理、输出与模板模块；`features/printed_template_match` 由 `features/template_match` 兼容实现，不包含 C# Flow 的 `defer_template_creation` 候选处理、`count_priority` 数量优先和相应扩展结果字段。当前实现中，`input/*` 从磁盘读图时会把三/四通道输入统一整理为 RGB 语义后再入 Flow，`model/*` 入口不再隐式执行 BGR→RGB 转换，但仍会按模型输入做最小必要的通道规整，`output/save_image` 按内部固定 RGB 语义把三通道/四通道图像转换回 OpenCV 写盘所需的 BGR 语义。
+C++ Flow 节点实现位于 `flow/modules/InputModules.cpp`、`flow/modules/ModelModules.cpp`、`flow/modules/OutputModules.cpp`、`flow/modules/SlidingModules.cpp`、`flow/modules/ImageGenerationModule.cpp`、`flow/modules/ImageRotateByClsModule.cpp`、`flow/modules/BBoxIoUDedupModule.cpp`、`flow/modules/PolyFilterModule.cpp`、`flow/modules/PadPostProcessModule.cpp`、`flow/modules/ContourSmoothModule.cpp`、`flow/modules/ResultFilterRegionModule.cpp`、`flow/modules/StrokeToPointsModule.cpp`、`flow/modules/VisualizeModules.cpp`、`flow/modules/TemplateModules.cpp`、`flow/modules/ImageTransformModules.cpp`、`flow/modules/ResultFilterModules.cpp`、`flow/modules/MergeModules.cpp`、`flow/modules/BoxModules.cpp`、`flow/modules/CheckModules.cpp`。当前注册集覆盖输入、模型、预处理/特征、后处理、输出与模板模块；`features/printed_template_match` 由 `features/template_match` 兼容实现，不包含 C# Flow 的 `defer_template_creation` 候选处理、`count_priority` 数量优先和相应扩展结果字段。当前实现中，`input/*` 从磁盘读图时会把三/四通道输入统一整理为 RGB 语义后再入 Flow，`model/*` 入口不再隐式执行 BGR→RGB 转换，但仍会按模型输入做最小必要的通道规整，`output/save_image` 按内部固定 RGB 语义把三通道/四通道图像转换回 OpenCV 写盘所需的 BGR 语义。
 
 ---
 

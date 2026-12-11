@@ -609,7 +609,7 @@ using (var model = ModelFactory.CreateFromIndex(existingIndex))
 | `DlcvCsharpApi\` | 普通模型与外部绑定层：`Model.cs`、`Utils.cs`、`DataTypes.cs`、`DllLoader.cs`、`sntl_admin_csharp.cs` |
 | `DlcvCsharpApi\flow\` | 流程入口与执行框架：`FlowGraphModel.cs`、`DvsModel.cs`、`GraphExecutor.cs` |
 | `DlcvCsharpApi\flow\runtime\` | 流程运行时公共类型：`ExecutionRuntime.cs`、`ModuleRuntime.cs`、`FlowIndex.cs` |
-| `DlcvCsharpApi\flow\modules\` | 流程模块实现：`Inputs.cs`、`Models.cs`、`Outputs.cs`、`ImageGeneration.cs`、`ImageRotateByClassification.cs`、`BBoxIoUDedup.cs`、`ImageTransformModules.cs`、`ResultFilterModules.cs`、`MergeModules.cs`、`BoxModules.cs`、`SlidingWindow.cs`、`SlidingMerge.cs`、`PolyFilter.cs`、`ResultFilterRegion.cs`、`ResultCategoryOverride.cs`、`StrokeToPoints.cs`、`Templates.cs`、`Visualize.cs`、`MaskRleUtils.cs` |
+| `DlcvCsharpApi\flow\modules\` | 流程模块实现：`Inputs.cs`、`Models.cs`、`Outputs.cs`、`ImageGeneration.cs`、`ImageRotateByClassification.cs`、`BBoxIoUDedup.cs`、`ImageTransformModules.cs`、`ResultFilterModules.cs`、`MergeModules.cs`、`BoxModules.cs`、`SlidingWindow.cs`、`SlidingMerge.cs`、`PolyFilter.cs`、`ContourSmooth.cs`、`ResultFilterRegion.cs`、`ResultCategoryOverride.cs`、`StrokeToPoints.cs`、`Templates.cs`、`Visualize.cs`、`MaskRleUtils.cs` |
 | `DlcvCsharpApi\Properties\` | 程序集元数据：`AssemblyInfo.cs` |
 
 ### 13.2 依赖与运行组件
@@ -758,7 +758,7 @@ C# 侧额外处理 `DV\n` 文件头校验、归档内存读取、子模型二进
 
 ### 15.2 模块实现文件
 
-当前模块实现代码位于 `DlcvCsharpApi\flow\modules\`，主要文件包括 `Inputs.cs`、`Models.cs`、`Outputs.cs`、`ImageGeneration.cs`、`ImageRotateByClassification.cs`、`BBoxIoUDedup.cs`、`ImageTransformModules.cs`、`ResultFilterModules.cs`、`MergeModules.cs`、`BoxModules.cs`、`SlidingWindow.cs`、`SlidingMerge.cs`、`PolyFilter.cs`、`ResultFilterRegion.cs`、`ResultCategoryOverride.cs`、`StrokeToPoints.cs`、`Templates.cs`、`Visualize.cs`。
+当前模块实现代码位于 `DlcvCsharpApi\flow\modules\`，主要文件包括 `Inputs.cs`、`Models.cs`、`Outputs.cs`、`ImageGeneration.cs`、`ImageRotateByClassification.cs`、`BBoxIoUDedup.cs`、`ImageTransformModules.cs`、`ResultFilterModules.cs`、`MergeModules.cs`、`BoxModules.cs`、`SlidingWindow.cs`、`SlidingMerge.cs`、`PolyFilter.cs`、`ContourSmooth.cs`、`ResultFilterRegion.cs`、`ResultCategoryOverride.cs`、`StrokeToPoints.cs`、`Templates.cs`、`Visualize.cs`。
 
 ### 15.3 C# 层补充约定
 
@@ -766,6 +766,7 @@ C# 侧额外处理 `DV\n` 文件头校验、归档内存读取、子模型二进
 - `VisualizeOnOriginal` 在原图上绘制 mask、轮廓、框和文本。
 - `SlidingWindow` 负责切图并写入 `sliding_meta`；`SlidingMergeResults` 负责把结果映射回原图并合并。
 - `PolyFilter` 会更新 `extra_info.polyline` 以及相关 `metadata`。
+- `ContourSmooth`（`post_process/contour_smooth`）按弧长重采样并执行高斯窗一维复数傅里叶低通平滑（参数 `cutoff` `[1,128]` 默认 `16`、`sample_points` `[32,1024]` 默认 `256`、`mask_threshold` `[0,255]` 默认 `127`、`target_categories`），同步更新 `mask_rle`、`polygon`/`poly` 与 `bbox`。
 - 读盘和写盘遵循 OpenCV 的 BGR 语义；调用方负责把三/四通道颜色图整理为 RGB；`Model` 与 `FlowGraphModel` 入口会按模型输入自动做最小必要的通道规整，例如把灰度图补成 RGB、或把三/四通道图压成灰度，但不负责 BGR/BGRA 到 RGB 的颜色顺序转换。
 - 当前显式使用的标量键包括 `filename`、`has_positive`、`ok`、`detail`、`kept_count`、`removed_count`。
 - 模板相关类型为 `SimpleOcrItem`、`SimpleTemplate` 和 `SimpleTemplateMatchDetail`。

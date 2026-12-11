@@ -73,6 +73,7 @@
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\BBoxIoUDedupModule.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\PolyFilterModule.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\PadPostProcessModule.cpp" />
+    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\ContourSmoothModule.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\ResultFilterRegionModule.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\StrokeToPointsModule.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\VisualizeModules.cpp" />
@@ -98,6 +99,7 @@
     <ClInclude Include="..\common\NativeSharedIndexTestHelper.h" />
     <ClInclude Include="SlidingMergeSelfTest.h" />
     <ClInclude Include="FlowIndexSelfTest.h" />
+    <ClInclude Include="ContourSmoothSelfTest.h" />
     <ClInclude Include="CategoryBlockSelfTest.h" />
     <ClInclude Include="ImageAngleSelfTest.h" />
     <ClInclude Include="AlgorithmModulesSelfTest.h" />
