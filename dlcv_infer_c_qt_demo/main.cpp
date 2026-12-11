@@ -1,8 +1,9 @@
 #include <QApplication>
 #include <QByteArray>
 #include <QFont>
-#include <QFontDatabase>
 #include <QStringList>
+
+#include "../dlcv_infer_cpp_qt_demo/QtUiFont.h"
 
 #include <cstdio>
 #include <iostream>
@@ -74,14 +75,13 @@ int main(int argc, char* argv[]) {
     app.setApplicationName("C测试程序");
     app.setOrganizationName("dlcv");
     if (argc > 1 && QByteArray(argv[1]) == "ui-test") {
-        const int fontId = QFontDatabase::addApplicationFont(QStringLiteral("C:/Windows/Fonts/msyh.ttc"));
-        if (fontId < 0 || QFontDatabase::applicationFontFamilies(fontId).isEmpty()) {
-            std::cerr << "ui-test: unable to load the system Chinese font\n";
+        QString fontError;
+        if (dlcv_qt_font::installUiTestFont(app, 9, &fontError).isEmpty()) {
+            std::cerr << "ui-test: " << fontError.toStdString() << "\n";
             return 1;
         }
-        app.setFont(QFont(QFontDatabase::applicationFontFamilies(fontId).front(), 9));
     } else {
-        app.setFont(QFont("Microsoft YaHei", 9));
+        dlcv_qt_font::installApplicationUiFont(app, 9);
     }
 
     const QStringList args = app.arguments();

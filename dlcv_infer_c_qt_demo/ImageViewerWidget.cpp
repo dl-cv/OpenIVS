@@ -115,7 +115,7 @@ void ImageViewerWidget::paintEvent(QPaintEvent* event) {
 
     if (shouldDrawStatus) {
         painter.save();
-        QFont font("Microsoft YaHei", 22, QFont::Bold);
+        QFont font(this->font().family(), 22, QFont::Bold);
         painter.setFont(font);
         if (hasInspectionStatus_) {
             const QRectF badgeRect(12.0, 12.0, 78.0, 50.0);
@@ -402,7 +402,7 @@ void ImageViewerWidget::drawResults(QPainter& painter, QString& statusText, bool
     }
 
     const qreal borderWidth = std::max(1.0, 2.0 / static_cast<double>(scale_));
-    QFont labelFont("Microsoft YaHei");
+    QFont labelFont(this->font().family());
     labelFont.setPointSizeF(labelFontSizeInImageSpace());
     painter.setFont(labelFont);
     const QFontMetricsF metrics(labelFont);

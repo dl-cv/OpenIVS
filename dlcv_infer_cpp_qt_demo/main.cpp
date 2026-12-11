@@ -23,6 +23,7 @@
 
 #include "ImageViewerWidget.h"
 #include "MainWindow.h"
+#include "QtUiFont.h"
 #include "dlcv_infer.h"
 #include "ExtraInfoComparison.h"
 
@@ -723,7 +724,7 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     app.setApplicationName("C++测试程序");
     app.setOrganizationName("dlcv");
-    app.setFont(QFont("Microsoft YaHei", 9));
+    dlcv_qt_font::installApplicationUiFont(app, 9);
 
     QStringList args = app.arguments();
     const bool uiTestMode = args.size() > 1 && args.at(1) == "ui-test";

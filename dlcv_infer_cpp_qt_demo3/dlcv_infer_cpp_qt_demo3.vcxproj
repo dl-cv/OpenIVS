@@ -179,6 +179,7 @@
   <ItemGroup>
     <ClInclude Include="MainWindow.h" />
     <ClInclude Include="..\dlcv_infer_cpp_qt_demo\ImageViewerWidget.h" />
+    <ClInclude Include="..\dlcv_infer_cpp_qt_demo\QtUiFont.h" />
   </ItemGroup>
 
   <ItemGroup>
