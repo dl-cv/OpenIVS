@@ -1,12 +1,13 @@
 ﻿"""检查 C++ 控制台示例仅通过显式参数读取推理输入。"""
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
+import run_qt_demo_regression as qt
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "Test" / "dlcv_infer_cpp_cli" / "main.cpp"
@@ -16,9 +17,14 @@ class CliSourceTest(unittest.TestCase):
     def test_default_test_list_is_preserved(self):
         source = SOURCE.read_text(encoding="utf-8")
         self.assertIn('const std::string ModelRoot = R"(Y:\\测试模型)";', source)
-        cases = re.search(r"const std::vector<InferCase> DefaultCases = \{(.*?)\n\};", source, re.S)
+        cases = re.search(r"const std::vector<InferCase> DefaultCases = \{(.*?)\n\};", source, re.DOTALL)
         self.assertIsNotNone(cases)
-        self.assertEqual(len(re.findall(r'\{ "[^"]+", "[^"]+" \}', cases.group(1))), 10)
+        inputs = re.findall(r'\{ "([^"]+)", "([^"]+)" \}', cases.group(1))
+        self.assertIn(("AOI-旋转框检测_PLUS_s.dvt", "AOI-旋转框测试.jpg"), inputs)
+        self.assertIn(("AOI-元件提取_PLUS_s.dvst", "AOI-1.jpg"), inputs)
+        self.assertEqual({"分类", "实例分割", "语义分割", "目标检测", "OCR", "旋转框检测", "元件提取"},
+                         {model.split("_")[0].split("-")[-1] for model, _ in inputs})
+        self.assertEqual(len(inputs), len(set(inputs)))
         self.assertIn("return RunDefaultCases(opt.DeviceId);", source)
         self.assertNotIn("GetModuleFileName", source)
 
@@ -50,7 +56,7 @@ class CliExecutableTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="cpp_cli_test_") as directory:
             result = subprocess.run(
                 [str(exe), *args], cwd=directory,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+                capture_output=True, timeout=30, check=False,
             )
             self.assertEqual(result.returncode, expected)
             output = (result.stdout + result.stderr).decode("gb18030", errors="strict")
@@ -63,14 +69,14 @@ class CliExecutableTest(unittest.TestCase):
     def test_no_arguments_runs_default_cases(self):
         source = SOURCE.read_text(encoding="utf-8")
         data = Path(re.search(r'ModelRoot = R"\((.*?)\)";', source).group(1))
-        cases = re.search(r"DefaultCases = \{(.*?)\n\};", source, re.S).group(1)
+        cases = re.search(r"DefaultCases = \{(.*?)\n\};", source, re.DOTALL).group(1)
         inputs = re.findall(r'\{ "([^"]+)", "([^"]+)" \}', cases)
         expected = sum((data / model).is_file() and (data / image).is_file() for model, image in inputs)
         self.assertGreater(expected, 0, "默认测试目录没有可用输入")
         exe = Path(os.environ["DLCV_CPP_DLL_DEMO_EXE"]).resolve(strict=True)
         with tempfile.TemporaryDirectory(prefix="cpp_default_test_") as directory:
             result = subprocess.run([str(exe)], cwd=directory, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, timeout=180)
+                                    stderr=subprocess.STDOUT, timeout=180, check=False)
             self.assertEqual(result.returncode, 0)
             summary = [line.decode("gb18030", errors="strict") for line in result.stdout.splitlines()
                        if line.startswith("| 汇总 |".encode("gb18030"))]
@@ -92,8 +98,10 @@ class CliExecutableTest(unittest.TestCase):
         cases = [case for case in config["inference_cases"]
                  if case["id"] in ("classification_dvt", "segmentation_dvt", "flow_dvst")]
         self.assertEqual(len(cases), 3)
+        fixtures = qt._fixtures({"inference_cases": cases}, data)
         with tempfile.TemporaryDirectory(prefix="cpp_cli_infer_") as directory:
-            for case in cases:
+            for original in cases:
+                case = qt.case_for_inputs(original, fixtures)
                 model, image = data / case["model"], data / case["image"]
                 self.assertTrue(model.is_file() and image.is_file(), "缺少测试输入")
                 for mode in ("case", "pair"):
@@ -102,7 +110,7 @@ class CliExecutableTest(unittest.TestCase):
                                 ["--model", str(model), "--image", str(image)])
                         result = subprocess.run([str(exe), *args], cwd=directory,
                                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                                timeout=120)
+                                                timeout=120, check=False)
                         self.assertEqual(result.returncode, 0)
                         # 示例按 .936 编译，API 类别转为 GBK；仅解析示例结果摘要，其他运行库日志不参与判断。
                         lines = [line.decode("gb18030", errors="strict")
@@ -114,13 +122,9 @@ class CliExecutableTest(unittest.TestCase):
                         rows = [re.search(r"类别=(.*?) 分数=([0-9.]+)", line).groups()
                                 for line in lines if line.startswith("  #")]
                         self.assertEqual(len(rows), case["expected"]["count"])
-                        if case["id"] != "flow_dvst":
-                            self.assertTrue([row[0] for row in rows] == case["expected"]["categories"],
-                                            "类别与基准不一致")
-                            self.assertEqual(len(rows), len(case["expected"]["scores"]))
-                            self.assertTrue(all(abs(float(row[1]) - score) <= 0.00005
-                                                for row, score in zip(rows, case["expected"]["scores"])),
-                                            "四位小数分数与基准不一致")
+                        self.assertEqual([row[0] for row in rows], case["expected"]["categories"])
+                        for row, score in zip(rows, case["expected"]["scores"], strict=True):
+                            self.assertAlmostEqual(float(row[1]), score, delta=0.00005)
 
     def test_missing_inputs(self):
         cases = [

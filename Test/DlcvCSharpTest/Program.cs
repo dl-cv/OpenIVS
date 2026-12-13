@@ -49,7 +49,6 @@ namespace DlcvCSharpTest
         [DllImport("kernel32.dll", EntryPoint = "GetProcAddress", ExactSpelling = true, SetLastError = true)]
         private static extern IntPtr GetNativeProcAddress(IntPtr moduleHandle, string procedureName);
 
-        private static readonly List<ModelRegressionCase> DefaultCases = ModelRegressionCases.Cases;
         private static readonly string[] SharedIndexNativeExports =
         {
             "dlcv_register_dvs_model",
@@ -1769,7 +1768,7 @@ namespace DlcvCSharpTest
             string dvoPath = Path.Combine(ModelRoot, "猫狗-分类_s.dvo");
             string dvstPath = Path.Combine(ModelRoot, "AOI-元件提取_PLUS_s.dvst");
             string modelImagePath = Path.Combine(ModelRoot, "猫狗-猫.jpg");
-            string flowImagePath = Path.Combine(ModelRoot, "AOI-测试.jpg");
+            string flowImagePath = Path.Combine(ModelRoot, "AOI-1.jpg");
             foreach (string path in new[] { dvtPath, dvoPath, dvstPath, modelImagePath, flowImagePath })
             {
                 if (!File.Exists(path))
@@ -3812,6 +3811,7 @@ namespace DlcvCSharpTest
             Console.WriteLine();
 
             bool modelRootOk = Directory.Exists(ModelRoot);
+            var defaultCases = ModelRegressionCases.ForDirectory(ModelRoot);
             if (!modelRootOk)
             {
                 Console.WriteLine("模型目录不存在: " + ModelRoot);
@@ -3822,7 +3822,7 @@ namespace DlcvCSharpTest
             string leakImagePath = null;
             if (modelRootOk)
             {
-                foreach (var c in DefaultCases)
+                foreach (var c in defaultCases)
                 {
                     if (!c.Name.Contains("实例分割")) continue;
                     string mp = Path.Combine(ModelRoot, c.ModelFile);
@@ -3834,10 +3834,10 @@ namespace DlcvCSharpTest
                 }
             }
 
-            var rows = new List<CaseRow>(DefaultCases.Count);
-            int total = DefaultCases.Count;
+            var rows = new List<CaseRow>(defaultCases.Count);
+            int total = defaultCases.Count;
             int pass = 0;
-            foreach (var c in DefaultCases)
+            foreach (var c in defaultCases)
             {
                 string modelPath = Path.Combine(ModelRoot, c.ModelFile);
                 string imagePath = Path.Combine(ModelRoot, c.ImageFile);

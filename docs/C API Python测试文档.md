@@ -13,6 +13,8 @@
 
 `AOI-旋转框检测_s.dvo` 依赖尚未支持的 ONNX Runtime 自定义算子 `MMCVRoIAlignRotated`，不纳入测试，不计入通过或预期失败数量。程序在控制台和结果汇总中记录排除原因；其他 `.dvo` 和旋转框 `.dvt` 模型仍按原范围测试。
 
+目录测试排除整板大图流程。旋转框 DVT 使用 `AOI-旋转框测试.jpg`，元件提取使用 `AOI-1.jpg`，无 CAD 及模型 1、2、3 使用 `AOI-3.jpg`，无监督检测使用 `无监督-NG1.png`。要一次检查三张元件提取小图，请使用[按改动范围选择测试](测试分层.md)中的 AOI 命令。
+
 每个模型依次执行：
 
 1. `dlcv_infer_cpp_load_model_c`
@@ -43,7 +45,11 @@
 C:\dlcv\python.exe Test\dlcv_infer_c_dll_test\test_all_models.py
 ```
 
-直接运行时会在脚本目录生成 `dlcv_infer_c_api_test_result.json`，可从该文件查看汇总和逐模型结果。该结果文件已加入当前测试目录的忽略清单。
+直接运行会将逐模型结果写入系统临时目录中的独立子目录，并在终端显示文件位置。只检查异常输入、错误返回和结果重复释放时，将 `OPENIVS_DLL` 设为本次待测 DLL 的绝对路径并使用以下命令。该模式跳过模型目录和推理，不生成报告。
+
+```powershell
+python Test/dlcv_infer_c_dll_test/test_all_models.py --inputs-only --dll "$env:OPENIVS_DLL"
+```
 
 默认参数：
 
@@ -52,7 +58,7 @@ C:\dlcv\python.exe Test\dlcv_infer_c_dll_test\test_all_models.py
 - 设备编号：`0`
 - 阈值：`0.5`
 - `with_mask=false`
-- 结果文件：`Test/dlcv_infer_c_dll_test/dlcv_infer_c_api_test_result.json`
+- 结果文件名为 `dlcv_infer_c_api_test_result.json`
 
 程序自动查找以下核心 DLL：
 

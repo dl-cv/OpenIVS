@@ -1,17 +1,17 @@
 import argparse
 import ctypes
-from copy import deepcopy
 import json
 import math
 import os
 import sys
+import tempfile
 import time
 from collections import Counter
+from copy import deepcopy
 from pathlib import Path
 
 import cv2
 import numpy as np
-
 
 SUPPORTED_EXTENSIONS = {".dvt", ".dvo", ".dvst", ".dvso"}
 EXCLUDED_MODELS = {
@@ -21,9 +21,6 @@ DEFAULT_MODEL_ROOT = Path(r"Y:\测试模型")
 DEFAULT_CONFIGURATION = "Debug"
 DEFAULT_DEVICE = 0
 DEFAULT_THRESHOLD = 0.5
-DEFAULT_OUTPUT = Path(__file__).resolve().with_name(
-    "dlcv_infer_c_api_test_result.json"
-)
 DEFAULT_EXPECTED_FAILURES = Path(__file__).resolve().with_name(
     "expected_failures.json"
 )
@@ -34,9 +31,10 @@ DEFAULT_IMAGE_RULES = (
     (("手机屏幕",), "手机屏幕.jpg"),
     (("引脚定位",), "引脚定位-目标检测.jpg"),
     (("ocr",), "OCR-472.jpg"),
-    (("模型1", "模型2", "模型3", "无cad"), "OK1.png"),
-    (("aoi",), "AOI-1.jpg"),
-    (("无监督",), "1786969663716.jpg"),
+    (("模型1", "模型2", "模型3", "无cad"), "AOI-3.jpg"),
+    (("aoi-旋转框检测",), "AOI-旋转框测试.jpg"),
+    (("aoi-元件提取",), "AOI-1.jpg"),
+    (("无监督",), "无监督-NG1.png"),
 )
 
 FLOAT_TOLERANCES = {
@@ -50,6 +48,10 @@ FLOAT_TOLERANCES = {
     "background_median": 1e-6,
 }
 FLOAT_RELATIVE_TOLERANCE = 1e-6
+STATISTICS_KEYS = {
+    "with_mean", "foreground_mean", "background_mean",
+    "with_median", "foreground_median", "background_median",
+}
 
 
 class DlcvCImage(ctypes.Structure):
@@ -359,7 +361,7 @@ def load_image_map(path, model_root):
     source_path = Path(path)
     data = json.loads(source_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        raise ValueError("图片映射文件必须是 JSON 对象")
+        raise TypeError("图片映射文件必须是 JSON 对象")
     result = {}
     for model_name, image_value in data.items():
         image_path = Path(image_value)
@@ -375,12 +377,12 @@ def load_expected_failures(path):
     source_path = Path(path)
     data = json.loads(source_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        raise ValueError("预期失败配置必须是 JSON 对象")
+        raise TypeError("预期失败配置必须是 JSON 对象")
 
     result = {}
     for model_name, value in data.items():
         if not isinstance(value, dict):
-            raise ValueError(f"预期失败配置无效: {model_name}")
+            raise TypeError(f"预期失败配置无效: {model_name}")
         stage = value.get("阶段")
         error_contains = value.get("错误包含")
         if not isinstance(stage, str) or not stage:
@@ -480,11 +482,7 @@ def normalize_prediction_object(value):
             else -100.0
         ),
     }
-    statistics_keys = {
-        "with_mean", "foreground_mean", "background_mean",
-        "with_median", "foreground_median", "background_median",
-    }
-    if statistics_keys.intersection(value):
+    if STATISTICS_KEYS.intersection(value):
         raise TestFailure("结果解析", "目标一级不允许统计键，统计必须位于 extra_info")
     extra = value.get("extra_info", {})
     if not isinstance(extra, dict):
@@ -589,7 +587,9 @@ def normalize_json_result(value):
             samples = value["sample_results"]
             if not isinstance(samples, list):
                 raise TestFailure("结果解析", "JSON sample_results 必须是数组")
-            return [normalize_sample(sample.get("results", [])) for sample in samples]
+            if any(not isinstance(sample, dict) or "results" not in sample for sample in samples):
+                raise TestFailure("结果解析", "JSON sample_results 中的样本缺少 results")
+            return [normalize_sample(sample["results"]) for sample in samples]
         else:
             raise TestFailure("结果解析", "JSON 结果缺少 result_list 或 sample_results")
 
@@ -599,6 +599,14 @@ def normalize_json_result(value):
     if value and all(isinstance(item, dict) and "result_list" in item for item in value):
         return [normalize_sample(item["result_list"]) for item in value]
     return [normalize_sample(value)]
+
+
+def check_statistics(model_path, predictions):
+    present = any(not STATISTICS_KEYS.isdisjoint(target["extra_info"])
+                  for sample in predictions for target in sample)
+    if present and model_path.suffix.lower() in (".dvt", ".dvo"):
+        raise TestFailure("JSON推理", "普通模型返回了统计字段")
+    return present
 
 
 def compare_extra_info(left, right, path, differences):
@@ -718,6 +726,61 @@ def evaluate_expected_outcome(row, model_name, expected_failures):
     row["测试状态"] = "预期失败" if row["符合预期"] else "意外失败"
 
 
+def predict_image(api, model_index, model_path, image_path, params, row):
+    image = decode_image(image_path)
+    c_image = make_c_image(image)
+    image_list = DlcvCImageList(ctypes.pointer(c_image), 1)
+
+    started = time.perf_counter()
+    result = api.library.dlcv_infer_cpp_infer_with_params_c(
+        model_index, ctypes.byref(image_list), params
+    )
+    row["结构化推理耗时秒"] = round(time.perf_counter() - started, 3)
+    try:
+        if result.code != 0:
+            raise TestFailure("结构化推理", decode_c_text(result.message))
+        if result.n != image_list.n:
+            raise TestFailure("结构化推理", f"输入 {image_list.n} 张图，返回 {result.n} 个样本")
+        structured_predictions = copy_structured_result(result)
+        row["结构化推理"] = True
+        row["样本数"] = result.n
+        row["目标数"] = (
+            result.sample_results[0].n
+            if result.n > 0 and bool(result.sample_results)
+            else 0
+        )
+        row["结构化C预测"] = structured_predictions
+    finally:
+        api.library.dlcv_infer_cpp_free_model_result_c(ctypes.byref(result))
+
+    started = time.perf_counter()
+    json_ptr = api.library.dlcv_infer_cpp_infer_json_c(
+        model_index, ctypes.byref(c_image), params
+    )
+    row["JSON推理耗时秒"] = round(time.perf_counter() - started, 3)
+    if not json_ptr:
+        raise TestFailure("JSON推理", api.last_error())
+    try:
+        json_predictions = normalize_json_result(
+            json.loads(decode_c_text(json_ptr))
+        )
+        has_statistics = check_statistics(model_path, json_predictions)
+        row["JSON推理"] = True
+    finally:
+        api.library.dlcv_infer_cpp_free_string_c(json_ptr)
+
+    row["JSON C预测"] = json_predictions
+    row["一致性差异"] = compare_predictions(
+        structured_predictions, json_predictions
+    )
+    row["结果一致"] = not row["一致性差异"]
+    if not row["结果一致"]:
+        raise TestFailure("结果一致性", "; ".join(row["一致性差异"][:10]))
+    row["结构化C支持完整统计"] = True
+    row["完整统计一致"] = True if has_statistics else None
+    row["统一预测"] = json_predictions
+
+
 def run_model(api, model_path, image_path, device_id, params):
     row = {
         "模型": str(model_path),
@@ -754,69 +817,24 @@ def run_model(api, model_path, image_path, device_id, params):
         if not info_ptr:
             raise TestFailure("模型信息", api.last_error())
         try:
-            json.loads(decode_c_text(info_ptr))
+            info = json.loads(decode_c_text(info_ptr))
+            if not isinstance(info, dict) or not info:
+                raise TestFailure("模型信息", "模型信息应为非空 JSON 对象")
+            if "code" in info and (type(info["code"]) is not int or info["code"] != 0):
+                raise TestFailure("模型信息", f"模型信息返回错误码: {info['code']!r}")
+            # 流程模型的兼容信息可携带子模型索引。
+            if (model_path.suffix.lower() in (".dvt", ".dvo")
+                    and (type(info.get("model_index")) is not int or info["model_index"] != model_index)):
+                raise TestFailure("模型信息", "返回的 model_index 与加载结果不一致")
             row["模型信息"] = True
         finally:
             api.library.dlcv_infer_cpp_free_string_c(info_ptr)
 
-        image = decode_image(image_path)
-        c_image = make_c_image(image)
-        image_list = DlcvCImageList(ctypes.pointer(c_image), 1)
-
-        started = time.perf_counter()
-        result = api.library.dlcv_infer_cpp_infer_with_params_c(
-            model_index, ctypes.byref(image_list), params
-        )
-        row["结构化推理耗时秒"] = round(time.perf_counter() - started, 3)
-        try:
-            if result.code != 0:
-                raise TestFailure("结构化推理", decode_c_text(result.message))
-            structured_predictions = copy_structured_result(result)
-            row["结构化推理"] = True
-            row["样本数"] = result.n
-            row["目标数"] = (
-                result.sample_results[0].n
-                if result.n > 0 and bool(result.sample_results)
-                else 0
-            )
-            row["结构化C预测"] = structured_predictions
-        finally:
-            api.library.dlcv_infer_cpp_free_model_result_c(ctypes.byref(result))
-
-        started = time.perf_counter()
-        json_ptr = api.library.dlcv_infer_cpp_infer_json_c(
-            model_index, ctypes.byref(c_image), params
-        )
-        row["JSON推理耗时秒"] = round(time.perf_counter() - started, 3)
-        if not json_ptr:
-            raise TestFailure("JSON推理", api.last_error())
-        try:
-            json_predictions = normalize_json_result(
-                json.loads(decode_c_text(json_ptr))
-            )
-            if model_path.suffix.lower() in (".dvt", ".dvo"):
-                fields = ("with_mean", "foreground_mean", "background_mean",
-                    "with_median", "foreground_median", "background_median")
-                if any(key in target for sample in json_predictions for target in sample for key in fields):
-                    raise TestFailure("JSON推理", "普通模型返回了统计字段")
-            row["JSON推理"] = True
-        finally:
-            api.library.dlcv_infer_cpp_free_string_c(json_ptr)
-
-        row["JSON C预测"] = json_predictions
-        row["一致性差异"] = compare_predictions(
-            structured_predictions, json_predictions
-        )
-        row["结果一致"] = not row["一致性差异"]
-        if not row["结果一致"]:
-            raise TestFailure("结果一致性", "; ".join(row["一致性差异"][:10]))
-        row["结构化C支持完整统计"] = False
-        row["完整统计一致"] = None
-        row["统一预测"] = json_predictions
+        predict_image(api, model_index, model_path, image_path, params, row)
     except TestFailure as exc:
         row["错误阶段"] = exc.stage
         row["错误"] = str(exc)
-    except Exception as exc:
+    except (OSError, ValueError, TypeError, OverflowError, ctypes.ArgumentError, cv2.error) as exc:
         row["错误阶段"] = "执行"
         row["错误"] = str(exc)
     finally:
@@ -846,6 +864,8 @@ def build_parser():
     parser = argparse.ArgumentParser(
         description="使用 dlcv_infer_cpp.dll 的 C 接口验证目录中的支持格式模型"
     )
+    parser.add_argument("--inputs-only", action="store_true",
+                        help="仅检查 C 接口异常输入和结果释放，跳过模型目录与推理")
     parser.add_argument(
         "--model-root",
         default=str(DEFAULT_MODEL_ROOT),
@@ -892,8 +912,7 @@ def build_parser():
     )
     parser.add_argument(
         "--output",
-        default=str(DEFAULT_OUTPUT),
-        help="结果 JSON 路径，默认写入脚本所在目录",
+        help="结果 JSON 路径，默认写入系统临时目录的新子目录",
     )
     return parser
 
@@ -905,6 +924,8 @@ def discover_models(model_root):
         if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
             continue
         reason = EXCLUDED_MODELS.get(path.name.lower())
+        if "1210-pcba-aoi" in path.stem.lower() or "整版大图" in path.stem:
+            reason = "整板流程需要专用大图，排除在小图回归之外"
         if reason:
             excluded.append({"模型": str(path), "原因": reason})
         else:
@@ -916,7 +937,7 @@ def main():
     configure_console()
     args = build_parser().parse_args()
     model_root = Path(args.model_root)
-    if not model_root.is_dir():
+    if not args.inputs_only and not model_root.is_dir():
         print(f"模型目录不存在: {model_root}", file=sys.stderr)
         return 2
 
@@ -929,9 +950,12 @@ def main():
         )
         api = DlcvCApi(dll_path)
         run_invalid_input_checks(api)
+        if args.inputs_only:
+            print(f"C 接口异常输入和结果释放通过：{dll_path}")
+            return 0
         image_map = load_image_map(args.image_map, model_root)
         expected_failures = load_expected_failures(args.expected_failures)
-    except Exception as exc:
+    except (OSError, ValueError, TypeError, RuntimeError, AttributeError, ctypes.ArgumentError) as exc:
         print(f"初始化失败: {exc}", file=sys.stderr)
         return 2
 
@@ -1074,6 +1098,8 @@ def main():
     }
     report = {"汇总": summary, "结果": rows}
 
+    if args.output is None:
+        args.output = Path(tempfile.mkdtemp(prefix="openivs-c-api-")) / "dlcv_infer_c_api_test_result.json"
     if args.output:
         output_path = Path(args.output).resolve()
         output_path.parent.mkdir(parents=True, exist_ok=True)

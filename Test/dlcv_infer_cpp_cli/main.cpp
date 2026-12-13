@@ -72,16 +72,16 @@ public:
 const std::string ModelRoot = R"(Y:\测试模型)";
 
 const std::vector<InferCase> DefaultCases = {
-    { "AOI-旋转框检测_120_50.dvt", "AOI-1.jpg" },
-    { "AOI_120_50.dvst", "AOI-1.jpg" },
-    { "猫狗-分类_120_50.dvt", "猫狗-猫.jpg" },
-    { "猫狗-分类_120_50_v.dvt", "猫狗-猫.jpg" },
-    { "气球-实例分割_120_50.dvt", "气球.jpg" },
-    { "气球-实例分割_120_50_v.dvt", "气球.jpg" },
-    { "气球-语义分割_120_50.dvt", "气球.jpg" },
-    { "手机屏幕-实例分割_120_50.dvt", "手机屏幕.jpg" },
-    { "引脚定位-目标检测_120_50.dvt", "引脚定位-目标检测.jpg" },
-    { "OCR_120_50.dvt", "OCR-1.jpg" }
+    { "AOI-旋转框检测_PLUS_s.dvt", "AOI-旋转框测试.jpg" },
+    { "AOI-元件提取_PLUS_s.dvst", "AOI-1.jpg" },
+    { "猫狗-分类_PLUS_s.dvt", "猫狗-猫.jpg" },
+    { "猫狗-分类_PLUS_v.dvt", "猫狗-猫.jpg" },
+    { "气球-实例分割_PLUS_s.dvt", "气球.jpg" },
+    { "气球-实例分割_120_50_s.dvt", "气球.jpg" },
+    { "气球-语义分割_PLUS_s.dvt", "气球.jpg" },
+    { "手机屏幕-实例分割_PLUS_s.dvt", "手机屏幕.jpg" },
+    { "引脚定位-目标检测_PLUS_s.dvt", "引脚定位-目标检测.jpg" },
+    { "文字-OCR_PLUS_s.dvt", "OCR-1.jpg" }
 };
 
 std::string JoinPath(const std::string& a, const std::string& b) {

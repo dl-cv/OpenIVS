@@ -51,7 +51,7 @@ class DemoRegressionRunnerTest(unittest.TestCase):
             "consistent": True,
             "inspection_consistent": True,
             "threshold_check_passed": True,
-            "mean_check_passed": True,
+            "release_check_passed": True,
         }
         value.update(changes)
         return value
@@ -122,12 +122,27 @@ class DemoRegressionRunnerTest(unittest.TestCase):
         self.assertFalse(report["passed"])
         self.assertIn("structured.scores", " ".join(report["errors"]))
 
-    def test_false_consistency_signal(self):
-        with patch.object(runner.subprocess, "run",
-                          side_effect=self._process(self._payload(consistent=False))):
-            report = runner.run_regression(self._args())
-        self.assertFalse(report["passed"])
-        self.assertIn("consistent 不为 true", report["errors"])
+    def test_success_flags_do_not_hide_invalid_counts_or_errors(self):
+        for field, value in (("structured", 1.0), ("json", True), ("error", "加载失败")):
+            payload = self._payload()
+            if field == "error":
+                payload[field] = value
+            else:
+                payload[field]["count"] = value
+            with self.subTest(field=field), patch.object(
+                    runner.subprocess, "run", side_effect=self._process(payload)):
+                report = runner.run_regression(self._args())
+                self.assertFalse(report["passed"])
+                self.assertIn(field, " ".join(report["errors"]))
+
+    def test_consistency_and_release_are_required(self):
+        for flag in ("consistent", "inspection_consistent", "threshold_check_passed", "release_check_passed"):
+            payload = self._payload(**{flag: False})
+            with self.subTest(flag=flag), patch.object(
+                    runner.subprocess, "run", side_effect=self._process(payload)):
+                report = runner.run_regression(self._args())
+                self.assertFalse(report["passed"])
+                self.assertIn(f"{flag} 不为 true", report["errors"])
 
     def test_mismatched_deployed_dll_stops_before_launch(self):
         self.deployed_dll.write_bytes(b"old-wrapper")

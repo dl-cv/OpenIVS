@@ -1,11 +1,12 @@
 """验证桌面程序回归脚本不会把错误结果计为通过。"""
 import json
-import struct
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
+
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_desktop_project_regression as runner
@@ -18,20 +19,31 @@ class DesktopRegressionTest(unittest.TestCase):
             for name, case in runner.CASES.items()
         ]}
 
-    def run_case(self, payload, code=0):
+    def run_case(self, payload, code=0, screenshot="valid"):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             def execute(command, directory, work, timeout):
                 work.mkdir(parents=True)
                 (work / "result.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
                 for name in runner.CASES:
-                    (work / (name + ".png")).write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + struct.pack(">II", 500, 400))
+                    image = work / (name + ".png")
+                    pixels = Image.new("RGB", (50, 40))
+                    if screenshot != "blank":
+                        pixels.paste("red", (10, 5, 35, 30))
+                    pixels.save(image)
+                    if screenshot == "truncated":
+                        image.write_bytes(image.read_bytes()[:24])
                 return code
             with patch.object(runner, "launch", side_effect=execute):
                 return runner.run_wpf("OpenIVSWPF", root / "app.exe", root, root, root, 1)
 
     def test_valid_fixed_cases_pass(self):
         self.assertTrue(self.run_case(self.payload())["passed"])
+
+    def test_invalid_screenshot_with_valid_size_is_rejected(self):
+        for state in ("truncated", "blank"):
+            with self.subTest(state=state):
+                self.assertFalse(self.run_case(self.payload(), screenshot=state)["passed"])
 
     def test_flags_do_not_hide_wrong_results(self):
         for field, value in (("count", 1.0), ("count", True), ("categories", ["错误"]), ("scores", ["0.9951171875"]), ("scores", [float("nan")]), ("scores", [0.1])):

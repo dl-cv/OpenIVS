@@ -7,10 +7,11 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
-import struct
 import subprocess
 import tempfile
+from pathlib import Path
+
+from PIL import Image
 
 CASES = {
     "classification": ("猫狗-分类_PLUS_s.dvt", "猫狗-狗.jpg", "狗", 0.9951171875),
@@ -22,6 +23,17 @@ def read_json(path):
     def reject(value):
         raise ValueError("JSON 包含非有限数值: " + value)
     return json.loads(path.read_text(encoding="utf-8", errors="strict"), parse_constant=reject)
+
+
+def check_png(path, expected_size=None):
+    with Image.open(path, formats=["PNG"]) as image:
+        if expected_size and image.size != expected_size:
+            raise ValueError(f"{path.name} 尺寸错误：{image.size}，预期 {expected_size}")
+        image.verify()
+    # verify 检查 PNG 数据块，重新打开后解码全部像素。
+    with Image.open(path, formats=["PNG"]) as image:
+        if all(low == high for low, high in image.convert("RGB").getextrema()):
+            raise ValueError(f"{path.name} 仅包含单一颜色，未显示测试图像")
 
 
 def sha256(path):
@@ -81,10 +93,8 @@ def run_demo(exe, directory, model_root, root, timeout):
                     text = value.get("result_text", "")
                     if "推理结果: 1个" not in text or expected[2] not in text:
                         errors.append("界面结果数量或类别错误")
-                    png = image.read_bytes()
-                    if len(png) < 24 or png[:8] != b"\x89PNG\r\n\x1a\n" or min(struct.unpack(">II", png[16:24])) <= 0:
-                        errors.append("界面绘制 PNG 无效")
-            except (OSError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired) as exc:
+                    check_png(image)
+            except (OSError, ValueError, TypeError, AttributeError, SyntaxError, subprocess.TimeoutExpired) as exc:
                 errors.append(type(exc).__name__ + ": " + str(exc))
             results.append({"project": "DlcvDemo", "name": name, "mode": mode, "passed": not errors, "exit_code": code, "result": value, "stderr_base64": error_stream(work) if errors else "", "errors": errors})
     return results
@@ -107,12 +117,10 @@ def run_wpf(project, exe, directory, model_root, root, timeout):
         else:
             for case in cases:
                 errors.extend(case["name"] + ": " + message for message in check_result(case, CASES[case["name"]]))
-                png = (work / (case["name"] + ".png")).read_bytes()
-                if len(png) < 24 or png[:8] != b"\x89PNG\r\n\x1a\n" or min(struct.unpack(">II", png[16:24])) <= 0:
-                    errors.append(case["name"] + ": 实际控件 PNG 无效")
+                check_png(work / (case["name"] + ".png"))
                 if any(case.get(flag) is not True for flag in ("passed", "release_check_passed", "render_check_passed")):
                     errors.append(case["name"] + ": 推理、释放或绘制检查失败")
-    except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.TimeoutExpired) as exc:
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, SyntaxError, subprocess.TimeoutExpired) as exc:
         errors.append(type(exc).__name__ + ": " + str(exc))
     return {"project": project, "mode": "selftest", "passed": not errors, "exit_code": code, "result": value, "stderr_base64": error_stream(work) if errors else "", "errors": errors}
 

@@ -5,7 +5,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
-
+from unittest.mock import Mock, call
 
 MODULE_PATH = Path(__file__).resolve().with_name("test_all_models.py")
 MODULE_SPEC = importlib.util.spec_from_file_location("dlcv_c_all_models", MODULE_PATH)
@@ -34,13 +34,14 @@ class ModelSelectionTest(unittest.TestCase):
     def test_excludes_only_unsupported_rotated_dvo(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in ("AOI-旋转框检测_s.dvo", "AOI-旋转框检测_s.dvt", "其他.dvo"):
+            for name in ("AOI-旋转框检测_s.dvo", "AOI-旋转框检测_s.dvt", "其他.dvo",
+                         "a.DVSO", "b.dvst", "原模型.dvp", "流程.dvsp", "未支持.dvr"):
                 (root / name).touch()
             (root / "图片.png").touch()
             (root / "目录.dvo").mkdir()
             models, excluded = all_models.discover_models(root)
             self.assertEqual(
-                ["AOI-旋转框检测_s.dvt", "其他.dvo"],
+                ["a.DVSO", "AOI-旋转框检测_s.dvt", "b.dvst", "其他.dvo"],
                 [path.name for path in models],
             )
             self.assertEqual(1, len(excluded))
@@ -55,18 +56,23 @@ class ModelSelectionTest(unittest.TestCase):
             self.assertEqual([], models)
             self.assertEqual(1, len(excluded))
 
-    def test_default_expected_failures_is_empty(self):
-        self.assertEqual(
-            {}, all_models.load_expected_failures(all_models.DEFAULT_EXPECTED_FAILURES)
-        )
+    def test_board_flows_are_not_run_on_small_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("AOI-2-1210-PCBA-AOI_PLUS_s.dvst", "AOI-整版大图.dvso"):
+                (root / name).touch()
+            models, excluded = all_models.discover_models(root)
+            self.assertEqual([], models)
+            self.assertEqual(2, len(excluded))
 
 
 class ImageSelectionTest(unittest.TestCase):
-    def test_aoi_without_cad_uses_ok_image(self):
-        root = Path(r"Y:\测试模型")
-        model = root / "AOI-无CAD检测_PLUS_s.dvst"
-        selected = all_models.choose_image(model, root, {}, None)
-        self.assertEqual(root / "OK1.png", selected)
+    def test_specialized_aoi_flows_use_third_small_image(self):
+        root = Path("models")
+        for name in ("AOI-无CAD检测", "模型1-元件提取", "模型2-元件检测", "模型3-IC检测"):
+            selected = all_models.choose_image(root / f"{name}_PLUS_s.dvst", root, {}, None)
+            self.assertEqual(root / "AOI-3.jpg", selected)
+        self.assertEqual(root / "无监督-NG1.png", all_models.choose_image(root / "无监督检测_PLUS_s.dvt", root, {}, None))
 
     def test_common_aoi_uses_aoi_image(self):
         root = Path(r"Y:\测试模型")
@@ -74,16 +80,36 @@ class ImageSelectionTest(unittest.TestCase):
         selected = all_models.choose_image(model, root, {}, None)
         self.assertEqual(root / "AOI-1.jpg", selected)
 
+    def test_rotated_aoi_uses_its_own_image(self):
+        root = Path("models")
+        model = root / "AOI-旋转框检测_PLUS_s.dvt"
+        self.assertEqual(root / "AOI-旋转框测试.jpg", all_models.choose_image(model, root, {}, None))
+
 
 class ResultNormalizationTest(unittest.TestCase):
     def test_json_array_and_flow_wrapper_have_same_shape(self):
         prediction = make_prediction()
-        regular = all_models.normalize_json_result([prediction])
-        flow = all_models.normalize_json_result({"result_list": [prediction]})
-        self.assertEqual(regular, flow)
+        for value in ([prediction], {"result_list": [prediction]},
+                      {"sample_results": [{"results": [prediction]}]}):
+            with self.subTest(value=value):
+                self.assertEqual([[prediction]], all_models.normalize_json_result(value))
+
+    def test_empty_sample_and_missing_results_are_distinct(self):
+        self.assertEqual([[]], all_models.normalize_json_result({"sample_results": [{"results": []}]}))
+        for sample in (None, {}, {"results": None}):
+            with self.subTest(sample=sample), self.assertRaises(all_models.TestFailure):
+                all_models.normalize_json_result({"sample_results": [sample]})
+
+    def test_missing_buffers_for_nonempty_counts_are_rejected(self):
+        result = all_models.DlcvCResult(n=1)
+        with self.assertRaisesRegex(all_models.TestFailure, "样本指针为空"):
+            all_models.copy_structured_result(result)
+        result.sample_results = ctypes.pointer(all_models.DlcvCSampleResult(n=1))
+        with self.assertRaisesRegex(all_models.TestFailure, "目标指针为空"):
+            all_models.copy_structured_result(result)
 
     def test_structured_result_is_copied_and_normalized(self):
-        name_buffer = ctypes.create_string_buffer("目标".encode("utf-8"))
+        name_buffer = ctypes.create_string_buffer("目标".encode())
         objects = (all_models.DlcvCObjectResult * 1)()
         objects[0].category_id = 2
         objects[0].category_name = ctypes.cast(name_buffer, ctypes.c_void_p).value
@@ -155,8 +181,8 @@ class ExtraInfoResultTest(unittest.TestCase):
     def test_c_abi_fields_match_public_header(self):
         root = MODULE_PATH.parents[2]
         header = (root / "dlcv_infer_cpp/dlcv_infer_c_api.h").read_text(encoding="utf-8-sig")
-        body = re.search(r"typedef struct DlcvCObjectResult \{(.*?)\} DlcvCObjectResult;", header, re.S).group(1)
-        body = re.sub(r"//[^\n]*|/\*.*?\*/", "", body, flags=re.S)
+        body = re.search(r"typedef struct DlcvCObjectResult \{(.*?)\} DlcvCObjectResult;", header, re.DOTALL).group(1)
+        body = re.sub(r"//[^\n]*|/\*.*?\*/", "", body, flags=re.DOTALL)
         declarations = re.findall(r"(int|char\s*\*|float|bool|DlcvCMask)\s+(\w+(?:\s*,\s*\w+)*)\s*;", body)
         types = {"int": ctypes.c_int, "char*": ctypes.c_void_p, "float": ctypes.c_float,
                  "bool": ctypes.c_bool, "DlcvCMask": all_models.DlcvCMask}
@@ -228,6 +254,16 @@ class ExtraInfoResultTest(unittest.TestCase):
         same[0][0]["extra_info"]["nested"]["flag"] = 1
         self.assertTrue(all_models.compare_predictions(normalized, same))
 
+    def test_only_flow_models_may_report_statistics(self):
+        extra = {"with_mean": True, "foreground_mean": 0, "background_mean": None}
+        predictions = all_models.normalize_json_result([{"extra_info": extra}])
+        for model in ("plain.DVT", "plain.dvo"):
+            with self.subTest(model=model), self.assertRaisesRegex(all_models.TestFailure, "普通模型"):
+                all_models.check_statistics(Path(model), predictions)
+        self.assertTrue(all_models.check_statistics(Path("flow.dvst"), predictions))
+        ordinary = all_models.normalize_json_result([{"extra_info": {"polyline": []}}])
+        self.assertFalse(all_models.check_statistics(Path("plain.dvt"), ordinary))
+
     def test_top_level_statistics_and_malformed_groups_are_rejected(self):
         invalid = [
             {"with_mean": True, "foreground_mean": 1, "background_mean": None},
@@ -249,7 +285,58 @@ class ExtraInfoResultTest(unittest.TestCase):
                 all_models.parse_extra_info(ctypes.addressof(buffer))
 
 
+class ModelLifecycleTest(unittest.TestCase):
+    def test_invalid_model_info_skips_inference_but_releases_resources(self):
+        for info in (None, [], {}, {"code": 1, "model_index": 0}, {"model_index": 2}, {"model_index": False}):
+            with self.subTest(info=info):
+                api = Mock()
+                api.library.dlcv_infer_cpp_load_model_c.return_value = 0
+                data = json.dumps(info).encode()
+                api.library.dlcv_infer_cpp_get_model_info_c.return_value = data
+                api.library.dlcv_infer_cpp_free_model_c.return_value = 0
+                row = all_models.run_model(api, Path("example.dvt"), Path("unused.png"), 0, b"{}")
+                self.assertFalse(row["通过"])
+                self.assertEqual("模型信息", row["错误阶段"])
+                api.library.dlcv_infer_cpp_infer_with_params_c.assert_not_called()
+                api.library.dlcv_infer_cpp_free_string_c.assert_called_once_with(data)
+                self.assertEqual([call(0), call(0)], api.library.dlcv_infer_cpp_free_model_c.call_args_list)
+
+    def test_single_image_requires_a_sample_even_without_detections(self):
+        api = Mock()
+        api.library.dlcv_infer_cpp_load_model_c.return_value = 7
+        api.library.dlcv_infer_cpp_get_model_info_c.return_value = b'{"code":0,"model_index":1}'
+        api.library.dlcv_infer_cpp_infer_with_params_c.return_value = all_models.DlcvCResult(n=0)
+        api.library.dlcv_infer_cpp_free_model_c.return_value = 0
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "test.pgm"
+            image.write_bytes(b"P5\n1 1\n255\n\x10")
+            row = all_models.run_model(api, Path("flow.dvst"), image, 0, b"{}")
+        self.assertEqual("结构化推理", row["错误阶段"])
+        self.assertIn("返回 0 个样本", row["错误"])
+        self.assertTrue(row["释放"])
+        api.library.dlcv_infer_cpp_free_model_result_c.assert_called_once()
+        api.library.dlcv_infer_cpp_infer_json_c.assert_not_called()
+
+
 class ExpectedFailureTest(unittest.TestCase):
+    def test_default_rules_report_model_errors(self):
+        defaults = all_models.load_expected_failures(all_models.DEFAULT_EXPECTED_FAILURES)
+        row = {"通过": False, "错误阶段": "加载", "错误": "路径错误"}
+        all_models.evaluate_expected_outcome(row, "example.dvo", defaults)
+        self.assertFalse(row["符合预期"])
+        self.assertEqual("意外失败", row["测试状态"])
+
+    def test_expected_failure_does_not_hide_different_stage_or_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "expected.json"
+            path.write_text(json.dumps({"A.dvo": {"阶段": "加载", "错误包含": "缺少算子"}}), encoding="utf-8")
+            expected = all_models.load_expected_failures(path)
+        for stage, error in (("模型释放", "缺少算子"), ("加载", "路径错误")):
+            row = {"通过": False, "错误阶段": stage, "错误": error}
+            all_models.evaluate_expected_outcome(row, "a.dvo", expected)
+            self.assertFalse(row["符合预期"])
+            self.assertEqual("意外失败", row["测试状态"])
+
     def test_known_failure_matches_stage_and_message(self):
         row = {
             "通过": False,
