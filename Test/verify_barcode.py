@@ -72,6 +72,14 @@ def normalized(detections, local=False):
     return sorted(result, key=lambda d: (d["category_name"], d["bbox"]))
 
 
+def validate_reports(reports, expected_names):
+    assert expected_names
+    assert len(reports) == 2
+    for report in reports:
+        assert isinstance(report, list)
+        assert [item.get("name") for item in report] == expected_names
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -122,9 +130,9 @@ def main():
         report = output / (runtime + ".json")
         subprocess.run([str(exe.resolve()), "barcode-selftest", str(manifest), str(flow), str(report)], check=True)
         reports.append(json.loads(report.read_text(encoding="utf-8-sig")))
+    validate_reports(reports, [case["name"] for case in cases])
     for left, right in zip(*reports):
         name = left["name"]
-        assert name == right["name"]
         for runtime in (left, right):
             for route in ("local", "flow"):
                 assert sorted(d["category_name"] for d in runtime[route]) == expected[name], (name, route, runtime[route])

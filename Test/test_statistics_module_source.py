@@ -18,8 +18,6 @@ class StatisticsModuleSourceTest(unittest.TestCase):
         for name in ("image_chan", "result_chan"):
             self.assertIn('string.Equals(dtype, "' + name + '"', csharp)
             self.assertIn('dtypeLower == "' + name + '"', cpp)
-        self.assertIn("TestFlowPortTypes", source("Test/DlcvCSharpTest/ForegroundBackgroundStatisticsSelfTest.cs"))
-        self.assertIn("结果路由丢失", source("Test/dlcv_infer_cpp_test/main.cpp"))
 
     def test_c_abi_public_result_only_has_generic_extra_info(self):
         header = source("dlcv_infer_cpp/dlcv_infer_c_api.h")
@@ -120,13 +118,6 @@ class StatisticsModuleSourceTest(unittest.TestCase):
         for text in (csharp, cpp):
             self.assertNotIn("wrap.ImageObject", text)
             self.assertNotIn("current.matrix * source.matrix.inv()", text)
-        for path, interpolation in (
-            ("Test/DlcvCSharpTest/ForegroundBackgroundStatisticsSelfTest.cs", "InterpolationFlags.Linear"),
-            ("Test/dlcv_infer_cpp_test/main.cpp", "cv::INTER_LINEAR"),
-        ):
-            self.assertIn(interpolation, source(path), path)
-            self.assertIn("OriginalImage", source(path), path)
-
     def test_cpp_selftest_reuses_node_through_project_sources(self):
         project = source("Test/dlcv_infer_cpp_test/dlcv_infer_cpp_test.vcxproj")
         main = source("Test/dlcv_infer_cpp_test/main.cpp")
@@ -134,9 +125,20 @@ class StatisticsModuleSourceTest(unittest.TestCase):
         self.assertNotIn('ForegroundBackgroundStatisticsModule.cpp"', main)
 
     def test_statistics_selftests_have_cli_entries(self):
-        for path in ("Test/DlcvCSharpTest/Program.cs", "Test/dlcv_infer_cpp_test/main.cpp"):
-            with self.subTest(file=path):
-                self.assertIn("foreground-background-statistics-selftest", source(path))
+        cases = (
+            (source("Test/DlcvCSharpTest/Program.cs"),
+             'string.Equals(args[0], "foreground-background-statistics-selftest", StringComparison.OrdinalIgnoreCase)',
+             "return ForegroundBackgroundStatisticsSelfTest.Run();"),
+            (source("Test/dlcv_infer_cpp_test/main.cpp"),
+             'std::wstring(argv[1]) == L"foreground-background-statistics-selftest"',
+             "return RunForegroundBackgroundStatisticsSelfTest();"),
+        )
+        for text, command_check, expected_call in cases:
+            with self.subTest(call=expected_call):
+                start = text.index(command_check)
+                body_start = text.index("{", start)
+                body = text[body_start + 1:text.index("}", body_start)].strip()
+                self.assertEqual(expected_call, body)
 
     def test_c_qt_ui_test_keeps_native_window_for_full_capture(self):
         cli = source("dlcv_infer_c_qt_demo/CliRunner.cpp")

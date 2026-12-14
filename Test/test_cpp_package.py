@@ -8,7 +8,6 @@ import unittest
 from unittest.mock import patch
 
 from build_script import build_cpp_package as build_package
-from build_script import setup_cpp
 from Test import test_install_target
 
 
@@ -120,7 +119,8 @@ class PackageMetadataTest(unittest.TestCase):
             package = root / "dlcvpro_infer_cpp"
             package.mkdir()
             (package / "C++ 测试程序.exe").touch()
-            for name in ("build", "dist", "dlcvpro_infer_csharp"):
+            for name in ("build_cpp", "dist_cpp", "whl_cpp", "dlcvpro_infer_cpp.egg-info",
+                         "build", "dist", "dlcvpro_infer_csharp"):
                 (root / name).mkdir()
                 (root / name / "keep.txt").touch()
             previous = Path.cwd()
@@ -132,8 +132,14 @@ class PackageMetadataTest(unittest.TestCase):
                 os.chdir(previous)
             metadata = setup.call_args.kwargs
             self.assertEqual(metadata["name"], "dlcvpro_infer_cpp")
-            self.assertEqual(metadata["version"], setup_cpp.version)
-            self.assertRegex(metadata["version"], r"^\d+(?:\.\d+){3}")
+            self.assertRegex(metadata["version"], r"^\d+\.\d+\.\d+\.\d+(?:a\d+|b\d+|rc\d+)?$")
+            self.assertEqual(metadata["packages"], ["dlcvpro_infer_cpp"])
+            self.assertEqual(metadata["package_data"], {"dlcvpro_infer_cpp": ["*"]})
+            self.assertEqual(metadata["options"]["bdist_wheel"]["plat_name"], "win_amd64")
+            self.assertEqual(metadata["options"]["bdist_wheel"]["python_tag"], "cp311")
+            self.assertEqual(metadata["options"]["build"]["build_base"], "build_cpp")
+            for name in ("build_cpp", "dist_cpp", "whl_cpp", "dlcvpro_infer_cpp.egg-info"):
+                self.assertFalse((root / name).exists())
             for name in ("build", "dist", "dlcvpro_infer_csharp"):
                 self.assertTrue((root / name / "keep.txt").is_file())
 

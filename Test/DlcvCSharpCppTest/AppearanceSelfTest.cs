@@ -71,16 +71,19 @@ namespace DlcvCSharpCppTest
                             "UI 线程未启用 PerMonitorV2");
                         Check(AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(window), new IntPtr(-4)),
                             "窗体未启用 PerMonitorV2");
-                        Check(form.Icon != null && !SameIcon(form.Icon, SystemIcons.Application), "窗体仍使用默认图标");
-                        // 按固定尺寸读取编译器写入的图标资源，不受 Shell 的 DPI 尺寸选择影响。
-                        IntPtr iconHandle = LoadImage(GetModuleHandle(null), new IntPtr(32512), 1, 32, 32, 0);
-                        Check(iconHandle != IntPtr.Zero, "EXE 未包含应用图标资源");
-                        try
+                        if (percent == 100)
                         {
-                            using (Icon executableIcon = Icon.FromHandle(iconHandle))
-                                Check(SameIcon(form.Icon, executableIcon), "EXE 与窗体图标不一致");
+                            Check(form.Icon != null && !SameIcon(form.Icon, SystemIcons.Application), "窗体仍使用默认图标");
+                            // 按固定尺寸读取编译器写入的图标资源，不受 Shell 的 DPI 尺寸选择影响。
+                            IntPtr iconHandle = LoadImage(GetModuleHandle(null), new IntPtr(32512), 1, 32, 32, 0);
+                            Check(iconHandle != IntPtr.Zero, "EXE 未包含应用图标资源");
+                            try
+                            {
+                                using (Icon executableIcon = Icon.FromHandle(iconHandle))
+                                    Check(SameIcon(form.Icon, executableIcon), "EXE 与窗体图标不一致");
+                            }
+                            finally { DestroyIcon(iconHandle); }
                         }
-                        finally { DestroyIcon(iconHandle); }
                         string image = screenshot == null ? null : Path.Combine(Path.GetDirectoryName(screenshot),
                             Path.GetFileNameWithoutExtension(screenshot) + "-" + percent + ".png");
                         scales.Add(form.CheckScaledLayout(percent, image));

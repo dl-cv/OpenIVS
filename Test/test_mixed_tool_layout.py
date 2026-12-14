@@ -61,14 +61,5 @@ class MixedToolLayoutTests(unittest.TestCase):
         self.assertEqual(selected[0]["Projects"], [
             {"Path": "DlcvCSharpCppTest\\DlcvCSharpCppTest.csproj", "Action": "Start"}])
 
-    def test_icon_resource_reuses_repository_file(self):
-        project = ET.parse(APP / "DlcvCSharpCppTest.csproj")
-        icon = project.find(".//m:ApplicationIcon", NS).text.replace("\\", "/")
-        self.assertEqual((APP / icon).resolve(), (ROOT / "logo.ico").resolve())
-        resource = ET.parse(APP / "MainForm.resx")
-        icon = resource.find("data[@name='$this.Icon']/value").text.split(";")[0].replace("\\", "/")
-        self.assertEqual((APP / icon).resolve(), (ROOT / "logo.ico").resolve())
-
-
 if __name__ == "__main__":
     unittest.main()

@@ -62,16 +62,19 @@ namespace DlcvSequenceTest
             tracker.OnProgress("node_started", "run_A", "run_flow");
             assert(!tracker.OnProgress("node_completed", "run_A", "run_flow").HasValue,
                 "重新开始节点但未调用模型时，不显示旧值");
-            Parallel.For(0, 6, i =>
+            var expected = new[] { 1000, 2000, 3000, 4000, 5000, 6000 };
+            Parallel.For(0, expected.Length, i =>
             {
                 var face = i.ToString();
                 var node = "run_" + face;
                 tracker.OnProgress("node_started", node, "run_flow");
-                tracker.RecordModelCall(face, second * i, second * (i + 1));
-                if (tracker.OnProgress("node_completed", node, "run_flow") != 1000)
-                    throw new InvalidOperationException("并发模型调用计时串台");
+                tracker.RecordModelCall(face, second * i, second * (2 * i + 1));
             });
-            assert(true, "六路并发调用记录安全");
+            var actual = new double?[expected.Length];
+            Parallel.For(0, expected.Length, i =>
+                actual[i] = tracker.OnProgress("node_completed", "run_" + i, "run_flow"));
+            for (var i = 0; i < expected.Length; i++)
+                assert(actual[i] == expected[i], "run_" + i + " 应报告 " + expected[i] + " 毫秒，实际为 " + actual[i]);
         }
     }
 }

@@ -14,11 +14,19 @@ class CopyPackageFilesTest(unittest.TestCase):
             repo_root = Path(temp_dir).resolve()
             output_dir = repo_root / "DlcvDemo" / "bin"
             staging_dir = repo_root / build_package.PACKAGE_NAME
-            rpc_exe_source = repo_root / "installed" / build_package.RPC_EXE_NAME
+            required_output_names = {
+                "C# 测试程序.exe", "C# 测试程序.exe.config", "DlcvCsharpApi.dll",
+                "ZXingCpp.dll", "ZXing.dll", "DlcvCsharpApi.dll.config", "ImageViewer.dll",
+                "ImageViewer.dll.config", "Newtonsoft.Json.dll", "OpenCvSharp.dll",
+                "OpenCvSharp.Extensions.dll", "PressureTestRunner.dll", "System.Buffers.dll",
+                "System.Drawing.Common.dll", "System.Memory.dll", "System.Numerics.Vectors.dll",
+                "System.Runtime.CompilerServices.Unsafe.dll",
+            }
+            rpc_exe_source = repo_root / "installed" / "AIModelRPC.exe"
             output_dir.mkdir(parents=True)
             rpc_exe_source.parent.mkdir(parents=True)
 
-            for file_name in build_package.PACKAGE_OUTPUT_FILE_NAMES:
+            for file_name in required_output_names:
                 (output_dir / file_name).write_bytes(file_name.encode("utf-8"))
 
             rpc_exe_source.write_bytes(b"rpc executable")
@@ -26,6 +34,8 @@ class CopyPackageFilesTest(unittest.TestCase):
             (output_dir / "DlcvDemo.exe").write_bytes(b"unexpected executable")
             (output_dir / "DlcvDemo.exe.config").write_bytes(b"unexpected config")
             (output_dir / "old-runtime.dll").write_bytes(b"unexpected library")
+            (output_dir / "dlcv_infer_cpp.dll").write_bytes(b"unexpected native library")
+            (output_dir / "opencv_world4100.dll").write_bytes(b"unexpected OpenCV library")
             (output_dir / "ZXing-LICENSE.txt").write_bytes(b"license")
             (output_dir / "ZXing-NOTICE.txt").write_bytes(b"notice")
             (repo_root / "hasp_26146.ini").write_text("test", encoding="utf-8")
@@ -38,26 +48,22 @@ class CopyPackageFilesTest(unittest.TestCase):
             ):
                 signed_executables = build_package.copy_package_files()
 
-            expected_names = set(build_package.PACKAGE_OUTPUT_FILE_NAMES)
-            expected_names.update({build_package.RPC_EXE_NAME, "hasp_26146.ini"})
+            expected_names = required_output_names | {"AIModelRPC.exe", "hasp_26146.ini"}
             actual_names = {path.name for path in staging_dir.iterdir()}
 
             self.assertEqual(expected_names, actual_names)
             self.assertEqual(
-                list(build_package.SIGNED_EXE_NAMES),
+                ["C# 测试程序.exe", "AIModelRPC.exe"],
                 [path.name for path in signed_executables],
             )
             self.assertEqual(
                 b"rpc executable",
-                (staging_dir / build_package.RPC_EXE_NAME).read_bytes(),
+                (staging_dir / "AIModelRPC.exe").read_bytes(),
             )
-            self.assertNotIn("DlcvDemo.exe", actual_names)
-            self.assertNotIn("DlcvDemo.exe.config", actual_names)
-            self.assertNotIn("old-runtime.dll", actual_names)
-            self.assertNotIn("dlcv_infer_cpp.dll", actual_names)
-            self.assertNotIn("opencv_world4100.dll", actual_names)
-            self.assertNotIn("ZXing-LICENSE.txt", actual_names)
-            self.assertNotIn("ZXing-NOTICE.txt", actual_names)
+            self.assertEqual(
+                b"DlcvCsharpApi.dll",
+                (staging_dir / "DlcvCsharpApi.dll").read_bytes(),
+            )
 
 
 class BuildScopeTest(unittest.TestCase):

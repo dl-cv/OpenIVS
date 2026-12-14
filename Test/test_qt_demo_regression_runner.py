@@ -1,6 +1,7 @@
 """验证双 Qt Demo 回归 runner。"""
 import argparse
 import binascii
+import hashlib
 import io
 import json
 import os
@@ -205,7 +206,8 @@ class QtDemoRegressionRunnerTest(unittest.TestCase):
         mask_commands = [command for command, _ in calls if command[1] == "--output"]
         self.assertEqual([self.c_mask_test_exe.resolve(), self.cpp_mask_test_exe.resolve()], [Path(command[0]) for command in mask_commands])
         for demo, exe in (("c", self.c_mask_test_exe), ("cpp", self.cpp_mask_test_exe)):
-            self.assertEqual(runner._sha256(exe), report["executables"][f"{demo}_mask_test"]["sha256"])
+            expected_hash = hashlib.sha256(exe.read_bytes()).hexdigest()
+            self.assertEqual(expected_hash, report["executables"][f"{demo}_mask_test"]["sha256"])
         removed = [case for case in report["cases"] if case["id"] == "removed_mask_selftest"]
         self.assertEqual({"c", "cpp"}, {case["demo"] for case in removed})
         self.assertTrue(all(case["passed"] and case["process"]["exit_code"] == 2 for case in removed))
@@ -300,13 +302,17 @@ class QtDemoRegressionRunnerTest(unittest.TestCase):
 
     def test_missing_fixture_fails_but_other_cases_continue(self):
         (self.model_root / "猫狗-分类_s.dvo").unlink()
-        report, calls = self.run_case()
+        report, _ = self.run_case()
         self.assertFalse(report["passed"])
         missing = [case for case in report["cases"] if case["id"] == "classification_dvo"]
         self.assertEqual(2, len(missing))
         self.assertTrue(all(not case["process"]["launched"] for case in missing))
-        self.assertGreater(len(calls), 20)
-        self.assertGreater(report["summary"]["case_passed"], 0)
+        expected = {(demo, case["id"]) for demo in ("c", "cpp")
+                    for case in self.config["inference_cases"] if case["id"] != "classification_dvo"}
+        resumed = [case for case in report["cases"]
+                   if case["kind"] == "infer" and case["id"] != "classification_dvo"]
+        self.assertEqual(expected, {(case["demo"], case["id"]) for case in resumed})
+        self.assertTrue(all(case["passed"] and case["process"]["launched"] for case in resumed))
 
     def test_wrapper_hash_mismatch_stops_launch(self):
         (self.c_exe.parent / runner.WRAPPER_DLL_NAME).write_bytes(b"old")
@@ -409,8 +415,9 @@ class QtDemoRegressionRunnerTest(unittest.TestCase):
         self.assertIn("猫狗-分类_s.dvo", value["fixtures"])
 
     def test_main_rejects_report_outside_system_temp(self):
-        outside = Path(__file__).resolve().with_name("forbidden-report.json")
-        try:
+        outside = self.root / "forbidden-report.json"
+        with patch.object(runner.tempfile, "gettempdir", return_value=str(self.root / "allowed")), \
+                patch.object(runner.subprocess, "run") as process:
             code = runner.main([
                 "--c-exe", str(self.c_exe), "--cpp-exe", str(self.cpp_exe),
                 "--c-mask-test-exe", str(self.c_mask_test_exe),
@@ -420,9 +427,7 @@ class QtDemoRegressionRunnerTest(unittest.TestCase):
             ])
             self.assertEqual(2, code)
             self.assertFalse(outside.exists())
-        finally:
-            if outside.exists():
-                outside.unlink()
+        process.assert_not_called()
 
 
 if __name__ == "__main__":

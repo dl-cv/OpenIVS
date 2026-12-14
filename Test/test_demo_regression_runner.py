@@ -1,6 +1,7 @@
 """验证 C++ Qt 主 Demo 专用回归脚本。"""
 
 import argparse
+import hashlib
 import json
 import sys
 import tempfile
@@ -84,7 +85,7 @@ class DemoRegressionRunnerTest(unittest.TestCase):
             report = runner.run_regression(self._args())
         self.assertTrue(report["passed"])
         self.assertEqual(0, report["exit_code"])
-        self.assertEqual(runner._sha256(self.dll), report["dll_sha256"])
+        self.assertEqual(hashlib.sha256(self.dll.read_bytes()).hexdigest(), report["dll_sha256"])
         self.assertNotIn(str(self.root), json.dumps(report, ensure_ascii=False))
 
     def test_complete_json_still_fails_after_crash(self):

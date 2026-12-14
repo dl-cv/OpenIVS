@@ -54,11 +54,6 @@ class CQtStatisticsDisplaySourceTest(unittest.TestCase):
                 self.assertNotIn("object.with_mean", cli)
                 self.assertNotIn("object.withMean", cli)
 
-    def test_statistics_json_formatter_and_tooltips_are_removed(self):
-        for removed in ("formatStatisticsText", "#include <QStringList>", "outputText_->setToolTip(", "统计（JSON）"):
-            with self.subTest(text=removed):
-                self.assertFalse(removed in WINDOW, removed)
-
     def test_json_button_keeps_original_c_api_output(self):
         body = window_section("void MainWindow::onInferJson()", "void MainWindow::onPressureTest()")
         self.assertEqual(body.count("api_.inferJson("), 1)

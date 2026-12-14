@@ -11,12 +11,17 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_desktop_project_regression as runner
 
+FIXED_CASES = {
+    "classification": ("狗", 0.9951171875),
+    "segmentation": ("气球", 0.9892578125),
+}
+
 
 class DesktopRegressionTest(unittest.TestCase):
     def payload(self):
         return {"passed": True, "cases": [
-            {"name": name, "passed": True, "count": 1, "categories": [case[2]], "scores": [case[3]], "release_check_passed": True, "render_check_passed": True}
-            for name, case in runner.CASES.items()
+            {"name": name, "passed": True, "count": 1, "categories": [case[0]], "scores": [case[1]], "release_check_passed": True, "render_check_passed": True}
+            for name, case in FIXED_CASES.items()
         ]}
 
     def run_case(self, payload, code=0, screenshot="valid"):
@@ -25,7 +30,7 @@ class DesktopRegressionTest(unittest.TestCase):
             def execute(command, directory, work, timeout):
                 work.mkdir(parents=True)
                 (work / "result.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-                for name in runner.CASES:
+                for name in FIXED_CASES:
                     image = work / (name + ".png")
                     pixels = Image.new("RGB", (50, 40))
                     if screenshot != "blank":
