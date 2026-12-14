@@ -25,7 +25,11 @@ def read_report(path):
     return {"parameters": report["parameters"], "sample_results": samples}, masks
 
 
-def field_differences(left, right, path="result"):
+def field_differences(left, right, path="result", tolerance=None):
+    # 导出文件默认精确比较。Qt 示例允许浮点误差，布尔值和整数仍需严格区分。
+    if (tolerance is not None and type(left) in (int, float) and type(right) in (int, float)
+            and (type(left) is float or type(right) is float) and abs(left - right) <= tolerance):
+        return []
     if type(left) is not type(right):
         return [path + ": 类型不同"]
     if isinstance(left, dict):
@@ -34,12 +38,12 @@ def field_differences(left, right, path="result"):
             if key not in left or key not in right:
                 differences.append(path + "." + key + ": 字段缺失")
             else:
-                differences.extend(field_differences(left[key], right[key], path + "." + key))
+                differences.extend(field_differences(left[key], right[key], path + "." + key, tolerance))
         return differences
     if isinstance(left, list):
         differences = [] if len(left) == len(right) else [path + ": 数量不同"]
         for index, (a, b) in enumerate(zip(left, right)):
-            differences.extend(field_differences(a, b, f"{path}[{index}]"))
+            differences.extend(field_differences(a, b, f"{path}[{index}]", tolerance))
         return differences
     return [] if left == right else [path + ": 数值不同"]
 

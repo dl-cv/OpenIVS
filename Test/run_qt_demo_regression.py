@@ -7,19 +7,22 @@ import hashlib
 import json
 import math
 import os
-import struct
+import re
 import subprocess
 import sys
 import tempfile
-import zlib
 from pathlib import Path
 from typing import Any
 
+from compare_export_results import field_differences
 from run_demo_regression import _sha256
+from run_desktop_project_regression import check_png
 
 CASES_PATH = Path(__file__).resolve().with_name("qt_demo_regression_cases.json")
 WRAPPER_DLL_NAME = "dlcv_infer_cpp.dll"
-REQUIRED_CASE_IDS = {"classification_dvt", "classification_dvo", "segmentation_dvt", "flow_dvst"}
+AOI_IMAGES = {"flow_dvst": "AOI-1.jpg", "flow_dvst_2": "AOI-2.jpg", "flow_dvst_3": "AOI-3.jpg"}
+AOI_MODEL = "AOI-元件提取_PLUS_s.dvst"
+REQUIRED_CASE_IDS = {"classification_dvt", "classification_dvo", "segmentation_dvt", *AOI_IMAGES}
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_END = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 SELFTEST_SIZE = (500, 400)
@@ -110,6 +113,24 @@ def _validate_config(value: Any) -> list[str]:
                 errors.append(f"{prefix}.expected.categories 数量错误")
             if isinstance(scores, list) and len(scores) != count:
                 errors.append(f"{prefix}.expected.scores 数量错误")
+            if "verified_input" in case:
+                source = case["verified_input"]
+                if (not isinstance(source, dict)
+                        or not all(re.fullmatch("[0-9a-f]{64}", str(source.get(f"{key}_sha256"))) for key in ("model", "image"))
+                        or not isinstance(source.get("scores"), list) or len(source["scores"]) != count
+                        or not all(_number(v) and 0 <= v <= 1 for v in source["scores"])):
+                    errors.append(f"{prefix}.verified_input 需要模型和图片摘要及对应分数")
+            if isinstance(case_id, str) and case_id in AOI_IMAGES:
+                if case.get("model") != AOI_MODEL or case.get("image") != AOI_IMAGES[case_id]:
+                    errors.append(f"{prefix} 元件提取模型和小图不对应")
+                ids, boxes = expected.get("category_ids"), expected.get("bboxes")
+                if not isinstance(ids, list) or len(ids) != count or any(type(v) is not int for v in ids):
+                    errors.append(f"{prefix}.expected.category_ids 错误")
+                if not isinstance(boxes, list) or len(boxes) != count or any(
+                    not isinstance(box, list) or len(box) != 4 or not all(map(_number, box))
+                    or min(box[2:]) <= 0 for box in boxes
+                ):
+                    errors.append(f"{prefix}.expected.bboxes 错误")
     if seen != REQUIRED_CASE_IDS:
         errors.append("固定测试清单缺少或增加了推理用例")
     return errors
@@ -205,7 +226,7 @@ def _summary(name: str, value: Any, expected: dict[str, Any], tolerance: float) 
     errors: list[str] = []
     count = value.get("count")
     if type(count) is not int or count != expected["count"]:
-        errors.append(f"{name}.count 与基准不符")
+        errors.append(f"{name}.count 与基准不符，实际 {count!r}，预期 {expected['count']}")
     if value.get("categories") != expected["categories"]:
         errors.append(f"{name}.categories 与基准不符")
     scores = value.get("scores")
@@ -214,16 +235,20 @@ def _summary(name: str, value: Any, expected: dict[str, Any], tolerance: float) 
     else:
         for index, (actual, baseline) in enumerate(zip(scores, expected["scores"])):
             if not _number(actual) or abs(actual - baseline) > tolerance:
-                errors.append(f"{name}.scores[{index}] 与基准不符")
+                errors.append(f"{name}.scores[{index}] 与基准不符，实际 {actual!r}，预期 {baseline}，容差 {tolerance}")
     if value.get("below_threshold") != []:
         errors.append(f"{name}.below_threshold 必须为空数组")
+    extras = value.get("extra_info")
+    if (not isinstance(extras, list) or len(extras) != count
+            or any(item is not None and not isinstance(item, dict) for item in extras)):
+        errors.append(f"{name}.extra_info 必须为每个目标提供对象或 null")
     return errors
 
 
 def _summary_view(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         return None
-    return {name: value.get(name) for name in ("count", "categories", "scores")}
+    return {name: value.get(name) for name in ("count", "categories", "scores", "extra_info")}
 
 
 def check_payload(demo: str, value: Any, case: dict[str, Any], threshold: float, tolerance: float) -> tuple[list[str], dict[str, Any] | None]:
@@ -243,8 +268,10 @@ def check_payload(demo: str, value: Any, case: dict[str, Any], threshold: float,
     for name in ("structured", "json"):
         errors.extend(_summary(name, value.get(name), case["expected"], tolerance))
     structured, json_value = _summary_view(value.get("structured")), _summary_view(value.get("json"))
-    if structured != json_value:
-        errors.append("structured 与 json 的类别、分数或数量不一致")
+    if structured is not None and json_value is not None:
+        if any(structured[key] != json_value[key] for key in ("count", "categories", "scores")):
+            errors.append("structured 与 json 的类别、分数或数量不一致")
+        errors.extend(field_differences(structured["extra_info"], json_value["extra_info"], "extra_info", 1e-6))
     for name in ("consistent", "threshold_check_passed", "release_check_passed"):
         if value.get(name) is not True:
             errors.append(f"{name} 不为 true")
@@ -353,37 +380,15 @@ def _cli_cases(demo: str, exe: Path, cwd: Path, timeout: float, root: Path) -> l
 
 def _png_errors(path: Path) -> list[str]:
     try:
-        data = path.read_bytes()
+        with path.open("rb") as stream:
+            stream.seek(-len(PNG_END), os.SEEK_END)
+            if stream.read() != PNG_END:
+                raise ValueError("缺少 PNG 结束标记")
+        check_png(path, SELFTEST_SIZE)
     except FileNotFoundError:
         return ["mask 自测 PNG 未生成"]
-    except OSError:
-        return ["mask 自测 PNG 读取失败"]
-    if len(data) < 45 or not data.startswith(PNG_SIGNATURE):
-        return ["mask 自测产物不是有效非空 PNG"]
-    offset, chunks, image_data = 8, [], bytearray()
-    try:
-        while offset < len(data):
-            length = struct.unpack(">I", data[offset:offset + 4])[0]
-            kind = data[offset + 4:offset + 8]
-            payload = data[offset + 8:offset + 8 + length]
-            checksum = struct.unpack(">I", data[offset + 8 + length:offset + 12 + length])[0]
-            if len(kind) != 4 or len(payload) != length or zlib.crc32(kind + payload) & 0xFFFFFFFF != checksum:
-                raise ValueError
-            chunks.append((kind, payload))
-            if kind == b"IDAT":
-                image_data.extend(payload)
-            offset += 12 + length
-            if kind == b"IEND":
-                break
-        if offset != len(data) or not chunks or chunks[0][0] != b"IHDR" or len(chunks[0][1]) != 13 or chunks[-1][0] != b"IEND" or not image_data:
-            raise ValueError
-        width, height = struct.unpack(">II", chunks[0][1][:8])
-        if (width, height) != SELFTEST_SIZE:
-            return [f"mask 自测 PNG 尺寸错误：{width}x{height} != 500x400"]
-        if not zlib.decompress(bytes(image_data)):
-            raise ValueError
-    except (ValueError, struct.error, zlib.error):
-        return ["mask 自测产物不是有效非空 PNG"]
+    except (OSError, ValueError, SyntaxError) as exc:
+        return [f"mask 自测产物不是有效非空 PNG，{exc}"]
     return []
 
 def _mask_case(demo: str, exe: Path, cwd: Path, timeout: float, work: Path) -> dict[str, Any]:
@@ -404,9 +409,10 @@ def _comparisons(config: dict[str, Any], observed: dict[str, dict[str, dict[str,
         if left is None or right is None:
             errors.append("缺少可比较的 C 或 C++ 推理结果")
         else:
-            tolerance = case.get("score_tolerance", config["score_tolerance"])
+            tolerance = min(case.get("score_tolerance", config["score_tolerance"]), config["score_tolerance"])
             for name in ("structured", "json"):
                 a, b = left[name], right[name]
+                errors.extend(field_differences(a["extra_info"], b["extra_info"], f"{name}.extra_info", 1e-6))
                 if a["count"] != b["count"]:
                     errors.append(f"{name}.count 在两个 Demo 间不一致")
                 if a["categories"] != b["categories"]:
@@ -475,10 +481,18 @@ def _fixtures(config: dict[str, Any], root: Path) -> dict[str, Any]:
     return report
 
 
+def case_for_inputs(case, fixtures):
+    source = case.get("verified_input")
+    if source and all(fixtures[case[key]]["sha256"] == source[f"{key}_sha256"] for key in ("model", "image")):
+        return {**case, "expected": {**case["expected"], "scores": source["scores"]}}
+    return case
+
+
 def run_regression(args: argparse.Namespace, cases_path: Path = CASES_PATH) -> dict[str, Any]:
     config, config_errors = _load_config(cases_path)
     state, preflight_errors, can_launch = _preflight(args)
     paths = state["paths"]
+    fixtures = _fixtures(config, paths["model_root"]) if config is not None else {}
     cases: list[dict[str, Any]] = []
     observed: dict[str, dict[str, dict[str, Any]]] = {"c": {}, "cpp": {}}
     if config is not None and can_launch:
@@ -486,7 +500,8 @@ def run_regression(args: argparse.Namespace, cases_path: Path = CASES_PATH) -> d
             temp_root = Path(temp_name)
             for demo, exe in (("c", paths["c_exe"]), ("cpp", paths["cpp_exe"])):
                 cwd, demo_root = paths["core_dir"] or exe.parent, temp_root / demo
-                for case in config["inference_cases"]:
+                for original in config["inference_cases"]:
+                    case = case_for_inputs(original, fixtures)
                     result, summary = infer_case(demo, exe, cwd, paths["model_root"], case, config["threshold"], config["score_tolerance"], args.timeout, demo_root / case["id"])
                     cases.append(result)
                     if summary is not None:
@@ -510,7 +525,7 @@ def run_regression(args: argparse.Namespace, cases_path: Path = CASES_PATH) -> d
             "cpp_mask_test": {"sha256": state["hashes"]["cpp_mask_test_exe"]},
         },
         "specified_dll_sha256": state["hashes"]["dll"],
-        "fixtures": _fixtures(config, paths["model_root"]) if config is not None else {},
+        "fixtures": fixtures,
         "summary": {"case_total": len(cases), "case_passed": passed_cases, "case_failed": len(cases) - passed_cases, "comparison_total": len(comparisons), "comparison_passed": passed_comparisons, "comparison_failed": len(comparisons) - passed_comparisons},
         "cases": cases, "cross_demo_comparisons": comparisons, "errors": errors,
     }

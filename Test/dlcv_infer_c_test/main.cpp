@@ -835,10 +835,10 @@ static bool RunAllCompatibilityFlowChecks() {
     };
     const FlowCase cases[] = {
         {L"Y:\\测试模型\\AOI-元件提取_PLUS_s.dvst", L"Y:\\测试模型\\AOI-1.jpg"},
-        {L"Y:\\测试模型\\AOI-无CAD检测_PLUS_s.dvst", L"Y:\\测试模型\\AOI-测试.jpg"},
-        {L"Y:\\测试模型\\模型1-元件提取_PLUS_s.dvst", L"Y:\\测试模型\\AOI-测试.jpg"},
-        {L"Y:\\测试模型\\模型2-元件检测_PLUS_s.dvst", L"Y:\\测试模型\\AOI-测试.jpg"},
-        {L"Y:\\测试模型\\模型3-IC检测_PLUS_s.dvst", L"Y:\\测试模型\\AOI-测试.jpg"},
+        {L"Y:\\测试模型\\AOI-无CAD检测_PLUS_s.dvst", L"Y:\\测试模型\\AOI-3.jpg"},
+        {L"Y:\\测试模型\\模型1-元件提取_PLUS_s.dvst", L"Y:\\测试模型\\AOI-3.jpg"},
+        {L"Y:\\测试模型\\模型2-元件检测_PLUS_s.dvst", L"Y:\\测试模型\\AOI-3.jpg"},
+        {L"Y:\\测试模型\\模型3-IC检测_PLUS_s.dvst", L"Y:\\测试模型\\AOI-3.jpg"},
     };
 
     bool ok = true;

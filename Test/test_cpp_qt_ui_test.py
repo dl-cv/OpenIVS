@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from collections import Counter
+from pathlib import Path
 
+import run_aoi_regression as aoi
 
 EXE = MODEL = IMAGE = None
 
@@ -19,6 +20,14 @@ class QtUiTest(unittest.TestCase):
     def setUpClass(cls):
         if EXE is None:
             raise unittest.SkipTest("通过 --exe、--model、--image 指定实际验证材料")
+        config, errors = aoi.qt._load_config(aoi.qt.CASES_PATH)
+        if errors:
+            raise ValueError(errors)
+        cls.tolerance = config["score_tolerance"]
+        cls.case = next((c for c in config["inference_cases"]
+                         if c["id"] in aoi.qt.AOI_IMAGES and (c["model"], c["image"]) == (MODEL.name, IMAGE.name)), None)
+        if cls.case is None:
+            raise ValueError("界面验证需要元件提取模型及三张小图之一")
         qt_dir = os.environ.get("Qt6_DIR")
         if not qt_dir:
             raise RuntimeError("界面验证需要已配置的 Qt6_DIR 环境变量")
@@ -38,7 +47,7 @@ class QtUiTest(unittest.TestCase):
             env["QT_PLUGIN_PATH"] = str(self.qt_plugins)
             env["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(self.qt_plugins / "platforms")
             process = subprocess.run(command, cwd=directory, env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+                capture_output=True, timeout=90, check=False)
             self.assertEqual(process.returncode, expected_exit, process.stderr.decode("utf-8", "replace"))
             return json.loads(result_path.read_text(encoding="utf-8")) if result_path.exists() else None
 
@@ -59,11 +68,11 @@ class QtUiTest(unittest.TestCase):
     def test_aoi_summary(self):
         result = self.run_case(["--label-font-scale", "0.5"], 0)
         self.assertTrue(result["passed"])
-        self.assertEqual(result["object_count"], 10)
-        self.assertEqual(Counter(result["categories"]),
-            Counter({"字符90": 4, "二极管90": 5, "0402电阻90": 1}))
+        expected = self.case["expected"]
+        self.assertEqual(result["object_count"], expected["count"])
+        self.assertEqual(Counter(result["categories"]), Counter(expected["categories"]))
         self.assertAlmostEqual(result["label_font_scale"], 0.5)
-        self.assertIn("推理结果: 10个", result["result_text"])
+        self.assertIn(f"推理结果: {expected['count']}个", result["result_text"])
         self.assertGreater(result["input_width"], 0)
         self.assertGreater(result["input_height"], 0)
 
@@ -82,12 +91,14 @@ class QtUiTest(unittest.TestCase):
     def test_aoi_json_view(self):
         result = self.run_case(["--result-view", "json"], 0)
         self.assertTrue(result["passed"])
-        self.assertEqual(result["object_count"], 10)
+        self.assertEqual(result["object_count"], self.case["expected"]["count"])
         objects = result["result_json"]
-        self.assertEqual(len(objects), 10)
-        self.assertEqual(objects[0]["category_name"], "字符90")
-        self.assertEqual(objects[0]["bbox"], [221.0, 375.0, 33.0, 50.0])
         self.assertEqual(json.loads(result["result_text"]), objects)
+        for item in objects:
+            self.assertIs(item["with_mask"], False)
+            item.pop("mask", None)
+        comparison = aoi.compare_case(self.case, objects, self.tolerance)
+        self.assertTrue(comparison["equal"], comparison["differences"])
 
 
 if __name__ == "__main__":

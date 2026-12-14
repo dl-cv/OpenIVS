@@ -10,6 +10,18 @@ import numpy as np
 from verify_dpm import without_timings
 
 
+def validate_reports(manifest, reports, python_report):
+    assert manifest
+    expected_names = [case["name"] for case in manifest]
+    assert len(reports) == 2
+    for report in reports:
+        assert isinstance(report, list)
+        assert [item.get("name") for item in report] == expected_names
+    if python_report is not None:
+        assert isinstance(python_report, list)
+        assert [item.get("name") for item in python_report] == expected_names
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ('manifest', 'flow', 'cs-exe', 'cpp-exe', 'output'):
@@ -25,11 +37,13 @@ def main():
                         str(args.flow.resolve()), str(report)], check=True)
         reports.append(json.loads(report.read_text(encoding='utf-8-sig')))
     manifest = json.loads(args.manifest.read_text(encoding='utf-8-sig'))
-    python = json.loads(args.python_report.read_text(encoding='utf-8-sig')) if args.python_report else None
-    assert len(manifest) == len(reports[0]) == len(reports[1])
+    python = None
+    if args.python_report:
+        python = json.loads(args.python_report.read_text(encoding='utf-8-sig'))
+        assert isinstance(python, list)
+    validate_reports(manifest, reports, python)
     for index, (left, right) in enumerate(zip(*reports)):
         name = left['name']
-        assert name == right['name'] == manifest[index]['name']
         assert without_timings(left['local']) == without_timings(right['local']), name+' local'
         assert without_timings(left['flow']) == without_timings(right['flow']), name+' flow'
         for value in (left, right):
@@ -41,7 +55,6 @@ def main():
             assert a is not None and b is not None
             np.testing.assert_array_equal(a, b, err_msg=f'{name} attempt={attempt}')
         if python:
-            assert python[index]['name'] == name
             assert len(left['local']) == len(python[index]['local']), name+' python count'
             for cs, py in zip(left['local'], python[index]['local']):
                 assert cs['category_name'] == py['category_name']

@@ -126,9 +126,14 @@ class OpenCvDiagnosticsTest(unittest.TestCase):
         self.assert_success(self.validate((BRIDGE,)))
 
     def test_missing_runtime_uses_auto_matched_name(self):
-        self.add_opencv("4110")
+        self.add_opencv("4110", release=False)
         self.touch(self.binary / "opencv_world4110d.dll")
         self.assert_success(self.validate(RUNTIME_PROJECTS, "Debug", "ValidateOpenCvRuntime"))
+        output = self.assert_diagnostics(
+            self.validate(RUNTIME_PROJECTS, "Release", "ValidateOpenCvRuntime"),
+            RUNTIME_PROJECTS, "opencv_world4110.dll",
+        )
+        self.assertIn("opencv_world4110d.dll", output)
         self.touch(self.binary / "opencv_world4110.dll")
         self.assert_success(self.validate(RUNTIME_PROJECTS, "Release", "ValidateOpenCvRuntime"))
 

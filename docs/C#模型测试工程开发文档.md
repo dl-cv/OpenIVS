@@ -66,7 +66,7 @@
 
 ## 3. 默认固定模型回归用例
 
-- `测试-无监督检测_PLUS_s.dvt` -> `1786969663716.jpg`
+- `无监督检测_PLUS_s.dvt` -> `无监督-NG1.png`，另一组材料为 `测试-无监督检测_PLUS_s.dvt` 和 `1786969663716.jpg`
 - `猫狗-分类_PLUS_s.dvt` -> `猫狗-狗.jpg`
 - `猫狗-分类_PLUS_v.dvt` -> `猫狗-狗.jpg`
 - `气球-大模型_PLUS_s.dvt` -> `气球.jpg`
@@ -74,10 +74,12 @@
 - `气球-语义分割_PLUS_s.dvt` -> `气球.jpg`
 - `手机屏幕-实例分割_PLUS_s.dvt` -> `手机屏幕.jpg`
 - `引脚定位-目标检测_PLUS_s.dvt` -> `引脚定位-目标检测.jpg`
-- `AOI-旋转框检测_PLUS_s.dvt` -> `AOI-测试.jpg`
+- `AOI-旋转框检测_PLUS_s.dvt` -> `AOI-旋转框测试.jpg`
 - `文字-OCR_PLUS_s.dvt` -> `OCR-472.jpg`
 
 模型与图片从 `Y:\测试模型` 读取。模型或图片缺失时用例失败。
+
+无监督、气球大模型、气球实例分割、手机屏幕和旋转框各保留两组参考结果。模型与图片的 SHA-256 均匹配时选择对应实测记录，其他输入按原有记录检查。更换模型、图片或批次时单独核实来源和参考结果。
 
 每个用例依次校验样本数量、结果数量、`category_id`、`category_name`、`with_bbox`、`with_mask`、`with_angle`、score、bbox、area、angle 和 mask。数值容差如下：
 

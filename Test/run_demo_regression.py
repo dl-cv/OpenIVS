@@ -12,8 +12,9 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
 THRESHOLD = "0.5"
-SIGNALS = ("consistent", "inspection_consistent", "threshold_check_passed", "mean_check_passed")
+SIGNALS = ("consistent", "inspection_consistent", "threshold_check_passed", "release_check_passed")
 
 
 def _sha256(path: Path) -> str:
@@ -28,7 +29,7 @@ def _check_summary(name: str, value: Any, count: int, category: str, score: floa
         return [f"{name} 结果缺失或类型错误"]
     errors = []
     actual_count = value.get("count")
-    if isinstance(actual_count, bool) or actual_count != count:
+    if type(actual_count) is not int or actual_count != count:
         errors.append(f"{name}.count 与基准不符")
     if value.get("categories") != [category] * count:
         errors.append(f"{name}.categories 与基准不符")
@@ -45,6 +46,8 @@ def _check_result(value: Any, count: int, category: str, score: float) -> list[s
     if not isinstance(value, dict):
         return ["推理 JSON 顶层类型错误"]
     errors = []
+    if "error" in value:
+        errors.append("推理 JSON 包含 error 字段")
     for name in ("structured", "json"):
         errors.extend(_check_summary(name, value.get(name), count, category, score))
     errors.extend(f"{name} 不为 true" for name in SIGNALS if value.get(name) is not True)

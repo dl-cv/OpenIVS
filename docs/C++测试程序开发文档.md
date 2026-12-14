@@ -99,7 +99,7 @@ python Test/run_qt_demo_regression.py --c-exe <C_Demo.exe> --cpp-exe <CPP_Demo.e
 ```
 
 - 核对 EXE 所在目录的包装 DLL 与指定构建 DLL 的 SHA-256。
-- 运行普通分类 DVT/DVO、分割 DVT 和流程 DVST，分别读取结构化和 JSON 结果，检查固定数量、类别、分数及两条路径一致性；固定分数容差为 `1e-6`。
+- 运行普通分类 DVT、DVO、分割 DVT 和元件提取 DVST 的三张小图。检查结构化和 JSON 结果的数量、类别、分数及扩展信息。猫狗 DVO 与气球分割 DVT 根据模型和图片 SHA-256 选择分数记录。固定分数容差为 `1e-6`。
 - 检查帮助、缺少参数、阈值错误、缺少文件、拒绝 dvsp 和防止输出覆盖输入。
 - `infer` 清理模型后连续释放仍须成功；结果中的 `release_check_passed` 记录该检查。C++ 检查本地编号清理，C 检查释放返回码及释放后信息接口拒绝旧编号。
 - 两个独立 Mask 测试分别执行真实绘制控件的掩码像素断言，检查退出码和 500 × 400 PNG；报告记录测试 EXE 的 SHA-256。旧自测命令传给 Demo 时返回参数错误。PNG 只保存在系统临时目录。

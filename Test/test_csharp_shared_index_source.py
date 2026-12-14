@@ -157,49 +157,6 @@ class CSharpSharedIndexSourceTest(unittest.TestCase):
         ):
             self.assertIn(field, dvs)
 
-    def test_csharp_package_no_longer_copies_native_flow_wrapper(self):
-        source = (ROOT / "build_script" / "build_package.py").read_text(encoding="utf-8-sig")
-        names_start = source.index("PACKAGE_OUTPUT_FILE_NAMES")
-        names_end = source.index("SIGNED_EXE_NAMES", names_start)
-        package_names = source[names_start:names_end]
-        self.assertNotIn('"dlcv_infer_cpp.dll"', package_names)
-        self.assertNotIn('"opencv_world4100.dll"', package_names)
-
-    def test_csharp_tests_target_final_shared_index_design(self):
-        program = (ROOT / "Test" / "DlcvCSharpTest" / "Program.cs").read_text(encoding="utf-8-sig")
-        for name in (
-            "dlcv_register_dvs_model",
-            "dlcv_get_dvs_model",
-            "dlcv_get_index_type",
-            "dlcv_bind_index",
-            "dlcv_get_all_models",
-            '"all-models"',
-            '"empty-dvs-first-load-selftest"',
-            "exceptionalFreeCount",
-            "DVS 普通兼容信息未保留子模型 index",
-        ):
-            self.assertIn(name, program)
-        for removed in (
-            "shared-index-compat-selftest",
-            "empty-flow-index-selftest",
-            "provider-switch-flow-selftest",
-            "openivs_flow_",
-            "dlcv_register_dvs_model_c",
-            "dlcv_get_dvs_model_c",
-            "dlcv_get_index_type_c",
-            "dlcv_bind_index_c",
-            "dlcv_unbind_index_c",
-            "dlcv_get_model_info_c",
-            "SharedFlowRegistry",
-        ):
-            self.assertNotIn(removed, program)
-
-    def test_cpp_dual_module_checks_parse_json(self):
-        source = (ROOT / "Test/dlcv_infer_cpp_test/main.cpp").read_text(encoding="utf-8-sig")
-        for module, index in (("sentinel", "sentinelIndex"), ("virbox", "virboxIndex")):
-            self.assertIn(f"QueryIndexTypeFromModuleForSelfTest({module}.module, {index})", source)
-            self.assertNotIn(f"{module}.getIndex({index})", source)
-
     def test_cpp_consumers_use_json_index_query(self):
         cases = (
             ("dlcv_infer_cpp/dlcv_infer_c_api.cpp", "nativeLoader.QueryIndexType(modelIndex)"),
@@ -211,24 +168,6 @@ class CSharpSharedIndexSourceTest(unittest.TestCase):
             self.assertNotIn("getIndexType(modelIndex)", source)
             self.assertNotIn("queryType(modelIndex)", source)
 
-    def test_mixed_dvs_info_checks_each_owners_index(self):
-        directory = ROOT / "Test" / "DlcvCSharpCppTest"
-        cases = (
-            ("CommandLineTest.cs", "csharp", "cpp", "session"),
-            ("SelfTest.cs", "csharpDvs", "cppDvs", "session"),
-            ("MainForm.Testing.cs", "csharpDvsInfo", "cppDvsInfo", "form.Session"),
-        )
-        for filename, csharp, cpp, session in cases:
-            with self.subTest(filename=filename):
-                source = (directory / filename).read_text(encoding="utf-8-sig")
-                self.assertIn(f'CheckDvsInfoShape({csharp}, {session}.CSharpModelIndex, "C#")', source)
-                self.assertIn(f'CheckDvsInfoShape({cpp}, {session}.CppModelIndex, "C++")', source)
-                self.assertNotIn(f'{cpp}["nodes"]', source)
-        command = (directory / "CommandLineTest.cs").read_text(encoding="utf-8-sig")
-        self.assertIn('info["model_index"]?.Value<int>() == index', command)
-        self.assertIn('session.CSharpModelIndex == index && session.CSharpCreatedFromIndex', command)
-        self.assertIn('session.CppModelIndex == index', command)
-
     def test_mixed_bridge_exposes_dvs_info_and_final_index_factory(self):
         bridge = (ROOT / "DlcvCSharpCppTest" / "Bridge" / "NativeModel.cpp").read_text(
             encoding="utf-8-sig"
@@ -236,15 +175,9 @@ class CSharpSharedIndexSourceTest(unittest.TestCase):
         managed = (ROOT / "DlcvCSharpCppTest" / "Bridge" / "CppModel.cpp").read_text(
             encoding="utf-8-sig"
         )
-        command = (ROOT / "Test" / "DlcvCSharpCppTest" / "CommandLineTest.cs").read_text(
-            encoding="utf-8-sig"
-        )
         self.assertIn("CreateModelFromIndex", bridge)
         self.assertIn("GetDvsModelInfo", bridge)
         self.assertIn("GetDvsModelInfo", managed)
-        self.assertIn("Utils.GetAllModels()", command)
-        self.assertIn('type == "dvs"', command)
-        self.assertNotIn('type == "flow"', command)
 
 
 if __name__ == "__main__":

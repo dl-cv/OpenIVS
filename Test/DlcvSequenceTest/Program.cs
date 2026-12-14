@@ -162,7 +162,12 @@ namespace DlcvSequenceTest
         {
             for (var count = 1; count <= 6; count++)
                 GraphValidator.Validate(BuildPipelineGraph(count));
-            Assert(true, "1到6相机图全部通过校验");
+
+            var missingCameraGraph = BuildPipelineGraph(6);
+            missingCameraGraph.Resources.Items.RemoveAll(item => item.Type == "camera" && item.Id == "CAM_F");
+            var issues = GraphValidator.CollectIssues(missingCameraGraph);
+            Assert(issues.Any(issue => issue.NodeId == "nodes[wait_F].props.camera_id" && issue.Prop == "ref"),
+                "缺少 CAM_F 相机资源时应报告 wait_F.camera_id 引用错误");
         }
 
         private static void TestCSharpResultDrivesNgOverlay()

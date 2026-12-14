@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import argparse
 import ctypes as C
-from ctypes import wintypes as W
-from datetime import datetime, timezone
 import importlib.metadata as importlib_metadata
 import json
 import os
-from pathlib import Path
 import secrets
 import subprocess
 import sys
 import time
+from ctypes import wintypes as W
+from datetime import datetime, timezone
+from pathlib import Path
 
 DESKTOP_ACCESS = 0x0001 | 0x0002 | 0x0040 | 0x0080
 CREATE_SUSPENDED = 0x00000004
@@ -99,7 +99,7 @@ def check_package_layout(pkg_dir: Path, required_files: tuple[str, ...], pkg_lab
     leaked = [
         str(p.relative_to(pkg_dir))
         for p in pkg_dir.rglob("*")
-        if p.is_file() and p.suffix.lower() in (".py", ".pyc")
+        if p.is_file() and p.suffix.lower() in (".py", ".pyw", ".pyc", ".pyo")
     ]
     if leaked:
         raise RuntimeError(f"{pkg_label} 不应包含 Python 源码或字节码：{leaked}")
