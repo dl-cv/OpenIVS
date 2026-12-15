@@ -827,6 +827,8 @@ ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, cons
 }
 
 ModuleIO OcrModelModule::Process(const std::vector<ModuleImage>& imageList, const Json& resultList) {
+    const bool characterMode = _baseInferParams.value("character_mode", false);
+    if (characterMode && imageList.empty()) return ModuleIO{};
     if (imageList.empty()) {
         return ModuleIO{ {}, (resultList.is_array() && !resultList.empty()) ? resultList : Json::array() };
     }
@@ -839,15 +841,20 @@ ModuleIO OcrModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     }
 
     ModuleIO baseIo = DetModelModule::Process(inferImages, resultList);
-    const bool characterMode = _baseInferParams.value("character_mode", false);
-    EnsureBboxForAllSamples(characterMode ? imageList : baseIo.ImageList, baseIo.ResultList, characterMode);
-
+    if (!characterMode) EnsureBboxForAllSamples(baseIo.ImageList, baseIo.ResultList);
     if (useAffineImage) {
-        const size_t count = std::min(baseIo.ImageList.size(), imageList.size());
-        for (size_t i = 0; i < count; i++) baseIo.ImageList[i] = imageList[i];
+        // 检测模块跳过空图，按有效输入顺序恢复对应的原区域。
+        size_t out = 0;
+        for (size_t i = 0; i < inferImages.size(); ++i) {
+            if (!inferImages[i].ImageObject.empty()) baseIo.ImageList.at(out++) = imageList[i];
+        }
+    }
+    if (characterMode) {
+        EnsureBboxForAllSamples(baseIo.ImageList, baseIo.ResultList, true);
+        return baseIo;
     }
 
-    if (!characterMode && resultList.is_array() && !resultList.empty()) {
+    if (resultList.is_array() && !resultList.empty()) {
         FlowResultLookup ocrLookup = LookupResults(baseIo.ResultList, baseIo.ImageList, false, true);
         Json overlaidResults = Json::array();
         int fallbackIdx = 0;

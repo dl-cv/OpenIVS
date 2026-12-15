@@ -78,7 +78,9 @@ namespace DlcvCSharpTest
             }
             options["character_mode"] = true;
             expected["character_mode"] = true;
-            var ocr = (JObject)method.Invoke(new OCRModel(6, properties: options), null);
+            var ocrModel = new OCRModel(6, properties: options);
+            if (ocrModel.Process(null, new JArray(new JObject())).ResultList.Count != 0) return 1;
+            var ocr = (JObject)method.Invoke(ocrModel, null);
             if (!JToken.DeepEquals(ocr, expected)) return 1;
 
             Type cliType = Assembly.LoadFrom(ResolveDemoAssemblyPath()).GetType("DlcvDemo.CliRunner", true);

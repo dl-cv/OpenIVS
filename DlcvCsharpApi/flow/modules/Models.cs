@@ -782,7 +782,7 @@ namespace DlcvModules
             var sourceImages = imageList ?? new List<ModuleImage>();
             if (sourceImages.Count == 0)
             {
-                return new ModuleIO(new List<ModuleImage>(), CloneResultList(resultList));
+                return new ModuleIO(new List<ModuleImage>(), CharacterMode ? new JArray() : CloneResultList(resultList));
             }
             var inferImages = sourceImages;
             Dictionary<ModuleImage, ModuleImage> sourceByInferImage = null;
