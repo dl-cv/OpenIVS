@@ -282,7 +282,7 @@ public:
 };
 
 /// <summary>
-/// OCR 模型：复用 det 骨架，并确保 bbox 至少覆盖整图（对齐 C# OCRModel）。
+/// OCR 模型：默认整串输出，逐字符模式保留解码顺序。
 /// </summary>
 class OcrModelModule : public DetModelModule {
 private:
@@ -290,6 +290,7 @@ private:
 
     void RefreshOcrProperties() {
         _useAffineImage = ReadBool("use_affine_img", true);
+        if (_baseInferParams.contains("character_mode")) _baseInferParams["character_mode"] = ReadBool("character_mode", false);
     }
 
 public:
