@@ -516,53 +516,40 @@ namespace DlcvModules
 			}
 		}
 
+		// 节点的资源、图像和批次由流程管理。with_mask 只控制最终输出。
+		private static readonly HashSet<string> FlowProperties = new HashSet<string>(StringComparer.Ordinal)
+		{
+			"model_path", "model_path_original", "model_index", "model_name", "model_buffer_key",
+			"model_bytes", "model_data", "device_id", "rpc_mode", "use_affine_img", "frontend_preview",
+			"img", "ref_img_path", "image", "results", "node_id", "max_shape", "max_batch_size", "batch_size",
+			"with_mask"
+		};
+
 		private JObject BuildInferParams()
 		{
 			var p = new JObject();
-			TryAddParam(p, "threshold");
-			// 省略参数会启用 SDK 模型内阈值；分类默认显式关闭分数过滤。
-			if (this is ClsModel && p["threshold"] == null) p["threshold"] = 0.0;
-			TryAddParam(p, "iou_threshold");
-			TryAddParam(p, "top_k");
-			TryAddParam(p, "return_polygon");
-			TryAddParam(p, "epsilon");
-			TryAddParam(p, "batch_size");
-			return p;
-		}
-
-		private void TryAddParam(JObject p, string key)
-		{
-			if (Properties != null && Properties.TryGetValue(key, out object v) && v != null)
+			if (Properties != null)
 			{
-				try
+				foreach (var pair in Properties)
 				{
-					// JSON 整数反序列化后通常为 Int64，保留数值类型传给底层推理库。
-					if (v is JToken token)
-					{
-						p[key] = token.DeepClone();
-					}
-					else if (v is bool ||
-						v is sbyte || v is byte || v is short || v is ushort ||
-						v is int || v is uint || v is long || v is ulong ||
-						v is float || v is double || v is decimal)
-					{
-						p[key] = JToken.FromObject(v);
-					}
-					else if (v is string)
-					{
-						// 优先识别整数，避免 top_k 等参数被转为浮点数。
-						if (long.TryParse((string)v, out long iv)) p[key] = iv;
-						else if (double.TryParse((string)v, out double dv)) p[key] = dv;
-						else if (bool.TryParse((string)v, out bool bv)) p[key] = bv;
-						else p[key] = (string)v;
-					}
-					else
-					{
-						p[key] = v.ToString();
-					}
+					if (pair.Key.StartsWith("_", StringComparison.Ordinal) || FlowProperties.Contains(pair.Key) || pair.Value == null) continue;
+					var value = pair.Value is JToken token ? token.DeepClone() : JToken.FromObject(pair.Value);
+					if (value.Type != JTokenType.Null) p[pair.Key] = value;
 				}
-				catch { }
 			}
+			// 只转换旧流程中允许写成字符串的字段，保留其他字符串（如 "001"）。
+			foreach (string key in new[] { "threshold", "iou_threshold", "epsilon" })
+			{
+				if (p[key]?.Type == JTokenType.String && double.TryParse((string)p[key],
+					System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double number))
+					p[key] = number;
+			}
+			if (p["top_k"]?.Type == JTokenType.String && int.TryParse((string)p["top_k"], out int topK)) p["top_k"] = topK;
+			if (p["return_polygon"]?.Type == JTokenType.String && bool.TryParse((string)p["return_polygon"], out bool polygon))
+				p["return_polygon"] = polygon;
+			if (this is ClsModel && p["threshold"] == null) p["threshold"] = 0.0;
+			if (this is OCRModel ocr && p["character_mode"] != null) p["character_mode"] = ocr.CharacterMode;
+			return p;
 		}
 	}
 
@@ -778,6 +765,8 @@ namespace DlcvModules
 	{
 		private readonly bool _useAffineImg;
 
+		internal bool CharacterMode => ReadBoolProperty("character_mode", false);
+
 		static OCRModel()
 		{
 			ModuleRegistry.Register("model/ocr", typeof(OCRModel));
@@ -793,7 +782,7 @@ namespace DlcvModules
             var sourceImages = imageList ?? new List<ModuleImage>();
             if (sourceImages.Count == 0)
             {
-                return new ModuleIO(new List<ModuleImage>(), CloneResultList(resultList));
+                return new ModuleIO(new List<ModuleImage>(), CharacterMode ? new JArray() : CloneResultList(resultList));
             }
             var inferImages = sourceImages;
             Dictionary<ModuleImage, ModuleImage> sourceByInferImage = null;
@@ -830,6 +819,7 @@ namespace DlcvModules
             var baseIo = base.Process(inferImages, resultList);
             var imagesOut = baseIo != null ? (baseIo.ImageList ?? new List<ModuleImage>()) : new List<ModuleImage>();
             var resultsOut = baseIo != null ? (baseIo.ResultList ?? new JArray()) : new JArray();
+            bool characterMode = CharacterMode;
 
             int n = Math.Min(resultsOut.Count, imagesOut.Count);
             for (int i = 0; i < n; i++)
@@ -839,14 +829,27 @@ namespace DlcvModules
                 var samples = entry["sample_results"] as JArray;
                 if (samples == null) continue;
 
-                var imgMat = imagesOut[i] != null ? imagesOut[i].ImageObject : null;
+                var source = imagesOut[i];
+                if (characterMode && source != null && sourceByInferImage != null &&
+                    sourceByInferImage.TryGetValue(source, out var original)) source = original;
+                var imgMat = source?.ImageObject;
                 int iw = imgMat != null ? Math.Max(1, imgMat.Width) : 1;
                 int ih = imgMat != null ? Math.Max(1, imgMat.Height) : 1;
 
+                int index = 0;
                 foreach (var s in samples)
                 {
                     var so = s as JObject;
                     if (so == null) continue;
+                    if (characterMode)
+                    {
+                        if (so.Value<bool?>("with_bbox") != true)
+                            throw new InvalidOperationException("OCR 逐字符输出需要支持 character_mode 的推理库");
+                        double width = (double)iw / samples.Count;
+                        so["bbox"] = new JArray(index++ * width, 0, width, ih);
+                        so["area"] = width * ih;
+                        continue;
+                    }
                     var bboxArr = so["bbox"] as JArray;
                     bool withBbox = so.Value<bool?>("with_bbox") ?? false;
                     bool validDims = false;
@@ -882,7 +885,7 @@ namespace DlcvModules
                 }
             }
 
-            if (resultList != null && resultList.Count > 0)
+            if (!characterMode && resultList != null && resultList.Count > 0)
             {
                 var ocrLookup = LookupResults(resultsOut, imagesOut, allowParent: true);
                 var overlaidResults = new JArray();

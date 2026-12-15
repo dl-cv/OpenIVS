@@ -64,6 +64,25 @@ namespace DlcvCSharpTest
                 return 1;
             }
 
+            var options = JObject.Parse(@"{
+                'labels':['001','X'], 'custom':{'limit':0,'normalize':false}, 'mode':'001',
+                'model_path':'sample.dvt', 'model_index':1, 'device_id':2, '_model_scope':'private',
+                'frontend_preview':{'enabled':true}, 'batch_size':8, 'img':'image', 'unset':null
+            }").ToObject<Dictionary<string, object>>();
+            var expected = JObject.Parse(@"{'labels':['001','X'],'custom':{'limit':0,'normalize':false},'mode':'001'}");
+            var actual = (JObject)method.Invoke(new DetModel(5, properties: options), null);
+            if (!JToken.DeepEquals(actual, expected))
+            {
+                Console.WriteLine("模型扩展参数或流程字段不正确: " + actual);
+                return 1;
+            }
+            options["character_mode"] = true;
+            expected["character_mode"] = true;
+            var ocrModel = new OCRModel(6, properties: options);
+            if (ocrModel.Process(null, new JArray(new JObject())).ResultList.Count != 0) return 1;
+            var ocr = (JObject)method.Invoke(ocrModel, null);
+            if (!JToken.DeepEquals(ocr, expected)) return 1;
+
             Type cliType = Assembly.LoadFrom(ResolveDemoAssemblyPath()).GetType("DlcvDemo.CliRunner", true);
             MethodInfo resolveThreshold = cliType.GetMethod("ResolveModelThreshold", BindingFlags.Static | BindingFlags.NonPublic);
             foreach (string taskType in new[] { "分类", "cls" })

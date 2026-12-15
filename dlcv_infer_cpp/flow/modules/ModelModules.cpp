@@ -7,6 +7,7 @@
 #include <shared_mutex>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "opencv2/imgproc.hpp"
@@ -309,26 +310,20 @@ void BaseModelModule::LoadModel() {
     _modelLease = ModelPool::Instance().Acquire(_modelPathUtf8, deviceId);
 }
 
-static void TryAddParam(Json& p, const Json& props, const std::string& key) {
-    if (!props.is_object() || !props.contains(key)) return;
-    const Json& v = props.at(key);
-    if (v.is_null()) return;
-
-    // 尽量保持类型：bool/int/double/string
-    if (v.is_boolean()) { p[key] = v.get<bool>(); return; }
-    if (v.is_number_integer()) { p[key] = v.get<long long>(); return; }
-    if (v.is_number()) { p[key] = v.get<double>(); return; }
-    if (v.is_string()) {
-        const std::string s = v.get<std::string>();
-        // 尝试数字/布尔解析，失败则作为字符串
-        if (s == "true" || s == "True" || s == "TRUE") { p[key] = true; return; }
-        if (s == "false" || s == "False" || s == "FALSE") { p[key] = false; return; }
-        try { size_t idx = 0; double dv = std::stod(s, &idx); if (idx == s.size()) { p[key] = dv; return; } } catch (...) {}
-        p[key] = s;
-        return;
+// 模型参数默认透传，移除流程资源、图像输入和由执行器计算的批次。
+static Json ModelInferParams(const Json& properties) {
+    Json params = Json::object();
+    if (!properties.is_object()) return params;
+    static const std::unordered_set<std::string> reserved = {
+        "model_path", "model_path_original", "model_index", "model_name", "model_buffer_key",
+        "model_bytes", "model_data", "device_id", "rpc_mode", "use_affine_img", "frontend_preview",
+        "img", "ref_img_path", "image", "results", "node_id", "max_shape", "max_batch_size", "batch_size"
+    };
+    for (auto it = properties.begin(); it != properties.end(); ++it) {
+        if (it.value().is_null() || it.key().rfind("_", 0) == 0 || reserved.count(it.key())) continue;
+        params[it.key()] = it.value();
     }
-    // 兜底：直接塞入 JSON
-    p[key] = v;
+    return params;
 }
 
 static Json ConvertToLocalSamples(
@@ -556,17 +551,16 @@ int BaseModelModule::ResolveEffectiveBatchLimit() const {
 }
 
 void DetModelModule::RefreshDetProperties(bool isClsModel) {
-    Json p = Json::object();
-    TryAddParam(p, this->Properties, "threshold");
-    // 分类未配置阈值时关闭 SDK 分数过滤，避免最高分类被模型内阈值清空。
+    Json p = ModelInferParams(Properties);
+    // 旧流程允许将数值和开关存为字符串。新参数保留原始 JSON 类型。
+    for (const auto* key : {"threshold", "iou_threshold", "epsilon"}) {
+        if (p.contains(key) && p.at(key).is_string()) p[key] = ReadDouble(key, 0.0);
+    }
+    if (p.contains("top_k") && p.at("top_k").is_string()) p["top_k"] = ReadInt("top_k", 1);
+    if (p.contains("return_polygon")) p["return_polygon"] = ReadBool("return_polygon", false);
     if (isClsModel && !p.contains("threshold")) p["threshold"] = 0.0;
-    TryAddParam(p, this->Properties, "iou_threshold");
-    TryAddParam(p, this->Properties, "top_k");
-    TryAddParam(p, this->Properties, "with_mask");
-    TryAddParam(p, this->Properties, "return_polygon");
-    TryAddParam(p, this->Properties, "epsilon");
-    TryAddParam(p, this->Properties, "batch_size");
-    _includeMask = p.value("with_mask", true);
+    _includeMask = ReadBool("with_mask", true);
+    if (p.contains("with_mask")) p["with_mask"] = _includeMask;
     _baseInferParams = std::move(p);
     _cachedInferParams = Json::object();
     _cachedInferParamsBatch = -1;
@@ -730,7 +724,7 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     return ModuleIO(std::move(outImages), std::move(outResults), Json::array());
 }
 
-static void EnsureBboxForAllSamples(std::vector<ModuleImage>& imagesOut, Json& resultsOut) {
+static void EnsureBboxForAllSamples(const std::vector<ModuleImage>& imagesOut, Json& resultsOut, bool characterMode = false) {
     if (!resultsOut.is_array()) return;
     const size_t n = std::min(resultsOut.size(), imagesOut.size());
     for (size_t i = 0; i < n; i++) {
@@ -743,9 +737,20 @@ static void EnsureBboxForAllSamples(std::vector<ModuleImage>& imagesOut, Json& r
         const int iw = imgMat.empty() ? 1 : std::max(1, imgMat.cols);
         const int ih = imgMat.empty() ? 1 : std::max(1, imgMat.rows);
 
+        size_t index = 0;
         for (auto& s : samples) {
             if (!s.is_object()) continue;
             Json& so = s;
+            if (characterMode) {
+                if (!so.value("with_bbox", false)) {
+                    throw std::runtime_error("OCR character_mode requires an inference engine with character boxes");
+                }
+                // 拉直图与原 ROI 尺寸可能不同，字符框按原 ROI 回投。
+                const double width = static_cast<double>(iw) / samples.size();
+                so["bbox"] = Json::array({ index++ * width, 0, width, ih });
+                so["area"] = width * ih;
+                continue;
+            }
             bool withBbox = false;
             try { withBbox = so.contains("with_bbox") ? so["with_bbox"].get<bool>() : false; } catch (...) { withBbox = false; }
             bool validDims = false;
@@ -822,6 +827,8 @@ ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, cons
 }
 
 ModuleIO OcrModelModule::Process(const std::vector<ModuleImage>& imageList, const Json& resultList) {
+    const bool characterMode = _baseInferParams.value("character_mode", false);
+    if (characterMode && imageList.empty()) return ModuleIO{};
     if (imageList.empty()) {
         return ModuleIO{ {}, (resultList.is_array() && !resultList.empty()) ? resultList : Json::array() };
     }
@@ -834,11 +841,17 @@ ModuleIO OcrModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     }
 
     ModuleIO baseIo = DetModelModule::Process(inferImages, resultList);
-    EnsureBboxForAllSamples(baseIo.ImageList, baseIo.ResultList);
-
+    if (!characterMode) EnsureBboxForAllSamples(baseIo.ImageList, baseIo.ResultList);
     if (useAffineImage) {
-        const size_t count = std::min(baseIo.ImageList.size(), imageList.size());
-        for (size_t i = 0; i < count; i++) baseIo.ImageList[i] = imageList[i];
+        // 检测模块跳过空图，按有效输入顺序恢复对应的原区域。
+        size_t out = 0;
+        for (size_t i = 0; i < inferImages.size(); ++i) {
+            if (!inferImages[i].ImageObject.empty()) baseIo.ImageList.at(out++) = imageList[i];
+        }
+    }
+    if (characterMode) {
+        EnsureBboxForAllSamples(baseIo.ImageList, baseIo.ResultList, true);
+        return baseIo;
     }
 
     if (resultList.is_array() && !resultList.empty()) {
