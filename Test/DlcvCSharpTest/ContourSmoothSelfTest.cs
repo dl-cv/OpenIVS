@@ -26,6 +26,25 @@ namespace DlcvCSharpTest
                 Require(ModuleRegistry.Get("features/contour_smooth") == typeof(ContourSmooth),
                     "features/contour_smooth 别名未注册");
 
+            using (var pixels = new Mat(160, 160, MatType.CV_8UC3, Scalar.Black))
+            {
+                var image = new ModuleImage(pixels, pixels, new TransformationState(160, 160), 0);
+                var ring = JArray.Parse("[[50,30],[100,30],[120,50],[120,100],[100,120],[50,120],[30,100],[30,50]]");
+                var entry = new JObject {
+                    ["type"] = "local", ["index"] = 0, ["origin_index"] = 0,
+                    ["sample_results"] = new JArray {
+                        new JObject { ["category_name"] = "8边形", ["polygon"] = ring },
+                        new JObject { ["category_name"] = "other", ["polygon"] = ring }
+                    }
+                };
+                var fit = new ShapeFit(1, context: new ExecutionContext());
+                var io = fit.Process(new List<ModuleImage> { image }, new JArray { entry });
+                var results = io.ResultList[0]["sample_results"];
+                Require(((JArray)results[0]["polygon"]).Count == 8 && results[0]["area"].Value<double>() == 7300,
+                    "八边形面积或顶点错误");
+                Require(results[1]["area"] == null, "未映射类别被修改");
+            }
+
             // 1. 带孔洞与局部凸起的掩码平滑测试
             using (var mask = new Mat(160, 160, MatType.CV_8UC1, Scalar.Black))
             using (var imgMat = new Mat(240, 240, MatType.CV_8UC3, Scalar.Black))
