@@ -211,7 +211,7 @@ namespace DlcvModules
             return outItems;
         }
 
-        private static bool SafeDouble(JToken token, out double value)
+        protected static bool SafeDouble(JToken token, out double value)
         {
             value = 0.0;
             if (token == null || token.Type == JTokenType.Null || token.Type == JTokenType.Boolean) return false;
@@ -270,10 +270,10 @@ namespace DlcvModules
             return 127;
         }
 
-        private HashSet<string> ParseTargetCategories()
+        protected HashSet<string> ParseTargetCategories(string key = "target_categories")
         {
             var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (Properties == null || !Properties.TryGetValue("target_categories", out object raw) || raw == null)
+            if (Properties == null || !Properties.TryGetValue(key, out object raw) || raw == null)
                 return set;
 
             if (raw is string str)
@@ -296,7 +296,7 @@ namespace DlcvModules
             return set;
         }
 
-        private static bool TryParseRing(JToken token, out List<Point2d> ring)
+        protected static bool TryParseRing(JToken token, out List<Point2d> ring)
         {
             ring = null;
             if (!(token is JArray arr) || arr.Count < 3) return false;
@@ -323,7 +323,7 @@ namespace DlcvModules
             return true;
         }
 
-        private static JArray RingToJson(IReadOnlyList<Point2d> ring)
+        protected static JArray RingToJson(IReadOnlyList<Point2d> ring)
         {
             var arr = new JArray();
             for (int i = 0; i < ring.Count; i++)
@@ -344,7 +344,7 @@ namespace DlcvModules
             return Math.Abs(Cv2.ContourArea(fpts));
         }
 
-        private static bool TryBboxToXyxy(JObject det, out double x1, out double y1, out double x2, out double y2)
+        protected static bool TryBboxToXyxy(JObject det, out double x1, out double y1, out double x2, out double y2)
         {
             x1 = y1 = x2 = y2 = 0.0;
             if (det == null || !(det["bbox"] is JArray bbox)) return false;

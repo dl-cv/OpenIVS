@@ -33,6 +33,24 @@ inline int RunContourSmoothSelfTest() {
         check(ModuleRegistry::Get("post_process/contour_smooth") != nullptr, "post_process/contour_smooth must be registered");
         check(ModuleRegistry::Get("features/contour_smooth") != nullptr, "features/contour_smooth alias must be registered");
 
+        {
+            auto factory = ModuleRegistry::Get("other/shape_fit");
+            check(factory && ModuleRegistry::Get("other/instance_crop"), "shape modules missing");
+            ExecutionContext ctx;
+            auto mod = factory(1, "ShapeFit", Json::object(), &ctx);
+            auto pixels = cv::Mat::zeros(160, 160, CV_8UC3);
+            ModuleImage image(pixels, pixels, TransformationState(160, 160), 0);
+            Json ring = {{50,30},{100,30},{120,50},{120,100},{100,120},{50,120},{30,100},{30,50}};
+            Json det = {{"category_name", u8"8边形"}, {"polygon", ring}};
+            Json other = {{"category_name", "other"}, {"polygon", ring}};
+            Json entry = {{"type", "local"}, {"index", 0}, {"origin_index", 0},
+                          {"sample_results", Json::array({det, other})}};
+            auto io = mod->Process({image}, Json::array({entry}));
+            const auto& results = io.ResultList.at(0).at("sample_results");
+            check(results.at(0).at("polygon").size() == 8 && results.at(0).at("area") == 7300, "octagon geometry");
+            check(results.at(1) == other, "unmapped category changed");
+        }
+
         // 1. 测试带凹坑/凸起的多边形与 mask_rle 同步平滑（含空洞保留）
         {
             cv::Mat mask = cv::Mat::zeros(160, 160, CV_8UC1);

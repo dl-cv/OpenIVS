@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -27,7 +28,7 @@ namespace flow {
 /// post_process/contour_smooth, features/contour_smooth
 /// 通用傅里叶轮廓平滑：按弧长均匀重采样并对闭合轮廓执行高斯窗一维复数傅里叶低通平滑，
 /// 统一支持多边形与掩码轮廓，并同步更新平滑后的 mask_rle、polygon/poly 与 bbox。
-class ContourSmoothModule final : public BaseModule {
+class ContourSmoothModule : public BaseModule {
 public:
     using BaseModule::BaseModule;
 
@@ -176,7 +177,7 @@ public:
         return outItems;
     }
 
-private:
+protected:
     static std::string SafeNormalize(const std::string& raw) {
         try { return category_block::Normalize(raw); }
         catch (...) {
@@ -219,10 +220,10 @@ private:
         return 127;
     }
 
-    std::unordered_set<std::string> ParseTargetCategories() const {
+    std::unordered_set<std::string> ParseTargetCategories(const char* key = "target_categories") const {
         std::unordered_set<std::string> out;
-        if (!Properties.is_object() || !Properties.contains("target_categories")) return out;
-        const Json& raw = Properties.at("target_categories");
+        if (!Properties.is_object() || !Properties.contains(key)) return out;
+        const Json& raw = Properties.at(key);
         if (raw.is_string()) {
             std::string text = raw.get<std::string>();
             size_t cnComma = 0;
@@ -567,6 +568,168 @@ private:
 
 DLCV_FLOW_REGISTER_MODULE("post_process/contour_smooth", ContourSmoothModule);
 DLCV_FLOW_REGISTER_MODULE("features/contour_smooth", ContourSmoothModule);
+
+// 与轮廓平滑共用类别解析和实例坐标转换。拟合成功时只输出矢量轮廓。
+class ShapeFitModule final : public ContourSmoothModule {
+    using Ring = std::vector<cv::Point2d>;
+    using Floats = std::vector<cv::Point2f>;
+
+    static Ring ReadRing(const Json& det) {
+        Ring ring;
+        if (det.contains("polygon") && ParseRing(det.at("polygon"), ring)) return ring;
+        if (det.contains("poly")) {
+            const auto& poly = det.at("poly");
+            if (ParseRing(poly.is_array() && poly.size() == 1 ? poly[0] : poly, ring)) return ring;
+        }
+        std::array<double, 4> box;
+        if (!det.contains("mask_rle") || !det.at("mask_rle").is_object() || !TryBboxToXyxy(det, box)) return {};
+        const auto mask = MaskInfoToMat(det.at("mask_rle"));
+        if (mask.empty()) return {};
+        std::vector<std::vector<cv::Point>> contours;
+        cv::findContours(mask > 127, contours, cv::RETR_LIST, cv::CHAIN_APPROX_NONE);
+        if (contours.size() != 1) return {};
+        ring.clear();
+        for (auto p : contours.front()) {
+            ring.emplace_back(box[0] + p.x * (box[2] - box[0]) / mask.cols,
+                              box[1] + p.y * (box[3] - box[1]) / mask.rows);
+        }
+        return ring;
+    }
+
+    static Ring Octagon(const Ring& points) {
+        // 八倍角加权估计主方向，去掉最外侧约 2% 的毛刺后求相邻支撑线交点。
+        cv::Point2d sum;
+        size_t step = std::max<size_t>(1, points.size() / 40);
+        for (size_t i = 0; i < points.size(); ++i) {
+            auto d = points[(i + step) % points.size()] - points[i];
+            double phase = 8 * std::atan2(d.y, d.x);
+            sum += cv::Point2d(std::cos(phase), std::sin(phase)) * cv::norm(d);
+        }
+        std::array<cv::Point2d, 8> normals;
+        std::array<double, 8> offsets;
+        std::vector<double> distances(points.size());
+        for (int i = 0; i < 8; ++i) {
+            double angle = std::atan2(sum.y, sum.x) / 8 + i * CV_PI / 4;
+            normals[i] = {std::cos(angle), std::sin(angle)};
+            std::transform(points.begin(), points.end(), distances.begin(),
+                           [&](auto p) { return p.dot(normals[i]); });
+            auto nth = distances.end() - 1 - points.size() / 50;
+            std::nth_element(distances.begin(), nth, distances.end());
+            offsets[i] = *nth;
+        }
+        Ring result;
+        for (int i = 0; i < 8; ++i) {
+            int j = (i + 1) % 8;
+            auto a = normals[i], b = normals[j];
+            cv::Point2d v((offsets[i] * b.y - offsets[j] * a.y) / a.cross(b),
+                          (offsets[j] * a.x - offsets[i] * b.x) / a.cross(b));
+            for (int k = 0; k < 8; ++k)
+                if (v.dot(normals[k]) > offsets[k] + 1e-5) return {};
+            result.push_back(v);
+        }
+        return result;
+    }
+
+    static Ring FitRing(const Ring& ring, const std::string& shape) {
+        if (ring.size() < (shape == "rectangle" ? 4u : shape == "octagon" ? 8u : 5u)) return {};
+        Floats points(ring.begin(), ring.end());
+        if (cv::contourArea(points) < 4) return {};
+        if (shape == "octagon") return Octagon(ring);
+        if (shape == "rectangle") {
+            cv::Point2f corners[4];
+            cv::minAreaRect(points).points(corners);
+            return Ring(corners, corners + 4);
+        }
+        auto ellipse = cv::fitEllipse(points);
+        double a = ellipse.size.width / 2, b = ellipse.size.height / 2;
+        if (shape == "circle") a = b = (a + b) / 2;
+        double angle = ellipse.angle * CV_PI / 180;
+        double c = std::cos(angle), s = std::sin(angle);
+        Ring result;
+        for (int i = 0; i < 64; ++i) {
+            double x = a * std::cos(i * CV_PI / 32), y = b * std::sin(i * CV_PI / 32);
+            result.emplace_back(ellipse.center.x + x * c - y * s, ellipse.center.y + x * s + y * c);
+        }
+        return result;
+    }
+
+    static bool Fit(Json& det, const std::string& shape, cv::Size size, double threshold) {
+        auto ring = ReadRing(det);
+        auto fit = FitRing(ring, shape);
+        if (fit.empty()) return false;
+        Floats vertices(fit.begin(), fit.end());
+        if (!cv::isContourConvex(vertices)) return false;
+        cv::Point2d low = fit.front(), high = fit.front();
+        for (auto p : fit) {
+            if (!std::isfinite(p.x) || !std::isfinite(p.y)) return false;
+            low = {std::min(low.x, p.x), std::min(low.y, p.y)};
+            high = {std::max(high.x, p.x), std::max(high.y, p.y)};
+        }
+        Json bbox = Json::array({low.x, low.y, high.x - low.x, high.y - low.y});
+        for (auto p : ring) {
+            low = {std::min(low.x, p.x), std::min(low.y, p.y)};
+            high = {std::max(high.x, p.x), std::max(high.y, p.y)};
+        }
+        if (!size.empty() && (low.x <= 0 || low.y <= 0 || high.x >= size.width - 1 || high.y >= size.height - 1))
+            return false;
+        double scale = std::min(1., 254 / std::max({1., high.x - low.x, high.y - low.y}));
+        auto raster = [&](const Ring& r) {
+            cv::Mat mask = cv::Mat::zeros(cvCeil((high.y - low.y) * scale) + 1,
+                                          cvCeil((high.x - low.x) * scale) + 1, CV_8UC1);
+            std::vector<cv::Point> pixels;
+            for (auto p : r) pixels.emplace_back(cvRound((p.x - low.x) * scale), cvRound((p.y - low.y) * scale));
+            cv::fillPoly(mask, std::vector<std::vector<cv::Point>>{pixels}, cv::Scalar(1));
+            return mask;
+        };
+        auto a = raster(ring), b = raster(fit);
+        int common = cv::countNonZero(a & b);
+        if (!common || common < threshold * cv::countNonZero(a | b)) return false;
+        for (auto key : {"mask", "mask_array", "mask_rle", "mask_area", "mask_min_area_rect", "poly", "angle"})
+            det.erase(key);
+        det["bbox"] = std::move(bbox);
+        det["with_mask"] = false;
+        det["with_angle"] = false;
+        det["with_bbox"] = true;
+        det["polygon"] = RingToJson(fit);
+        det["area"] = cv::contourArea(vertices);
+        return true;
+    }
+
+public:
+    using ContourSmoothModule::ContourSmoothModule;
+
+    std::vector<FlowItem> ProcessItems(const std::vector<FlowItem>& items) override {
+        std::unordered_map<std::string, std::string> mapping;
+        auto add = [&](const char* key, std::unordered_set<std::string> defaults) {
+            auto labels = Properties.contains(key) ? ParseTargetCategories(key) : defaults;
+            for (const auto& label : labels) mapping.emplace(label, key);
+        };
+        add("rectangle", {u8"矩形"});
+        add("octagon", {u8"8边形", u8"八边形"});
+        add("circle", {u8"圆形"});
+        add("ellipse", {u8"椭圆"});
+        double threshold = std::max(0., std::min(1., GetDoubleProp(Properties, "min_iou", 0.8)));
+        std::vector<FlowItem> output;
+        for (const auto& item : items) {
+            if (!item.HasLocalEntry || !item.Results.is_array() || item.Results.empty()) {
+                output.push_back(item);
+                continue;
+            }
+            auto results = item.Results;
+            auto size = item.HasImage ? item.Image.ImageObject.size() : cv::Size();
+            for (auto& det : results) {
+                if (!det.is_object() || !det.contains("category_name")) continue;
+                auto it = mapping.find(SafeNormalize(category_block::PythonString(det.at("category_name"))));
+                if (it != mapping.end()) Fit(det, it->second, size, threshold);
+            }
+            output.push_back(item.WithResults(std::move(results)));
+        }
+        return output;
+    }
+};
+
+DLCV_FLOW_REGISTER_MODULE("other/shape_fit", ShapeFitModule);
+
 
 } // namespace flow
 } // namespace dlcv_infer

@@ -17,6 +17,8 @@ namespace DlcvModules
     /// </summary>
     public class ImageGeneration : BaseModule
     {
+        protected virtual bool KeepInstanceMask => false;
+
         static ImageGeneration()
         {
             ModuleRegistry.Register("pre_process/image_generation", typeof(ImageGeneration));
@@ -34,7 +36,7 @@ namespace DlcvModules
             var resultsIn = resultList ?? new JArray();
 
             // 与 Python 侧一致的裁剪参数
-            double cropExpand = 0.0;
+            double cropExpand = KeepInstanceMask ? 4.0 : 0.0;
             string cropExpandMode = "pixel";
             double cropExpandPercent = 0.0;
             double cropExpandPercentLimit = 32.0;
@@ -43,7 +45,7 @@ namespace DlcvModules
             int minSize = 1;
             if (Properties != null)
             {
-                cropExpand = Math.Max(0.0, GetDouble(Properties, "crop_expand", 0.0));
+                cropExpand = Math.Max(0.0, GetDouble(Properties, "crop_expand", cropExpand));
                 cropExpandMode = (GetString(Properties, "crop_expand_mode", "pixel") ?? "pixel").Trim().ToLowerInvariant();
                 cropExpandPercent = Math.Max(0.0, GetDouble(Properties, "crop_expand_percent", 0.0));
                 cropExpandPercentLimit = Math.Max(0.0, GetDouble(Properties, "crop_expand_percent_limit", 32.0));
@@ -301,11 +303,14 @@ namespace DlcvModules
 
                     var outDet = (JObject)srObj.DeepClone();
                     if (outDet["mask_array"] != null) outDet.Remove("mask_array");
-                    if (outDet["mask_rle"] != null) outDet.Remove("mask_rle");
+                    bool keepMask = KeepInstanceMask && !withAngle && outDet["mask_rle"] is JObject;
+                    if (!keepMask) outDet.Remove("mask_rle");
                     if (outDet["mask"] != null) outDet.Remove("mask");
-                    if (outDet["polygon"] != null) outDet.Remove("polygon");
+                    if (KeepInstanceMask && !withAngle && ResultFilterRegion.HasPolygon(srObj))
+                        outDet["polygon"] = ResultFilterRegion.MapPolygon(ResultFilterRegion.ReadPolygon(srObj["polygon"]), childA2x3);
+                    else outDet.Remove("polygon");
                     if (outDet["poly"] != null) outDet.Remove("poly");
-                    outDet["with_mask"] = false;
+                    outDet["with_mask"] = keepMask;
                     if (rebuiltWithBbox)
                     {
                         outDet["bbox"] = new JArray(rbx0, rbx1, rbx2, rbx3);
@@ -346,5 +351,13 @@ namespace DlcvModules
             if (d == null || k == null || !d.TryGetValue(k, out object v) || v == null) return dv;
             try { return Convert.ToString(v); } catch { return dv; }
         }
+    }
+    public sealed class InstanceCrop : ImageGeneration
+    {
+        static InstanceCrop() => ModuleRegistry.Register("other/instance_crop", typeof(InstanceCrop));
+        protected override bool KeepInstanceMask => true;
+
+        public InstanceCrop(int nodeId, string title = null, Dictionary<string, object> properties = null,
+            ExecutionContext context = null) : base(nodeId, title, properties, context) { }
     }
 }

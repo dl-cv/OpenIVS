@@ -1,4 +1,5 @@
 #include "flow/BaseModule.h"
+#include "flow/utils/ResultPolygon.h"
 #include "flow/ModuleRegistry.h"
 #include "flow/modules/FlowModuleHelpers.h"
 
@@ -45,7 +46,8 @@ static std::string GenerateUuidString() {
 }
 
 /// features/image_generation
-class ImageGenerationModule final : public BaseModule {
+class ImageGenerationModule : public BaseModule {
+    virtual bool KeepInstanceMask() const { return false; }
 public:
     using BaseModule::BaseModule;
 
@@ -53,7 +55,7 @@ public:
         const std::vector<ModuleImage>& imagesIn = imageList;
         const Json resultsIn = resultList.is_array() ? resultList : Json::array();
 
-        const double cropExpand = std::max(0.0, GetDoubleProp(Properties, "crop_expand", 0.0));
+        const double cropExpand = std::max(0.0, GetDoubleProp(Properties, "crop_expand", KeepInstanceMask() ? 4.0 : 0.0));
         std::string cropExpandMode = ReadString("crop_expand_mode", "pixel");
         cropExpandMode.erase(cropExpandMode.begin(),
                              std::find_if(cropExpandMode.begin(), cropExpandMode.end(),
@@ -277,11 +279,14 @@ public:
 
                 Json outDet = sr;
                 outDet.erase("mask_array");
-                outDet.erase("mask_rle");
+                const bool keepMask = KeepInstanceMask() && !withAngle && outDet.contains("mask_rle") && outDet.at("mask_rle").is_object();
+                if (!keepMask) outDet.erase("mask_rle");
                 outDet.erase("mask");
-                outDet.erase("polygon");
+                if (KeepInstanceMask() && !withAngle && HasResultPolygon(sr))
+                    outDet["polygon"] = MapResultPolygon(ReadResultPolygon(sr), childA2x3);
+                else outDet.erase("polygon");
                 outDet.erase("poly");
-                outDet["with_mask"] = false;
+                outDet["with_mask"] = keepMask;
                 if (rebuiltWithBbox) {
                     if (rebuiltWithAngle) {
                         outDet["bbox"] = Json::array({ rbx0, rbx1, rbx2, rbx3, rebuiltAngle });
@@ -304,6 +309,13 @@ public:
         return ModuleIO(std::move(imagesOut), std::move(resultsOut), Json::array());
     }
 };
+class InstanceCropModule final : public ImageGenerationModule {
+public:
+    using ImageGenerationModule::ImageGenerationModule;
+    bool KeepInstanceMask() const override { return true; }
+};
+
+DLCV_FLOW_REGISTER_MODULE("other/instance_crop", InstanceCropModule);
 DLCV_FLOW_REGISTER_MODULE("pre_process/image_generation", ImageGenerationModule);
 DLCV_FLOW_REGISTER_MODULE("features/image_generation", ImageGenerationModule);
 
