@@ -77,7 +77,7 @@ namespace DlcvCSharpTest
                 Type pipelineType = single ? null : Assembly.LoadFrom(inputs[6]).GetType("DlcvDemo2.Form1", true);
                 Type optionsType = windowType.Assembly.GetType("DlcvDemo.UiTestOptions", true);
                 object[] parseArgs = { new[] { "ui-test", "--model", inputs[1], "--image", inputs[0], "--output", output,
-                    "--interactive-dialogs", "false", "--language", "zh-CN" }, null, null };
+                    "--interactive-dialogs", "false", "--language", "zh-Hans" }, null, null };
                 if (!(bool)optionsType.GetMethod("TryParse", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, parseArgs))
                     throw new ArgumentException((string)parseArgs[2]);
                 using (var window = (Form)Activator.CreateInstance(windowType, PrivateInstance, null, new[] { parseArgs[1] }, null))

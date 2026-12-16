@@ -669,7 +669,7 @@ namespace DlcvCSharpTest
                 MethodInfo setLanguage = i18nType.GetMethod("SetLanguage", BindingFlags.NonPublic | BindingFlags.Static);
                 try
                 {
-                    setLanguage.Invoke(null, new object[] { "en-US", false });
+                    setLanguage.Invoke(null, new object[] { "en", false });
                     string englishDogText = (string)dogFormatter.Invoke(null, new object[] { filledDogInfo, false });
                     RequireCliThreshold(
                         englishDogText.Contains(JoinTextBoxLines(
@@ -678,7 +678,7 @@ namespace DlcvCSharpTest
                 }
                 finally
                 {
-                    setLanguage.Invoke(null, new object[] { "zh-CN", false });
+                    setLanguage.Invoke(null, new object[] { "zh-Hans", false });
                 }
 
                 var dogInfo = new JObject
