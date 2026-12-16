@@ -130,7 +130,7 @@ namespace DlcvModules
                 {
                     int signedFreq = (k <= n / 2) ? k : (k - n);
                     double ratio = signedFreq / effCutoff;
-                    double weight = Math.Exp(-0.5 * ratio * ratio);
+                    double weight = Math.Abs(signedFreq) <= 1 ? 1.0 : Math.Exp(-0.5 * ratio * ratio);
                     var val = specIndexer[0, k];
                     specIndexer[0, k] = new Vec2d(val.Item0 * weight, val.Item1 * weight);
                 }
@@ -439,6 +439,8 @@ namespace DlcvModules
             var maskMat = new Mat(hNew, wNew, MatType.CV_8UC1, Scalar.Black);
             try
             {
+                const int shift = 4;
+                const int scale = 1 << shift;
                 void DrawRings(IReadOnlyList<List<Point2d>> rings, Scalar color)
                 {
                     if (rings == null) return;
@@ -449,9 +451,10 @@ namespace DlcvModules
                         var ipts = new List<Point>(ring.Count);
                         for (int i = 0; i < ring.Count; i++)
                         {
-                            ipts.Add(new Point((int)Math.Round(ring[i].X - xMin), (int)Math.Round(ring[i].Y - yMin)));
+                            ipts.Add(new Point((int)Math.Round((ring[i].X - xMin) * scale),
+                                               (int)Math.Round((ring[i].Y - yMin) * scale)));
                         }
-                        Cv2.FillPoly(maskMat, new[] { ipts }, color);
+                        Cv2.FillPoly(maskMat, new[] { ipts }, color, LineTypes.Link8, shift);
                     }
                 }
 
@@ -579,10 +582,16 @@ namespace DlcvModules
                             double xOff = 0.0, yOff = 0.0, sx = 1.0, sy = 1.0;
                             if (TryBboxToXyxy(det, out double bx1, out double by1, out double bx2, out double by2))
                             {
-                                xOff = bx1;
-                                yOff = by1;
-                                sx = rawMask.Cols > 0 ? Math.Max(1e-6, (bx2 - bx1) / rawMask.Cols) : 1.0;
-                                sy = rawMask.Rows > 0 ? Math.Max(1e-6, (by2 - by1) / rawMask.Rows) : 1.0;
+                                xOff = Math.Floor(bx1);
+                                yOff = Math.Floor(by1);
+                                if (rawMask.Cols != Math.Ceiling(bx2) - xOff ||
+                                    rawMask.Rows != Math.Ceiling(by2) - yOff)
+                                {
+                                    xOff = bx1;
+                                    yOff = by1;
+                                    sx = (bx2 - bx1) / rawMask.Cols;
+                                    sy = (by2 - by1) / rawMask.Rows;
+                                }
                             }
 
                             using (var binMask = new Mat())

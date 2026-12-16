@@ -153,12 +153,89 @@ namespace DlcvCSharpTest
                 Require(((JArray)outDets[0]["poly"][0]).Count == 128, "平滑后 poly 环应为 128 点");
                 Require(((JArray)outDets[1]["polygon"]).Count == 4, "未命中 target_categories 的目标应原样透传");
                 var polyOut = (JArray)outDets[0]["polygon"];
-                Require(Math.Abs(polyOut[0][0].Value<double>() - 21.232488949) < 1e-6 &&
-                        Math.Abs(polyOut[0][1].Value<double>() - 21.232489632) < 1e-6, "pt[0] 与 Python 数值一致校验失败");
-                Require(Math.Abs(polyOut[32][0].Value<double>() - 99.956477494) < 1e-6 &&
-                        Math.Abs(polyOut[32][1].Value<double>() - 22.043522506) < 1e-6, "pt[32] 与 Python 数值一致校验失败");
-                Require(Math.Abs(polyOut[64][0].Value<double>() - 102.767510326) < 1e-6 &&
-                        Math.Abs(polyOut[64][1].Value<double>() - 98.767511093) < 1e-6, "pt[64] 与 Python 数值一致校验失败");
+                Require(Math.Abs(polyOut[0][0].Value<double>() - 21.165154277) < 1e-6 &&
+                        Math.Abs(polyOut[0][1].Value<double>() - 21.170107186) < 1e-6, "pt[0] 与 Python 数值一致校验失败");
+                Require(Math.Abs(polyOut[32][0].Value<double>() - 100.021082878) < 1e-6 &&
+                        Math.Abs(polyOut[32][1].Value<double>() - 21.978917122) < 1e-6, "pt[32] 与 Python 数值一致校验失败");
+                Require(Math.Abs(polyOut[64][0].Value<double>() - 102.834844998) < 1e-6 &&
+                        Math.Abs(polyOut[64][1].Value<double>() - 98.829893539) < 1e-6, "pt[64] 与 Python 数值一致校验失败");
+            }
+
+            // 3. 浮点 bbox 匹配整数像素网格掩膜时不收缩、不偏移、无平切
+            using (var mask = new Mat(101, 101, MatType.CV_8UC1, Scalar.Black))
+            using (var imgMat = new Mat(180, 180, MatType.CV_8UC3, Scalar.Black))
+            {
+                for (int y = 0; y < 101; y++)
+                {
+                    for (int x = 0; x < 101; x++)
+                    {
+                        double dx = x - 50.0;
+                        double dy = y - 50.0;
+                        if (dx * dx + dy * dy <= 48.2 * 48.2)
+                        {
+                            mask.Set<byte>(y, x, 255);
+                        }
+                    }
+                }
+                int origArea = Cv2.CountNonZero(mask);
+                using (var origCrop = new Mat(mask, new Rect(2, 2, 97, 97)))
+                {
+                    var modImg = new ModuleImage(imgMat, imgMat, new TransformationState(180, 180), 0);
+                    foreach (double cutoff in new[] { 4.0, 8.0, 16.0 })
+                    {
+                        var det = new JObject
+                        {
+                            ["category_id"] = 1,
+                            ["category_name"] = "pad",
+                            ["score"] = 0.96,
+                            ["bbox"] = new JArray(20.8, 30.75, 99.3, 99.45),
+                            ["with_bbox"] = true,
+                            ["with_mask"] = true,
+                            ["mask_rle"] = MaskRleUtils.MatToMaskInfo(mask),
+                            ["mask_area"] = (double)origArea,
+                            ["area"] = (double)origArea
+                        };
+                        var entry = new JObject
+                        {
+                            ["type"] = "local",
+                            ["index"] = 0,
+                            ["origin_index"] = 0,
+                            ["sample_results"] = new JArray { det }
+                        };
+                        var props = new Dictionary<string, object>
+                        {
+                            ["cutoff"] = cutoff,
+                            ["sample_points"] = 256
+                        };
+                        var mod = new ContourSmooth(3, "ContourSmooth", props, new ExecutionContext());
+                        var io = mod.Process(new List<ModuleImage> { modImg }, new JArray { entry });
+                        var outDet = io.ResultList[0]["sample_results"][0] as JObject;
+                        Require(outDet != null && outDet["polygon"] == null, "仅含 mask_rle 的输入不应生成 polygon");
+                        var box = outDet["bbox"] as JArray;
+                        Require(box != null && box.Count == 4 &&
+                                Math.Abs(box[0].Value<double>() - 22.0) < 1e-6 &&
+                                Math.Abs(box[1].Value<double>() - 32.0) < 1e-6 &&
+                                Math.Abs(box[2].Value<double>() - 97.0) < 1e-6 &&
+                                Math.Abs(box[3].Value<double>() - 97.0) < 1e-6,
+                                "浮点 bbox 整数网格对齐结果异常");
+
+                        using (var newMask = MaskRleUtils.MaskInfoToMat(outDet["mask_rle"] as JObject))
+                        using (var interMat = new Mat())
+                        using (var unionMat = new Mat())
+                        {
+                            Require(newMask.Cols == 97 && newMask.Rows == 97, "输出掩码尺寸应保持 97x97");
+                            Cv2.BitwiseAnd(newMask, origCrop, interMat);
+                            Cv2.BitwiseOr(newMask, origCrop, unionMat);
+                            double iou = (double)Cv2.CountNonZero(interMat) / Math.Max(1, Cv2.CountNonZero(unionMat));
+                            Require(iou > 0.994, $"浮点 bbox 掩膜 IoU 过低: {iou:F4}");
+                            double areaRatio = (double)Cv2.CountNonZero(newMask) / origArea;
+                            Require(Math.Abs(areaRatio - 1.0) < 0.003, $"圆形面积偏差过大: {areaRatio:F4}");
+                            Require(Cv2.CountNonZero(newMask.Row(0)) <= 11 && Cv2.CountNonZero(newMask.Row(96)) <= 11 &&
+                                    Cv2.CountNonZero(newMask.Col(0)) <= 11 && Cv2.CountNonZero(newMask.Col(96)) <= 11,
+                                    "圆形边缘出现异常平切");
+                        }
+                    }
+                }
             }
 
             Console.WriteLine("[PASS] ContourSmooth C# 自测通过。");
