@@ -12,8 +12,10 @@ namespace DlcvDemo
     /// </summary>
     internal static class I18n
     {
-        internal const string Chinese = "zh-CN";
-        internal const string English = "en-US";
+        internal const string Chinese = "zh-Hans";
+        internal const string English = "en";
+        private const string TraditionalChinese = "zh-Hant";
+        private const string Japanese = "ja";
 
         private static readonly Dictionary<string, string> EnTranslations = new Dictionary<string, string>
         {
@@ -165,6 +167,32 @@ namespace DlcvDemo
             return Path.Combine(appData, "dlcv", "language.txt");
         }
 
+        /// <summary>将常见语言标签或别名归一为 BCP 47 标准标签（繁体优先于简体）。</summary>
+        internal static string CanonicalizeLanguage(string language)
+        {
+            if (string.IsNullOrWhiteSpace(language)) return null;
+            string cleaned = language.Trim().ToLowerInvariant().Replace('_', '-');
+            if (cleaned == "zh-hant" || cleaned == "zh-tw" || cleaned == "zh-hk" || cleaned == "zh-mo"
+                || cleaned.StartsWith("zh-hant-", StringComparison.Ordinal))
+            {
+                return TraditionalChinese;
+            }
+            if (cleaned == "zh" || cleaned == "zh-cn" || cleaned == "zh-sg" || cleaned == "zh-hans"
+                || cleaned.StartsWith("zh-hans-", StringComparison.Ordinal))
+            {
+                return Chinese;
+            }
+            if (cleaned == "ja" || cleaned.StartsWith("ja-", StringComparison.Ordinal))
+            {
+                return Japanese;
+            }
+            if (cleaned == "en" || cleaned.StartsWith("en-", StringComparison.Ordinal))
+            {
+                return English;
+            }
+            return null;
+        }
+
         private static string ReadLanguage()
         {
             string path = GetLanguageFilePath();
@@ -173,15 +201,11 @@ namespace DlcvDemo
                 if (File.Exists(path))
                 {
                     string value = File.ReadAllText(path).Trim();
-                    if (string.Equals(value, "en", StringComparison.OrdinalIgnoreCase))
+                    string canonical = CanonicalizeLanguage(value);
+                    if (canonical != null)
                     {
-                        if (!string.Equals(value, "en", StringComparison.Ordinal)) WriteLanguage(English);
-                        return English;
-                    }
-                    if (string.Equals(value, "zh-Hans", StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (!string.Equals(value, "zh-Hans", StringComparison.Ordinal)) WriteLanguage(Chinese);
-                        return Chinese;
+                        if (!string.Equals(value, canonical, StringComparison.Ordinal)) WriteLanguage(canonical);
+                        return canonical;
                     }
                 }
             }
@@ -204,7 +228,7 @@ namespace DlcvDemo
             try
             {
                 if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-                string value = string.Equals(language, English, StringComparison.OrdinalIgnoreCase) ? "en" : "zh-Hans";
+                string value = CanonicalizeLanguage(language) ?? Chinese;
                 File.WriteAllText(path, value, new UTF8Encoding(false));
             }
             catch (IOException)
@@ -228,7 +252,8 @@ namespace DlcvDemo
 
         internal static void SetLanguage(string language, bool persist)
         {
-            CurrentLanguage = string.Equals(language, English, StringComparison.OrdinalIgnoreCase) ? English : Chinese;
+            string canonical = CanonicalizeLanguage(language);
+            CurrentLanguage = string.Equals(canonical, English, StringComparison.Ordinal) ? English : Chinese;
             if (persist)
             {
                 WriteLanguage(CurrentLanguage);

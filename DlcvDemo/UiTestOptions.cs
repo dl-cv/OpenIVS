@@ -142,13 +142,22 @@ namespace DlcvDemo
                         options.InteractiveDialogs = interactiveDialogs;
                         break;
                     case "--language":
-                        if (!string.Equals(value, "zh-CN", StringComparison.OrdinalIgnoreCase)
-                            && !string.Equals(value, "en-US", StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(value, "zh-Hans", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(value, "zh-CN", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(value, "zh", StringComparison.OrdinalIgnoreCase))
                         {
-                            error = "--language 必须是 zh-CN 或 en-US。";
+                            options.Language = I18n.Chinese;
+                        }
+                        else if (string.Equals(value, "en", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(value, "en-US", StringComparison.OrdinalIgnoreCase))
+                        {
+                            options.Language = I18n.English;
+                        }
+                        else
+                        {
+                            error = "--language 必须是 zh-Hans 或 en（兼容 zh-CN / en-US）。";
                             return false;
                         }
-                        options.Language = string.Equals(value, "en-US", StringComparison.OrdinalIgnoreCase) ? "en-US" : "zh-CN";
                         break;
                     case "--result-view":
                         if (!string.Equals(value, "summary", StringComparison.OrdinalIgnoreCase)
@@ -289,11 +298,11 @@ namespace DlcvDemo
         internal static void PrintHelp()
         {
             Console.Out.WriteLine("Usage:");
-            Console.Out.WriteLine("  \"C# 测试程序.exe\" ui-test --model <path> --image <path> --output <jsonPath> [--threshold <0..1>] [--device <int>] [--interactive-dialogs <true|false>] [--screenshot <pngPath>] [--save-json <jsonPath>] [--language <zh-CN|en-US>] [--result-view <summary|json>] [--test-mode <infer|infer-json|model-info|pressure>] [--batch-size <1..1024>] [--thread-count <1..32>] [--pressure-duration-ms <500..60000>] [--capture-delay-ms <0..60000>] [--label-font-scale <0.3..5.0>]");
+            Console.Out.WriteLine("  \"C# 测试程序.exe\" ui-test --model <path> --image <path> --output <jsonPath> [--threshold <0..1>] [--device <int>] [--interactive-dialogs <true|false>] [--screenshot <pngPath>] [--save-json <jsonPath>] [--language <zh-Hans|en>] [--result-view <summary|json>] [--test-mode <infer|infer-json|model-info|pressure>] [--batch-size <1..1024>] [--thread-count <1..32>] [--pressure-duration-ms <500..60000>] [--capture-delay-ms <0..60000>] [--label-font-scale <0.3..5.0>]");
             Console.Out.WriteLine();
             Console.Out.WriteLine("ui-test 启动正式程序使用的 WinForms 窗口，将进度和结果写入 --output。");
             Console.Out.WriteLine("interactive-dialogs=false 不弹出文件对话框且不激活窗口；--screenshot 通过窗口绘制代码保存截图。");
-            Console.Out.WriteLine("--language 指定界面语言（zh-CN 或 en-US）；未指定时跟随系统语言，本次运行不持久化。");
+            Console.Out.WriteLine("--language 指定界面语言（zh-Hans 或 en，兼容 zh-CN / en-US）；未指定时跟随系统语言，本次运行不持久化。");
             Console.Out.WriteLine("--threshold 未指定时读取模型保存值，模型未提供有效值时使用 0.5；显式参数优先。");
             Console.Out.WriteLine("--result-view 指定结果区显示汇总或 JSON，默认 summary；切换不重新推理。");
             Console.Out.WriteLine("--save-json 在 infer 或 infer-json 测试中保存完整 JSON，并验证预览、结果切换与保存功能；父目录须已存在。");
