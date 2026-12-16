@@ -22,6 +22,7 @@ namespace DlcvDemo
         private const int JsonPreviewCharacterLimit = 32768;
         private bool savingJson;
         private JObject jsonExportCheck;
+        private ContextMenuStrip languageMenu;
         internal int UiTestExitCode { get; private set; }
 
         // 设备映射表：设备名称 -> 设备ID
@@ -88,20 +89,56 @@ namespace DlcvDemo
             Text = I18n.T("C# 测试程序") + " v" + CliRunner.GetVersion();
         }
 
-        private void button_language_Click(object sender, EventArgs e)
+        private void EnsureLanguageMenu()
         {
-            I18n.SetLanguage(
-                I18n.CurrentLanguage == I18n.English ? I18n.Chinese : I18n.English,
-                persist: true);
+            if (languageMenu != null)
+            {
+                return;
+            }
+            languageMenu = new ContextMenuStrip(components);
+            foreach (I18n.LanguageOption option in I18n.SupportedLanguages)
+            {
+                var item = new ToolStripMenuItem(option.Label)
+                {
+                    Tag = option.Code,
+                };
+                item.Click += LanguageMenuItem_Click;
+                languageMenu.Items.Add(item);
+            }
+        }
+
+        private void LanguageMenuItem_Click(object sender, EventArgs e)
+        {
+            var item = sender as ToolStripMenuItem;
+            string languageCode = item?.Tag as string;
+            if (string.IsNullOrEmpty(languageCode))
+            {
+                return;
+            }
+            I18n.SetLanguage(languageCode, persist: true);
             I18n.ApplyTo(this);
             UpdateWindowTitle();
             RefreshDynamicTexts();
             UpdateControlSizesForDpi();
         }
 
+        private void button_language_Click(object sender, EventArgs e)
+        {
+            EnsureLanguageMenu();
+            foreach (ToolStripItem item in languageMenu.Items)
+            {
+                var menuItem = item as ToolStripMenuItem;
+                if (menuItem != null)
+                {
+                    menuItem.Checked = string.Equals(menuItem.Tag as string, I18n.CurrentLanguage, StringComparison.Ordinal);
+                }
+            }
+            languageMenu.Show(button_language, new System.Drawing.Point(0, button_language.Height));
+        }
+
         private void UpdateLanguageButton()
         {
-            button_language.Text = I18n.CurrentLanguage == I18n.English ? "中" : "En";
+            button_language.Text = I18n.GetLanguageLabel(I18n.CurrentLanguage) + " ▾";
         }
 
         private void UpdateResultViewButton()

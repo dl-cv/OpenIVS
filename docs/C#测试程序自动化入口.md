@@ -14,7 +14,7 @@
   [--interactive-dialogs <true|false>]
   [--screenshot <PNG 路径>]
   [--save-json <完整结果 JSON 路径>]
-  [--language <zh-Hans|en>]
+  [--language <zh-Hans|zh-Hant|en>]
   [--result-view <summary|json>]
   [--test-mode <infer|infer-json|model-info|pressure|dog-info>]
   [--batch-size <1..1024>]
@@ -29,7 +29,7 @@
 - 自动验证使用 `--interactive-dialogs false`：不弹文件选择框、不激活窗口，按参数加载模型和图片，成功或失败后关闭窗口；`true` 为人工交互模式。
 - `--test-mode` 默认 `infer`；`infer-json` 在单次推理后执行正式“推理 JSON”按钮；`pressure` 使用界面的多线程测试流程，时长默认 2000ms，结束时保存统计结果；`dog-info` 不需要模型和图片；`model-info` 只加载模型并显示“获取模型信息”结果，不需要 `--image`，提供 `--image` 时先完成一次图片推理再显示，用于采集推理前后的显存占用。批量大小和线程数默认均为 1。
 - `--save-json` 用于 `infer` 和 `infer-json`，使用正式保存方法导出完整缓存，父目录须存在，路径不得与模型、图片、状态 JSON、状态临时文件或截图相同。结果中的 `json_export_check` 记录 UTF-8 与 JSON 内容核验、预览和全选耗时、缓存切换、2 MB 文本、空结果、错误路径、输入文件保护及保存快照检查。测试实现位于 `Test/desktop_projects/DemoJsonResultTests.cs`，通过项目引用编入现有 UI 测试入口。
-- 启动测试时检查顶部实际控件几何：在中英文模式下检查默认、最小、中间宽度及原尺寸切换点相邻像素，分别缩小和放大；按钮尺寸保持不变，跨列按钮与下方两列具有相同左右端点，控件不得超出父容器，参数标签与输入框垂直居中。结果写入 `button_layout_check`，测试实现位于 `Test/desktop_projects/DemoButtonLayoutTests.cs`；结束后恢复原窗口尺寸及语言，不模拟鼠标键盘。
+- 启动测试时检查顶部实际控件几何：在简中、繁中、英文模式下检查默认、最小、中间宽度及原尺寸切换点相邻像素，分别缩小和放大；按钮尺寸保持不变，跨列按钮与下方两列具有相同左右端点，控件不得超出父容器，参数标签与输入框垂直居中。结果写入 `button_layout_check`，测试实现位于 `Test/desktop_projects/DemoButtonLayoutTests.cs`；结束后恢复原窗口尺寸及语言，不模拟鼠标键盘。
 - `--language` 只影响本次运行，不持久化；`--result-view` 默认 `summary`，切换至 `json` 不重新推理。
 - `--test-mode dog-info --output <JSON> --interactive-dialogs false --language zh-Hans --capture-delay-ms 15000` 在正式主窗口显示 10 个测试编号及 50 项 Sentinel 特性，无需 `--model` 和 `--image`，跳过设备初始化。测试实现位于 `Test/desktop_projects/DemoDogInfoTests.cs`；输出状态 `displayed` 和实际文本，采集后按预期编号、数量与排序核验结果。
 - `--screenshot` 可选，必须使用 `.png`；通过 `Form.DrawToBitmap` 保存目标窗口，不操作鼠标键盘、不采集桌面。

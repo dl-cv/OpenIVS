@@ -10,6 +10,7 @@ from time import monotonic
 ROOT = Path(__file__).resolve().parents[1]
 GROUPS = {
     "frontend": (
+        "test_csharp_demo_i18n.py",
         "test_csharp_demo_layout_source.py", "test_cuda_memory_info_source.py",
         "test_native_ui_capture_options.py",
         "test_c_qt_statistics_display.py", "qt_demo/test_mask_test_projects.py",

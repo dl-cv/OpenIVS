@@ -22,8 +22,9 @@ namespace DlcvDemo
                 testWidths.Add(Math.Max(MinimumSize.Width, Math.Min(originalSize.Width, previousBreakpoint + offset)));
             try
             {
-                foreach (string language in new[] { I18n.Chinese, I18n.English })
+                foreach (I18n.LanguageOption option in I18n.SupportedLanguages)
                 {
+                    string language = option.Code;
                     I18n.SetLanguage(language, persist: false);
                     I18n.ApplyTo(this);
                     RefreshDynamicTexts();

@@ -8,14 +8,33 @@ using System.Windows.Forms;
 namespace DlcvDemo
 {
     /// <summary>
-    /// 界面语言管理：以中文原文为键查英文字典，运行时切换并持久化用户选择。
+    /// 界面语言管理：以简体中文原文为键查目标语言词典，运行时切换并持久化用户选择。
     /// </summary>
     internal static class I18n
     {
         internal const string Chinese = "zh-Hans";
+        internal const string TraditionalChinese = "zh-Hant";
         internal const string English = "en";
-        private const string TraditionalChinese = "zh-Hant";
         private const string Japanese = "ja";
+
+        internal sealed class LanguageOption
+        {
+            internal LanguageOption(string code, string label)
+            {
+                Code = code;
+                Label = label;
+            }
+
+            internal string Code { get; }
+            internal string Label { get; }
+        }
+
+        internal static readonly IReadOnlyList<LanguageOption> SupportedLanguages = new[]
+        {
+            new LanguageOption(Chinese, "简体中文"),
+            new LanguageOption(TraditionalChinese, "繁體中文"),
+            new LanguageOption(English, "English"),
+        };
 
         private static readonly Dictionary<string, string> EnTranslations = new Dictionary<string, string>
         {
@@ -120,6 +139,9 @@ namespace DlcvDemo
             { "文件对话框选择的模型与预期不一致: ", "Model file chosen in dialog does not match expected: " },
             { "文件对话框选择的图片与预期不一致: ", "Image file chosen in dialog does not match expected: " },
             { "界面未生成推理结果: ", "No inference result in UI: " },
+            { "压力测试未启动。", "Stress test did not start." },
+            { "界面未生成压力测试统计: ", "No stress test statistics in UI: " },
+            { "界面未生成批量大小提示: ", "No batch size hint in UI: " },
             { "默认", "Default" },
             { "是", "Yes" },
             { "否", "No" },
@@ -143,6 +165,143 @@ namespace DlcvDemo
             { "实时速率: {0:F2} 请求/秒", "Recent Rate: {0:F2} req/s" },
             { "模块平均耗时:", "Average Module Time:" },
         };
+
+        private static readonly Dictionary<string, string> ZhHantTranslations = new Dictionary<string, string>
+        {
+            // 介面控制項（設計器文字）
+            { "加载模型", "載入模型" },
+            { "单次推理", "單次推論" },
+            { "推理 JSON", "推論 JSON" },
+            { "多线程测试", "多執行緒測試" },
+            { "一致性测试", "一致性測試" },
+            { "选择显卡", "選擇顯示卡" },
+            { "线程数", "執行緒數" },
+            { "RPC 模式", "RPC 模式" },
+            { "打开图片推理", "開啟圖片推論" },
+            { "保存图像", "儲存影像" },
+            { "保存 JSON", "儲存 JSON" },
+            { "保存完整 JSON 结果", "儲存完整 JSON 結果" },
+            { "保存 JSON 失败", "儲存 JSON 失敗" },
+            { "JSON 已保存：", "JSON 已儲存：" },
+            { "JSON 文件不能覆盖模型或图片。", "JSON 檔案不能覆寫模型或圖片。" },
+            { "释放模型", "釋放模型" },
+            { "释放所有模型", "釋放所有模型" },
+            { "检查环境", "檢查環境" },
+            { "检查加密狗", "檢查加密鎖" },
+            { "获取模型信息", "取得模型資訊" },
+            { "运行结果", "執行結果" },
+            { "汇总", "摘要" },
+            { "切换汇总与 JSON 显示", "切換摘要與 JSON 顯示" },
+            { "暂无 JSON 数据", "尚無 JSON 資料" },
+            { "暂无汇总数据", "尚無摘要資料" },
+            { "界面未生成 JSON 结果: ", "介面未產生 JSON 結果: " },
+            { "C# 测试程序", "C# 測試程式" },
+
+            // 協助工具名稱與右鍵選單項目
+            { "运行结果输出区", "執行結果輸出區" },
+            { "图像显示区", "影像顯示區" },
+            { "撤销", "復原" },
+            { "剪切", "剪下" },
+            { "复制", "複製" },
+            { "粘贴", "貼上" },
+            { "删除", "刪除" },
+            { "全选", "全選" },
+            { "自动换行", "自動換行" },
+
+            // 主視窗執行期文字
+            { "设备信息读取失败：", "裝置資訊讀取失敗：" },
+            { "GPU信息获取失败：", "GPU 資訊取得失敗：" },
+            { "Sentinel加密狗ID", "Sentinel 加密鎖 ID" },
+            { "Sentinel加密狗特性", "Sentinel 加密鎖特性" },
+            { "Virbox加密狗ID", "Virbox 加密鎖 ID" },
+            { "Virbox加密狗特性", "Virbox 加密鎖特性" },
+            { "未检测到加密狗", "未偵測到加密鎖" },
+            { "（{0}个）：", "（{0} 個）：" },
+            { "{0}：{1}个", "{0}：{1} 個" },
+            { "模型: ", "模型: " },
+            { "图片: ", "圖片: " },
+            { "AI模型 (*.dvt;*.dvo;*.dvst;*.dvso)", "AI 模型 (*.dvt;*.dvo;*.dvst;*.dvso)" },
+            { "所有文件 (*.*)", "所有檔案 (*.*)" },
+            { "选择模型", "選擇模型" },
+            { "图片文件 (*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tiff;*.tif)", "圖片檔案 (*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tiff;*.tif)" },
+            { "选择图片文件", "選擇圖片檔案" },
+            { "不支持 .dvsp 模型推理", "不支援 .dvsp 模型推論" },
+            { "请先加载模型文件！", "請先載入模型檔案！" },
+            { "请先选择图片文件！", "請先選擇圖片檔案！" },
+            { "图像解码失败！", "影像解碼失敗！" },
+            { "加载模型失败", "載入模型失敗" },
+            { "推理JSON失败", "推論 JSON 失敗" },
+            { "推理失败", "推論失敗" },
+            { "保存图像失败", "儲存影像失敗" },
+            { "错误", "錯誤" },
+            { "结果不一致", "結果不一致" },
+            { "检测到推理结果不一致，测试已停止！", "偵測到推論結果不一致，測試已停止！" },
+            { "发现推理结果不一致！测试已停止。", "發現推論結果不一致！測試已停止。" },
+            { "=== 基准结果 ===", "=== 基準結果 ===" },
+            { "\n=== 当前结果 ===", "\n=== 目前結果 ===" },
+            { "基准结果:", "基準結果:" },
+            { "推理错误: ", "推論錯誤: " },
+            { "压力测试", "壓力測試" },
+            { "{0}过程中发生错误: {1}", "{0}過程中發生錯誤: {1}" },
+            { "启动{0}失败: {1}", "啟動{0}失敗: {1}" },
+            { "停止", "停止" },
+            { "模型已释放", "模型已釋放" },
+            { "所有模型已释放", "所有模型已釋放" },
+            { "正在检查环境，请稍候...", "正在檢查環境，請稍候..." },
+            { "环境检查失败：", "環境檢查失敗：" },
+            { "图像已保存：", "影像已儲存：" },
+            { "当前没有可保存的图像！", "目前沒有可儲存的影像！" },
+            { "JPEG 图像 (*.jpg)", "JPEG 影像 (*.jpg)" },
+            { "保存可视化图像", "儲存視覺化影像" },
+            { "推理结果: {0}个", "推論結果: {0} 個" },
+            { "推理结果: ", "推論結果: " },
+            { "流程输出结果：OK", "流程輸出結果：OK" },
+            { "流程输出结果：NG", "流程輸出結果：NG" },
+            { "流程输出原因：", "流程輸出原因：" },
+            { "未检测到目标。", "未偵測到物件。" },
+            { "推理时间: {0:F2}ms", "推論時間: {0:F2}ms" },
+            { "自动 UI 测试失败", "自動 UI 測試失敗" },
+            { "模型加载失败: ", "模型載入失敗: " },
+            { "模型信息未显示显存占用: ", "模型資訊未顯示顯示記憶體佔用: " },
+            { "CUDA 显存: 本程序 {0} / 共 {1}", "CUDA 顯示記憶體: 本程式 {0} / 共 {1}" },
+            { "CUDA 显存: 本程序 {0}", "CUDA 顯示記憶體: 本程式 {0}" },
+            { "CUDA 显存: 不可用", "CUDA 顯示記憶體: 不可用" },
+            { "文件对话框选择的模型与预期不一致: ", "檔案對話方塊選擇的模型與預期不一致: " },
+            { "文件对话框选择的图片与预期不一致: ", "檔案對話方塊選擇的圖片與預期不一致: " },
+            { "界面未生成推理结果: ", "介面未產生推論結果: " },
+            { "压力测试未启动。", "壓力測試未啟動。" },
+            { "界面未生成压力测试统计: ", "介面未產生壓力測試統計: " },
+            { "界面未生成批量大小提示: ", "介面未產生批次大小提示: " },
+            { "默认", "預設" },
+            { "是", "是" },
+            { "否", "否" },
+
+            // 環境資訊收集
+            { "NVIDIA 驱动", "NVIDIA 驅動程式" },
+            { "类型 | 版本 | 路径", "類型 | 版本 | 路徑" },
+            { "版本未知", "未知版本" },
+            { "未加载", "未載入" },
+
+            // 壓力測試統計（經 PressureTestRunner.LocalizeText 查同一詞典）
+            { "压力测试统计:", "壓力測試統計:" },
+            { "线程数: {0}", "執行緒數: {0}" },
+            { "批量大小: {0}", "批次大小: {0}" },
+            { "目标速率: {0} 请求/秒", "目標速率: {0} 請求/秒" },
+            { "运行时间: {0:F2} 秒", "執行時間: {0:F2} 秒" },
+            { "完成请求: {0}", "完成請求: {0}" },
+            { "平均延迟: {0:F2}ms", "平均延遲: {0:F2}ms" },
+            { "平均延迟(SDK): {0:F2}ms", "平均延遲(SDK): {0:F2}ms" },
+            { "最大延迟: {0:F2}ms", "最大延遲: {0:F2}ms" },
+            { "实时速率: {0:F2} 请求/秒", "即時速率: {0:F2} 請求/秒" },
+            { "模块平均耗时:", "模組平均耗時:" },
+        };
+
+        private static readonly Dictionary<string, Dictionary<string, string>> TranslationsByLanguage =
+            new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal)
+            {
+                { TraditionalChinese, ZhHantTranslations },
+                { English, EnTranslations },
+            };
 
         private sealed class TextSnapshot
         {
@@ -245,6 +404,34 @@ namespace DlcvDemo
             }
         }
 
+        internal static bool IsSupportedLanguage(string language)
+        {
+            if (string.IsNullOrEmpty(language))
+            {
+                return false;
+            }
+            for (int i = 0; i < SupportedLanguages.Count; i++)
+            {
+                if (string.Equals(SupportedLanguages[i].Code, language, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        internal static string GetLanguageLabel(string language)
+        {
+            for (int i = 0; i < SupportedLanguages.Count; i++)
+            {
+                if (string.Equals(SupportedLanguages[i].Code, language, StringComparison.Ordinal))
+                {
+                    return SupportedLanguages[i].Label;
+                }
+            }
+            return SupportedLanguages[0].Label;
+        }
+
         internal static void Initialize()
         {
             SetLanguage(ReadLanguage(), persist: false);
@@ -253,7 +440,9 @@ namespace DlcvDemo
         internal static void SetLanguage(string language, bool persist)
         {
             string canonical = CanonicalizeLanguage(language);
-            CurrentLanguage = string.Equals(canonical, English, StringComparison.Ordinal) ? English : Chinese;
+            CurrentLanguage = TranslationsByLanguage.ContainsKey(canonical ?? string.Empty)
+                ? canonical
+                : Chinese;
             if (persist)
             {
                 WriteLanguage(CurrentLanguage);
@@ -262,12 +451,17 @@ namespace DlcvDemo
 
         internal static string T(string zhText)
         {
-            if (CurrentLanguage != English || string.IsNullOrEmpty(zhText))
+            if (string.IsNullOrEmpty(zhText))
             {
                 return zhText;
             }
-            string enText;
-            return EnTranslations.TryGetValue(zhText, out enText) ? enText : zhText;
+            Dictionary<string, string> translations;
+            if (TranslationsByLanguage.TryGetValue(CurrentLanguage, out translations))
+            {
+                string translated;
+                return translations.TryGetValue(zhText, out translated) ? translated : zhText;
+            }
+            return zhText;
         }
 
         // 递归应用语言到控件树与右键菜单项。窗体标题由窗体代码单独维护；
