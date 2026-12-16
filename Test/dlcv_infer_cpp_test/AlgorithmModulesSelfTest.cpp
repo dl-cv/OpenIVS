@@ -817,18 +817,17 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
             }));
             const Json& outSamples1 = io1.ResultList.at(0).at("sample_results");
             check(outSamples1.is_array() && outSamples1.size() == 1, "ring_width_std keeps top1 target");
+            check(!io1.ResultList.at(0).contains("ok") && !io1.ResultList.at(0).contains("reason"),
+                  "empty std_threshold does not add ok or reason");
             const Json& uExtra = outSamples1.at(0).at("extra_info");
-            check(uExtra.is_object() && uExtra.value("custom_tag", "") == "keep", "ring_width_std preserves existing extra_info");
+            check(uExtra.is_object() && uExtra.value("custom_tag", "") == "keep" && uExtra.size() == 2,
+                  "ring_width_std writes only ring_width_std and preserves existing extra_info");
+            check(!uExtra.contains("ring_width_mean") && !uExtra.contains("inner_center") &&
+                  !uExtra.contains("inner_radius") && !uExtra.contains("num_rays") && !uExtra.contains("hit_rays"),
+                  "slimmed extra_info removes redundant fields");
             const double uStd = uExtra.at("ring_width_std").get<double>();
-            const double uMean = uExtra.at("ring_width_mean").get<double>();
-            const double uCx = uExtra.at("inner_center").at(0).get<double>();
-            const double uCy = uExtra.at("inner_center").at(1).get<double>();
-            const double uR = uExtra.at("inner_radius").get<double>();
-            check(uExtra.at("num_rays").get<int>() == 36 && uExtra.at("hit_rays").get<int>() == 36, "uniform ring hits all 36 rays");
-            check(std::abs(uCx - 130.5) < 1e-6 && std::abs(uCy - 120.5) < 1e-6 &&
-                  std::abs(uR - 70.40763252992319) < 1e-6 && std::abs(uStd - 0.4321208107251123) < 1e-6,
-                "uniform ring inner circle fit and std bit-exact parity with Python");
-            check(std::abs(uMean - 12.277777777777779) < 1e-6, "uniform ring width mean parity with Python");
+            check(std::abs(uStd - 0.4321208107251123) < 1e-6,
+                "uniform ring std bit-exact parity with Python");
 
             // 2) C 形缺口圆弧 + category_name 过滤（掩码质心在 x≈152.16，内圆圆心仍在 x≈130.51）
             const Json gapDetHigh = buildSyntheticRingDet(260, 240, 130, 120, 82, 70, true, "arc_target", 0.80);
@@ -842,24 +841,66 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
                 "ring_width_std category_name filtering");
             const Json& aExtra = outSamples2.at(0).at("extra_info");
             const double aStd = aExtra.at("ring_width_std").get<double>();
-            const double aCx = aExtra.at("inner_center").at(0).get<double>();
-            const double aCy = aExtra.at("inner_center").at(1).get<double>();
-            const double aR = aExtra.at("inner_radius").get<double>();
-            const int aHits = aExtra.at("hit_rays").get<int>();
-            check(std::abs(aCx - 130.51062627204996) < 1e-6 && std::abs(aCy - 120.5) < 1e-6 &&
-                  std::abs(aR - 70.3660319737666) < 1e-6,
-                "C-arc inner center stays at geometric inner circle center with Python parity");
-            check(aHits == 27 && std::abs(aStd - 5.3295885290413265) < 1e-6 && aStd > uStd * 10.0,
+            check(aExtra.size() == 1 && std::abs(aStd - 5.3295885290413265) < 1e-6 && aStd > uStd * 10.0,
                 "C-arc width std significantly exceeds uniform ring std with Python parity");
 
-            // 3) 空输入与未匹配类别返回空列表
+            // 3) 空输入、std_threshold 阈值判定与粘性合并
             ExecutionContext ringCtx3;
             auto mod3 = ringFactory(3, "RingWidthStd", Json::object({{"category_name", "missing"}}), &ringCtx3);
             const ModuleIO io3 = mod3->Process(ringImages, Json::array({
                 Json{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", Json::array({uniformDet})}}
             }));
             check(io3.ResultList.at(0).at("sample_results").empty() && !io3.ResultList.at(0).contains("ok"),
-                "unmatched category returns empty sample_results without ok/reason");
+                "unmatched category without threshold returns empty sample_results without ok/reason");
+
+            ExecutionContext thrOkCtx;
+            auto thrOkMod = ringFactory(31, "RingWidthStd", Json::object({{"std_threshold", "5"}}), &thrOkCtx);
+            const ModuleIO thrOkIo = thrOkMod->Process(ringImages, Json::array({
+                Json{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", Json::array({uniformDet})}}
+            }));
+            check(thrOkIo.ResultList.at(0).at("ok").get<bool>() == true && thrOkIo.ResultList.at(0).at("reason").is_null(),
+                "std <= threshold sets ok=true and reason=null");
+
+            ExecutionContext thrNgCtx;
+            auto thrNgMod = ringFactory(32, "RingWidthStd", Json::object({{"std_threshold", "5"}}), &thrNgCtx);
+            const ModuleIO thrNgIo = thrNgMod->Process(ringImages, Json::array({
+                Json{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", Json::array({gapDetHigh})}}
+            }));
+            check(thrNgIo.ResultList.at(0).at("ok").get<bool>() == false &&
+                  thrNgIo.ResultList.at(0).at("reason") == Json::array({"标准差为 5.3296 > 阈值 5"}),
+                "std > threshold sets ok=false and exact formatted reason");
+
+            ExecutionContext stickyCtx;
+            auto stickyMod = ringFactory(33, "RingWidthStd", Json::object({{"std_threshold", 5.0}}), &stickyCtx);
+            const ModuleIO stickyIo = stickyMod->Process(ringImages, Json::array({
+                Json{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"ok", false},
+                     {"reason", Json::array({"上游异常"})}, {"sample_results", Json::array({uniformDet})}}
+            }));
+            check(stickyIo.ResultList.at(0).at("ok").get<bool>() == false &&
+                  stickyIo.ResultList.at(0).at("reason") == Json::array({"上游异常"}),
+                "sticky ok=false from upstream is preserved");
+
+            ExecutionContext missImgCtx;
+            auto missImgMod = ringFactory(34, "RingWidthStd", Json::object({{"std_threshold", "5"}}), &missImgCtx);
+            const ModuleIO missImgIo = missImgMod->Process(ringImages, Json::array());
+            check(missImgIo.ResultList.size() == 1 &&
+                  missImgIo.ResultList.at(0).at("ok").get<bool>() == false &&
+                  missImgIo.ResultList.at(0).at("reason") == Json::array({"未检测到有效圆环目标"}),
+                "unmatched image without local entry gets NG local entry when std_threshold set");
+
+            for (const Json& badThr : {Json(-0.1), Json("abc"), Json(true)}) {
+                bool threwBadThr = false;
+                try {
+                    ExecutionContext badThrCtx;
+                    auto badThrMod = ringFactory(35, "RingWidthStd", Json::object({{"std_threshold", badThr}}), &badThrCtx);
+                    (void)badThrMod->Process(ringImages, Json::array({
+                        Json{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", Json::array({uniformDet})}}
+                    }));
+                } catch (const std::invalid_argument&) {
+                    threwBadThr = true;
+                }
+                check(threwBadThr, "invalid std_threshold throws invalid_argument");
+            }
 
             // 4) 非对象 extra_info 抛异常
             bool threwBadExtra = false;
@@ -876,7 +917,15 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
             }
             check(threwBadExtra, "non-object extra_info throws invalid_argument");
 
-            // 5) 前置裁图坐标还原与 output/return_json 透传
+            // 5) 前置裁图坐标还原与 output/return_json 透传（含阈值判定透传）
+            const Json uncropped7050 = buildSyntheticRingDet(260, 240, 130, 120, 70, 50, false, "ring", 0.92);
+            ExecutionContext ref7050Ctx;
+            auto ref7050Mod = ringFactory(50, "RingWidthStd", Json::object(), &ref7050Ctx);
+            const ModuleIO ref7050Io = ref7050Mod->Process(ringImages, Json::array({
+                Json{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", Json::array({uncropped7050})}}
+            }));
+            const double expected7050Std = ref7050Io.ResultList.at(0).at("sample_results").at(0).at("extra_info").at("ring_width_std").get<double>();
+
             const Json cropDet = buildSyntheticRingDet(200, 200, 100, 90, 70, 50, false, "ring", 0.92);
             TransformationState cropState(260, 240);
             cropState.CropBox = {30, 30, 200, 200};
@@ -885,7 +934,7 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
             const cv::Mat cropMat = cv::Mat::zeros(200, 200, CV_8UC3);
             const ModuleImage cropWrap(cropMat, ringImg, cropState, 0);
             ExecutionContext cropCtx;
-            auto mod5 = ringFactory(5, "RingWidthStd", Json::object(), &cropCtx);
+            auto mod5 = ringFactory(5, "RingWidthStd", Json::object({{"std_threshold", "5"}}), &cropCtx);
             const ModuleIO cropIo = mod5->Process({cropWrap}, Json::array({
                 Json{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"transform", cropState.ToJson()},
                      {"sample_results", Json::array({cropDet})}}
@@ -897,10 +946,12 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
             const auto payloads = cropCtx.Get<std::vector<FlowFrontendByNodePayload>>("frontend_payloads_by_node", {});
             check(!payloads.empty() && !payloads.back().Payload.ByImage.empty() &&
                   !payloads.back().Payload.ByImage[0].Results.empty(), "return_json produced result");
-            const Json& outExtra = payloads.back().Payload.ByImage[0].Results[0].Extra.at("extra_info");
-            check(std::abs(outExtra.at("inner_center").at(0).get<double>() - 130.5) < 1.0 &&
-                  std::abs(outExtra.at("inner_center").at(1).get<double>() - 120.5) < 1.0,
-                  "cropped ring inner_center mapped to original image and preserved by return_json");
+            const auto& byImg0 = payloads.back().Payload.ByImage[0];
+            const Json& outExtra = byImg0.Results[0].Extra.at("extra_info");
+            check(outExtra.size() == 1 &&
+                  std::abs(outExtra.at("ring_width_std").get<double>() - expected7050Std) < 1e-6 &&
+                  byImg0.HasOk && byImg0.Ok && byImg0.Reason.is_null(),
+                  "cropped ring_width_std matches uncropped and return_json preserves ok and slimmed extra_info");
 
             // 6) polygon 多边形环输入与近似共线细长条带快速收敛保护
             Json outerPoly = Json::array();
@@ -920,8 +971,8 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
                 Json{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", Json::array({polyDet})}}
             }));
             const Json& polyExtra = polyIo.ResultList.at(0).at("sample_results").at(0).at("extra_info");
-            check(polyExtra.at("hit_rays").get<int>() == 36 && polyExtra.at("ring_width_std").get<double>() < 1.5,
-                  "polygon ring hits all 36 rays");
+            check(polyExtra.size() == 1 && polyExtra.at("ring_width_std").get<double>() < 1.5,
+                  "polygon ring rasterized and writes only ring_width_std");
 
             cv::Mat stripRoi = cv::Mat::zeros(14, 600, CV_8UC1);
             for (int sx = 0; sx < 600; ++sx) {

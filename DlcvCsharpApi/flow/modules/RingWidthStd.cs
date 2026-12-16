@@ -33,24 +33,51 @@ namespace DlcvModules
 
         protected override List<FlowItem> ProcessItems(List<FlowItem> items)
         {
-            if (items == null) return new List<FlowItem>();
-
             int numRays = ParseNumRays();
             string targetCat = ParseCategoryName();
             bool includeMissed = ParseBoolProp("include_missed_rays", true);
+            bool hasStdThreshold = TryParseStdThreshold(out double stdThreshold);
+
+            if (items == null) return new List<FlowItem>();
 
             var outItems = new List<FlowItem>(items.Count);
             for (int i = 0; i < items.Count; i++)
             {
                 var item = items[i];
-                if (item == null || !item.HasLocalEntry)
+                if (item == null)
                 {
-                    outItems.Add(item);
+                    outItems.Add(null);
+                    continue;
+                }
+                if (!item.HasLocalEntry)
+                {
+                    if (!hasStdThreshold)
+                    {
+                        outItems.Add(item);
+                    }
+                    else
+                    {
+                        var missMeta = new JObject
+                        {
+                            ["ok"] = false,
+                            ["reason"] = new JArray("未检测到有效圆环目标")
+                        };
+                        outItems.Add(item.WithResults(new List<JToken>(), missMeta));
+                    }
                     continue;
                 }
                 if (item.Results == null || item.Results.Count == 0)
                 {
-                    outItems.Add(item.WithResults(new List<JToken>()));
+                    if (!hasStdThreshold)
+                    {
+                        outItems.Add(item.WithResults(new List<JToken>()));
+                    }
+                    else
+                    {
+                        outItems.Add(item.WithResults(
+                            new List<JToken>(),
+                            BuildStickyJudgmentMeta(item, false, "未检测到有效圆环目标")));
+                    }
                     continue;
                 }
 
@@ -115,32 +142,218 @@ namespace DlcvModules
 
                 if (bestDet == null || bestMask == null)
                 {
-                    outItems.Add(item.WithResults(new List<JToken>()));
+                    if (!hasStdThreshold)
+                    {
+                        outItems.Add(item.WithResults(new List<JToken>()));
+                    }
+                    else
+                    {
+                        outItems.Add(item.WithResults(
+                            new List<JToken>(),
+                            BuildStickyJudgmentMeta(item, false, "未检测到有效圆环目标")));
+                    }
                     continue;
                 }
 
-                FitInnerCircle(bestMask, bestMw, bestMh, bestGx1, bestGy1, out double cx, out double cy, out double rInner);
+                FitInnerCircle(bestMask, bestMw, bestMh, bestGx1, bestGy1, out double cx, out double cy, out _);
                 MeasureRayWidths(
                     bestMask, bestMw, bestMh, bestGx1, bestGy1,
                     cx, cy, numRays, includeMissed,
-                    out double stdVal, out double meanVal, out int hitRays);
+                    out double stdVal, out _, out _);
 
                 var outDet = (JObject)bestDet.DeepClone();
                 var extraInfo = outDet["extra_info"] is JObject existingExtra
                     ? (JObject)existingExtra.DeepClone()
                     : new JObject();
                 extraInfo["ring_width_std"] = stdVal;
-                extraInfo["ring_width_mean"] = meanVal;
-                extraInfo["inner_center"] = new JArray(cx, cy);
-                extraInfo["inner_radius"] = rInner;
-                extraInfo["num_rays"] = numRays;
-                extraInfo["hit_rays"] = hitRays;
                 outDet["extra_info"] = extraInfo;
 
-                outItems.Add(item.WithResults(new List<JToken> { outDet }));
+                if (!hasStdThreshold)
+                {
+                    outItems.Add(item.WithResults(new List<JToken> { outDet }));
+                }
+                else
+                {
+                    JObject judgmentMeta;
+                    if (stdVal <= stdThreshold)
+                    {
+                        judgmentMeta = BuildStickyJudgmentMeta(item, true, null);
+                    }
+                    else
+                    {
+                        FormatStdThresholdPair(stdVal, stdThreshold, out string fmtStd, out string fmtThr);
+                        string ngReason = "标准差为 " + fmtStd + " > 阈值 " + fmtThr;
+                        judgmentMeta = BuildStickyJudgmentMeta(item, false, ngReason);
+                    }
+                    outItems.Add(item.WithResults(new List<JToken> { outDet }, judgmentMeta));
+                }
             }
 
             return outItems;
+        }
+
+        private bool TryParseStdThreshold(out double threshold)
+        {
+            threshold = 0.0;
+            if (Properties == null || !Properties.TryGetValue("std_threshold", out object raw) || raw == null)
+                return false;
+
+            const NumberStyles strictFloatStyle =
+                NumberStyles.AllowLeadingWhite |
+                NumberStyles.AllowTrailingWhite |
+                NumberStyles.AllowLeadingSign |
+                NumberStyles.AllowDecimalPoint |
+                NumberStyles.AllowExponent;
+
+            if (raw is bool)
+                throw new ArgumentException("std_threshold 必须为非负有限数值或留空");
+
+            if (raw is JToken jt)
+            {
+                if (jt.Type == JTokenType.Null)
+                    return false;
+                if (jt.Type == JTokenType.Boolean)
+                    throw new ArgumentException("std_threshold 必须为非负有限数值或留空");
+                if (jt.Type == JTokenType.String)
+                {
+                    string s = (jt.Value<string>() ?? string.Empty).Trim();
+                    if (s.Length == 0)
+                        return false;
+                    if (!double.TryParse(s, strictFloatStyle, CultureInfo.InvariantCulture, out double parsed) ||
+                        !IsFinite(parsed) || parsed < 0.0)
+                    {
+                        throw new ArgumentException("std_threshold 必须为非负有限数值或留空");
+                    }
+                    threshold = parsed;
+                    return true;
+                }
+                if (jt.Type == JTokenType.Integer || jt.Type == JTokenType.Float)
+                {
+                    double dv = jt.Value<double>();
+                    if (!IsFinite(dv) || dv < 0.0)
+                        throw new ArgumentException("std_threshold 必须为非负有限数值或留空");
+                    threshold = dv;
+                    return true;
+                }
+                throw new ArgumentException("std_threshold 必须为非负有限数值或留空");
+            }
+
+            if (raw is string strVal)
+            {
+                string s = strVal.Trim();
+                if (s.Length == 0)
+                    return false;
+                if (!double.TryParse(s, strictFloatStyle, CultureInfo.InvariantCulture, out double parsed) ||
+                    !IsFinite(parsed) || parsed < 0.0)
+                {
+                    throw new ArgumentException("std_threshold 必须为非负有限数值或留空");
+                }
+                threshold = parsed;
+                return true;
+            }
+
+            if (raw is sbyte || raw is byte || raw is short || raw is ushort ||
+                raw is int || raw is uint || raw is long || raw is ulong ||
+                raw is float || raw is double || raw is decimal)
+            {
+                double dv;
+                try
+                {
+                    dv = Convert.ToDouble(raw, CultureInfo.InvariantCulture);
+                }
+                catch
+                {
+                    throw new ArgumentException("std_threshold 必须为非负有限数值或留空");
+                }
+                if (!IsFinite(dv) || dv < 0.0)
+                    throw new ArgumentException("std_threshold 必须为非负有限数值或留空");
+                threshold = dv;
+                return true;
+            }
+
+            throw new ArgumentException("std_threshold 必须为非负有限数值或留空");
+        }
+
+        private static string FormatScaled4(long scaled)
+        {
+            long intPart = scaled / 10000L;
+            long fracPart = scaled % 10000L;
+            if (fracPart == 0L)
+                return intPart.ToString(CultureInfo.InvariantCulture);
+            string fracStr = fracPart.ToString("D4", CultureInfo.InvariantCulture).TrimEnd('0');
+            return intPart.ToString(CultureInfo.InvariantCulture) + "." + fracStr;
+        }
+
+        private static void FormatStdThresholdPair(double stdVal, double thrVal, out string fmtStd, out string fmtThr)
+        {
+            if (!IsFinite(stdVal) || !IsFinite(thrVal))
+            {
+                fmtStd = "NaN";
+                fmtThr = "NaN";
+                return;
+            }
+            double stdPos = Math.Max(0.0, stdVal);
+            double thrPos = Math.Max(0.0, thrVal);
+            if (stdPos >= 1e12 || thrPos >= 1e12)
+            {
+                string s0 = stdPos.ToString("F4", CultureInfo.InvariantCulture).TrimEnd('0').TrimEnd('.');
+                string t0 = thrPos.ToString("F4", CultureInfo.InvariantCulture).TrimEnd('0').TrimEnd('.');
+                fmtStd = s0.Length > 0 ? s0 : "0";
+                fmtThr = t0.Length > 0 ? t0 : "0";
+                return;
+            }
+            long scaledStd = (long)Math.Floor(stdPos * 10000.0 + 0.5);
+            long scaledThr = (long)Math.Floor(thrPos * 10000.0 + 0.5);
+            if (stdPos > thrPos && scaledStd <= scaledThr)
+                scaledStd = scaledThr + 1L;
+            fmtStd = FormatScaled4(scaledStd);
+            fmtThr = FormatScaled4(scaledThr);
+        }
+
+        private static JObject BuildStickyJudgmentMeta(FlowItem item, bool moduleOk, string newReason)
+        {
+            JToken okTok = (item.Meta != null && item.Meta.Property("ok") != null)
+                ? item.Meta["ok"]
+                : (item.RawEntry != null ? item.RawEntry["ok"] : null);
+            bool hasExistingOk = okTok != null && okTok.Type == JTokenType.Boolean;
+            bool existingOk = hasExistingOk && okTok.Value<bool>();
+
+            JToken reasonTok = (item.Meta != null && item.Meta.Property("reason") != null)
+                ? item.Meta["reason"]
+                : (item.RawEntry != null ? item.RawEntry["reason"] : null);
+
+            var reasons = new List<string>();
+            if (reasonTok is JArray rArr)
+            {
+                for (int i = 0; i < rArr.Count; i++)
+                {
+                    JToken elem = rArr[i];
+                    if (elem == null || elem.Type == JTokenType.Null) continue;
+                    string text = (elem.Type == JTokenType.String ? elem.Value<string>() : elem.ToString()) ?? string.Empty;
+                    text = text.Trim();
+                    if (text.Length > 0 && !reasons.Contains(text))
+                        reasons.Add(text);
+                }
+            }
+            else if (reasonTok != null && reasonTok.Type != JTokenType.Null)
+            {
+                string text = (reasonTok.Type == JTokenType.String ? reasonTok.Value<string>() : reasonTok.ToString()) ?? string.Empty;
+                text = text.Trim();
+                if (text.Length > 0)
+                    reasons.Add(text);
+            }
+
+            bool entryOk = hasExistingOk ? (existingOk && moduleOk) : moduleOk;
+            if (!moduleOk && !string.IsNullOrEmpty(newReason) && !reasons.Contains(newReason))
+            {
+                reasons.Add(newReason);
+            }
+
+            return new JObject
+            {
+                ["ok"] = entryOk,
+                ["reason"] = reasons.Count > 0 ? (JToken)new JArray(reasons) : JValue.CreateNull()
+            };
         }
 
         private int ParseNumRays()

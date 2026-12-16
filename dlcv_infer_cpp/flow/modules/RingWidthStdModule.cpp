@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -116,6 +117,124 @@ bool ParseBoolProp(const Json& props, const std::string& key, bool defaultVal = 
         if (lowered == "false" || lowered == "0" || lowered == "no" || lowered == "off") return false;
     }
     return defaultVal;
+}
+
+bool TryParseStdThreshold(const Json& props, double& outThreshold) {
+    outThreshold = 0.0;
+    if (!props.is_object() || !props.contains("std_threshold")) return false;
+    const Json& raw = props.at("std_threshold");
+    if (raw.is_null()) return false;
+    if (raw.is_boolean()) {
+        throw std::invalid_argument("std_threshold 必须为非负有限数值或留空");
+    }
+    if (raw.is_string()) {
+        const std::string s = TrimCopy(raw.get<std::string>());
+        if (s.empty()) return false;
+        if (s.find(',') != std::string::npos) {
+            throw std::invalid_argument("std_threshold 必须为非负有限数值或留空");
+        }
+        double dv = 0.0;
+        if (!TryParseStrictDouble(Json(s), dv) || !std::isfinite(dv) || dv < 0.0) {
+            throw std::invalid_argument("std_threshold 必须为非负有限数值或留空");
+        }
+        outThreshold = dv;
+        return true;
+    }
+    if (raw.is_number()) {
+        const double dv = raw.get<double>();
+        if (!std::isfinite(dv) || dv < 0.0) {
+            throw std::invalid_argument("std_threshold 必须为非负有限数值或留空");
+        }
+        outThreshold = dv;
+        return true;
+    }
+    throw std::invalid_argument("std_threshold 必须为非负有限数值或留空");
+}
+
+std::string FormatScaled4(long long scaled) {
+    const long long intPart = scaled / 10000LL;
+    const long long fracPart = scaled % 10000LL;
+    if (fracPart == 0LL) {
+        return std::to_string(intPart);
+    }
+    char buf[8] = {0};
+    std::snprintf(buf, sizeof(buf), "%04lld", fracPart);
+    std::string fracStr(buf);
+    while (!fracStr.empty() && fracStr.back() == '0') {
+        fracStr.pop_back();
+    }
+    return std::to_string(intPart) + "." + fracStr;
+}
+
+std::pair<std::string, std::string> FormatStdThresholdPair(double stdVal, double thrVal) {
+    if (!std::isfinite(stdVal) || !std::isfinite(thrVal)) {
+        return {"NaN", "NaN"};
+    }
+    const double stdPos = std::max(0.0, stdVal);
+    const double thrPos = std::max(0.0, thrVal);
+    if (stdPos >= 1e12 || thrPos >= 1e12) {
+        auto fmtLarge = [](double v) -> std::string {
+            char buf[64] = {0};
+            std::snprintf(buf, sizeof(buf), "%.4f", v);
+            std::string s(buf);
+            while (!s.empty() && s.back() == '0') s.pop_back();
+            if (!s.empty() && s.back() == '.') s.pop_back();
+            return s.empty() ? std::string("0") : s;
+        };
+        return {fmtLarge(stdPos), fmtLarge(thrPos)};
+    }
+    long long scaledStd = static_cast<long long>(std::floor(stdPos * 10000.0 + 0.5));
+    long long scaledThr = static_cast<long long>(std::floor(thrPos * 10000.0 + 0.5));
+    if (stdPos > thrPos && scaledStd <= scaledThr) {
+        scaledStd = scaledThr + 1LL;
+    }
+    return {FormatScaled4(scaledStd), FormatScaled4(scaledThr)};
+}
+
+Json BuildStickyJudgmentMeta(const FlowItem& item, bool moduleOk, const std::string& newReason = std::string()) {
+    const bool hasExistingOk = item.Meta.is_object() && item.Meta.contains("ok") && item.Meta.at("ok").is_boolean();
+    const bool existingOk = hasExistingOk && item.Meta.at("ok").get<bool>();
+
+    std::vector<std::string> reasons;
+    auto toTrimmedText = [](const Json& tok) -> std::string {
+        if (tok.is_string()) return TrimCopy(tok.get<std::string>());
+        return TrimCopy(tok.dump());
+    };
+    if (item.Meta.is_object() && item.Meta.contains("reason") && !item.Meta.at("reason").is_null()) {
+        const Json& rTok = item.Meta.at("reason");
+        if (rTok.is_array()) {
+            for (const auto& elem : rTok) {
+                if (elem.is_null()) continue;
+                const std::string text = toTrimmedText(elem);
+                if (!text.empty() && std::find(reasons.begin(), reasons.end(), text) == reasons.end()) {
+                    reasons.push_back(text);
+                }
+            }
+        } else {
+            const std::string text = toTrimmedText(rTok);
+            if (!text.empty()) {
+                reasons.push_back(text);
+            }
+        }
+    }
+
+    const bool entryOk = hasExistingOk ? (existingOk && moduleOk) : moduleOk;
+    if (!moduleOk && !newReason.empty() && std::find(reasons.begin(), reasons.end(), newReason) == reasons.end()) {
+        reasons.push_back(newReason);
+    }
+
+    Json meta = Json::object();
+    meta["ok"] = entryOk;
+    if (reasons.empty()) {
+        meta["reason"] = nullptr;
+    } else {
+        Json rArr = Json::array();
+        for (const auto& r : reasons) {
+            rArr.push_back(r);
+        }
+        meta["reason"] = std::move(rArr);
+    }
+    return meta;
 }
 
 std::array<double, 9> BuildC2OFromAffine2x3(const std::vector<double>& a23) {
@@ -1430,17 +1549,32 @@ public:
         const int numRays = ParseNumRays(Properties, 36);
         const std::string targetCat = ParseCategoryName(Properties);
         const bool includeMissed = ParseBoolProp(Properties, "include_missed_rays", true);
+        double stdThreshold = 0.0;
+        const bool hasStdThreshold = TryParseStdThreshold(Properties, stdThreshold);
 
         std::vector<FlowItem> outItems;
         outItems.reserve(items.size());
 
         for (const auto& item : items) {
             if (!item.HasLocalEntry) {
-                outItems.push_back(item);
+                if (!hasStdThreshold) {
+                    outItems.push_back(item);
+                } else {
+                    const Json missMeta = Json::object({
+                        {"ok", false},
+                        {"reason", Json::array({"未检测到有效圆环目标"})}
+                    });
+                    outItems.push_back(item.WithResults(Json::array(), &missMeta));
+                }
                 continue;
             }
             if (!item.Results.is_array() || item.Results.empty()) {
-                outItems.push_back(item.WithResults(Json::array()));
+                if (!hasStdThreshold) {
+                    outItems.push_back(item.WithResults(Json::array()));
+                } else {
+                    const Json missMeta = BuildStickyJudgmentMeta(item, false, "未检测到有效圆环目标");
+                    outItems.push_back(item.WithResults(Json::array(), &missMeta));
+                }
                 continue;
             }
 
@@ -1501,7 +1635,12 @@ public:
             }
 
             if (bestDet == nullptr || bestMask.empty()) {
-                outItems.push_back(item.WithResults(Json::array()));
+                if (!hasStdThreshold) {
+                    outItems.push_back(item.WithResults(Json::array()));
+                } else {
+                    const Json missMeta = BuildStickyJudgmentMeta(item, false, "未检测到有效圆环目标");
+                    outItems.push_back(item.WithResults(Json::array(), &missMeta));
+                }
                 continue;
             }
 
@@ -1520,14 +1659,21 @@ public:
                 ? outDet.at("extra_info")
                 : Json::object();
             extraInfo["ring_width_std"] = stdVal;
-            extraInfo["ring_width_mean"] = meanVal;
-            extraInfo["inner_center"] = Json::array({cx, cy});
-            extraInfo["inner_radius"] = rInner;
-            extraInfo["num_rays"] = numRays;
-            extraInfo["hit_rays"] = hitRays;
             outDet["extra_info"] = std::move(extraInfo);
 
-            outItems.push_back(item.WithResults(Json::array({std::move(outDet)})));
+            if (!hasStdThreshold) {
+                outItems.push_back(item.WithResults(Json::array({std::move(outDet)})));
+            } else {
+                Json judgmentMeta;
+                if (stdVal <= stdThreshold) {
+                    judgmentMeta = BuildStickyJudgmentMeta(item, true);
+                } else {
+                    const auto fmtPair = FormatStdThresholdPair(stdVal, stdThreshold);
+                    const std::string ngReason = "标准差为 " + fmtPair.first + " > 阈值 " + fmtPair.second;
+                    judgmentMeta = BuildStickyJudgmentMeta(item, false, ngReason);
+                }
+                outItems.push_back(item.WithResults(Json::array({std::move(outDet)}), &judgmentMeta));
+            }
         }
 
         return outItems;
