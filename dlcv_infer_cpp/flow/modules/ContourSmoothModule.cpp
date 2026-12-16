@@ -104,7 +104,7 @@ public:
         for (int k = 0; k < n; ++k) {
             const int signedFreq = (k <= n / 2) ? k : (k - n);
             const double ratio = static_cast<double>(signedFreq) / effCutoff;
-            const double weight = std::exp(-0.5 * ratio * ratio);
+            const double weight = std::abs(signedFreq) <= 1 ? 1.0 : std::exp(-0.5 * ratio * ratio);
             specRow[k][0] *= weight;
             specRow[k][1] *= weight;
         }
@@ -368,17 +368,19 @@ protected:
         const int hNew = std::max(1, yMaxEnd - yMin);
         outMask = cv::Mat::zeros(hNew, wNew, CV_8UC1);
 
+        constexpr int shift = 4;
+        constexpr int scale = 1 << shift;
         auto drawRings = [&](const std::vector<std::vector<cv::Point2d>>& rings, const cv::Scalar& color) {
             for (const auto& ring : rings) {
                 if (ring.size() < 3) continue;
                 std::vector<cv::Point> ipts;
                 ipts.reserve(ring.size());
                 for (const auto& pt : ring) {
-                    ipts.emplace_back(static_cast<int>(std::llround(pt.x - xMin)),
-                                      static_cast<int>(std::llround(pt.y - yMin)));
+                    ipts.emplace_back(cvRound((pt.x - xMin) * scale),
+                                      cvRound((pt.y - yMin) * scale));
                 }
                 const std::vector<std::vector<cv::Point>> polys{ipts};
-                cv::fillPoly(outMask, polys, color);
+                cv::fillPoly(outMask, polys, color, cv::LINE_8, shift);
             }
         };
         drawRings(outerRings, cv::Scalar(255));
@@ -475,10 +477,15 @@ protected:
                 std::array<double, 4> bboxXyxy{};
                 double xOff = 0.0, yOff = 0.0, sx = 1.0, sy = 1.0;
                 if (TryBboxToXyxy(det, bboxXyxy)) {
-                    xOff = bboxXyxy[0];
-                    yOff = bboxXyxy[1];
-                    sx = rawMask.cols > 0 ? std::max(1e-6, (bboxXyxy[2] - bboxXyxy[0]) / static_cast<double>(rawMask.cols)) : 1.0;
-                    sy = rawMask.rows > 0 ? std::max(1e-6, (bboxXyxy[3] - bboxXyxy[1]) / static_cast<double>(rawMask.rows)) : 1.0;
+                    xOff = std::floor(bboxXyxy[0]);
+                    yOff = std::floor(bboxXyxy[1]);
+                    if (rawMask.cols != std::ceil(bboxXyxy[2]) - xOff ||
+                        rawMask.rows != std::ceil(bboxXyxy[3]) - yOff) {
+                        xOff = bboxXyxy[0];
+                        yOff = bboxXyxy[1];
+                        sx = (bboxXyxy[2] - xOff) / rawMask.cols;
+                        sy = (bboxXyxy[3] - yOff) / rawMask.rows;
+                    }
                 }
 
                 cv::Mat binMask;

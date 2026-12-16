@@ -142,12 +142,72 @@ inline int RunContourSmoothSelfTest() {
             check(outDets.at(0).at("poly").at(0).size() == 128, "smoothed poly ring should have 128 points");
             check(outDets.at(1).at("polygon").size() == 4, "filtered out category must remain untouched");
             const auto& polyOut = outDets.at(0).at("polygon");
-            check(std::abs(polyOut.at(0).at(0).get<double>() - 21.232488949) < 1e-6 &&
-                  std::abs(polyOut.at(0).at(1).get<double>() - 21.232489632) < 1e-6, "pt[0] parity with Python");
-            check(std::abs(polyOut.at(32).at(0).get<double>() - 99.956477494) < 1e-6 &&
-                  std::abs(polyOut.at(32).at(1).get<double>() - 22.043522506) < 1e-6, "pt[32] parity with Python");
-            check(std::abs(polyOut.at(64).at(0).get<double>() - 102.767510326) < 1e-6 &&
-                  std::abs(polyOut.at(64).at(1).get<double>() - 98.767511093) < 1e-6, "pt[64] parity with Python");
+            check(std::abs(polyOut.at(0).at(0).get<double>() - 21.165154277) < 1e-6 &&
+                  std::abs(polyOut.at(0).at(1).get<double>() - 21.170107186) < 1e-6, "pt[0] parity with Python");
+            check(std::abs(polyOut.at(32).at(0).get<double>() - 100.021082878) < 1e-6 &&
+                  std::abs(polyOut.at(32).at(1).get<double>() - 21.978917122) < 1e-6, "pt[32] parity with Python");
+            check(std::abs(polyOut.at(64).at(0).get<double>() - 102.834844998) < 1e-6 &&
+                  std::abs(polyOut.at(64).at(1).get<double>() - 98.829893539) < 1e-6, "pt[64] parity with Python");
+        }
+
+        // 3. 测试浮点 bbox 匹配整数像素网格掩膜时不收缩、不偏移、无平切
+        {
+            cv::Mat mask = cv::Mat::zeros(101, 101, CV_8UC1);
+            for (int y = 0; y < 101; ++y) {
+                for (int x = 0; x < 101; ++x) {
+                    const double dx = static_cast<double>(x - 50);
+                    const double dy = static_cast<double>(y - 50);
+                    if (dx * dx + dy * dy <= 48.2 * 48.2) {
+                        mask.at<uint8_t>(y, x) = 255;
+                    }
+                }
+            }
+            const int origArea = cv::countNonZero(mask);
+            const cv::Mat origCrop = mask(cv::Rect(2, 2, 97, 97));
+            cv::Mat imgMat = cv::Mat::zeros(180, 180, CV_8UC3);
+            ModuleImage img(imgMat, imgMat, TransformationState(180, 180), 0);
+            auto factory = ModuleRegistry::Get("post_process/contour_smooth");
+
+            for (double cutoff : {4.0, 8.0, 16.0}) {
+                Json det = Json::object({
+                    {"category_id", 1},
+                    {"category_name", "pad"},
+                    {"score", 0.96},
+                    {"bbox", Json::array({20.8, 30.75, 99.3, 99.45})},
+                    {"with_bbox", true},
+                    {"with_mask", true},
+                    {"mask_rle", MatToMaskInfo(mask)},
+                    {"mask_area", static_cast<double>(origArea)},
+                    {"area", static_cast<double>(origArea)}
+                });
+                Json entry = Json::object({
+                    {"type", "local"},
+                    {"index", 0},
+                    {"origin_index", 0},
+                    {"sample_results", Json::array({det})}
+                });
+                ExecutionContext ctx;
+                auto mod = factory(3, "ContourSmooth", Json::object({{"cutoff", cutoff}, {"sample_points", 256}}), &ctx);
+                auto io = mod->Process({img}, Json::array({entry}));
+                const Json& outDet = io.ResultList.at(0).at("sample_results").at(0);
+                check(!outDet.contains("polygon"), "mask-only input must not emit polygon");
+                const Json& box = outDet.at("bbox");
+                check(std::abs(box.at(0).get<double>() - 22.0) < 1e-6 &&
+                      std::abs(box.at(1).get<double>() - 32.0) < 1e-6 &&
+                      std::abs(box.at(2).get<double>() - 97.0) < 1e-6 &&
+                      std::abs(box.at(3).get<double>() - 97.0) < 1e-6, "fractional bbox grid alignment failed");
+                cv::Mat newMask = MaskInfoToMat(outDet.at("mask_rle"));
+                check(newMask.cols == 97 && newMask.rows == 97, "output mask dimensions must stay 97x97");
+                const int inter = cv::countNonZero(newMask & origCrop);
+                const int uni = cv::countNonZero(newMask | origCrop);
+                check(uni > 0 && static_cast<double>(inter) / static_cast<double>(uni) > 0.994,
+                      "fractional bbox mask IoU too low");
+                const double areaRatio = static_cast<double>(cv::countNonZero(newMask)) / static_cast<double>(origArea);
+                check(std::abs(areaRatio - 1.0) < 0.003, "circle area drifted too much");
+                check(cv::countNonZero(newMask.row(0)) <= 11 && cv::countNonZero(newMask.row(96)) <= 11 &&
+                      cv::countNonZero(newMask.col(0)) <= 11 && cv::countNonZero(newMask.col(96)) <= 11,
+                      "circle edges flattened unexpectedly");
+            }
         }
 
         std::cout << "[PASS] ContourSmooth C++ SelfTest passed.\n";
