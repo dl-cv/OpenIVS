@@ -47,7 +47,7 @@
   - `OpenCvSharpExtern.dll` + OpenCV 相关运行时 DLL（由 `OpenCvSharp4.runtime.win` 提供）
 - **GPU 枚举与显存（可选）**
   - `nvml.dll`（NVIDIA 驱动自带）：用于枚举 GPU 名称和读取显卡总显存；枚举失败/缺失时的 UI 表现见 **6.2**
-  - 本程序占用的显存通过 Windows 性能计数器 `GPU Process Memory` 的 `Dedicated Usage` 读取当前进程自己的显存，不使用整卡已用值；计数器或 NVML 读取失败时“获取模型信息”显示 `CUDA 显存: 不可用` 或省略总量
+  - 本程序占用的显存通过 Windows DXGI 接口（`dxgi.dll` 的 `IDXGIAdapter3.QueryVideoMemoryInfo` 读取本地显存 `CurrentUsage`）获取当前进程自己的显存，优先按 `nvcuda.dll` 的 `cuDeviceGetLuid` 与 `AdapterLuid` 匹配当前选中的 CUDA 显卡（含对应多节点掩码），避免通过系统性能计数器访问注册表 `HKEY_PERFORMANCE_DATA` 触发第三方钩子闪退；DXGI 不可用或硬件适配器查询失败时“获取模型信息”显示 `CUDA 显存: 不可用`，NVML 不可用时省略总量
 - **加密狗检查（可选）**
   - `sntl_adminapi_windows_x64.dll` / `slm_control.dll`：用于读取加密狗信息
   - 缺失时：`检查加密狗` 各列表数量为 0，内容为换行后的空数组 `[]`，不应崩溃
