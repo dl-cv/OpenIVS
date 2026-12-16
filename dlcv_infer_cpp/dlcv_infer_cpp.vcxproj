@@ -183,6 +183,7 @@
     <ClCompile Include="flow\modules\PolyFilterModule.cpp" />
     <ClCompile Include="flow\modules\PadPostProcessModule.cpp" />
     <ClCompile Include="flow\modules\ContourSmoothModule.cpp" />
+    <ClCompile Include="flow\modules\RingWidthStdModule.cpp" />
     <ClCompile Include="flow\modules\ResultFilterRegionModule.cpp" />
     <ClCompile Include="flow\modules\StrokeToPointsModule.cpp" />
     <ClCompile Include="flow\modules\VisualizeModules.cpp" />

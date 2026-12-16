@@ -74,6 +74,7 @@
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\PolyFilterModule.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\PadPostProcessModule.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\ContourSmoothModule.cpp" />
+    <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\RingWidthStdModule.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\ResultFilterRegionModule.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\StrokeToPointsModule.cpp" />
     <ClCompile Include="..\..\dlcv_infer_cpp\flow\modules\VisualizeModules.cpp" />

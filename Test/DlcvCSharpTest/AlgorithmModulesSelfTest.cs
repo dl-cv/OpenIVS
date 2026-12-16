@@ -54,6 +54,7 @@ namespace DlcvCSharpTest
             check("无效类别分数框判 NG", TestInvalidDetections);
             check("无效属性、索引与变换显式拒绝", TestInvalidInputs);
             check("标准图像结果端口及 return_json", TestGraph);
+            check("圆环宽度标准差完整圆环、缺口圆弧、top1与透传", TestRingWidthStd);
             check("模型模块多路稀疏路由与单路多输出对齐", TestMultiLaneModelRouting);
             if (File.Exists(@"Y:\测试模型\引脚定位-目标检测_PLUS_s.dvt")
                 && File.Exists(@"Y:\测试模型\引脚定位-目标检测.jpg")
@@ -1011,6 +1012,254 @@ namespace DlcvCSharpTest
                 };
                 assertDetEqual(lane1Res, baseA, "Lane1");
                 assertDetEqual(lane2Res, baseB, "Lane2");
+            }
+        }
+
+        private static JObject BuildSyntheticRingDet(
+            int canvasW,
+            int canvasH,
+            int centerX,
+            int centerY,
+            int outerR,
+            int innerR,
+            bool cutGap,
+            string category,
+            double score,
+            JObject extra = null)
+        {
+            using (var full = new Mat(canvasH, canvasW, MatType.CV_8UC1, Scalar.Black))
+            {
+                Cv2.Circle(full, new Point(centerX, centerY), outerR, Scalar.White, -1);
+                Cv2.Circle(full, new Point(centerX, centerY), innerR, Scalar.Black, -1);
+                if (cutGap)
+                {
+                    var wedge = new[]
+                    {
+                        new Point(centerX, centerY),
+                        new Point(0, 0),
+                        new Point(0, canvasH - 1)
+                    };
+                    Cv2.FillConvexPoly(full, wedge, Scalar.Black);
+                }
+
+                using (var nonZero = new Mat())
+                {
+                    Cv2.FindNonZero(full, nonZero);
+                    Rect rect = Cv2.BoundingRect(nonZero);
+                    using (var roi = new Mat(full, rect))
+                    {
+                        var det = new JObject
+                        {
+                            ["category_id"] = 1,
+                            ["category_name"] = category,
+                            ["score"] = score,
+                            ["bbox"] = new JArray(rect.X, rect.Y, rect.Width, rect.Height),
+                            ["with_bbox"] = true,
+                            ["with_mask"] = true,
+                            ["area"] = (double)Cv2.CountNonZero(roi),
+                            ["mask_rle"] = MaskRleUtils.MatToMaskInfo(roi)
+                        };
+                        if (extra != null) det["extra_info"] = extra.DeepClone();
+                        return det;
+                    }
+                }
+            }
+        }
+
+        private static void TestRingWidthStd()
+        {
+            Require(ModuleRegistry.Get("post_process/ring_width_std") == typeof(RingWidthStd), "post_process/ring_width_std 未注册");
+            Require(ModuleRegistry.Get("features/ring_width_std") == typeof(RingWidthStd), "features/ring_width_std 别名未注册");
+
+            using (var image = new Mat(240, 260, MatType.CV_8UC3, Scalar.Black))
+            {
+                var modImages = new List<ModuleImage>
+                {
+                    new ModuleImage(image, image, new TransformationState(image.Width, image.Height), 0)
+                };
+
+                // 1) 完整均匀闭合圆环 + 多目标取 top1 + 仅写入 ring_width_std 并保留原有扩展键
+                var uniformDet = BuildSyntheticRingDet(260, 240, 130, 120, 82, 70, false, "ring", 0.95,
+                    new JObject { ["custom_tag"] = "keep" });
+                var gapDetLow = BuildSyntheticRingDet(260, 240, 130, 120, 82, 70, true, "ring", 0.60);
+                var outUniformIo = Execute("post_process/ring_width_std", modImages,
+                    new JArray(Entry(new JArray(gapDetLow, uniformDet))));
+                var outUniformSamples = (JArray)outUniformIo.ResultList[0]["sample_results"];
+                Require(outUniformSamples.Count == 1, "应仅保留 score top1 目标");
+                Require(outUniformIo.ResultList[0]["ok"] == null && outUniformIo.ResultList[0]["reason"] == null,
+                    "未配置 std_threshold 时不应写入 ok 或 reason");
+                var uExtra = (JObject)outUniformSamples[0]["extra_info"];
+                Require(uExtra != null && (string)uExtra["custom_tag"] == "keep" && uExtra.Count == 2,
+                    "extra_info 应仅写入 ring_width_std 并保留原有扩展键");
+                Require(uExtra["ring_width_mean"] == null && uExtra["inner_center"] == null &&
+                        uExtra["inner_radius"] == null && uExtra["num_rays"] == null && uExtra["hit_rays"] == null,
+                    "extra_info 不应包含已精简的冗余字段");
+                double uStd = uExtra.Value<double>("ring_width_std");
+                Require(Math.Abs(uStd - 0.4321208107251123) < 1e-6,
+                    "完整圆环标准差应与 Python 逐位一致");
+
+                // 2) 非闭合 C 形缺口圆弧 + category_name 过滤（掩码质心偏在 x≈152.16，内圆圆心仍在 x≈130.51）
+                var gapDetHigh = BuildSyntheticRingDet(260, 240, 130, 120, 82, 70, true, "arc_target", 0.80);
+                var outArcIo = Execute("features/ring_width_std", modImages,
+                    new JArray(Entry(new JArray(uniformDet, gapDetHigh))),
+                    new JObject { ["category_name"] = "arc_target", ["num_rays"] = 36 });
+                var outArcSamples = (JArray)outArcIo.ResultList[0]["sample_results"];
+                Require(outArcSamples.Count == 1 && (string)outArcSamples[0]["category_name"] == "arc_target",
+                    "category_name 过滤应选中匹配类别目标");
+                var aExtra = (JObject)outArcSamples[0]["extra_info"];
+                double aStd = aExtra.Value<double>("ring_width_std");
+                Require(aExtra.Count == 1 && Math.Abs(aStd - 5.3295885290413265) < 1e-6 && aStd > uStd * 10.0,
+                    "缺口圆弧标准差应显著大于完整均匀圆环且与 Python 逐位一致");
+
+                // 3) 空输入与未命中类别：未配阈值时无 ok/reason；配置阈值时判 NG 且输出原因
+                var emptyIo = Execute("post_process/ring_width_std", modImages,
+                    new JArray(Entry(new JArray(uniformDet))),
+                    new JObject { ["category_name"] = "non_existent" });
+                Require(((JArray)emptyIo.ResultList[0]["sample_results"]).Count == 0 &&
+                        emptyIo.ResultList[0]["ok"] == null, "未配置阈值且无匹配目标应输出空 sample_results 且不添加判定");
+
+                var thrOkIo = Execute("post_process/ring_width_std", modImages,
+                    new JArray(Entry(new JArray(uniformDet))),
+                    new JObject { ["std_threshold"] = "5" });
+                Require(thrOkIo.ResultList[0].Value<bool>("ok") == true &&
+                        thrOkIo.ResultList[0]["reason"].Type == JTokenType.Null,
+                    "标准差不高于阈值应判定 ok=true 且 reason=null");
+
+                var thrNgIo = Execute("post_process/ring_width_std", modImages,
+                    new JArray(Entry(new JArray(gapDetHigh))),
+                    new JObject { ["std_threshold"] = "5" });
+                var thrNgReasons = (JArray)thrNgIo.ResultList[0]["reason"];
+                Require(thrNgIo.ResultList[0].Value<bool>("ok") == false &&
+                        thrNgReasons != null && thrNgReasons.Count == 1 &&
+                        (string)thrNgReasons[0] == "标准差为 5.3296 > 阈值 5",
+                    "标准差高于阈值应判定 ok=false 且输出精确原因字符串");
+
+                var stickyEntry = Entry(new JArray(uniformDet));
+                stickyEntry["ok"] = false;
+                stickyEntry["reason"] = new JArray("上游异常");
+                var stickyIo = Execute("post_process/ring_width_std", modImages,
+                    new JArray(stickyEntry),
+                    new JObject { ["std_threshold"] = 5.0 });
+                Require(stickyIo.ResultList[0].Value<bool>("ok") == false &&
+                        (string)((JArray)stickyIo.ResultList[0]["reason"])[0] == "上游异常",
+                    "上游 ok=false 应按粘性合并保留");
+
+                var unmatchedImgIo = Execute("post_process/ring_width_std", modImages,
+                    new JArray(),
+                    new JObject { ["std_threshold"] = "5" });
+                Require(unmatchedImgIo.ResultList.Count == 1 &&
+                        unmatchedImgIo.ResultList[0].Value<bool>("ok") == false &&
+                        (string)((JArray)unmatchedImgIo.ResultList[0]["reason"])[0] == "未检测到有效圆环目标",
+                    "无 local 记录的输入图像在配置阈值时应补齐 NG 记录");
+
+                foreach (JToken badThr in new JToken[] { -0.1, "abc", true })
+                {
+                    bool threwBadThr = false;
+                    try
+                    {
+                        Execute("post_process/ring_width_std", modImages,
+                            new JArray(Entry(new JArray(uniformDet))),
+                            new JObject { ["std_threshold"] = badThr });
+                    }
+                    catch (ArgumentException)
+                    {
+                        threwBadThr = true;
+                    }
+                    Require(threwBadThr, "非法 std_threshold 应抛 ArgumentException");
+                }
+
+                // 4) 非对象 extra_info 显式报错
+                bool threwBadExtra = false;
+                try
+                {
+                    var badDet = (JObject)uniformDet.DeepClone();
+                    badDet["extra_info"] = new JArray(1, 2);
+                    Execute("post_process/ring_width_std", modImages, new JArray(Entry(new JArray(badDet))));
+                }
+                catch (ArgumentException)
+                {
+                    threwBadExtra = true;
+                }
+                Require(threwBadExtra, "非对象 extra_info 应抛 ArgumentException");
+
+                // 5) 前置裁图变换坐标还原与 ReturnJson 透传校验（含阈值判定透传）
+                var uncropped7050 = BuildSyntheticRingDet(260, 240, 130, 120, 70, 50, false, "ring", 0.92);
+                var uncropped7050Io = Execute("post_process/ring_width_std", modImages, new JArray(Entry(new JArray(uncropped7050))));
+                double expected7050Std = ((JObject)((JArray)uncropped7050Io.ResultList[0]["sample_results"])[0]["extra_info"]).Value<double>("ring_width_std");
+
+                var cropDet = BuildSyntheticRingDet(200, 200, 100, 90, 70, 50, false, "ring", 0.92);
+                var cropState = new TransformationState(260, 240, new[] { 30, 30, 200, 200 },
+                    new double[] { 1, 0, -30, 0, 1, -30 }, new[] { 200, 200 });
+                using (var cropImg = new Mat(200, 200, MatType.CV_8UC3, Scalar.Black))
+                {
+                    var cropWrap = new ModuleImage(cropImg, image, cropState, 0);
+                    var cropIo = Execute("post_process/ring_width_std",
+                        new List<ModuleImage> { cropWrap },
+                        new JArray(Entry(new JArray(cropDet), 0, cropState)),
+                        new JObject { ["std_threshold"] = "5" });
+                    var retMod = new ReturnJson(2, "out", null, new DlcvModules.ExecutionContext());
+                    retMod.Process(cropIo.ImageList, cropIo.ResultList);
+                    var payload = JObject.FromObject(retMod.Context.Get<Dictionary<string, object>>("frontend_json")["last"]);
+                    var byImg0 = (JObject)payload["by_image"][0];
+                    var finalDet = (JObject)byImg0["results"][0];
+                    var finalExtra = (JObject)finalDet["extra_info"];
+                    Require(finalExtra.Count == 1 && Math.Abs(finalExtra.Value<double>("ring_width_std") - expected7050Std) < 1e-6 &&
+                            byImg0.Value<bool>("ok") == true && (string)payload["okng"] == "OK",
+                            "裁图后的圆环宽度标准差应与原图一致并经 return_json 透传 ok/okng 与精简 extra_info");
+                }
+
+                // 6) polygon 多边形环输入与近似共线细长条带快速收敛保护
+                var outerPoly = new JArray();
+                var innerPoly = new JArray();
+                for (int pi = 0; pi < 36; pi++)
+                {
+                    double ang = 2.0 * Math.PI * pi / 36.0;
+                    outerPoly.Add(new JArray(130.0 + 60.0 * Math.Cos(ang), 120.0 + 60.0 * Math.Sin(ang)));
+                    innerPoly.Add(new JArray(130.0 + 48.0 * Math.Cos(ang), 120.0 + 48.0 * Math.Sin(ang)));
+                }
+                var polyDet = new JObject
+                {
+                    ["category_id"] = 1,
+                    ["category_name"] = "poly_ring",
+                    ["score"] = 0.90,
+                    ["polygon"] = new JArray(outerPoly, innerPoly)
+                };
+                var polyIo = Execute("post_process/ring_width_std", modImages, new JArray(Entry(new JArray(polyDet))));
+                var polyExtra = (JObject)((JArray)polyIo.ResultList[0]["sample_results"])[0]["extra_info"];
+                Require(polyExtra.Count == 1 && polyExtra.Value<double>("ring_width_std") < 1.5,
+                    "polygon 多边形闭合圆环应正确栅格化且仅写入 ring_width_std");
+
+                using (var stripCanvas = new Mat(120, 640, MatType.CV_8UC1, Scalar.Black))
+                {
+                    for (int sx = 20; sx < 620; sx++)
+                    {
+                        int dy = (sx == 320) ? 1 : 0;
+                        Cv2.Line(stripCanvas, new Point(sx, 50 + dy), new Point(sx, 62 + dy), Scalar.White, 1);
+                    }
+                    var stripDet = new JObject
+                    {
+                        ["category_id"] = 1,
+                        ["category_name"] = "strip",
+                        ["score"] = 0.88,
+                        ["bbox"] = new JArray(20, 50, 600, 14),
+                        ["mask_rle"] = MaskRleUtils.MatToMaskInfo(new Mat(stripCanvas, new Rect(20, 50, 600, 14)))
+                    };
+                    using (var stripImg = new Mat(120, 640, MatType.CV_8UC3, Scalar.Black))
+                    {
+                        var stripWrap = new List<ModuleImage>
+                        {
+                            new ModuleImage(stripImg, stripImg, new TransformationState(640, 120), 0)
+                        };
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        var stripIo = Execute("post_process/ring_width_std", stripWrap, new JArray(Entry(new JArray(stripDet))));
+                        sw.Stop();
+                        var stripExtra = (JObject)((JArray)stripIo.ResultList[0]["sample_results"])[0]["extra_info"];
+                        Require(sw.ElapsedMilliseconds < 1000 &&
+                                !double.IsNaN(stripExtra.Value<double>("ring_width_std")) &&
+                                !double.IsInfinity(stripExtra.Value<double>("ring_width_std")),
+                            "近似共线细长条带应经射线包围盒裁剪快速返回有限值");
+                    }
+                }
             }
         }
 
