@@ -33,4 +33,4 @@ using System.Runtime.InteropServices;
 //
 [assembly: AssemblyVersion("2026.12.16.0")]
 [assembly: AssemblyFileVersion("2026.12.16.0")]
-[assembly: AssemblyInformationalVersion("2026.12.16.0a2")]
+[assembly: AssemblyInformationalVersion("2026.12.16.0a3")]
