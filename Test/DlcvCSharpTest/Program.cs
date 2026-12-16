@@ -666,10 +666,12 @@ namespace DlcvCSharpTest
                     "特性数量汇总、编号排序或原始列表保留错误");
 
                 Type i18nType = demoAssembly.GetType("DlcvDemo.I18n", throwOnError: true);
+                string chineseTag = (string)i18nType.GetField("Chinese", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+                string englishTag = (string)i18nType.GetField("English", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
                 MethodInfo setLanguage = i18nType.GetMethod("SetLanguage", BindingFlags.NonPublic | BindingFlags.Static);
                 try
                 {
-                    setLanguage.Invoke(null, new object[] { "en", false });
+                    setLanguage.Invoke(null, new object[] { englishTag, false });
                     string englishDogText = (string)dogFormatter.Invoke(null, new object[] { filledDogInfo, false });
                     RequireCliThreshold(
                         englishDogText.Contains(JoinTextBoxLines(
@@ -678,7 +680,7 @@ namespace DlcvCSharpTest
                 }
                 finally
                 {
-                    setLanguage.Invoke(null, new object[] { "zh-Hans", false });
+                    setLanguage.Invoke(null, new object[] { chineseTag, false });
                 }
 
                 var dogInfo = new JObject
