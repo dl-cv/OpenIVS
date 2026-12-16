@@ -92,6 +92,9 @@ class CsharpDemoI18nSourceTest(unittest.TestCase):
         self.assertIn('new LanguageOption(TraditionalChinese, "繁體中文")', i18n_source)
         self.assertIn('new LanguageOption(English, "English")', i18n_source)
         self.assertIn("{ TraditionalChinese, ZhHantTranslations }", i18n_source)
+        self.assertIn("GetLanguageButtonText(", i18n_source)
+        self.assertIn('"語言(Language)"', i18n_source)
+        self.assertIn('"语言(Language)"', i18n_source)
 
         ui_options_source = UI_OPTIONS_PATH.read_text(encoding="utf-8-sig")
         self.assertIn("I18n.CanonicalizeLanguage(value)", ui_options_source)

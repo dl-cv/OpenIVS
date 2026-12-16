@@ -432,6 +432,19 @@ namespace DlcvDemo
             return SupportedLanguages[0].Label;
         }
 
+        internal static string GetLanguageButtonText(string language)
+        {
+            if (string.Equals(language, English, StringComparison.Ordinal))
+            {
+                return "Language";
+            }
+            if (string.Equals(language, TraditionalChinese, StringComparison.Ordinal))
+            {
+                return "語言(Language)";
+            }
+            return "语言(Language)";
+        }
+
         internal static void Initialize()
         {
             SetLanguage(ReadLanguage(), persist: false);

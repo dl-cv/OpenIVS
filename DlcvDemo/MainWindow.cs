@@ -138,7 +138,7 @@ namespace DlcvDemo
 
         private void UpdateLanguageButton()
         {
-            button_language.Text = I18n.GetLanguageLabel(I18n.CurrentLanguage) + " ▾";
+            button_language.Text = I18n.GetLanguageButtonText(I18n.CurrentLanguage) + " ▾";
         }
 
         private void UpdateResultViewButton()
@@ -318,7 +318,10 @@ namespace DlcvDemo
                 return;
             }
             float scale = DeviceDpi / 96F;
-            int buttonWidth = (int)Math.Round(90 * scale);
+            int leftButtonWidth = (int)Math.Round(104 * scale);
+            int rightCol0Width = (int)Math.Round(132 * scale);
+            int rightCol1Width = (int)Math.Round(96 * scale);
+            int rightCol2Width = (int)Math.Round(104 * scale);
             int numericWidth = (int)Math.Round(80 * scale);
             int margin = (int)Math.Round(8 * scale);
             topLayout.SuspendLayout();
@@ -328,23 +331,32 @@ namespace DlcvDemo
             {
                 if (control is Button && control != button_load_model)
                 {
-                    control.Width = buttonWidth;
+                    control.Width = leftButtonWidth;
                 }
             }
             foreach (Control control in rightOpsTable.Controls)
             {
                 if (control is Button && control != button_open_image)
                 {
-                    control.Width = control == button_free_all_model || control == button_get_model_info
-                        ? (int)Math.Round(104 * scale)
-                        : buttonWidth;
+                    if (control == button_language || control == button_save_img || control == button_check_environment)
+                    {
+                        control.Width = rightCol0Width;
+                    }
+                    else if (control == button_free_all_model || control == button_get_model_info)
+                    {
+                        control.Width = rightCol2Width;
+                    }
+                    else
+                    {
+                        control.Width = rightCol1Width;
+                    }
                 }
             }
             // 跨列按钮也须更新宽度，否则 AutoSize 列会保留旧宽度并被父容器裁切。
-            button_load_model.Width = 2 * buttonWidth + margin;
-            button_open_image.Width = buttonWidth + (int)Math.Round(104 * scale) + margin;
-            leftOpsTable.Width = 2 * (buttonWidth + margin);
-            rightOpsTable.Width = 2 * (buttonWidth + margin) + (int)Math.Round(104 * scale) + margin;
+            button_load_model.Width = 2 * leftButtonWidth + margin;
+            button_open_image.Width = rightCol1Width + rightCol2Width + margin;
+            leftOpsTable.Width = 2 * (leftButtonWidth + margin);
+            rightOpsTable.Width = rightCol0Width + rightCol1Width + rightCol2Width + 3 * margin;
             numericUpDown_batch_size.Width = numericWidth;
             numericUpDown_threshold.Width = numericWidth;
             numericUpDown_num_thread.Width = numericWidth;
