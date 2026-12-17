@@ -165,7 +165,10 @@ namespace DlcvCSharpTest
             var det = Det(1, 2, 10, 12);
             var bad = (JObject)det.DeepClone();
             bad["polygon"] = new JArray(1, 2); // 在裁图分配后触发多边形校验失败。
+            var badBox = (JObject)det.DeepClone();
+            badBox["bbox"] = new JArray("bad", 2, 10, 12);
             var input = new JArray(Entry(new JArray(det)), Entry(new JArray(det, det, bad), 1));
+            var multiFault = new JArray(Entry(new JArray(det, badBox, det, det, det, det, det, det, bad)));
             var derived = new DerivedCrop();
             foreach (var crop in new ImageGeneration[] { derived, new InstanceCrop(1) })
             {
@@ -177,12 +180,26 @@ namespace DlcvCSharpTest
                         crop.ProcessCrops(Images(mat, batch.Count), batch, pending);
                         throw new Exception("expected crop failure");
                     }
-                    catch (ArgumentException) { }
+                    catch (ArgumentException ex)
+                    {
+                        Check(!string.IsNullOrEmpty(ex.StackTrace), "crop stack");
+                    }
                     Check(pending.Count == batch.Count && (batch.Count < 2 || pending[0][0] != null) &&
                         pending.SelectMany(items => items).All(x => x == null || x.IsDisposed) && !mat.IsDisposed, "crop release");
                 }
+                var multiPending = new List<Mat[]>();
+                try
+                {
+                    crop.ProcessCrops(Images(mat, 1), multiFault, multiPending);
+                    throw new Exception("expected lowest-index failure");
+                }
+                catch (FormatException ex)
+                {
+                    Check(!string.IsNullOrEmpty(ex.StackTrace), "lowest-index stack");
+                }
+                Check(multiPending.SelectMany(items => items).All(x => x == null || x.IsDisposed) && !mat.IsDisposed, "multi fault release");
             }
-            Check(derived.Reads == 2, "read virtual crop option once per call");
+            Check(derived.Reads == 3, "read virtual crop option once per call");
         }
 
         private static JArray ReferenceBox(Mat mask)
@@ -610,7 +627,15 @@ namespace DlcvCSharpTest
             var external = new JArray(Det(1, 2, 3, 4, .25), Det(1, 2, 3, 4, .75));
             external[0]["_mask_id"] = 0;
             var unchanged = external.DeepClone();
-            foreach (var results in new JToken[] { external, new JObject { ["result_list"] = external } })
+            var detached = Det(1, 2, 3, 4, .25);
+            detached["_mask_id"] = 0;
+            var detachedExpected = detached.DeepClone();
+            foreach (var results in new object[]
+            {
+                external,
+                new JObject { ["result_list"] = external },
+                new List<object> { detached, Det(1, 2, 3, 4, .75) }
+            })
             {
                 byImage.Clear();
                 byImage.Add(new Dictionary<string, object> { ["results"] = results });
@@ -619,7 +644,23 @@ namespace DlcvCSharpTest
                 Check(filtered[0][0]["_mask_id"] == null, "reserved field");
                 FlowGraphModel.ApplyFinalThresholdFilter(filtered, new JObject { ["threshold"] = .5 });
                 Check(filtered[0].Count == 1 && JToken.DeepEquals(filtered[0][0], unchanged[1]) &&
-                    JToken.DeepEquals(external, unchanged), "external array kept intact");
+                    JToken.DeepEquals(external, unchanged) && JToken.DeepEquals(detached, detachedExpected), "external array kept intact");
+            }
+            var nestedHolder = new JObject { ["sample_results"] = (JArray)unchanged.DeepClone() };
+            var nestedExpected = nestedHolder.DeepClone();
+            foreach (var results in new object[]
+            {
+                new List<object> { nestedHolder },
+                new List<Dictionary<string, object>> { new Dictionary<string, object> { ["sample_results"] = nestedHolder["sample_results"] } }
+            })
+            {
+                byImage.Clear();
+                byImage.Add(new Dictionary<string, object> { ["results"] = results });
+                var filtered = new List<JArray> { new JArray() };
+                FlowGraphModel.AggregateFrontendResults(ctx, filtered, null);
+                FlowGraphModel.ApplyFinalThresholdFilter(filtered, new JObject { ["threshold"] = .5 });
+                Check(((JArray)filtered[0][0]["sample_results"]).Count == 1 &&
+                    JToken.DeepEquals(nestedHolder, nestedExpected), "nested external samples kept intact");
             }
             byImage.Clear();
             var scored = new JArray();

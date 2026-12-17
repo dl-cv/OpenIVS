@@ -390,7 +390,7 @@ namespace DlcvModules
                             catch (Exception ex)
                             {
                                 errors[i] = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
-                                state.Stop();
+                                state.Break();
                             }
                         });
                     for (int i = 0; i < errors.Length; i++) errors[i]?.Throw();

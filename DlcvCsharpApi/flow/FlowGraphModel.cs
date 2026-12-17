@@ -1349,7 +1349,7 @@ namespace DlcvModules
         private static JToken ConvertObjectToJTokenFast(object value)
         {
             if (value == null) return JValue.CreateNull();
-            if (value is JToken token) return token;
+            if (value is JToken token) return token.DeepClone();
             if (value is string s) return new JValue(s);
             if (value is int iv) return new JValue(iv);
             if (value is double dv) return new JValue(dv);
