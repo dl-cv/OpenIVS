@@ -1,5 +1,6 @@
 #include "AlgorithmModulesSelfTest.h"
 
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <chrono>
@@ -18,6 +19,13 @@
 #include "flow/FlowPayloadTypes.h"
 #include "flow/utils/MaskRleUtils.h"
 #include <opencv2/imgproc.hpp>
+
+// 直接链接测试工程中编译的模块实现，无需 DLL 测试导出。
+namespace dlcv_infer::flow::ring_width_std {
+bool TryExtractOriginalBinaryMask(const Json&, const std::array<double, 9>&, bool, int, int, bool, int, int,
+    std::vector<uint8_t>&, int&, int&, int&, int&);
+bool FitInnerCircle(const std::vector<uint8_t>&, int, int, int, int, double&, double&, double&);
+}
 
 // DLL 图级测试：MergeResults 的两路 image 都来自节点 3，results 分别来自 3/4。
 static dlcv_infer::flow::Json BuildAlgorithmSharedInputFlow(bool distance, bool keepDetections, bool expectedOk, bool invalidDistance, bool legacy, bool reference = false, bool sparseMerge = false) {
@@ -734,7 +742,7 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
                     {"inputs", {input("image_chan", 12), input("result_chan", 61)}},
                     {"outputs", {output("image_chan", {31, 33}), output("result_chan", {32, 34})}}},
                 {{"id", 4}, {"order", 5}, {"type", "output/save_image"},
-                    {"properties", {{"save_path", saveDir.string()}, {"suffix", suffix}, {"format", "png"}}},
+                    {"properties", {{"save_path", std::filesystem::proximate(saveDir).string()}, {"suffix", suffix}, {"format", "png"}}},
                     {"inputs", {input("image_chan", 31), input("result_chan", 32)}},
                     {"outputs", Json::array()}},
                 {{"id", 5}, {"order", 6}, {"type", "output/return_json"},
@@ -773,7 +781,7 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
             auto buildSyntheticRingDet = [](int canvasW, int canvasH, int centerX, int centerY,
                                             int outerR, int innerR, bool cutGap,
                                             const std::string& category, double score,
-                                            const Json& extra = Json()) -> Json {
+                                            const Json& extra = Json(), bool hole = false) -> Json {
                 cv::Mat full = cv::Mat::zeros(canvasH, canvasW, CV_8UC1);
                 cv::circle(full, cv::Point(centerX, centerY), outerR, cv::Scalar(255), -1);
                 cv::circle(full, cv::Point(centerX, centerY), innerR, cv::Scalar(0), -1);
@@ -785,6 +793,7 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
                     };
                     cv::fillConvexPoly(full, wedge, cv::Scalar(0));
                 }
+                if (hole) full(cv::Rect(204, 118, 4, 4)).setTo(0);
                 std::vector<cv::Point> nz;
                 cv::findNonZero(full, nz);
                 const cv::Rect rect = cv::boundingRect(nz);
@@ -844,6 +853,84 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
             check(aExtra.size() == 1 && std::abs(aStd - 5.3295885290413265) < 1e-6 && aStd > uStd * 10.0,
                 "C-arc width std significantly exceeds uniform ring std with Python parity");
 
+            auto row = [](std::vector<Json> samples) {
+                return Json{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", samples}};
+            };
+            auto measure = [&](std::vector<Json> rows, double threshold = 5.0) {
+                ExecutionContext ctx;
+                auto mod = ringFactory(36, "RingWidthStd", Json{{"std_threshold", threshold}}, &ctx);
+                return mod->Process(ringImages, rows).ResultList;
+            };
+            const Json noise = {{"score", 0.99}, {"mask_array", Json::array({Json::array({255})})}};
+            const Json fallback = measure({row({noise, uniformDet})}).at(0);
+            check(fallback.at("ok") == true && fallback.at("sample_results").at(0).at("score") == 0.95,
+                "skip unmeasurable pixel and select valid ring");
+            const Json rejected = measure({row({noise})}).at(0);
+            check(rejected.at("sample_results") == Json::array() && rejected.at("ok") == false &&
+                rejected.at("reason") == Json::array({"未检测到有效圆环目标"}), "single pixel is not a ring");
+            for (double score : {0.80, 0.95}) {
+                Json arc = gapDetHigh;
+                arc["score"] = score;
+                const auto pair = measure({row({arc}), row({uniformDet})});
+                const size_t winner = score == 0.95 ? 0 : 1;
+                check(pair.size() == 2 && pair.at(winner).at("sample_results").size() == 1 &&
+                    pair.at(1 - winner).at("sample_results").empty() &&
+                    pair.at(0).at("ok") == (winner == 1) && pair.at(1).at("ok") == (winner == 1),
+                    "one stable winner and one judgment per original image");
+            }
+            Json failed = row({}), valid = row({uniformDet});
+            failed.erase("sample_results");
+            failed["ok"] = false;
+            failed["reason"] = {"甲", "乙", "甲"};
+            valid["reason"] = {"乙", "丙"};
+            const auto merged = measure({failed, valid});
+            check(merged.size() == 2 && merged.at(0).at("sample_results") == Json::array() &&
+                merged.at(1).at("sample_results").size() == 1, "empty row cannot suppress the winner");
+            for (const auto& entry : merged)
+                check(entry.at("ok") == false && entry.at("reason") == Json::array({"甲", "乙", "丙"}),
+                    "sticky NG with ordered distinct reasons");
+            check(measure({row({gapDetHigh})}, aStd).at(0).at("ok") == true &&
+                measure({row({gapDetHigh})}, 5.32958).at(0).at("ok") == false, "compare unrounded std");
+            for (auto tf : {Json{{"affine_2x3", {1, 0, 0, 0, 0, 0}}},
+                            Json{{"affine_2x3", {1, 0, 0, 0, 1e-13, 0}}},
+                            Json{{"affine_2x3", {1, 0, 0, 0, "NaN", 0}}},
+                            Json{{"affine_matrix", {{1,0,0},{0,1,0},{0,0,0}}}}}) {
+                Json invalid = row({uniformDet});
+                invalid["transform"] = tf;
+                const auto rows = measure({invalid, row({gapDetHigh})});
+                check(rows.at(0).at("sample_results").empty() && rows.at(1).at("sample_results").size() == 1,
+                    "invalid transform skipped without losing other row geometry");
+            }
+
+            const auto holeArc = buildSyntheticRingDet(260, 240, 130, 120, 82, 70, true, "arc", 0.9, Json(), true);
+            std::vector<uint8_t> mask;
+            int w, h, x, y;
+            double cx, cy, r;
+            check(ring_width_std::TryExtractOriginalBinaryMask(holeArc, {1,0,0,0,1,0,0,0,1},
+                true, 260, 240, true, 260, 240, mask, w, h, x, y) &&
+                ring_width_std::FitInnerCircle(mask, w, h, x, y, cx, cy, r) && std::hypot(cx - 130, cy - 120) <= 1,
+                "off-center 4x4 hole must not become the inner circle");
+            const auto holeStd = measure({row({holeArc})}).at(0).at("sample_results").at(0).at("extra_info").at("ring_width_std").get<double>();
+            std::printf("ring std=%.17g arc=%.17g hole=(%.12f,%.12f) std=%.17g\n", uStd, aStd, cx, cy, holeStd);
+
+            // 非正方形掩码，四边和内部均有非对称标记。
+            const std::array<double, 9> maps[] = {
+                {-1,0,99,0,1,0,0,0,1}, {0,1,0,-1,0,6,0,0,1},
+                {-1,0,99,0,-1,6,0,0,1}, {0,-1,99,1,0,0,0,0,1}
+            };
+            cv::Mat original = cv::Mat::zeros(7, 100, CV_8U);
+            for (cv::Point p : {cv::Point(99,1), {0,3}, {7,0}, {21,6}, {45,4}}) original.at<uchar>(p) = 255;
+            for (int k = 0; k < 4; ++k) {
+                cv::Mat local;
+                if (k == 0) cv::flip(original, local, 1);
+                else cv::rotate(original, local, k - 1);
+                check(ring_width_std::TryExtractOriginalBinaryMask(Json{{"mask_rle", MatToMaskInfo(local)}}, maps[k],
+                    true, local.cols, local.rows, true, 100, 7, mask, w, h, x, y) &&
+                    x == 0 && y == 0 && w == 100 && h == 7, "edge pixels must not be cropped");
+                for (int p = 0; p < 700; ++p)
+                    check((mask[p] != 0) == (original.data[p] != 0), "exact flip/rotation pixel restoration");
+            }
+
             // 3) 空输入、std_threshold 阈值判定与粘性合并
             ExecutionContext ringCtx3;
             auto mod3 = ringFactory(3, "RingWidthStd", Json::object({{"category_name", "missing"}}), &ringCtx3);
@@ -888,7 +975,7 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
                   missImgIo.ResultList.at(0).at("reason") == Json::array({"未检测到有效圆环目标"}),
                 "unmatched image without local entry gets NG local entry when std_threshold set");
 
-            for (const Json& badThr : {Json(-0.1), Json("abc"), Json(true)}) {
+            for (const Json& badThr : {Json(-0.1), Json("abc"), Json(true), Json("1_0"), Json("NaN"), Json("Inf"), Json("-1"), Json("0x10")}) {
                 bool threwBadThr = false;
                 try {
                     ExecutionContext badThrCtx;
@@ -995,9 +1082,8 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
                 Json{{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", Json::array({stripDet})}}
             }));
             const auto stripMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tStrip0).count();
-            const Json& stripExtra = stripIo.ResultList.at(0).at("sample_results").at(0).at("extra_info");
-            check(stripMs < 1000 && std::isfinite(stripExtra.at("ring_width_std").get<double>()),
-                  "nearly collinear thin strip finishes fast via ray-box clipping");
+            check(stripMs < 1000 && stripIo.ResultList.at(0).at("sample_results").empty(),
+                  "thin strip with fewer than two hits is rejected quickly");
         }
         const auto modelFilePath = std::filesystem::path(L"Y:\\测试模型\\引脚定位-目标检测_PLUS_s.dvt");
         const auto imgAPath = std::filesystem::path(L"Y:\\测试模型\\引脚定位-目标检测.jpg");

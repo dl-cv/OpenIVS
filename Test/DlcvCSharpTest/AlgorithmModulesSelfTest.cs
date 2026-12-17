@@ -1025,7 +1025,7 @@ namespace DlcvCSharpTest
             bool cutGap,
             string category,
             double score,
-            JObject extra = null)
+            JObject extra = null, bool hole = false)
         {
             using (var full = new Mat(canvasH, canvasW, MatType.CV_8UC1, Scalar.Black))
             {
@@ -1042,6 +1042,7 @@ namespace DlcvCSharpTest
                     Cv2.FillConvexPoly(full, wedge, Scalar.Black);
                 }
 
+                if (hole) Cv2.Rectangle(full, new Rect(204, 118, 4, 4), Scalar.Black, -1);
                 using (var nonZero = new Mat())
                 {
                     Cv2.FindNonZero(full, nonZero);
@@ -1111,6 +1112,94 @@ namespace DlcvCSharpTest
                 Require(aExtra.Count == 1 && Math.Abs(aStd - 5.3295885290413265) < 1e-6 && aStd > uStd * 10.0,
                     "缺口圆弧标准差应显著大于完整均匀圆环且与 Python 逐位一致");
 
+                const string ringType = "post_process/ring_width_std";
+                var threshold = new JObject { ["std_threshold"] = 5 };
+                var noise = new JObject { ["score"] = 0.99, ["mask_array"] = new JArray { new JArray(255) } };
+                var fallback = Execute(ringType, modImages, new JArray(Entry(new JArray(noise, uniformDet))), threshold).ResultList[0];
+                Require((double)fallback["sample_results"][0]["score"] == 0.95 && (bool)fallback["ok"],
+                    "单像素不可测，必须继续选择有效圆环");
+                var rejected = Execute(ringType, modImages, new JArray(Entry(new JArray(noise))), threshold).ResultList[0];
+                Require(!rejected["sample_results"].HasValues && !(bool)rejected["ok"] &&
+                    JToken.DeepEquals(rejected["reason"], new JArray("未检测到有效圆环目标")), "单像素必须判为未检出");
+
+                foreach (double score in new[] { 0.80, 0.95 })
+                {
+                    var arc = (JObject)gapDetHigh.DeepClone();
+                    arc["score"] = score;
+                    var pair = Execute(ringType, modImages, new JArray(Entry(new JArray(arc)), Entry(new JArray(uniformDet))), threshold).ResultList;
+                    int winner = score == 0.95 ? 0 : 1;
+                    Require(pair.Count == 2 && pair[winner]["sample_results"].Count() == 1 &&
+                        !pair[1 - winner]["sample_results"].HasValues && pair.All(row => (bool)row["ok"] == (winner == 1)),
+                        "同图仅保留最高分可测目标，同分选择首条并统一判定");
+                }
+                var failed = Entry(new JArray());
+                failed.Remove("sample_results");
+                failed["ok"] = false;
+                failed["reason"] = new JArray("甲", "乙", "甲");
+                var valid = Entry(new JArray(uniformDet));
+                valid["reason"] = new JArray("乙", "丙");
+                var merged = Execute(ringType, modImages, new JArray(failed, valid), threshold).ResultList;
+                Require(merged.Count == 2 && !merged[0]["sample_results"].HasValues && merged[1]["sample_results"].Count() == 1 &&
+                    merged.All(row => !(bool)row["ok"] && JToken.DeepEquals(row["reason"], new JArray("甲", "乙", "丙"))),
+                    "空记录不得追加未检出原因，整图保留上游 NG 并按序去重");
+
+                foreach (double limit in new[] { aStd, 5.32958 })
+                {
+                    var exact = Execute(ringType, modImages, new JArray(Entry(new JArray(gapDetHigh))),
+                        new JObject { ["std_threshold"] = limit }).ResultList[0];
+                    Require((bool)exact["ok"] == (limit == aStd), "阈值比较必须使用未舍入标准差且相等时通过");
+                }
+                foreach (var tf in new[] {
+                    new JObject { ["affine_2x3"] = new JArray(1, 0, 0, 0, 0, 0) },
+                    new JObject { ["affine_2x3"] = new JArray(1, 0, 0, 0, 1e-13, 0) },
+                    new JObject { ["affine_2x3"] = new JArray(1, 0, 0, 0, "NaN", 0) },
+                    new JObject { ["affine_matrix"] = new JArray(new JArray(1,0,0), new JArray(0,1,0), new JArray(0,0,0)) } })
+                {
+                    var invalid = Entry(new JArray(uniformDet));
+                    invalid["transform"] = tf;
+                    var rows = Execute(ringType, modImages, new JArray(invalid, Entry(new JArray(gapDetHigh))), threshold).ResultList;
+                    Require(!rows[0]["sample_results"].HasValues && rows[1]["sample_results"].Count() == 1,
+                        "非法变换不得回退为单位矩阵或影响其他记录");
+                }
+
+                const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+                var extract = typeof(RingWidthStd).GetMethod("TryExtractOriginalBinaryMask", flags);
+                var fit = typeof(RingWidthStd).GetMethod("FitInnerCircle", flags);
+                var holeArc = BuildSyntheticRingDet(260, 240, 130, 120, 82, 70, true, "arc", 0.9, hole: true);
+                object[] args = { holeArc, new double[] {1,0,0,0,1,0,0,0,1}, true, 260, 240, true, 260, 240,
+                    null, 0, 0, 0, 0 };
+                Require((bool)extract.Invoke(null, args), "带孔圆弧应能还原掩码");
+                object[] circle = { args[8], args[9], args[10], args[11], args[12], 0.0, 0.0, 0.0 };
+                Require((bool)fit.Invoke(null, circle), "带孔圆弧应能拟合");
+                double cx = (double)circle[5], cy = (double)circle[6];
+                Require(Math.Pow(cx - 130, 2) + Math.Pow(cy - 120, 2) <= 1, "不得拟合到 4×4 偏心小孔");
+                var holeResult = Execute(ringType, modImages, new JArray(Entry(new JArray(holeArc))), threshold).ResultList[0];
+                double holeStd = (double)holeResult["sample_results"][0]["extra_info"]["ring_width_std"];
+                Console.WriteLine($"ring std={uStd:R} arc={aStd:R} hole=({cx:F12},{cy:F12}) std={holeStd:R}");
+
+                double[][] maps = {
+                    new double[] {-1,0,99,0,1,0,0,0,1}, new double[] {0,1,0,-1,0,6,0,0,1},
+                    new double[] {-1,0,99,0,-1,6,0,0,1}, new double[] {0,-1,99,1,0,0,0,0,1}
+                };
+                using (var original = new Mat(7, 100, MatType.CV_8UC1, Scalar.Black))
+                using (var local = new Mat())
+                {
+                    foreach (var p in new[] { new Point(99,1), new Point(0,3), new Point(7,0), new Point(21,6), new Point(45,4) })
+                        original.Set(p.Y, p.X, (byte)255);
+                    for (int k = 0; k < maps.Length; k++)
+                    {
+                        if (k == 0) Cv2.Flip(original, local, FlipMode.Y);
+                        else Cv2.Rotate(original, local, (RotateFlags)(k - 1));
+                        var det = new JObject { ["mask_rle"] = MaskRleUtils.MatToMaskInfo(local) };
+                        object[] restored = { det, maps[k], true, local.Width, local.Height, true, 100, 7, null, 0, 0, 0, 0 };
+                        Require((bool)extract.Invoke(null, restored) && (int)restored[9] == 100 && (int)restored[10] == 7 &&
+                            (int)restored[11] == 0 && (int)restored[12] == 0, "还原不能裁剪贴边像素");
+                        var mask = (byte[])restored[8];
+                        for (int p = 0; p < 700; p++)
+                            Require((mask[p] != 0) == (original.At<byte>(p / 100, p % 100) != 0), "镜像和旋转应逐像素还原");
+                    }
+                }
+
                 // 3) 空输入与未命中类别：未配阈值时无 ok/reason；配置阈值时判 NG 且输出原因
                 var emptyIo = Execute("post_process/ring_width_std", modImages,
                     new JArray(Entry(new JArray(uniformDet))),
@@ -1152,7 +1241,7 @@ namespace DlcvCSharpTest
                         (string)((JArray)unmatchedImgIo.ResultList[0]["reason"])[0] == "未检测到有效圆环目标",
                     "无 local 记录的输入图像在配置阈值时应补齐 NG 记录");
 
-                foreach (JToken badThr in new JToken[] { -0.1, "abc", true })
+                foreach (JToken badThr in new JToken[] { -0.1, "abc", true, "1_0", "NaN", "Inf", "-1", "0x10" })
                 {
                     bool threwBadThr = false;
                     try
@@ -1253,11 +1342,8 @@ namespace DlcvCSharpTest
                         var sw = System.Diagnostics.Stopwatch.StartNew();
                         var stripIo = Execute("post_process/ring_width_std", stripWrap, new JArray(Entry(new JArray(stripDet))));
                         sw.Stop();
-                        var stripExtra = (JObject)((JArray)stripIo.ResultList[0]["sample_results"])[0]["extra_info"];
-                        Require(sw.ElapsedMilliseconds < 1000 &&
-                                !double.IsNaN(stripExtra.Value<double>("ring_width_std")) &&
-                                !double.IsInfinity(stripExtra.Value<double>("ring_width_std")),
-                            "近似共线细长条带应经射线包围盒裁剪快速返回有限值");
+                        Require(sw.ElapsedMilliseconds < 1000 && !stripIo.ResultList[0]["sample_results"].HasValues,
+                            "近似共线细长条带命中不足两条射线，应快速拒绝");
                     }
                 }
             }

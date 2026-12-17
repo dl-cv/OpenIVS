@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using Newtonsoft.Json.Linq;
 using OpenCvSharp;
 
@@ -40,155 +41,68 @@ namespace DlcvModules
 
             if (items == null) return new List<FlowItem>();
 
-            var outItems = new List<FlowItem>(items.Count);
-            for (int i = 0; i < items.Count; i++)
+            var outItems = new List<FlowItem>(items);
+            var groups = Enumerable.Range(0, items.Count).Where(i => items[i] != null)
+                .GroupBy(i => items[i].Image == null && !items[i].ExplicitOriginIndex.HasValue
+                    ? Math.Max(0, items[i].EntryIndex) : items[i].OriginIndex);
+            foreach (var group in groups)
             {
-                var item = items[i];
-                if (item == null)
+                var candidates = new List<(int Index, JObject Det, double Score)>();
+                foreach (int i in group)
                 {
-                    outItems.Add(null);
-                    continue;
-                }
-                if (!item.HasLocalEntry)
-                {
-                    if (!hasStdThreshold)
+                    if (!items[i].HasLocalEntry) continue;
+                    foreach (var det in items[i].Results.OfType<JObject>())
                     {
-                        outItems.Add(item);
+                        if (targetCat.Length > 0 && ReadDetectionCategory(det) != targetCat) continue;
+                        if (!TryReadDetectionScore(det, out double score)) continue;
+                        var extra = det["extra_info"];
+                        if (extra != null && extra.Type != JTokenType.Null && !(extra is JObject))
+                            throw new ArgumentException("extra_info 必须为对象");
+                        candidates.Add((i, det, score));
                     }
-                    else
-                    {
-                        var missMeta = new JObject
-                        {
-                            ["ok"] = false,
-                            ["reason"] = new JArray("未检测到有效圆环目标")
-                        };
-                        outItems.Add(item.WithResults(new List<JToken>(), missMeta));
-                    }
-                    continue;
-                }
-                if (item.Results == null || item.Results.Count == 0)
-                {
-                    if (!hasStdThreshold)
-                    {
-                        outItems.Add(item.WithResults(new List<JToken>()));
-                    }
-                    else
-                    {
-                        outItems.Add(item.WithResults(
-                            new List<JToken>(),
-                            BuildStickyJudgmentMeta(item, false, "未检测到有效圆环目标")));
-                    }
-                    continue;
                 }
 
-                ResolveGeometryContext(
-                    item,
-                    out double[] c2o,
-                    out bool hasLocalSize,
-                    out int localW,
-                    out int localH,
-                    out bool hasOrigSize,
-                    out int origW,
-                    out int origH);
-
-                JObject bestDet = null;
-                double bestScore = double.NegativeInfinity;
-                byte[] bestMask = null;
-                int bestMw = 0;
-                int bestMh = 0;
-                int bestGx1 = 0;
-                int bestGy1 = 0;
-
-                for (int di = 0; di < item.Results.Count; di++)
+                int winner = -1;
+                JObject result = null;
+                double stdVal = double.NaN;
+                foreach (var candidate in candidates.OrderByDescending(c => c.Score))
                 {
-                    if (!(item.Results[di] is JObject det)) continue;
-
-                    if (targetCat.Length > 0)
-                    {
-                        string cat = ReadDetectionCategory(det);
-                        if (!string.Equals(cat, targetCat, StringComparison.Ordinal))
-                            continue;
-                    }
-
-                    if (!TryReadDetectionScore(det, out double score))
+                    if (!ResolveGeometryContext(items[candidate.Index], out double[] c2o,
+                        out bool hasLocal, out int lw, out int lh, out bool hasOrig, out int ow, out int oh) ||
+                        !TryExtractOriginalBinaryMask(candidate.Det, c2o, hasLocal, lw, lh, hasOrig, ow, oh,
+                            out byte[] mask, out int w, out int h, out int x, out int y) ||
+                        !FitInnerCircle(mask, w, h, x, y, out double cx, out double cy, out _) ||
+                        !MeasureRayWidths(mask, w, h, x, y, cx, cy, numRays, includeMissed, out stdVal, out _, out _))
                         continue;
 
-                    JToken extraToken = det["extra_info"];
-                    if (extraToken != null && extraToken.Type != JTokenType.Null && extraToken.Type != JTokenType.Object)
-                    {
-                        throw new ArgumentException("extra_info 必须为对象");
-                    }
-
-                    if (!TryExtractOriginalBinaryMask(
-                        det, c2o,
-                        hasLocalSize, localW, localH,
-                        hasOrigSize, origW, origH,
-                        out byte[] oriMask, out int mw, out int mh, out int gx1, out int gy1))
-                    {
-                        continue;
-                    }
-
-                    if (bestDet == null || score > bestScore)
-                    {
-                        bestDet = det;
-                        bestScore = score;
-                        bestMask = oriMask;
-                        bestMw = mw;
-                        bestMh = mh;
-                        bestGx1 = gx1;
-                        bestGy1 = gy1;
-                    }
+                    winner = candidate.Index;
+                    result = (JObject)candidate.Det.DeepClone();
+                    if (!(result["extra_info"] is JObject)) result["extra_info"] = new JObject();
+                    result["extra_info"]["ring_width_std"] = stdVal;
+                    break;
                 }
 
-                if (bestDet == null || bestMask == null)
+                JObject judgment = null;
+                if (hasStdThreshold)
                 {
-                    if (!hasStdThreshold)
-                    {
-                        outItems.Add(item.WithResults(new List<JToken>()));
-                    }
-                    else
-                    {
-                        outItems.Add(item.WithResults(
-                            new List<JToken>(),
-                            BuildStickyJudgmentMeta(item, false, "未检测到有效圆环目标")));
-                    }
-                    continue;
-                }
-
-                FitInnerCircle(bestMask, bestMw, bestMh, bestGx1, bestGy1, out double cx, out double cy, out _);
-                MeasureRayWidths(
-                    bestMask, bestMw, bestMh, bestGx1, bestGy1,
-                    cx, cy, numRays, includeMissed,
-                    out double stdVal, out _, out _);
-
-                var outDet = (JObject)bestDet.DeepClone();
-                var extraInfo = outDet["extra_info"] is JObject existingExtra
-                    ? (JObject)existingExtra.DeepClone()
-                    : new JObject();
-                extraInfo["ring_width_std"] = stdVal;
-                outDet["extra_info"] = extraInfo;
-
-                if (!hasStdThreshold)
-                {
-                    outItems.Add(item.WithResults(new List<JToken> { outDet }));
-                }
-                else
-                {
-                    JObject judgmentMeta;
-                    if (stdVal <= stdThreshold)
-                    {
-                        judgmentMeta = BuildStickyJudgmentMeta(item, true, null);
-                    }
-                    else
+                    string reason = null;
+                    if (winner < 0) reason = "未检测到有效圆环目标";
+                    else if (stdVal > stdThreshold)
                     {
                         FormatStdThresholdPair(stdVal, stdThreshold, out string fmtStd, out string fmtThr);
-                        string ngReason = "标准差为 " + fmtStd + " > 阈值 " + fmtThr;
-                        judgmentMeta = BuildStickyJudgmentMeta(item, false, ngReason);
+                        reason = "标准差为 " + fmtStd + " > 阈值 " + fmtThr;
                     }
-                    outItems.Add(item.WithResults(new List<JToken> { outDet }, judgmentMeta));
+                    judgment = BuildStickyJudgmentMeta(group.Select(i => items[i]), reason);
+                }
+                foreach (int i in group)
+                {
+                    if (!items[i].HasLocalEntry && judgment == null) continue;
+                    var results = i == winner ? new List<JToken> { result } : new List<JToken>();
+                    outItems[i] = items[i].WithResults(results, judgment);
+                    if (results.Count == 0 && items[i].RawEntry?["sample_results"] == null)
+                        outItems[i].Meta["sample_results"] = new JArray();
                 }
             }
-
             return outItems;
         }
 
@@ -310,45 +224,23 @@ namespace DlcvModules
             fmtThr = FormatScaled4(scaledThr);
         }
 
-        private static JObject BuildStickyJudgmentMeta(FlowItem item, bool moduleOk, string newReason)
+        private static JObject BuildStickyJudgmentMeta(IEnumerable<FlowItem> group, string newReason)
         {
-            JToken okTok = (item.Meta != null && item.Meta.Property("ok") != null)
-                ? item.Meta["ok"]
-                : (item.RawEntry != null ? item.RawEntry["ok"] : null);
-            bool hasExistingOk = okTok != null && okTok.Type == JTokenType.Boolean;
-            bool existingOk = hasExistingOk && okTok.Value<bool>();
-
-            JToken reasonTok = (item.Meta != null && item.Meta.Property("reason") != null)
-                ? item.Meta["reason"]
-                : (item.RawEntry != null ? item.RawEntry["reason"] : null);
-
+            bool entryOk = newReason == null;
             var reasons = new List<string>();
-            if (reasonTok is JArray rArr)
+            foreach (var item in group)
             {
-                for (int i = 0; i < rArr.Count; i++)
+                var ok = item.Meta?["ok"] ?? item.RawEntry?["ok"];
+                if (ok?.Type == JTokenType.Boolean && !ok.Value<bool>()) entryOk = false;
+                var reason = item.Meta?["reason"] ?? item.RawEntry?["reason"];
+                if (reason == null || reason.Type == JTokenType.Null) continue;
+                foreach (var token in reason as JArray ?? new JArray(reason))
                 {
-                    JToken elem = rArr[i];
-                    if (elem == null || elem.Type == JTokenType.Null) continue;
-                    string text = (elem.Type == JTokenType.String ? elem.Value<string>() : elem.ToString()) ?? string.Empty;
-                    text = text.Trim();
-                    if (text.Length > 0 && !reasons.Contains(text))
-                        reasons.Add(text);
+                    string text = token.ToString().Trim();
+                    if (text.Length > 0 && !reasons.Contains(text)) reasons.Add(text);
                 }
             }
-            else if (reasonTok != null && reasonTok.Type != JTokenType.Null)
-            {
-                string text = (reasonTok.Type == JTokenType.String ? reasonTok.Value<string>() : reasonTok.ToString()) ?? string.Empty;
-                text = text.Trim();
-                if (text.Length > 0)
-                    reasons.Add(text);
-            }
-
-            bool entryOk = hasExistingOk ? (existingOk && moduleOk) : moduleOk;
-            if (!moduleOk && !string.IsNullOrEmpty(newReason) && !reasons.Contains(newReason))
-            {
-                reasons.Add(newReason);
-            }
-
+            if (newReason != null && !reasons.Contains(newReason)) reasons.Add(newReason);
             return new JObject
             {
                 ["ok"] = entryOk,
@@ -514,7 +406,7 @@ namespace DlcvModules
             return false;
         }
 
-        private static void ResolveGeometryContext(
+        private static bool ResolveGeometryContext(
             FlowItem item,
             out double[] c2o,
             out bool hasLocalSize,
@@ -548,6 +440,8 @@ namespace DlcvModules
                     out c2o,
                     out hasLocalSize, out localW, out localH,
                     out hasOrigSize, out origW, out origH);
+                if (!parsedTransform && (transformObj["affine_2x3"] != null || transformObj["affine_matrix"] != null))
+                    return false;
             }
 
             ModuleImage wrap = item.Image;
@@ -572,7 +466,7 @@ namespace DlcvModules
                     localW = origW;
                     localH = origH;
                 }
-                c2o = BuildC2OFromAffine2x3(st.AffineMatrix2x3);
+                if (st.AffineMatrix2x3 != null && !TryBuildC2O(st.AffineMatrix2x3, out c2o)) return false;
             }
 
             if (wrap != null)
@@ -590,22 +484,14 @@ namespace DlcvModules
                     origH = wrap.OriginalImage.Rows;
                 }
             }
+            return true;
         }
 
-        private static double[] BuildC2OFromAffine2x3(double[] a23)
+        private static bool TryBuildC2O(double[] a, out double[] c2o)
         {
-            if (a23 == null || a23.Length < 6)
-                return new double[] { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
-            for (int i = 0; i < 6; i++)
-            {
-                if (!IsFinite(a23[i]))
-                    return new double[] { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
-            }
-            double det = a23[0] * a23[4] - a23[1] * a23[3];
-            if (!IsFinite(det) || Math.Abs(det) <= 1e-12)
-                return new double[] { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
-            double[] inv = TransformationState.Inverse2x3(a23);
-            return new double[] { inv[0], inv[1], inv[2], inv[3], inv[4], inv[5], 0.0, 0.0, 1.0 };
+            c2o = null;
+            return a != null && a.Length == 6 &&
+                TryInvert3x3(new[] { a[0], a[1], a[2], a[3], a[4], a[5], 0, 0, 1 }, out c2o);
         }
 
         private static bool TryParseTransformObject(
@@ -672,7 +558,7 @@ namespace DlcvModules
                 localH = origH;
             }
 
-            if (tf["affine_2x3"] is JArray a23Arr && a23Arr.Count >= 6)
+            if (tf["affine_2x3"] is JArray a23Arr && a23Arr.Count == 6)
             {
                 var a23 = new double[6];
                 for (int i = 0; i < 6; i++)
@@ -680,13 +566,13 @@ namespace DlcvModules
                     if (!TryReadFiniteDouble(a23Arr[i], out a23[i]))
                         return false;
                 }
-                c2o = BuildC2OFromAffine2x3(a23);
-                return true;
+                return TryBuildC2O(a23, out c2o);
             }
 
-            if (tf["affine_matrix"] is JArray matArr && matArr.Count >= 2 &&
-                matArr[0] is JArray r0 && r0.Count >= 3 &&
-                matArr[1] is JArray r1 && r1.Count >= 3)
+            if (tf["affine_2x3"] != null) return false;
+            if (tf["affine_matrix"] is JArray matArr && matArr.Count == 2 &&
+                matArr[0] is JArray r0 && r0.Count == 3 &&
+                matArr[1] is JArray r1 && r1.Count == 3)
             {
                 if (!TryReadFiniteDouble(r0[0], out double m00) ||
                     !TryReadFiniteDouble(r0[1], out double m01) ||
@@ -701,10 +587,10 @@ namespace DlcvModules
                 double cy0 = hasCrop ? cropY : 0.0;
                 double o2c02 = m02 - m00 * cx0 - m01 * cy0;
                 double o2c12 = m12 - m10 * cx0 - m11 * cy0;
-                c2o = BuildC2OFromAffine2x3(new double[] { m00, m01, o2c02, m10, m11, o2c12 });
-                return true;
+                return TryBuildC2O(new double[] { m00, m01, o2c02, m10, m11, o2c12 }, out c2o);
             }
 
+            if (tf["affine_matrix"] != null) return false;
             if (hasCrop)
             {
                 c2o = new double[] { 1, 0, cropX, 0, 1, cropY, 0, 0, 1 };
@@ -746,7 +632,7 @@ namespace DlcvModules
                 B * invDet, E * invDet, H * invDet,
                 C * invDet, F * invDet, K * invDet
             };
-            return true;
+            return inv.All(IsFinite);
         }
 
         private static Point2d TransformPoint2D(double[] m3x3, double x, double y)
@@ -1039,6 +925,7 @@ namespace DlcvModules
             outGx1 = 0;
             outGy1 = 0;
 
+            if (!TryInvert3x3(c2o, out double[] o2c)) return false;
             byte[] rawBin = null;
             int mw = 0, mh = 0;
             if (det["mask_array"] != null && det["mask_array"].Type != JTokenType.Null)
@@ -1210,10 +1097,10 @@ namespace DlcvModules
                 }
                 else
                 {
-                    Point2d c0 = TransformPoint2D(c2o, left, top);
-                    Point2d c1 = TransformPoint2D(c2o, left + curW, top);
-                    Point2d c2 = TransformPoint2D(c2o, left + curW, top + curH);
-                    Point2d c3 = TransformPoint2D(c2o, left, top + curH);
+                    Point2d c0 = TransformPoint2D(c2o, left - 0.5, top - 0.5);
+                    Point2d c1 = TransformPoint2D(c2o, left + curW - 0.5, top - 0.5);
+                    Point2d c2 = TransformPoint2D(c2o, left + curW - 0.5, top + curH - 0.5);
+                    Point2d c3 = TransformPoint2D(c2o, left - 0.5, top + curH - 0.5);
                     double minCx = Math.Min(Math.Min(c0.X, c1.X), Math.Min(c2.X, c3.X));
                     double minCy = Math.Min(Math.Min(c0.Y, c1.Y), Math.Min(c2.Y, c3.Y));
                     double maxCx = Math.Max(Math.Max(c0.X, c1.X), Math.Max(c2.X, c3.X));
@@ -1221,10 +1108,10 @@ namespace DlcvModules
                     if (!IsFinite(minCx) || !IsFinite(minCy) || !IsFinite(maxCx) || !IsFinite(maxCy))
                         return false;
 
-                    gx1 = (int)Math.Floor(minCx);
-                    gy1 = (int)Math.Floor(minCy);
-                    int gx2 = (int)Math.Ceiling(maxCx);
-                    int gy2 = (int)Math.Ceiling(maxCy);
+                    gx1 = (int)Math.Floor(minCx + 0.5);
+                    gy1 = (int)Math.Floor(minCy + 0.5);
+                    int gx2 = (int)Math.Ceiling(maxCx + 0.5);
+                    int gy2 = (int)Math.Ceiling(maxCy + 0.5);
                     if (effOrigW > 0 && effOrigH > 0)
                     {
                         gx1 = Math.Max(0, gx1);
@@ -1236,21 +1123,19 @@ namespace DlcvModules
                     finalH = gy2 - gy1;
                     if (finalW <= 0 || finalH <= 0 || (long)finalW * finalH > int.MaxValue)
                         return false;
-                    if (!TryInvert3x3(c2o, out double[] o2c))
-                        return false;
 
                     oriMask = new byte[finalH * finalW];
                     for (int oy = 0; oy < finalH; oy++)
                     {
-                        double py = gy1 + oy + 0.5;
+                        double py = gy1 + oy;
                         int rowOffset = oy * finalW;
                         for (int ox = 0; ox < finalW; ox++)
                         {
-                            double px = gx1 + ox + 0.5;
+                            double px = gx1 + ox;
                             double lx = o2c[0] * px + o2c[1] * py + o2c[2];
                             double ly = o2c[3] * px + o2c[4] * py + o2c[5];
-                            int mx = (int)Math.Floor(lx) - left;
-                            int my = (int)Math.Floor(ly) - top;
+                            int mx = (int)Math.Floor(lx + 0.5) - left;
+                            int my = (int)Math.Floor(ly + 0.5) - top;
                             if (mx >= 0 && mx < curW && my >= 0 && my < curH)
                             {
                                 oriMask[rowOffset + ox] = mBin[my * curW + mx];
@@ -1589,134 +1474,55 @@ namespace DlcvModules
                 }
             }
 
-            // 2) 检查内部未访问背景像素总数是否 >= 16，并按行优先取严格最大孔洞
-            int interiorZeros = 0;
-            for (int r = 1; r <= mh; r++)
-            {
-                int rowBase = r * pw;
-                for (int c = 1; c <= mw; c++)
-                {
-                    if (grid[rowBase + c] == 0) interiorZeros++;
-                }
-            }
-
-            if (interiorZeros >= 16)
-            {
-                List<int> bestHole = null;
-                for (int r = 1; r <= mh; r++)
-                {
-                    int rowBase = r * pw;
-                    for (int c = 1; c <= mw; c++)
-                    {
-                        int start = rowBase + c;
-                        if (grid[start] != 0) continue;
-
-                        var comp = new List<int>();
-                        qHead = 0;
-                        qTail = 0;
-                        grid[start] = 3;
-                        comp.Add(start);
-                        queue[qTail++] = start;
-                        while (qHead < qTail)
-                        {
-                            int cur = queue[qHead++];
-                            int cr = cur / pw;
-                            int cc = cur - cr * pw;
-                            if (cr > 0 && grid[cur - pw] == 0)
-                            {
-                                grid[cur - pw] = 3;
-                                comp.Add(cur - pw);
-                                queue[qTail++] = cur - pw;
-                            }
-                            if (cr + 1 < ph && grid[cur + pw] == 0)
-                            {
-                                grid[cur + pw] = 3;
-                                comp.Add(cur + pw);
-                                queue[qTail++] = cur + pw;
-                            }
-                            if (cc > 0 && grid[cur - 1] == 0)
-                            {
-                                grid[cur - 1] = 3;
-                                comp.Add(cur - 1);
-                                queue[qTail++] = cur - 1;
-                            }
-                            if (cc + 1 < pw && grid[cur + 1] == 0)
-                            {
-                                grid[cur + 1] = 3;
-                                comp.Add(cur + 1);
-                                queue[qTail++] = cur + 1;
-                            }
-                        }
-                        if (bestHole == null || comp.Count > bestHole.Count)
-                        {
-                            bestHole = comp;
-                        }
-                    }
-                }
-
-                if (bestHole != null && bestHole.Count >= 16)
-                {
-                    var holeGrid = new bool[ph * pw];
-                    for (int i = 0; i < bestHole.Count; i++)
-                    {
-                        holeGrid[bestHole[i]] = true;
-                    }
-
-                    var holePts = new List<Point2d>();
-                    for (int y = 0; y < mh; y++)
-                    {
-                        int maskRow = y * mw;
-                        int padRow = (y + 1) * pw;
-                        for (int x = 0; x < mw; x++)
-                        {
-                            if (binMask[maskRow + x] == 0) continue;
-                            int pIdx = padRow + (x + 1);
-                            if (holeGrid[pIdx - pw] || holeGrid[pIdx + pw] || holeGrid[pIdx - 1] || holeGrid[pIdx + 1])
-                            {
-                                holePts.Add(new Point2d(x + (double)gx1 + 0.5, y + (double)gy1 + 0.5));
-                            }
-                        }
-                    }
-                    if (holePts.Count >= 8)
-                    {
-                        isHoleMode = true;
-                        outPts = holePts;
-                        return;
-                    }
-                }
-            }
-
-            // 3) 无拓扑内孔（非闭合 C 形圆弧）：按行优先提取全体 4-邻域前景边界像素中心
-            var fgPad = new bool[ph * pw];
-            for (int y = 0; y < mh; y++)
-            {
-                int maskRow = y * mw;
-                int padRow = (y + 1) * pw + 1;
-                for (int x = 0; x < mw; x++)
-                {
-                    fgPad[padRow + x] = binMask[maskRow + x] > 0;
-                }
-            }
-
-            var arcPts = new List<Point2d>();
-            for (int y = 0; y < mh; y++)
-            {
-                int padRow = (y + 1) * pw;
-                for (int x = 0; x < mw; x++)
-                {
-                    int pIdx = padRow + (x + 1);
-                    if (!fgPad[pIdx]) continue;
-                    if (!fgPad[pIdx - pw] || !fgPad[pIdx + pw] || !fgPad[pIdx - 1] || !fgPad[pIdx + 1])
-                    {
-                        arcPts.Add(new Point2d(x + (double)gx1 + 0.5, y + (double)gy1 + 0.5));
-                    }
-                }
-            }
+            // 参考圆心只可能落在一个封闭背景连通域中。保留完整边界供缺口圆弧拟合。
             isHoleMode = false;
-            outPts = arcPts;
+            outPts = new List<Point2d>();
+            int interior = 0;
+            for (int y = 0; y < mh; y++)
+            for (int x = 0; x < mw; x++)
+            {
+                int p = (y + 1) * pw + x + 1;
+                if (grid[p] == 0) interior++;
+                if (grid[p] == 1 && (grid[p - 1] != 1 || grid[p + 1] != 1 || grid[p - pw] != 1 || grid[p + pw] != 1))
+                    outPts.Add(new Point2d(x + (double)gx1 + 0.5, y + (double)gy1 + 0.5));
+            }
+            if (interior < 16 || outPts.Count < 6) return;
+            if (!RobustCircleFit(outPts, 4, out double cx, out double cy, out double refR) &&
+                !TaubinCircleFit(outPts, out cx, out cy, out refR)) return;
+            if (!ValidCircle(cx, cy, refR) || cx < gx1 || cy < gy1 || cx - gx1 >= mw || cy - gy1 >= mh) return;
+            int start = ((int)Math.Floor(cy - gy1) + 1) * pw + (int)Math.Floor(cx - gx1) + 1;
+            if (grid[start] != 0) return;
+            grid[start] = 3;
+            queue[0] = start;
+            qTail = 1;
+            int[] offsets = { -1, 1, -pw, pw };
+            for (qHead = 0; qHead < qTail; qHead++)
+            foreach (int offset in offsets)
+            {
+                int p = queue[qHead] + offset;
+                if (grid[p] != 0) continue;
+                grid[p] = 3;
+                queue[qTail++] = p;
+            }
+            if (qTail < 16) return;
+            var holePts = new List<Point2d>();
+            foreach (var point in outPts)
+            {
+                int p = ((int)Math.Floor(point.Y - gy1) + 1) * pw + (int)Math.Floor(point.X - gx1) + 1;
+                if (grid[p - 1] == 3 || grid[p + 1] == 3 || grid[p - pw] == 3 || grid[p + pw] == 3)
+                    holePts.Add(point);
+            }
+            if (holePts.Count < 8) return;
+            isHoleMode = true;
+            outPts = holePts;
         }
 
-        private static void FitInnerCircle(
+        private static bool ValidCircle(double x, double y, double r)
+        {
+            return r > 0 && IsFinite(r) && IsFinite(x) && IsFinite(y);
+        }
+
+        private static bool FitInnerCircle(
             byte[] binMask,
             int mw,
             int mh,
@@ -1727,46 +1533,12 @@ namespace DlcvModules
             out double rInner)
         {
             ExtractInnerOrBoundaryPoints(binMask, mw, mh, gx1, gy1, out bool isHoleMode, out List<Point2d> bndPts);
-            if (bndPts.Count < 6)
-            {
-                if (bndPts.Count == 0)
-                {
-                    cx = gx1 + mw * 0.5;
-                    cy = gy1 + mh * 0.5;
-                    rInner = 0.0;
-                    return;
-                }
-                double sx = 0.0, sy = 0.0;
-                for (int i = 0; i < bndPts.Count; i++)
-                {
-                    sx += bndPts[i].X;
-                    sy += bndPts[i].Y;
-                }
-                cx = sx / bndPts.Count;
-                cy = sy / bndPts.Count;
-                rInner = 0.0;
-                return;
-            }
-
+            cx = cy = rInner = double.NaN;
+            if (bndPts.Count < 6) return false;
             if (isHoleMode)
-            {
-                if (RobustCircleFit(bndPts, 4, out cx, out cy, out rInner))
-                    return;
-            }
-
-            if (!TaubinCircleFit(bndPts, out cx, out cy, out double rCur))
-            {
-                double sx = 0.0, sy = 0.0;
-                for (int i = 0; i < bndPts.Count; i++)
-                {
-                    sx += bndPts[i].X;
-                    sy += bndPts[i].Y;
-                }
-                cx = sx / bndPts.Count;
-                cy = sy / bndPts.Count;
-                rInner = 0.0;
-                return;
-            }
+                return RobustCircleFit(bndPts, 4, out cx, out cy, out rInner) && ValidCircle(cx, cy, rInner);
+            if (!TaubinCircleFit(bndPts, out cx, out cy, out double rCur) || !ValidCircle(cx, cy, rCur))
+                return false;
 
             const int numBins = 360;
             double twoPi = 2.0 * Math.PI;
@@ -1844,17 +1616,9 @@ namespace DlcvModules
                 innerPts = candPts;
                 cx = ncx;
                 cy = ncy;
-                rCur = nr;
             }
 
-            if (RobustCircleFit(innerPts, 4, out double fcx, out double fcy, out double fr))
-            {
-                cx = fcx;
-                cy = fcy;
-                rInner = fr;
-                return;
-            }
-            rInner = rCur;
+            return RobustCircleFit(innerPts, 4, out cx, out cy, out rInner) && ValidCircle(cx, cy, rInner);
         }
 
         private static bool TryRayBoxStepRange(
@@ -1913,7 +1677,7 @@ namespace DlcvModules
             return sEnd > sStart;
         }
 
-        private static void MeasureRayWidths(
+        private static bool MeasureRayWidths(
             byte[] binMask,
             int mw,
             int mh,
@@ -1968,11 +1732,10 @@ namespace DlcvModules
                 }
             }
 
-            if (measured.Count == 0)
+            if (hitRays < 2 || measured.Count < 2)
             {
-                stdVal = 0.0;
-                meanVal = 0.0;
-                return;
+                stdVal = meanVal = double.NaN;
+                return false;
             }
 
             double sum = 0.0;
@@ -1989,7 +1752,8 @@ namespace DlcvModules
                 sumSq += diff * diff;
             }
             double variance = sumSq / measured.Count;
-            stdVal = Math.Sqrt(Math.Max(0.0, variance));
+            stdVal = Math.Sqrt(variance);
+            return IsFinite(stdVal);
         }
     }
 }
