@@ -77,8 +77,8 @@ namespace DlcvModules
             double threshold = Clamp01(GetPropertyDouble("iou_threshold", 0.2));
             string keepStrategy = NormalizeKeepStrategy(GetPropertyString("keep_strategy", "large_area"));
             bool perCategory = GetPropertyBool("per_category", true);
-            bool mapToOriginal = GetPropertyBool("cross_model", true);
-            var imageGroups = mapToOriginal ? BuildImageGroupsByIndex(images) : new Dictionary<int, string>();
+            bool crossModel = GetPropertyBool("cross_model", true);
+            var imageGroups = crossModel ? BuildImageGroupsByIndex(images) : new Dictionary<int, string>();
             string singleImageGroup = null;
             if (imageGroups.Count > 0)
             {
@@ -109,14 +109,10 @@ namespace DlcvModules
                 int idx = SafeInt(entry["index"], -1);
                 int originIdx = SafeInt(entry["origin_index"], idx);
                 double[] t = null;
-                if (mapToOriginal && entry["transform"] is JObject transform && !IsIdentityTransform(transform))
+                if (crossModel && entry["transform"] is JObject transform && !IsIdentityTransform(transform))
                     TryBuildCurrentToOriginal(transform, out t);
-                // 无法匹配原图时仍按原来的严格分组，避免误删不同裁图的检测。
-                if (!imageGroups.TryGetValue(originIdx, out string group) && !imageGroups.TryGetValue(idx, out group))
-                    group = singleImageGroup;
-                bool crossModel = mapToOriginal && group != null;
                 string entryGroupKey = crossModel
-                    ? "image|" + group
+                    ? BuildCrossModelGroupKey(entry, imageGroups, singleImageGroup)
                     : BuildStrictGroupKey(idx, originIdx, TransformGroupKey(entry["transform"]));
 
                 for (int detIdx = 0; detIdx < dets.Count; detIdx++)
@@ -335,6 +331,23 @@ namespace DlcvModules
                 }
             }
             return groups;
+        }
+
+        private static string BuildCrossModelGroupKey(JObject entry, Dictionary<int, string> imageGroups, string singleImageGroup)
+        {
+            int idx = SafeInt(entry["index"], -1);
+            int originIdx = SafeInt(entry["origin_index"], idx);
+
+            string group;
+            if (imageGroups != null)
+            {
+                if (imageGroups.TryGetValue(originIdx, out group)) return "image|" + group;
+                if (imageGroups.TryGetValue(idx, out group)) return "image|" + group;
+            }
+
+            if (!string.IsNullOrEmpty(singleImageGroup)) return "image|" + singleImageGroup;
+            string transformSig = TransformGroupKey(entry["transform"]);
+            return BuildStrictGroupKey(idx, originIdx, transformSig);
         }
 
         private static string BuildStrictGroupKey(int idx, int originIdx, string transformSig)

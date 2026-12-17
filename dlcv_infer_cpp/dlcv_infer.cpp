@@ -3134,7 +3134,8 @@ namespace dlcv_infer {
                             : (okInt && mask["width"].get<uint64_t>() <= static_cast<uint64_t>(INT_MAX) ? static_cast<int64_t>(mask["width"].get<uint64_t>()) : 0);
                         const int64_t mh = okInt && !mask["height"].is_number_unsigned() ? mask["height"].get<int64_t>()
                             : (okInt && mask["height"].get<uint64_t>() <= static_cast<uint64_t>(INT_MAX) ? static_cast<int64_t>(mask["height"].get<uint64_t>()) : 0);
-                        const uint64_t ptr = okInt && mask["mask_ptr"].is_number_unsigned() ? mask["mask_ptr"].get<uint64_t>()
+                        const uint64_t ptr = okInt && mask["mask_ptr"].is_number_unsigned()
+                            ? (mask["mask_ptr"].get<uint64_t>() <= static_cast<uint64_t>(INT64_MAX) ? mask["mask_ptr"].get<uint64_t>() : 0)
                             : (okInt && mask["mask_ptr"].get<int64_t>() > 0 ? static_cast<uint64_t>(mask["mask_ptr"].get<int64_t>()) : 0);
                         if (mw > 0 && mh > 0 && mw <= INT_MAX && mh <= INT_MAX && mw <= INT_MAX / mh && ptr != 0)
                             mask_img = cv::Mat(static_cast<int>(mh), static_cast<int>(mw), CV_8UC1, reinterpret_cast<void*>(static_cast<uintptr_t>(ptr))).clone();

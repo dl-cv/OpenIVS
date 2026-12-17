@@ -2425,7 +2425,7 @@ namespace dlcv_infer_csharp
 
                     bool withBbox = result.ContainsKey("with_bbox")
                         ? (result["with_bbox"]?.Type == JTokenType.Boolean && result["with_bbox"].Value<bool>())
-                        : bbox.Count() > 0;
+                        : bbox.Count >= 4;
 
                     var withMask = result["with_mask"]?.Type == JTokenType.Boolean && result["with_mask"].Value<bool>();
                     Mat mask_img = null;
@@ -2437,22 +2437,27 @@ namespace dlcv_infer_csharp
                             // DVP 模式：从 polygon 数据生成 mask，使用转换后的bbox
                             mask_img = CreateMaskFromPolygon(result["polygon"] as JArray, bbox);
                         }
-                        else if (!_isDvpMode && result["mask"] != null)
+                        else if (!_isDvpMode && result["mask"] is JObject mask)
                         {
-                            // DVT / RPC 模式：优先支持RPC的MMF传输，其次兼容指针
-                            var mask = result["mask"] as JObject;
-                            if (mask != null && mask.ContainsKey("mmf_token"))
+                            // DVT / RPC 模式：统一校验宽高整数范围与乘积上限，优先支持 MMF 传输，其次指针。
+                            bool TryDims(out int mw, out int mh)
                             {
-                                string mtoken = mask.Value<string>("mmf_token");
-                                int mask_width = mask.Value<int>("width");
-                                int mask_height = mask.Value<int>("height");
-                                if (!string.IsNullOrEmpty(mtoken) && mask_width > 0 && mask_height > 0)
+                                mw = mh = 0; var wt = mask["width"]; var ht = mask["height"];
+                                long wv = wt?.Type == JTokenType.Integer && long.TryParse(wt.ToString(), out long w) ? w : 0;
+                                long hv = ht?.Type == JTokenType.Integer && long.TryParse(ht.ToString(), out long h) ? h : 0;
+                                if (wv <= 0 || hv <= 0 || wv > int.MaxValue || hv > int.MaxValue || wv > int.MaxValue / hv) return false;
+                                mw = (int)wv; mh = (int)hv; return true;
+                            }
+                            if (mask.ContainsKey("mmf_token"))
+                            {
+                                string mtoken = mask["mmf_token"]?.Type == JTokenType.String ? mask["mmf_token"].Value<string>() : null;
+                                if (!string.IsNullOrEmpty(mtoken) && TryDims(out int mask_width, out int mask_height))
                                 {
                                     string mmfName2 = "DlcvModelMask_" + mtoken;
                                     try
                                     {
                                         using (var mmf2 = MemoryMappedFile.OpenExisting(mmfName2, MemoryMappedFileRights.Read))
-                                        using (var acc2 = mmf2.CreateViewAccessor(0, mask_width * mask_height, MemoryMappedFileAccess.Read))
+                                        using (var acc2 = mmf2.CreateViewAccessor(0, (long)mask_width * mask_height, MemoryMappedFileAccess.Read))
                                         {
                                             byte[] mBuf = new byte[mask_width * mask_height];
                                             acc2.ReadArray(0, mBuf, 0, mBuf.Length);
@@ -2465,15 +2470,13 @@ namespace dlcv_infer_csharp
                                     catch { }
                                 }
                             }
-                            else if (mask != null)
+                            else
                             {
-                                var pt = mask["mask_ptr"]; var wt = mask["width"]; var ht = mask["height"];
+                                var pt = mask["mask_ptr"];
                                 long ptr = pt?.Type == JTokenType.Integer && long.TryParse(pt.ToString(), out long pv) ? pv : 0;
-                                long mw = wt?.Type == JTokenType.Integer && long.TryParse(wt.ToString(), out long wv) ? wv : 0;
-                                long mh = ht?.Type == JTokenType.Integer && long.TryParse(ht.ToString(), out long hv) ? hv : 0;
-                                if (ptr > 0 && mw > 0 && mh > 0 && mw <= int.MaxValue && mh <= int.MaxValue && mw <= int.MaxValue / mh)
+                                if (ptr > 0 && TryDims(out int mw, out int mh))
                                 {
-                                    using (var view = Mat.FromPixelData((int)mh, (int)mw, MatType.CV_8UC1, new IntPtr(ptr)))
+                                    using (var view = Mat.FromPixelData(mh, mw, MatType.CV_8UC1, new IntPtr(ptr)))
                                         mask_img = view.Clone();
                                 }
                             }

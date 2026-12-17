@@ -312,28 +312,21 @@ namespace DlcvModules
 	{
 		private static readonly HashSet<string> TailOps = new HashSet<string>(StringComparer.Ordinal)
 			{ "Normalize", "NormalizeMean", "ToNHWCHalf", "ImageToTensor", "DefaultFormatBundle", "Collect", "PackInputs" };
+		private static readonly char[] AsciiWs = { ' ', '\t', '\r', '\n', '\v', '\f' };
 		private int[] lo, hi, min, max;
 		private int divisor;
 		private double pad;
+		internal int MaxBatch => hi != null ? hi[0] : 0;
 
 		internal static string ReadTaskType(JObject info)
 		{
 			bool hasTask = false; string task = null;
 			for (int d = 0; info != null; d++)
 			{
-				if (d >= 16) return null;
+				if (d >= 3) return null;
 				var tt = info["task_type"];
-				if (tt != null && tt.Type != JTokenType.Null)
-				{
-					if (!(tt is JValue tv && tv.Value is string ts)) return null;
-					ts = ts.Trim();
-					if (hasTask && !string.Equals(task, ts, StringComparison.OrdinalIgnoreCase)) return null;
-					hasTask = true; task = ts;
-				}
-				var next = info["model_info"];
-				if (next == null || next.Type == JTokenType.Null) break;
-				if (!(next is JObject nextObj)) return null;
-				info = nextObj;
+				if (tt != null && tt.Type != JTokenType.Null) { if (!(tt is JValue tv && tv.Value is string ts)) return null; ts = ts.Trim(AsciiWs); if (hasTask && !string.Equals(task, ts, StringComparison.OrdinalIgnoreCase)) return null; hasTask = true; task = ts; }
+				var next = info["model_info"]; if (next == null || next.Type == JTokenType.Null) break; if (!(next is JObject nextObj)) return null; info = nextObj;
 			}
 			return hasTask ? task : null;
 		}
@@ -344,14 +337,29 @@ namespace DlcvModules
 			int[] Sizes(JToken x, int n) => x is JArray arr && arr.Count == n ? arr.Select(Int).ToArray() : null;
 			bool Valid(int[] a, int[] b) => a != null && b != null && !a.Where((n, k) => n <= 0 || n > b[k]).Any();
 			bool Known(JObject o, params string[] ok) => o.Properties().All(pr => Array.IndexOf(ok, pr.Name) >= 0);
+			bool CheckPipe(JArray st, out int[] mn, out int[] mx, out int dv, out double pd)
+			{
+				mn = mx = null; dv = 0; pd = 0;
+				string Op(int idx) => ((st[idx] as JObject)?["type"] as JValue)?.Value as string;
+				int i = st.Count > 0 && Op(0) == "LoadImageFromFile" ? 1 : 0;
+				if (st.Count < i + 2 || Op(i) != "Rescale" || Op(i + 1) != "Padding") return false;
+				var r = (JObject)st[i]; var p = (JObject)st[i + 1];
+				for (i += 2; i < st.Count; i++) if (!TailOps.Contains(Op(i) ?? "")) return false;
+				mn = Sizes(r["min_size"], 2); mx = Sizes(r["max_size"], 2); dv = Int(p["size_divisor"]);
+				var sc = r["scale_factor"] ?? new JValue(1); var ip = r["interpolation"] ?? new JValue("bilinear"); var pv = p["pad_value"] ?? new JValue(0);
+				if (!Valid(mn, mx) || r["keep_ratio"]?.Type != JTokenType.Boolean || !(bool)r["keep_ratio"] || !Known(r, "type", "min_size", "max_size", "keep_ratio", "scale_factor", "interpolation") ||
+					(sc.Type != JTokenType.Float && sc.Type != JTokenType.Integer) || (double)sc != 1.0 || !((ip as JValue)?.Value is string md && (md == "linear" || md == "bilinear")) ||
+					(pv.Type != JTokenType.Float && pv.Type != JTokenType.Integer) || !((double)pv >= 0 && (double)pv <= 255) || dv < 1 || !Known(p, "type", "size_divisor", "pad_value")) return false;
+				pd = (double)pv; return true;
+			}
 			string task = ReadTaskType(info);
 			if (task != "分类" && !string.Equals(task, "cls", StringComparison.OrdinalIgnoreCase)) return default;
-			JArray steps = null; JObject shape = null; int[] lo = null, hi = null;
+			JArray steps = null; JObject shape = null; int[] lo = null, hi = null, min = null, max = null; int div = 0; double pad = 0;
 			for (int d = 0; info != null; d++)
 			{
-				if (d >= 16) return default;
+				if (d >= 3) return default;
 				var pt = info["pipeline"]; var sh = info["input_shapes"];
-				if (pt != null && pt.Type != JTokenType.Null) { if (!(pt is JArray st) || (steps != null && !JToken.DeepEquals(steps, st))) return default; steps = st; }
+				if (pt != null && pt.Type != JTokenType.Null) { if (!(pt is JArray st) || !CheckPipe(st, out min, out max, out div, out pad) || (steps != null && !JToken.DeepEquals(steps, st))) return default; steps = st; }
 				if (sh != null && sh.Type != JTokenType.Null)
 				{
 					var cand = !(sh is JObject o) ? null : (o["min_shape"] != null || o["max_shape"] != null ? o : (o.Count == 1 ? o.Properties().First().Value as JObject : null));
@@ -361,40 +369,22 @@ namespace DlcvModules
 					if (shape != null && !JToken.DeepEquals(shape, cand)) return default;
 					shape = cand; lo = clo; hi = chi;
 				}
-				var next = info["model_info"];
-				if (next == null || next.Type == JTokenType.Null) break;
-				if (!(next is JObject nextObj)) return default;
-				info = nextObj;
+				var next = info["model_info"]; if (next == null || next.Type == JTokenType.Null) break; if (!(next is JObject nextObj)) return default; info = nextObj;
 			}
-			if (steps == null || shape == null) return default;
-			string Op(int idx) => ((steps[idx] as JObject)?["type"] as JValue)?.Value as string;
-			int i = steps.Count > 0 && Op(0) == "LoadImageFromFile" ? 1 : 0;
-			if (steps.Count < i + 2 || Op(i) != "Rescale" || Op(i + 1) != "Padding") return default;
-			var r = (JObject)steps[i]; var p = (JObject)steps[i + 1];
-			for (i += 2; i < steps.Count; i++) if (!TailOps.Contains(Op(i) ?? "")) return default;
-			var min = Sizes(r["min_size"], 2); var max = Sizes(r["max_size"], 2);
-			var scale = r["scale_factor"] ?? new JValue(1); var interp = r["interpolation"] ?? new JValue("bilinear");
-			int div = Int(p["size_divisor"]); var pad = p["pad_value"] ?? new JValue(0);
-			if (!Valid(min, max) || r["keep_ratio"]?.Type != JTokenType.Boolean || !(bool)r["keep_ratio"] ||
-				!Known(r, "type", "min_size", "max_size", "keep_ratio", "scale_factor", "interpolation") ||
-				(scale.Type != JTokenType.Float && scale.Type != JTokenType.Integer) || (double)scale != 1.0 ||
-				!((interp as JValue)?.Value is string mode && (mode == "linear" || mode == "bilinear")) ||
-				(pad.Type != JTokenType.Float && pad.Type != JTokenType.Integer) || !((double)pad >= 0 && (double)pad <= 255) ||
-				div < 1 || !Known(p, "type", "size_divisor", "pad_value")) return default;
-			return new ClsRescalePadSpec { lo = lo, hi = hi, min = min, max = max, divisor = div, pad = (double)pad };
+			return steps != null && shape != null ? new ClsRescalePadSpec { lo = lo, hi = hi, min = min, max = max, divisor = div, pad = pad } : default;
 		}
 
 		internal Mat Apply(Mat src, List<Mat> owned)
 		{
-			int w = src.Width, h = src.Height;
-			if (lo == null || src.Depth() != MatType.CV_8U || (src.Channels() != lo[1] && src.Channels() != 1) || w <= 0 || h <= 0 || w > 16777216 || h > 16777216) return src;
+			int w = src.Width, h = src.Height, ch = Math.Max(1, src.Channels());
+			if (lo == null || src.Depth() != MatType.CV_8U || (ch != lo[1] && ch != 1) || w <= 0 || h <= 0 || w > 16777216 || h > 16777216) return src;
 			long Rd(float x) => (long)Math.Round(x, MidpointRounding.AwayFromZero);
 			long nw = Math.Max(min[0], Math.Min(max[0], (long)w)), nh = Math.Max(min[1], Math.Min(max[1], (long)h));
 			float sc = Math.Min((float)nw / w, (float)nh / h); nw = Rd(w * sc); nh = Rd(h * sc);
 			if (nw < min[0]) { nw = min[0]; nh = Rd(h * nw / (float)w); } if (nh < min[1]) { nh = min[1]; nw = Rd(w * nh / (float)h); }
 			if (nw > max[0]) { nw = max[0]; nh = Rd(h * nw / (float)w); } if (nh > max[1]) { nh = max[1]; nw = Rd(w * nh / (float)h); }
 			long pw = (nw + divisor - 1) / divisor * divisor, ph = (nh + divisor - 1) / divisor * divisor;
-			if (nw < 1 || nh < 1 || pw > 16777216 || ph > 16777216 || pw < Math.Max(lo[3], min[0]) || ph < Math.Max(lo[2], min[1]) || pw > Math.Min(hi[3], max[0]) || ph > Math.Min(hi[2], max[1])) return src;
+			if (nw < 1 || nh < 1 || pw > 16777216 || ph > 16777216 || pw * ph > 268435456L / ch || pw < Math.Max(lo[3], min[0]) || ph < Math.Max(lo[2], min[1]) || pw > Math.Min(hi[3], max[0]) || ph > Math.Min(hi[2], max[1])) return src;
 			Mat Alloc() { var m = new Mat(); owned.Add(m); return m; }
 			var resized = src;
 			if (nw != w || nh != h) { resized = Alloc(); Cv2.Resize(src, resized, new Size((int)nw, (int)nh), 0, 0, InterpolationFlags.Linear); }
@@ -444,16 +434,17 @@ namespace DlcvModules
 			int effectiveBatch = ResolveEffectiveBatchLimit();
 			bool preserveMask = ShouldPreserveMaskInFlow();
 			bool inferWithMask = preserveMask || forceInferMask || !CanOmitInferMask();
-			JObject p = GetInferParams(effectiveBatch, inferWithMask);
 			bool allValid = images.Count >= 2;
 			for (int i = 0; allValid && i < images.Count; i++) allValid = Unwrap(images[i]).Item2 is Mat vm && !vm.Empty();
 			var spec = this is ClsModel && effectiveBatch > 1 && allValid ? ClsRescalePadSpec.Parse(SafeModelInfo()) : default;
+			if (spec.MaxBatch > 0) effectiveBatch = Math.Min(effectiveBatch, spec.MaxBatch);
+			JObject p = GetInferParams(effectiveBatch, inferWithMask);
 			var rgbInputs = new List<Mat>();
 			var convertedRgbToDispose = new List<Mat>();
 			var wraps = new List<ModuleImage>();
 			var sourceIndices = new List<int>();
 			var buckets = new Dictionary<string, List<int>>();
-			var bucketAreas = new Dictionary<string, int>();
+			var bucketAreas = new Dictionary<string, long>();
 			var sampleByLocal = new List<Utils.CSharpSampleResult>();
 			int inferCallCount = 0;
 			int maxActualBatch = 0;
@@ -482,7 +473,7 @@ namespace DlcvModules
 					if (!buckets.ContainsKey(key))
 					{
 						buckets[key] = new List<int>();
-						bucketAreas[key] = h * w;
+						bucketAreas[key] = (long)h * w;
 					}
 					buckets[key].Add(localIdx);
 				}
@@ -548,26 +539,21 @@ namespace DlcvModules
 					var wrap = wraps[localIdx];
 					outImages.Add(images[srcIdx]);
 
+					// 分类预缩放结果若包含任何框/角度/掩膜/正面积，先释放再以原图单张回退，确保坐标与掩膜不污染存储。
+					if (!ReferenceEquals(rgbInputs[localIdx], wrap.ImageObject) && HasSpatialOutput(sampleByLocal[localIdx]))
+					{
+						DisposeSampleMasks(sampleByLocal[localIdx]);
+						var fbSw = Stopwatch.StartNew();
+						var fb = _model.InferBatchPreservingOriginalMask(new List<Mat> { wrap.ImageObject }, p.Count > 0 ? p : null);
+						fbSw.Stop(); InferTiming.AddDlcvInferMs(fbSw.Elapsed.TotalMilliseconds); inferCallCount += 1;
+						if (fb.SampleResults != null) for (int k = 1; k < fb.SampleResults.Count; k++) DisposeSampleMasks(fb.SampleResults[k]);
+						sampleByLocal[localIdx] = fb.SampleResults != null && fb.SampleResults.Count > 0 ? fb.SampleResults[0] : new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>());
+					}
 					var entry = MakeLocalResult(
 						wrap,
 						ConvertToLocalSamplesInternal(sampleByLocal[localIdx], preserveMask, Context?.Masks),
 						index: outIndex,
 						originIndex: wrap != null ? wrap.OriginalIndex : srcIdx);
-					// 分类节点在恢复原图后仅对整图或无框结果补原图框；若返回有效局部框/旋转框则单图回退原图推理。
-					if (!ReferenceEquals(rgbInputs[localIdx], wrap.ImageObject))
-					{
-						if (HasLocalBbox(sampleByLocal[localIdx], rgbInputs[localIdx].Width, rgbInputs[localIdx].Height))
-						{
-							DisposeSampleMasks(sampleByLocal[localIdx]);
-							var fbSw = Stopwatch.StartNew();
-							var fb = _model.InferBatchPreservingOriginalMask(new List<Mat> { wrap.ImageObject }, p.Count > 0 ? p : null);
-							fbSw.Stop(); InferTiming.AddDlcvInferMs(fbSw.Elapsed.TotalMilliseconds); inferCallCount += 1;
-							if (fb.SampleResults != null) for (int k = 1; k < fb.SampleResults.Count; k++) DisposeSampleMasks(fb.SampleResults[k]);
-							sampleByLocal[localIdx] = fb.SampleResults != null && fb.SampleResults.Count > 0 ? fb.SampleResults[0] : new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>());
-							entry = MakeLocalResult(wrap, ConvertToLocalSamplesInternal(sampleByLocal[localIdx], preserveMask, Context?.Masks), index: outIndex, originIndex: wrap != null ? wrap.OriginalIndex : srcIdx);
-						}
-						else foreach (var sample in entry["sample_results"]) sample["with_bbox"] = false;
-					}
 					outResults.Add(entry);
 					outIndex += 1;
 				}
@@ -710,8 +696,8 @@ namespace DlcvModules
 			{ "目标检测", "实例分割", "旋转框检测", "det", "detection", "instance_seg", "rotated_bbox", "rotated_det" };
 		private JObject SafeModelInfo() { if (_modelInfo != null) return _modelInfo; try { return _modelInfo = _model?.GetCachedModelInfo(); } catch { return null; } }
 		private JObject GetInferParams(int batch, bool withMask) { lock (_inferParamsCacheLock) { if (_cachedInferParams == null || _cachedInferParamsBatch != batch || (bool)_cachedInferParams["with_mask"] != withMask) { var b = _baseInferParams != null ? (JObject)_baseInferParams.DeepClone() : new JObject(); b["batch_size"] = batch; b["with_mask"] = withMask; _cachedInferParams = b; _cachedInferParamsBatch = batch; } return _cachedInferParams; } }
-		internal static bool HasLocalBbox(Utils.CSharpSampleResult sr, int w, int h) => sr.Results != null &&
-			sr.Results.Any(o => o.WithAngle || (o.WithBbox && o.Bbox != null && o.Bbox.Count >= 4 && (o.Bbox[0] != 0 || o.Bbox[1] != 0 || o.Bbox[2] != w || o.Bbox[3] != h)));
+		internal static bool HasSpatialOutput(Utils.CSharpSampleResult sr) => sr.Results != null &&
+			sr.Results.Any(o => o.WithMask || (o.Mask != null && !o.Mask.Empty()) || o.WithBbox || o.WithAngle || o.Area > 0f);
 		internal static bool NeedsMaskFallback(List<Utils.CSharpSampleResult> samples) => samples != null && samples.Any(s => s.Results != null && s.Results.Any(o => o.Area <= 0f || !o.WithBbox || o.Bbox == null || o.Bbox.Count < 4 || o.Bbox[2] <= 0 || o.Bbox[3] <= 0));
 		private bool CanOmitInferMask() { var t = GetType(); return (t == typeof(DetModel) || t == typeof(InstanceSegModel) || t == typeof(RotatedBBoxModel)) && ClsRescalePadSpec.ReadTaskType(SafeModelInfo()) is string task && BoxTasks.Contains(task); }
 

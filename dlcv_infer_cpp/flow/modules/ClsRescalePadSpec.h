@@ -8,7 +8,7 @@
 
 namespace dlcv_infer { namespace flow { namespace detail {
 struct ClsRescalePadSpec {
-    int channels = 0, minW, minH, maxW, maxH, loW, loH, hiW, hiH, divisor;
+    int channels = 0, maxBatch = 0, minW, minH, maxW, maxH, loW, loH, hiW, hiH, divisor;
     double pad;
 
     static std::string TrimLower(std::string s) {
@@ -20,21 +20,12 @@ struct ClsRescalePadSpec {
     }
 
     static std::string ReadTaskType(const Json& info) try {
-        bool hasTask = false; std::string task;
-        const Json* p = &info;
+        bool hasTask = false; std::string task; const Json* p = &info;
         for (int d = 0; p->is_object(); ++d) {
-            if (d >= 16) return {};
+            if (d >= 3) return {};
             auto ti = p->find("task_type");
-            if (ti != p->end() && !ti->is_null()) {
-                if (!ti->is_string()) return {};
-                auto ts = TrimLower(ti->get<std::string>());
-                if (hasTask && task != ts) return {};
-                hasTask = true; task = std::move(ts);
-            }
-            auto mi = p->find("model_info");
-            if (mi == p->end() || mi->is_null()) break;
-            if (!mi->is_object()) return {};
-            p = &(*mi);
+            if (ti != p->end() && !ti->is_null()) { if (!ti->is_string()) return {}; auto ts = TrimLower(ti->get<std::string>()); if (hasTask && task != ts) return {}; hasTask = true; task = std::move(ts); }
+            auto mi = p->find("model_info"); if (mi == p->end() || mi->is_null()) break; if (!mi->is_object()) return {}; p = &(*mi);
         }
         return hasTask ? task : std::string();
     } catch (const Json::exception&) { return {}; }
@@ -47,17 +38,29 @@ struct ClsRescalePadSpec {
     static ClsRescalePadSpec Parse(const Json& info) try {
         auto known = [](const Json& o, const std::set<std::string>& ok) { for (auto it = o.begin(); it != o.end(); ++it) if (!ok.count(it.key())) return false; return true; };
         auto valid = [](const Json& v, size_t n) { return v.is_array() && v.size() == n && std::all_of(v.begin(), v.end(), [](const Json& x) { return x.is_number_integer() && x > 0 && x <= INT_MAX; }); };
-        static const std::set<std::string> sKeys = {"min_shape","max_shape","opt_shape"},
-            rKeys = {"type","min_size","max_size","keep_ratio","scale_factor","interpolation"},
-            pKeys = {"type","size_divisor","pad_value"},
-            tail = {"Normalize","NormalizeMean","ToNHWCHalf","ImageToTensor","DefaultFormatBundle","Collect","PackInputs"};
+        static const std::set<std::string> sKeys = {"min_shape","max_shape","opt_shape"}, rKeys = {"type","min_size","max_size","keep_ratio","scale_factor","interpolation"},
+            pKeys = {"type","size_divisor","pad_value"}, tail = {"Normalize","NormalizeMean","ToNHWCHalf","ImageToTensor","DefaultFormatBundle","Collect","PackInputs"};
+        auto checkPipe = [&](const Json& st, int& mnW, int& mnH, int& mxW, int& mxH, int& dv, double& pd) {
+            if (!st.is_array()) return false;
+            size_t i = st.at(0).at("type") == "LoadImageFromFile" ? 1 : 0;
+            const auto &r = st.at(i), &p = st.at(i + 1);
+            for (i += 2; i < st.size(); ++i) if (!tail.count(st.at(i).at("type").get<std::string>())) return false;
+            const auto &mn = r.at("min_size"), &mx = r.at("max_size"), &div = p.at("size_divisor");
+            if (r.contains("scale_factor") && !r.at("scale_factor").is_number()) return false;
+            const double sc = r.value("scale_factor", 1.0); const auto ip = r.value("interpolation", std::string("bilinear")); const auto pv = p.value("pad_value", Json(0));
+            if (r.at("type") != "Rescale" || r.at("keep_ratio") != true || !known(r, rKeys) || sc != 1.0 || (ip != "linear" && ip != "bilinear") ||
+                p.at("type") != "Padding" || !known(p, pKeys) || !valid(mn,2) || !valid(mx,2) || mn[0] > mx[0] || mn[1] > mx[1] ||
+                !div.is_number_integer() || div <= 0 || div > INT_MAX || !pv.is_number() || !(pv >= 0 && pv <= 255)) return false;
+            mnW = mn[0]; mnH = mn[1]; mxW = mx[0]; mxH = mx[1]; dv = div; pd = pv; return true;
+        };
         const std::string task = ReadTaskType(info);
         if (task != "分类" && task != "cls") return {};
         const Json *stepsPtr = nullptr, *shapePtr = nullptr, *cur = &info;
+        int mnW = 0, mnH = 0, mxW = 0, mxH = 0, dv = 0; double pd = 0;
         for (int d = 0; cur->is_object(); ++d) {
-            if (d >= 16) return {};
+            if (d >= 3) return {};
             auto pi = cur->find("pipeline");
-            if (pi != cur->end() && !pi->is_null()) { if (!pi->is_array() || (stepsPtr && *stepsPtr != *pi)) return {}; stepsPtr = &(*pi); }
+            if (pi != cur->end() && !pi->is_null()) { if (!checkPipe(*pi, mnW, mnH, mxW, mxH, dv, pd) || (stepsPtr && *stepsPtr != *pi)) return {}; stepsPtr = &(*pi); }
             auto si = cur->find("input_shapes");
             if (si != cur->end() && !si->is_null()) {
                 if (!si->is_object()) return {};
@@ -68,41 +71,25 @@ struct ClsRescalePadSpec {
                 const auto &clo = cand->at("min_shape"), &chi = cand->at("max_shape");
                 if (clo[0] != 1 || chi[0] <= 1 || clo[1] != chi[1] || (clo[1] != 1 && clo[1] != 3) || clo[2] > chi[2] || clo[3] > chi[3]) return {};
                 if (cand->contains("opt_shape")) { const auto& copt = cand->at("opt_shape"); if (!valid(copt, 4)) return {}; for (size_t k = 0; k < 4; ++k) if (copt[k] < clo[k] || copt[k] > chi[k]) return {}; }
-                if (shapePtr && *shapePtr != *cand) return {};
-                shapePtr = cand;
+                if (shapePtr && *shapePtr != *cand) return {}; shapePtr = cand;
             }
-            auto mi = cur->find("model_info");
-            if (mi == cur->end() || mi->is_null()) break;
-            if (!mi->is_object()) return {};
-            cur = &(*mi);
+            auto mi = cur->find("model_info"); if (mi == cur->end() || mi->is_null()) break; if (!mi->is_object()) return {}; cur = &(*mi);
         }
         if (!stepsPtr || !shapePtr) return {};
-        const auto &steps = *stepsPtr, &lo = shapePtr->at("min_shape"), &hi = shapePtr->at("max_shape");
-        size_t i = steps.at(0).at("type") == "LoadImageFromFile" ? 1 : 0;
-        const auto &r = steps.at(i), &p = steps.at(i + 1);
-        for (i += 2; i < steps.size(); ++i) if (!tail.count(steps.at(i).at("type").get<std::string>())) return {};
-        const auto &mn = r.at("min_size"), &mx = r.at("max_size"), &div = p.at("size_divisor");
-        if (r.contains("scale_factor") && !r.at("scale_factor").is_number()) return {};
-        const double scale = r.value("scale_factor", 1.0);
-        const auto interp = r.value("interpolation", std::string("bilinear"));
-        const auto pad = p.value("pad_value", Json(0));
-        if (r.at("type") != "Rescale" || r.at("keep_ratio") != true || !known(r, rKeys) || scale != 1.0 ||
-            (interp != "linear" && interp != "bilinear") || p.at("type") != "Padding" || !known(p, pKeys) ||
-            !valid(mn,2) || !valid(mx,2) || mn[0] > mx[0] || mn[1] > mx[1] ||
-            !div.is_number_integer() || div <= 0 || div > INT_MAX || !pad.is_number() || !(pad >= 0 && pad <= 255)) return {};
-        return {lo[1], mn[0], mn[1], mx[0], mx[1], lo[3], lo[2], hi[3], hi[2], div, pad};
+        const auto &lo = shapePtr->at("min_shape"), &hi = shapePtr->at("max_shape");
+        return {lo[1], hi[0], mnW, mnH, mxW, mxH, lo[3], lo[2], hi[3], hi[2], dv, pd};
     } catch (const Json::exception&) { return {}; }
 
     cv::Mat Apply(const cv::Mat& src) const {
-        const int w = src.cols, h = src.rows;
-        if (!channels || src.depth() != CV_8U || (src.channels() != channels && src.channels() != 1) || w <= 0 || h <= 0 || w > 16777216 || h > 16777216) return src;
+        const int w = src.cols, h = src.rows, ch = std::max(1, src.channels());
+        if (!channels || src.depth() != CV_8U || (ch != channels && ch != 1) || w <= 0 || h <= 0 || w > 16777216 || h > 16777216) return src;
         auto rd = [](float x) { return int64_t(std::round(x)); };
         auto nw = std::max<int64_t>(minW, std::min<int64_t>(w, maxW)), nh = std::max<int64_t>(minH, std::min<int64_t>(h, maxH));
         float sc = std::min(float(nw) / w, float(nh) / h); nw = rd(w * sc); nh = rd(h * sc);
         if (nw < minW) { nw = minW; nh = rd(h * nw / float(w)); } if (nh < minH) { nh = minH; nw = rd(w * nh / float(h)); }
         if (nw > maxW) { nw = maxW; nh = rd(h * nw / float(w)); } if (nh > maxH) { nh = maxH; nw = rd(w * nh / float(h)); }
         const auto pw = (nw + divisor - 1) / divisor * divisor, ph = (nh + divisor - 1) / divisor * divisor;
-        if (nw < 1 || nh < 1 || pw > 16777216 || ph > 16777216 || pw < std::max(loW, minW) || ph < std::max(loH, minH) || pw > std::min(hiW, maxW) || ph > std::min(hiH, maxH)) return src;
+        if (nw < 1 || nh < 1 || pw > 16777216 || ph > 16777216 || pw * ph > 268435456LL / ch || pw < std::max(loW, minW) || ph < std::max(loH, minH) || pw > std::min(hiW, maxW) || ph > std::min(hiH, maxH)) return src;
         cv::Mat resized = (nw == w && nh == h) ? src : cv::Mat(), padded;
         if (resized.empty()) cv::resize(src, resized, cv::Size(int(nw), int(nh)), 0, 0, cv::INTER_LINEAR);
         if (nw == pw && nh == ph) return resized;

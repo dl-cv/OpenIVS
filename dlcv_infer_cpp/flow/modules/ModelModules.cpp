@@ -520,27 +520,26 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     const bool includeMask = _includeMask && need != FlowMaskPolicy::Skip;
     FlowMaskPolicy* deferred = need == FlowMaskPolicy::DedupOnly ? policy.get() : nullptr;
 
-    const int effectiveBatch = ResolveEffectiveBatchLimit();
+    int effectiveBatch = ResolveEffectiveBatchLimit();
     auto safeInfo = [&]() -> Json { try { return LoadedModel()->GetModelInfo(); } catch (...) { return Json::object(); } };
     const auto& ti = typeid(*this);
     const bool boxType = ti == typeid(DetModelModule) || ti == typeid(InstanceSegModelModule) || ti == typeid(RotatedBBoxModelModule);
     bool inferWithMask = includeMask || forceInferMask || !boxType || !detail::ClsRescalePadSpec::CanOmitInferMask(safeInfo());
+    detail::ClsRescalePadSpec spec{};
+    const bool allValid = images.size() >= 2 && std::all_of(images.begin(), images.end(), [](const ModuleImage& img) { return !img.ImageObject.empty(); });
+    if (IsClsModel() && effectiveBatch > 1 && allValid) spec = detail::ClsRescalePadSpec::Parse(safeInfo());
+    if (spec.maxBatch > 0) effectiveBatch = std::min(effectiveBatch, spec.maxBatch);
     if (_cachedInferParamsBatch != effectiveBatch || _cachedInferParams.at("with_mask") != inferWithMask) {
         _cachedInferParams = _baseInferParams;
         _cachedInferParams["batch_size"] = effectiveBatch;
         _cachedInferParams["with_mask"] = inferWithMask;
         _cachedInferParamsBatch = effectiveBatch;
     }
-
-    detail::ClsRescalePadSpec spec{};
-    const bool allValid = images.size() >= 2 && std::all_of(images.begin(), images.end(), [](const ModuleImage& img) { return !img.ImageObject.empty(); });
-    if (IsClsModel() && effectiveBatch > 1 && allValid)
-        spec = detail::ClsRescalePadSpec::Parse(safeInfo());
     std::vector<cv::Mat> rgbInputs;
     std::vector<ModuleImage> wraps;
     std::vector<int> sourceIndices;
     std::unordered_map<std::string, std::vector<int>> buckets;
-    std::unordered_map<std::string, int> bucketAreas;
+    std::unordered_map<std::string, int64_t> bucketAreas;
 
     // 1) 收集可用输入并按 shape 分桶
     for (size_t i = 0; i < images.size(); i++) {
@@ -562,7 +561,7 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
         auto it = buckets.find(key);
         if (it == buckets.end()) {
             buckets[key] = std::vector<int>();
-            bucketAreas[key] = h * w;
+            bucketAreas[key] = static_cast<int64_t>(h) * w;
         }
         buckets[key].push_back(localIdx);
     }
@@ -575,8 +574,8 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     bucketKeys.reserve(buckets.size());
     for (const auto& kv : buckets) bucketKeys.push_back(kv.first);
     std::sort(bucketKeys.begin(), bucketKeys.end(), [&bucketAreas](const std::string& a, const std::string& b) {
-        const int aa = bucketAreas.count(a) ? bucketAreas.at(a) : 0;
-        const int bb = bucketAreas.count(b) ? bucketAreas.at(b) : 0;
+        const int64_t aa = bucketAreas.count(a) ? bucketAreas.at(a) : 0;
+        const int64_t bb = bucketAreas.count(b) ? bucketAreas.at(b) : 0;
         if (aa != bb) return aa > bb;
         return a < b;
     });
@@ -619,10 +618,15 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
             for (int k = 0; k < static_cast<int>(chunkLocals.size()); k++) {
                 const int localIdx = chunkLocals[static_cast<size_t>(k)];
                 if (k < static_cast<int>(batchSamples.size())) {
-                    sampleByLocal[static_cast<size_t>(localIdx)] =
-                        ConvertSampleResultToLocalSamples(
-                            batchSamples[static_cast<size_t>(k)],
-                            includeMask, deferred);
+                    auto& sr = batchSamples[static_cast<size_t>(k)];
+                    const bool spatial = rgbInputs[static_cast<size_t>(localIdx)].data != wraps[static_cast<size_t>(localIdx)].ImageObject.data &&
+                        std::any_of(sr.results.begin(), sr.results.end(), [](const dlcv_infer::ObjectResult& o) { return o.withMask || !o.mask.empty() || o.withBbox || o.withAngle || o.area > 0.0f; });
+                    if (spatial) {
+                        sr.results.clear();
+                        auto fb = LoadedModel()->InferBatchPreservingOriginalMask({wraps[static_cast<size_t>(localIdx)].ImageObject}, paramsToPass);
+                        addTiming();
+                        sampleByLocal[static_cast<size_t>(localIdx)] = fb.sampleResults.empty() ? Json::array() : ConvertSampleResultToLocalSamples(fb.sampleResults[0], includeMask, deferred);
+                    } else sampleByLocal[static_cast<size_t>(localIdx)] = ConvertSampleResultToLocalSamples(sr, includeMask, deferred);
                 } else {
                     sampleByLocal[static_cast<size_t>(localIdx)] = Json::array();
                 }
@@ -636,18 +640,6 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
         const int srcIdx = sourceIndices[static_cast<size_t>(localIdx)];
         const ModuleImage& wrap = wraps[static_cast<size_t>(localIdx)];
         outImages.push_back(images[static_cast<size_t>(srcIdx)]);
-        if (rgbInputs[localIdx].data != wrap.ImageObject.data) {
-            const int rw = rgbInputs[localIdx].cols, rh = rgbInputs[localIdx].rows;
-            const bool localBox = std::any_of(sampleByLocal[localIdx].begin(), sampleByLocal[localIdx].end(), [&](const Json& s) {
-                return s.value("with_angle", false) || (s.value("with_bbox", false) && s.contains("bbox") && s["bbox"].is_array() && s["bbox"].size() >= 4 &&
-                    (s["bbox"][0].get<double>() != 0 || s["bbox"][1].get<double>() != 0 || s["bbox"][2].get<double>() != rw || s["bbox"][3].get<double>() != rh));
-            });
-            if (localBox) {
-                auto fb = LoadedModel()->InferBatchPreservingOriginalMask({wrap.ImageObject}, paramsToPass);
-                addTiming();
-                sampleByLocal[localIdx] = fb.sampleResults.empty() ? Json::array() : ConvertSampleResultToLocalSamples(fb.sampleResults[0], includeMask, deferred);
-            } else for (auto& sample : sampleByLocal[localIdx]) sample["with_bbox"] = false;
-        }
         outResults.push_back(MakeLocalResult(
             outIndex, &wrap, std::move(sampleByLocal[static_cast<size_t>(localIdx)])));
         outIndex += 1;
@@ -710,10 +702,10 @@ ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     }
     const bool useAffineImage = _useAffineImage;
     std::vector<ModuleImage> inferImages = imageList;
-    if (useAffineImage) {
-        for (auto& image : inferImages) {
-            if (!image.AffineImage.empty()) image.ImageObject = image.AffineImage;
-        }
+    std::vector<size_t> nonEmptyIdx;
+    for (size_t i = 0; i < inferImages.size(); ++i) {
+        if (useAffineImage && !inferImages[i].AffineImage.empty()) inferImages[i].ImageObject = inferImages[i].AffineImage;
+        if (useAffineImage && !inferImages[i].ImageObject.empty()) nonEmptyIdx.push_back(i);
     }
 
     ModuleIO baseIo = DetModelModule::Process(inferImages, resultList);
@@ -728,8 +720,8 @@ ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     }
 
     if (useAffineImage) {
-        const size_t count = std::min(baseIo.ImageList.size(), imageList.size());
-        for (size_t i = 0; i < count; i++) baseIo.ImageList[i] = imageList[i];
+        const size_t count = std::min(baseIo.ImageList.size(), nonEmptyIdx.size());
+        for (size_t i = 0; i < count; i++) baseIo.ImageList[i] = imageList[nonEmptyIdx[i]];
     }
     EnsureBboxForAllSamples(baseIo.ImageList, baseIo.ResultList);
 
