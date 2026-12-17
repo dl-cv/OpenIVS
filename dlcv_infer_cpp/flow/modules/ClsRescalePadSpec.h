@@ -35,6 +35,23 @@ struct ClsRescalePadSpec {
         return box.count(ReadTaskType(info)) > 0;
     }
 
+    static bool SameJson(const Json& a, const Json& b) {
+        if (a.is_number() && b.is_number()) {
+            if (a.is_number_float() && b.is_number_float()) return a.get<double>() == b.get<double>();
+            if (!a.is_number_float() && !b.is_number_float()) return a == b;
+            const Json& iv = a.is_number_float() ? b : a;
+            const double f = (a.is_number_float() ? a : b).get<double>();
+            if (!std::isfinite(f) || std::trunc(f) != f) return false;
+            return iv.is_number_unsigned()
+                ? (f >= 0.0 && f < 18446744073709551616.0 && static_cast<uint64_t>(f) == iv.get<uint64_t>())
+                : (f >= -9223372036854775808.0 && f < 9223372036854775808.0 && static_cast<int64_t>(f) == iv.get<int64_t>());
+        }
+        if (a.type() != b.type()) return false;
+        if (a.is_array()) { if (a.size() != b.size()) return false; for (size_t i = 0; i < a.size(); ++i) if (!SameJson(a[i], b[i])) return false; return true; }
+        if (a.is_object()) { if (a.size() != b.size()) return false; for (auto it = a.begin(); it != a.end(); ++it) { auto jt = b.find(it.key()); if (jt == b.end() || !SameJson(it.value(), jt.value())) return false; } return true; }
+        return a == b;
+    }
+
     static ClsRescalePadSpec Parse(const Json& info) try {
         auto known = [](const Json& o, const std::set<std::string>& ok) { for (auto it = o.begin(); it != o.end(); ++it) if (!ok.count(it.key())) return false; return true; };
         auto valid = [](const Json& v, size_t n) { return v.is_array() && v.size() == n && std::all_of(v.begin(), v.end(), [](const Json& x) { return x.is_number_integer() && x > 0 && x <= INT_MAX; }); };
@@ -60,7 +77,7 @@ struct ClsRescalePadSpec {
         for (int d = 0; cur->is_object(); ++d) {
             if (d >= 3) return {};
             auto pi = cur->find("pipeline");
-            if (pi != cur->end() && !pi->is_null()) { if (!checkPipe(*pi, mnW, mnH, mxW, mxH, dv, pd) || (stepsPtr && *stepsPtr != *pi)) return {}; stepsPtr = &(*pi); }
+            if (pi != cur->end() && !pi->is_null()) { if (!checkPipe(*pi, mnW, mnH, mxW, mxH, dv, pd) || (stepsPtr && !SameJson(*stepsPtr, *pi))) return {}; stepsPtr = &(*pi); }
             auto si = cur->find("input_shapes");
             if (si != cur->end() && !si->is_null()) {
                 if (!si->is_object()) return {};

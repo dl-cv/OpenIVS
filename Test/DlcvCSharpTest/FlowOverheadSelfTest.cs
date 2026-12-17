@@ -788,7 +788,8 @@ namespace DlcvCSharpTest
                         b => b["model_info"]["task_type"] = "det", b => { b["task_type"] = "   "; b["model_info"]["task_type"] = "cls"; },
                         b => { b["pipeline"] = b["model_info"]["pipeline"].DeepClone(); b["model_info"]["pipeline"][1]["min_size"][0] = 32.0; },
                         b => { b["model_info"]["input_shapes"]["input"]["min_shape"] = new JArray(1, 1, 32, 32); b["model_info"]["input_shapes"]["input"]["max_shape"] = new JArray(2, 1, 65537, 320); },
-                        b => { b["pipeline"] = b["model_info"]["pipeline"].DeepClone(); b["pipeline"][3]["tag"] = 9007199254740992L; b["model_info"]["pipeline"][3]["tag"] = 9007199254740993L; } };
+                        b => { b["pipeline"] = b["model_info"]["pipeline"].DeepClone(); b["pipeline"][3]["tag"] = 9007199254740992L; b["model_info"]["pipeline"][3]["tag"] = 9007199254740993L; },
+                        b => { var p = b["model_info"]["pipeline"]; b["pipeline"] = p.DeepClone(); b["pipeline"][3]["tag"] = 9007199254740992L; b["model_info"]["model_info"] = new JObject { ["pipeline"] = p.DeepClone() }; p[3]["tag"] = 9007199254740992.0; b["model_info"]["model_info"]["pipeline"][3]["tag"] = 9007199254740993L; } };
                     for (int k = 0; k < bads.Length; k++) { var bad = (JObject)info.DeepClone(); bads[k](bad); Check(ReferenceEquals(ClsRescalePadSpec.Parse(bad).Apply(raw, owned), raw), "cls fallback " + k); }
                     var numEq = (JObject)info.DeepClone(); numEq["pipeline"] = numEq["model_info"]["pipeline"].DeepClone(); numEq["model_info"]["pipeline"][2]["pad_value"] = 0.0;
                     Check(ClsRescalePadSpec.Parse(numEq).Apply(raw, owned).Size() == new Size(128, 64), "cls pad num eq");

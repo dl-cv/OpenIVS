@@ -355,7 +355,14 @@ namespace DlcvModules
 			bool SameJson(JToken a, JToken b)
 			{
 				if (a.Type == JTokenType.Integer && b.Type == JTokenType.Integer) return JToken.DeepEquals(a, b);
-				if ((a.Type == JTokenType.Integer || a.Type == JTokenType.Float) && (b.Type == JTokenType.Integer || b.Type == JTokenType.Float)) return (double)a == (double)b;
+				if (a.Type == JTokenType.Float && b.Type == JTokenType.Float) return (double)a == (double)b;
+				if ((a.Type == JTokenType.Integer || a.Type == JTokenType.Float) && (b.Type == JTokenType.Integer || b.Type == JTokenType.Float))
+				{
+					var iv = a.Type == JTokenType.Integer ? a : b; double f = (double)(a.Type == JTokenType.Float ? a : b);
+					if (double.IsNaN(f) || double.IsInfinity(f) || Math.Truncate(f) != f) return false;
+					if (f >= -9223372036854775808.0 && f < 9223372036854775808.0) return JToken.DeepEquals(iv, new JValue((long)f));
+					return f >= 0.0 && f < 18446744073709551616.0 && JToken.DeepEquals(iv, new JValue((ulong)f));
+				}
 				if (a.Type != b.Type) return false;
 				if (a is JArray aa && b is JArray ba) return aa.Count == ba.Count && Enumerable.Range(0, aa.Count).All(k => SameJson(aa[k], ba[k]));
 				if (a is JObject ao && b is JObject bo) return ao.Count == bo.Count && ao.Properties().All(pr => bo[pr.Name] != null && SameJson(pr.Value, bo[pr.Name]));
