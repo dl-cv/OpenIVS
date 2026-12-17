@@ -2360,11 +2360,40 @@ namespace dlcv_infer_csharp
                         bbox = new List<double> { x1, y1, x2 - x1, y2 - y1 };
                     }
 
-                    FillDvpPolygonBbox(result, _isDvpMode, ref bbox);
+                    // 补充逻辑：如果是DVP模式且bbox无效，尝试从polygon计算bbox
+                    if (_isDvpMode && (bbox == null || bbox.Count < 4) && result.ContainsKey("polygon"))
+                    {
+                        var poly = result["polygon"] as JArray;
+                        if (poly != null && poly.Count > 0)
+                        {
+                            double minX = double.MaxValue, minY = double.MaxValue;
+                            double maxX = double.MinValue, maxY = double.MinValue;
+                            bool hasPoints = false;
+
+                            foreach (var pointArray in poly)
+                            {
+                                if (pointArray is JArray point && point.Count >= 2)
+                                {
+                                    double px = point[0].Value<double>();
+                                    double py = point[1].Value<double>();
+                                    if (px < minX) minX = px;
+                                    if (px > maxX) maxX = px;
+                                    if (py < minY) minY = py;
+                                    if (py > maxY) maxY = py;
+                                    hasPoints = true;
+                                }
+                            }
+
+                            if (hasPoints)
+                            {
+                                bbox = new List<double> { minX, minY, maxX - minX, maxY - minY };
+                            }
+                        }
+                    }
 
                     bool withBbox = result.ContainsKey("with_bbox")
                         ? (result["with_bbox"]?.Type == JTokenType.Boolean && result["with_bbox"].Value<bool>())
-                        : bbox.Count >= 4;
+                        : bbox.Count > 0;
 
                     var withMask = result["with_mask"]?.Type == JTokenType.Boolean && result["with_mask"].Value<bool>();
                     Mat mask_img = null;
@@ -2443,7 +2472,21 @@ namespace dlcv_infer_csharp
                         area = Cv2.CountNonZero(mask_img);
                     }
 
-                    if (FillMaskBbox(mask_img, ref bbox)) withBbox = true;
+                    // 补充逻辑：如果bbox无效但有mask，尝试从mask计算bbox
+                    if ((bbox == null || bbox.Count < 4) && !mask_img.Empty())
+                    {
+                        // 寻找非零像素
+                        using (Mat points = new Mat())
+                        {
+                            Cv2.FindNonZero(mask_img, points);
+                            if (points.Rows > 0 || points.Cols > 0)
+                            {
+                                Rect rect = Cv2.BoundingRect(points);
+                                bbox = new List<double> { rect.X, rect.Y, rect.Width, rect.Height };
+                                withBbox = true;
+                            }
+                        }
+                    }
 
                     bool withAngle = result["with_angle"]?.Type == JTokenType.Boolean && result["with_angle"].Value<bool>();
                     float angle = (result["angle"]?.Type == JTokenType.Float || result["angle"]?.Type == JTokenType.Integer) ? result["angle"].Value<float>() : -100f;
@@ -2742,34 +2785,6 @@ namespace dlcv_infer_csharp
             }
         }
 
-        private static bool FillMaskBbox(Mat mask, ref List<double> bbox)
-        {
-            if ((bbox != null && bbox.Count >= 4) || mask == null || mask.Empty()) return false;
-            using (var points = new Mat())
-            {
-                Cv2.FindNonZero(mask, points);
-                if (points.Rows == 0 && points.Cols == 0) return false;
-                var rect = Cv2.BoundingRect(points);
-                bbox = new List<double> { rect.X, rect.Y, rect.Width, rect.Height };
-                return true;
-            }
-        }
-
-        private static void FillDvpPolygonBbox(JObject item, bool isDvpMode, ref List<double> bbox)
-        {
-            if (!isDvpMode || (bbox != null && bbox.Count >= 4) || !(item["polygon"] is JArray poly) || poly.Count == 0) return;
-            double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
-            bool hasPoints = false;
-            foreach (var pt in poly)
-            {
-                if (!(pt is JArray p) || p.Count < 2) continue;
-                double px = p[0].Value<double>(), py = p[1].Value<double>();
-                if (px < minX) minX = px; if (px > maxX) maxX = px; if (py < minY) minY = py; if (py > maxY) maxY = py;
-                hasPoints = true;
-            }
-            if (hasPoints) bbox = new List<double> { minX, minY, maxX - minX, maxY - minY };
-        }
-
         private JObject StandardizeJsonOutput(JObject item, bool isDvpMode)
         {
             var result = new JObject();
@@ -2792,9 +2807,8 @@ namespace dlcv_infer_csharp
                 bbox = new List<double> { x1, y1, x2 - x1, y2 - y1 };
             }
 
-            FillDvpPolygonBbox(item, isDvpMode, ref bbox);
             result["bbox"] = JArray.FromObject(bbox);
-            result["with_bbox"] = item.ContainsKey("with_bbox") ? (item["with_bbox"]?.Type == JTokenType.Boolean && item["with_bbox"].Value<bool>()) : bbox.Count >= 4;
+            result["with_bbox"] = bbox.Count > 0;
 
             // 3. Handle Area
             var areaToken = item["area"];
@@ -2938,7 +2952,6 @@ namespace dlcv_infer_csharp
                                     withMask = true;
                                 }
 
-                                if (FillMaskBbox(maskImg, ref bbox)) { result["bbox"] = JArray.FromObject(bbox); result["with_bbox"] = true; }
                                 if (needDispose) procImg.Dispose();
                             }
                         }
