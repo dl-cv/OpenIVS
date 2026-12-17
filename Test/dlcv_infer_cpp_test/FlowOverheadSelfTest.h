@@ -45,7 +45,7 @@ static int RunFlowOverheadSelfTest() {
         ClsRescalePadSpec::CanOmitInferMask(Json{{"model_info",{{"task_type","实例分割"}}}}) &&
         !ClsRescalePadSpec::CanOmitInferMask(Json{{"task_type","实例分割"},{"model_info",{{"task_type","语义分割"}}}}) &&
         !ClsRescalePadSpec::CanOmitInferMask(Json{{"model_info",{{"task_type","语义分割"}}}}), "cls type");
-    for (int k = 0; k < 22; k++) {
+    for (int k = 0; k < 24; k++) {
         auto bad = info; auto& pipe = bad["model_info"]["pipeline"];
         if (k == 0) pipe[3]["type"] = "CenterCrop"; else if (k == 1) pipe[1]["scale_factor"] = 0.9999991;
         else if (k == 2) std::swap(pipe[2],pipe[3]); else if (k == 3) pipe[2]["pad_val"] = 0;
@@ -62,6 +62,7 @@ static int RunFlowOverheadSelfTest() {
         else if (k == 18) { bad["model_info"]["input_shapes"]["input"]["min_shape"] = Json::array({1, 1, 32, 32}); bad["model_info"]["input_shapes"]["input"]["max_shape"] = Json::array({2, 1, 65537, 320}); }
         else if (k == 19) { bad["pipeline"] = pipe; bad["pipeline"][3]["tag"] = int64_t(9007199254740992LL); pipe[3]["tag"] = int64_t(9007199254740993LL); }
         else if (k == 20) { bad["pipeline"] = pipe; bad["pipeline"][3]["tag"] = int64_t(9007199254740992LL); bad["model_info"]["model_info"] = Json{{"pipeline", pipe}}; pipe[3]["tag"] = 9007199254740992.0; bad["model_info"]["model_info"]["pipeline"][3]["tag"] = int64_t(9007199254740993LL); }
+        else if (k == 21 || k == 22) { bad["pipeline"] = pipe; bad["model_info"]["model_info"] = Json{{"pipeline", pipe}}; pipe[3]["tag"] = int64_t(-1); bad["pipeline"][3]["tag"] = k == 21 ? Json(-1.0) : Json(uint64_t(18446744073709551615ULL)); bad["model_info"]["model_info"]["pipeline"][3]["tag"] = k == 21 ? Json(uint64_t(18446744073709551615ULL)) : Json(-1.0); }
         else { Json* tail = &bad; for (int d = 0; d < 3; ++d) { if (!tail->contains("model_info")) (*tail)["model_info"] = Json::object(); tail = &((*tail)["model_info"]); } }
         require(ClsRescalePadSpec::Parse(bad).Apply(raw).data == raw.data, "cls fallback");
     }

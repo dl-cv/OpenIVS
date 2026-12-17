@@ -38,7 +38,12 @@ struct ClsRescalePadSpec {
     static bool SameJson(const Json& a, const Json& b) {
         if (a.is_number() && b.is_number()) {
             if (a.is_number_float() && b.is_number_float()) return a.get<double>() == b.get<double>();
-            if (!a.is_number_float() && !b.is_number_float()) return a == b;
+            if (!a.is_number_float() && !b.is_number_float()) {
+                if (a.is_number_unsigned() == b.is_number_unsigned()) return a.is_number_unsigned() ? (a.get<uint64_t>() == b.get<uint64_t>()) : (a.get<int64_t>() == b.get<int64_t>());
+                const int64_t sv = a.is_number_unsigned() ? b.get<int64_t>() : a.get<int64_t>();
+                const uint64_t uv = a.is_number_unsigned() ? a.get<uint64_t>() : b.get<uint64_t>();
+                return sv >= 0 && static_cast<uint64_t>(sv) == uv;
+            }
             const Json& iv = a.is_number_float() ? b : a;
             const double f = (a.is_number_float() ? a : b).get<double>();
             if (!std::isfinite(f) || std::trunc(f) != f) return false;

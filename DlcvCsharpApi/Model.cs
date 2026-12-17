@@ -2822,7 +2822,7 @@ namespace dlcv_infer_csharp
             }
 
             result["bbox"] = JArray.FromObject(bbox);
-            result["with_bbox"] = bbox.Count > 0;
+            result["with_bbox"] = item.ContainsKey("with_bbox") ? (item["with_bbox"]?.Type == JTokenType.Boolean && item["with_bbox"].Value<bool>()) : bbox.Count >= 4;
 
             // 3. Handle Area
             var areaToken = item["area"];
