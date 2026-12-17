@@ -794,8 +794,8 @@ namespace DlcvCSharpTest
                         b => { var p = b["model_info"]["pipeline"]; b["pipeline"] = p.DeepClone(); b["pipeline"][3]["tag"] = JToken.Parse("18446744073709551615"); b["model_info"]["model_info"] = new JObject { ["pipeline"] = p.DeepClone() }; p[3]["tag"] = -1L; b["model_info"]["model_info"]["pipeline"][3]["tag"] = -1.0; } };
                     for (int k = 0; k < bads.Length; k++) { var bad = (JObject)info.DeepClone(); bads[k](bad); Check(ReferenceEquals(ClsRescalePadSpec.Parse(bad).Apply(raw, owned), raw), "cls fallback " + k); }
                     var numEq = (JObject)info.DeepClone(); numEq["pipeline"] = numEq["model_info"]["pipeline"].DeepClone(); numEq["model_info"]["pipeline"][2]["pad_value"] = 0.0;
-                    long tinyBudget = 100;
-                    Check(ReferenceEquals(spec.Apply(raw, owned, ref tinyBudget), raw) && ClsRescalePadSpec.Parse(numEq).Apply(raw, owned).Size() == new Size(128, 64), "cls pad num eq and budget");
+                    long budget = 128 * 64 * 3; var firstScaled = spec.Apply(raw, owned, ref budget);
+                    Check(firstScaled.Size() == new Size(128, 64) && budget == 0 && ReferenceEquals(spec.Apply(firstScaled, owned, ref budget), firstScaled) && ReferenceEquals(spec.Apply(raw, owned, ref budget), raw) && ClsRescalePadSpec.Parse(numEq).Apply(raw, owned).Size() == new Size(128, 64), "cls pad num eq and budget");
                     var deep = (JObject)info.DeepClone(); var tail = deep; for (int d = 0; d < 3; d++) { if (tail["model_info"] == null) tail["model_info"] = new JObject(); tail = (JObject)tail["model_info"]; }
                     Check(ReferenceEquals(ClsRescalePadSpec.Parse(deep).Apply(raw, owned), raw), "cls depth");
                 }

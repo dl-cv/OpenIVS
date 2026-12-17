@@ -541,6 +541,7 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     std::unordered_map<std::string, std::vector<int>> buckets;
     std::unordered_map<std::string, int64_t> bucketAreas;
 
+    // 单次模型调用内限制在途预缩放临时图像峰值总量为 256 MiB，Process 退出即释放 rgbInputs。
     int64_t prescaleBudget = 268435456LL;
     // 1) 收集可用输入并按 shape 分桶
     for (size_t i = 0; i < images.size(); i++) {
@@ -621,7 +622,7 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
                 if (k < static_cast<int>(batchSamples.size())) {
                     auto& sr = batchSamples[static_cast<size_t>(k)];
                     const bool spatial = rgbInputs[static_cast<size_t>(localIdx)].data != wraps[static_cast<size_t>(localIdx)].ImageObject.data &&
-                        std::any_of(sr.results.begin(), sr.results.end(), [](const dlcv_infer::ObjectResult& o) { return o.withMask || !o.mask.empty() || o.withBbox || o.withAngle || o.area > 0.0f || (o.extraInfo.is_object() && o.extraInfo.contains("polyline") && o.extraInfo["polyline"].is_array() && !o.extraInfo["polyline"].empty()); });
+                        detail::ClsRescalePadSpec::HasSpatialOutput(sr);
                     if (spatial) {
                         sr.results.clear();
                         auto fb = LoadedModel()->InferBatchPreservingOriginalMask({wraps[static_cast<size_t>(localIdx)].ImageObject}, paramsToPass);

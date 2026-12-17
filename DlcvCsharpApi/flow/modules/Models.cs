@@ -404,14 +404,15 @@ namespace DlcvModules
 			if (nw < 1 || nh < 1 || pw > 16777216 || ph > 16777216 || pw * ph > 268435456L / maxCh || pw < Math.Max(lo[3], min[0]) || ph < Math.Max(lo[2], min[1]) || pw > Math.Min(hi[3], max[0]) || ph > Math.Min(hi[2], max[1])) return src;
 			if (nw == w && nh == h && nw == pw && nh == ph) return src;
 			long bytes = pw * ph * maxCh; if (bytes > budget) return src; budget -= bytes;
-			var resized = src;
-			if (nw != w || nh != h) { resized = new Mat(); try { Cv2.Resize(src, resized, new Size((int)nw, (int)nh), 0, 0, InterpolationFlags.Linear); } catch { resized.Dispose(); throw; } }
-			if (nw == pw && nh == ph) { owned.Add(resized); return resized; }
-			var dst = new Mat();
-			try { Cv2.CopyMakeBorder(resized, dst, 0, (int)(ph - nh), 0, (int)(pw - nw), BorderTypes.Constant | BorderTypes.Isolated, Scalar.All(pad)); }
-			catch { dst.Dispose(); throw; }
-			finally { if (!ReferenceEquals(resized, src)) resized.Dispose(); }
-			owned.Add(dst); return dst;
+			Mat resized = src, dst = null;
+			try
+			{
+				if (nw != w || nh != h) { resized = new Mat(); Cv2.Resize(src, resized, new Size((int)nw, (int)nh), 0, 0, InterpolationFlags.Linear); }
+				if (nw == pw && nh == ph) { owned.Add(resized); var ret = resized; resized = src; return ret; }
+				dst = new Mat(); Cv2.CopyMakeBorder(resized, dst, 0, (int)(ph - nh), 0, (int)(pw - nw), BorderTypes.Constant | BorderTypes.Isolated, Scalar.All(pad));
+				owned.Add(dst); var outMat = dst; dst = null; return outMat;
+			}
+			finally { dst?.Dispose(); if (!ReferenceEquals(resized, src)) resized?.Dispose(); }
 		}
 	}
 
@@ -471,6 +472,7 @@ namespace DlcvModules
 
 			try
 			{
+				// 单次模型调用内限制在途预缩放临时图像峰值总量为 256 MiB，Process 退出即统一释放。
 				long prescaleBudget = 268435456L;
 				// 1) 收集可用输入并按 shape 分桶
 				for (int i = 0; i < images.Count; i++)

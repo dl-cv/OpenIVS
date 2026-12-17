@@ -35,6 +35,13 @@ struct ClsRescalePadSpec {
         return box.count(ReadTaskType(info)) > 0;
     }
 
+    static bool HasSpatialOutput(const dlcv_infer::SampleResult& sr) {
+        return std::any_of(sr.results.begin(), sr.results.end(), [](const dlcv_infer::ObjectResult& o) {
+            return o.withMask || !o.mask.empty() || o.withBbox || o.withAngle || o.area > 0.0f ||
+                (o.extraInfo.is_object() && o.extraInfo.contains("polyline") && o.extraInfo["polyline"].is_array() && !o.extraInfo["polyline"].empty());
+        });
+    }
+
     static bool SameJson(const Json& a, const Json& b) {
         if (a.is_number() && b.is_number()) {
             if (a.is_number_float() && b.is_number_float()) return a.get<double>() == b.get<double>();
