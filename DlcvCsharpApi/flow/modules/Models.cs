@@ -23,6 +23,40 @@ namespace DlcvModules
 		protected JObject _modelInfo;
 		protected JArray _maxShape;
 		protected int _maxBatchSize = 0;
+		private bool _hasDownstreamMaskPolicy = false;
+		private bool _downstreamNeedsMaskAlways = true;
+		private bool _downstreamReachesOutput = true;
+
+		internal void SetDownstreamMaskPolicy(bool needsMaskAlways, bool reachesOutput)
+		{
+			_hasDownstreamMaskPolicy = true;
+			_downstreamNeedsMaskAlways = needsMaskAlways;
+			_downstreamReachesOutput = reachesOutput;
+		}
+
+		protected bool ShouldPreserveMaskInFlow()
+		{
+			if (!_hasDownstreamMaskPolicy || _downstreamNeedsMaskAlways)
+			{
+				return true;
+			}
+			if (!_downstreamReachesOutput)
+			{
+				return false;
+			}
+			try
+			{
+				var inferParams = Context != null ? Context.Get<JObject>("infer_params", null) : null;
+				if (inferParams != null && inferParams["with_mask"] != null)
+				{
+					return inferParams["with_mask"].Value<bool>();
+				}
+			}
+			catch
+			{
+			}
+			return true;
+		}
 
 		// 按 (modelPath|deviceId|rpcMode) 缓存 Model 实例，避免 Flow 每次推理重复加载
 		private static readonly Dictionary<string, Model> _modelCache = new Dictionary<string, Model>(StringComparer.OrdinalIgnoreCase);
@@ -306,10 +340,10 @@ namespace DlcvModules
 			LoadModel();
 
 			// 入口阈值在最终结果层处理。
-			// 注意：with_mask 仅控制最终返回格式，不在这里传给子模型。
-			// 流程内部需要始终保留 mask_rle，否则 mask_to_rbox 等后处理节点会丢失结果。
-			// output/return_json 会根据 infer_params.with_mask 决定是否把 mask 暴露给前端/JSON。
+			// with_mask 控制最终返回是否保留 mask；流程内部结合下游静态需求分析按需保留 mask_rle，
+			// 无掩膜消费且不输出到前端时跳过 RLE 编码，以兼顾性能与 mask_to_rbox 等后处理正确性。
 			int effectiveBatch = ResolveEffectiveBatchLimit();
+			bool preserveMask = ShouldPreserveMaskInFlow();
 			JObject p;
 			lock (_inferParamsCacheLock)
 			{
@@ -329,6 +363,7 @@ namespace DlcvModules
 			var sourceIndices = new List<int>();
 			var buckets = new Dictionary<string, List<int>>();
 			var bucketAreas = new Dictionary<string, int>();
+			var sampleByLocal = new List<Utils.CSharpSampleResult>();
 			int inferCallCount = 0;
 			int maxActualBatch = 0;
 
@@ -362,7 +397,6 @@ namespace DlcvModules
 					buckets[key].Add(localIdx);
 				}
 
-				var sampleByLocal = new List<Utils.CSharpSampleResult>();
 				for (int i = 0; i < rgbInputs.Count; i++)
 				{
 					sampleByLocal.Add(new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>()));
@@ -403,6 +437,10 @@ namespace DlcvModules
 								sampleByLocal[localIdx] = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>());
 							}
 						}
+						for (int k = chunkLocals.Count; k < batchSamples.Count; k++)
+						{
+							DisposeSampleMasks(batchSamples[k]);
+						}
 					}
 				}
 
@@ -416,7 +454,7 @@ namespace DlcvModules
 
 					var entry = MakeLocalResult(
 						wrap,
-						ConvertToLocalSamples(sampleByLocal[localIdx]),
+						ConvertToLocalSamplesInternal(sampleByLocal[localIdx], preserveMask),
 						index: outIndex,
 						originIndex: wrap != null ? wrap.OriginalIndex : srcIdx);
 					outResults.Add(entry);
@@ -435,6 +473,10 @@ namespace DlcvModules
 			}
 			finally
 			{
+				for (int i = 0; i < sampleByLocal.Count; i++)
+				{
+					DisposeSampleMasks(sampleByLocal[i]);
+				}
 				for (int i = 0; i < convertedRgbToDispose.Count; i++)
 				{
 					try { convertedRgbToDispose[i].Dispose(); } catch { }
@@ -442,26 +484,50 @@ namespace DlcvModules
 			}
 		}
 
+		private static void DisposeSampleMasks(Utils.CSharpSampleResult sr)
+		{
+			if (sr.Results == null) return;
+			for (int i = 0; i < sr.Results.Count; i++)
+			{
+				var m = sr.Results[i].Mask;
+				if (m != null && !m.IsDisposed)
+				{
+					try { m.Dispose(); } catch { }
+				}
+			}
+		}
+
 		internal static JArray ConvertToLocalSamples(Utils.CSharpSampleResult sr)
+		{
+			return ConvertToLocalSamplesInternal(sr, preserveMask: true);
+		}
+
+		private static JArray ConvertToLocalSamplesInternal(Utils.CSharpSampleResult sr, bool preserveMask)
 		{
 			var list = new JArray();
 			if (sr.Results == null) return list;
 			foreach (var obj in sr.Results)
 			{
+				JArray bboxJa = null;
+				if (obj.Bbox != null)
+				{
+					bboxJa = new JArray();
+					for (int bi = 0; bi < obj.Bbox.Count; bi++) bboxJa.Add(obj.Bbox[bi]);
+				}
 				var o = new JObject
 				{
 					["category_id"] = obj.CategoryId,
 					["category_name"] = obj.CategoryName,
 					["score"] = obj.Score,
 					["area"] = obj.Area,
-					["bbox"] = obj.Bbox != null ? JArray.FromObject(obj.Bbox) : null,
+					["bbox"] = bboxJa,
 					["with_bbox"] = obj.WithBbox,
-					["with_mask"] = obj.WithMask,
+					["with_mask"] = preserveMask && obj.WithMask,
 					["with_angle"] = obj.WithAngle,
 					["angle"] = obj.Angle
 				};
 				// 将 mask 以 RLE 的形式存储到 JSON（mask_rle），避免直接写入原始像素或多边形点集
-				if (obj.WithMask && obj.Mask != null && !obj.Mask.Empty())
+				if (preserveMask && obj.WithMask && obj.Mask != null && !obj.Mask.Empty())
 				{
 					try
 					{
@@ -614,7 +680,6 @@ namespace DlcvModules
 				sourceImages,
 				_useAffineImg,
 				out sourceByInferImage);
-
 			var baseIo = base.Process(inferImages, resultList);
 			var imagesOut = baseIo != null ? (baseIo.ImageList ?? new List<ModuleImage>()) : new List<ModuleImage>();
 			var resultsOut = baseIo != null ? (baseIo.ResultList ?? new JArray()) : new JArray();

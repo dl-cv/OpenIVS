@@ -1071,6 +1071,8 @@ namespace DlcvModules
             }
 
             var payloads = CollectFrontendPayloads(ctx);
+            var perImageSeen = new HashSet<string>[perImageResults.Count];
+            var sigBuffer = new System.Text.StringBuilder(256);
             foreach (var payload in payloads)
             {
                 if (payload == null || !payload.ContainsKey("by_image"))
@@ -1098,7 +1100,15 @@ namespace DlcvModules
                         continue;
                     }
 
-                    AppendResultsArray(perImageResults[targetIndex], ExtractResultsArray(item));
+                    var target = perImageResults[targetIndex];
+                    var seen = perImageSeen[targetIndex];
+                    if (seen == null)
+                    {
+                        seen = BuildInitialSeenSet(target, sigBuffer);
+                        perImageSeen[targetIndex] = seen;
+                    }
+
+                    AppendResultsArray(target, ExtractResultsArray(item), seen, sigBuffer);
                     if (perImageStatus != null && targetIndex < perImageStatus.Count)
                     {
                         MergeStatusFields(perImageStatus[targetIndex], item);
@@ -1311,33 +1321,118 @@ namespace DlcvModules
             return reasons.Count > 0 ? string.Join("; ", reasons) : null;
         }
 
+        private static JToken ConvertObjectToJTokenFast(object value)
+        {
+            if (value == null) return JValue.CreateNull();
+            if (value is JToken token) return token;
+            if (value is string s) return new JValue(s);
+            if (value is int iv) return new JValue(iv);
+            if (value is double dv) return new JValue(dv);
+            if (value is bool bv) return new JValue(bv);
+            if (value is long lv) return new JValue(lv);
+            if (value is float fv) return new JValue(fv);
+            if (value is Dictionary<string, object> dict)
+            {
+                var jo = new JObject();
+                foreach (var kv in dict)
+                {
+                    jo[kv.Key] = ConvertObjectToJTokenFast(kv.Value);
+                }
+                return jo;
+            }
+            if (value is List<int> intList)
+            {
+                var ja = new JArray();
+                for (int i = 0; i < intList.Count; i++) ja.Add(intList[i]);
+                return ja;
+            }
+            if (value is List<double> dblList)
+            {
+                var ja = new JArray();
+                for (int i = 0; i < dblList.Count; i++) ja.Add(dblList[i]);
+                return ja;
+            }
+            if (value is List<object> objList)
+            {
+                var ja = new JArray();
+                for (int i = 0; i < objList.Count; i++) ja.Add(ConvertObjectToJTokenFast(objList[i]));
+                return ja;
+            }
+            if (value is List<Dictionary<string, object>> dictList)
+            {
+                var ja = new JArray();
+                for (int i = 0; i < dictList.Count; i++) ja.Add(ConvertObjectToJTokenFast(dictList[i]));
+                return ja;
+            }
+            return JToken.FromObject(value);
+        }
+
         private static JArray ExtractResultsArray(Dictionary<string, object> item)
         {
             if (item == null || !item.ContainsKey("results")) return new JArray();
             var resultsObj = item["results"];
             if (resultsObj is JArray ja) return ja;
-            if (resultsObj is List<Dictionary<string, object>> ldo) return JArray.FromObject(ldo);
-            if (resultsObj is List<object> lo) return JArray.FromObject(lo);
+            if (resultsObj is List<Dictionary<string, object>> ldo)
+            {
+                var arr = new JArray();
+                for (int i = 0; i < ldo.Count; i++)
+                {
+                    arr.Add(ConvertObjectToJTokenFast(ldo[i]));
+                }
+                return arr;
+            }
+            if (resultsObj is List<object> lo)
+            {
+                var arr = new JArray();
+                for (int i = 0; i < lo.Count; i++)
+                {
+                    arr.Add(ConvertObjectToJTokenFast(lo[i]));
+                }
+                return arr;
+            }
             if (resultsObj is JObject jo && jo["result_list"] is JArray jarr) return jarr;
             return new JArray();
         }
 
-        private static void AppendResultsArray(JArray target, JArray source)
+        private static string SerializeCompactToken(JToken token, System.Text.StringBuilder buffer)
         {
-            if (target == null || source == null || source.Count == 0) return;
+            if (token == null) return null;
+            buffer.Clear();
+            using (var sw = new StringWriter(buffer, System.Globalization.CultureInfo.InvariantCulture))
+            using (var jw = new JsonTextWriter(sw) { Formatting = Formatting.None })
+            {
+                token.WriteTo(jw);
+            }
+            return buffer.ToString();
+        }
+
+        private static HashSet<string> BuildInitialSeenSet(JArray target, System.Text.StringBuilder sigBuffer)
+        {
             var seen = new HashSet<string>(StringComparer.Ordinal);
+            if (target == null || target.Count == 0) return seen;
             for (int i = 0; i < target.Count; i++)
             {
                 var existing = target[i];
                 if (existing == null) continue;
                 try
                 {
-                    seen.Add(existing.ToString(Formatting.None));
+                    string sig = SerializeCompactToken(existing, sigBuffer);
+                    if (sig != null) seen.Add(sig);
                 }
                 catch
                 {
                 }
             }
+            return seen;
+        }
+
+        private static void AppendResultsArray(
+            JArray target,
+            JArray source,
+            HashSet<string> seen,
+            System.Text.StringBuilder sigBuffer)
+        {
+            if (target == null || source == null || source.Count == 0) return;
 
             for (int i = 0; i < source.Count; i++)
             {
@@ -1351,7 +1446,7 @@ namespace DlcvModules
                 string sig = null;
                 try
                 {
-                    sig = token.ToString(Formatting.None);
+                    sig = SerializeCompactToken(token, sigBuffer);
                 }
                 catch
                 {
@@ -1359,13 +1454,12 @@ namespace DlcvModules
                 }
 
                 // 同一张图同一次请求内，跳过重复结果，避免 batch>1 时可视化和文本翻倍
-                if (sig != null && seen.Contains(sig))
+                if (sig != null && seen != null && !seen.Add(sig))
                 {
                     continue;
                 }
 
-                target.Add(token.DeepClone());
-                if (sig != null) seen.Add(sig);
+                target.Add(token.Parent == null ? token : token.DeepClone());
             }
         }
 
@@ -1493,7 +1587,7 @@ namespace DlcvModules
 
         private static string JsonTextFromToken(JToken token)
         {
-            return token == null ? null : token.ToString(Formatting.Indented);
+            return token == null ? null : token.ToString(Formatting.None);
         }
 
         private Utils.CSharpSampleResult ParseSingleImageResults(
@@ -1501,7 +1595,7 @@ namespace DlcvModules
             bool includeMask = true,
             JObject status = null)
         {
-            var objects = new List<Utils.CSharpObjectResult>();
+            var objects = new List<Utils.CSharpObjectResult>(list != null ? list.Count : 0);
             if (list == null)
             {
                 return new Utils.CSharpSampleResult(
@@ -1541,7 +1635,14 @@ namespace DlcvModules
             float area = entry.Value<float?>("area") ?? 0f;
 
             var bboxArr = entry["bbox"] as JArray;
-            var bboxRaw = bboxArr != null ? bboxArr.ToObject<List<double>>() : new List<double>();
+            var bboxRaw = new List<double>(bboxArr != null ? bboxArr.Count : 0);
+            if (bboxArr != null)
+            {
+                for (int bi = 0; bi < bboxArr.Count; bi++)
+                {
+                    bboxRaw.Add(bboxArr[bi].Value<double>());
+                }
+            }
 
             // CSharpObjectResult 期望 XYWH (水平) 或 CXCYWH (旋转)
             // output/return_json 输出的是 XYXY (水平) 或 CXCYWHA (旋转)
@@ -1714,7 +1815,14 @@ namespace DlcvModules
                 float score = so.Value<float?>("score") ?? 0f;
                 float area = so.Value<float?>("area") ?? 0f;
                 var bboxArr = so["bbox"] as JArray;
-                var bbox = bboxArr != null ? bboxArr.ToObject<List<double>>() : new List<double>();
+                var bbox = new List<double>(bboxArr != null ? bboxArr.Count : 0);
+                if (bboxArr != null)
+                {
+                    for (int bi = 0; bi < bboxArr.Count; bi++)
+                    {
+                        bbox.Add(bboxArr[bi].Value<double>());
+                    }
+                }
                 bool withBbox = so.Value<bool?>("with_bbox") ?? (bbox != null && bbox.Count > 0);
                 bool withMask = includeMask && (so.Value<bool?>("with_mask") ?? false);
                 var maskInfo = so["mask_rle"];
