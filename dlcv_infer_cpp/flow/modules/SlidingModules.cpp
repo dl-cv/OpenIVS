@@ -1,6 +1,7 @@
 ﻿#include "flow/BaseModule.h"
 #include "flow/ModuleRegistry.h"
 #include "flow/utils/MaskRleUtils.h"
+#include "flow/utils/ResultPolygon.h"
 
 #include <algorithm>
 #include <array>
@@ -487,6 +488,19 @@ static Json CloneDetForMergeOutput(const Json& det) {
     return result;
 }
 
+static void InvalidateMergedLocalGeometriesSliding(Json& det) {
+    if (!det.is_object()) return;
+    det.erase("polygon");
+    det.erase("poly");
+    if (det.contains("extra_info") && det.at("extra_info").is_object()) {
+        Json& ei = det.at("extra_info");
+        ei.erase("polyline");
+        if (ei.empty()) {
+            det.erase("extra_info");
+        }
+    }
+}
+
 static Json MappedAabbDetForMerge(const Json& seedDet, const std::array<double, 4>& unionAabb, bool setCombineFlag) {
     const int x1 = RoundMidpointToEvenInt(unionAabb[0]);
     const int y1 = RoundMidpointToEvenInt(unionAabb[1]);
@@ -553,6 +567,7 @@ static bool TryMapDetToGlobalWithTransform(
             Json detOut = det;
             // 保留 mask_rle（用于 UI 可视化）；但删除原始 mask 指针结构，避免悬空指针透传。
             detOut.erase("mask");
+            TransformDetPolygonsAndPolyline(detOut, T_c2o);
             detOut["bbox"] = Json::array({ center.x, center.y, nw, nh, nang });
             detOut["with_bbox"] = true;
             detOut["with_angle"] = true;
@@ -590,6 +605,7 @@ static bool TryMapDetToGlobalWithTransform(
         const int y2 = RoundMidpointToEvenInt(aabb[3]);
         Json detOut = det;
         detOut.erase("mask");
+        TransformDetPolygonsAndPolyline(detOut, T_c2o);
         detOut["bbox"] = Json::array({
             x1,
             y1,
@@ -904,6 +920,7 @@ static Json BuildMinAreaRectOutputDetSliding(const Json& repDet, const std::arra
     d2.erase("mask");
     d2.erase("mask_min_area_rect");
     d2.erase("mask_area");
+    InvalidateMergedLocalGeometriesSliding(d2);
     d2["bbox"] = Json::array({ rbox[0], rbox[1], rbox[2], rbox[3], rbox[4] });
     d2["with_bbox"] = true;
     d2["with_angle"] = true;
@@ -1674,6 +1691,7 @@ private:
                         outRot.erase("_mask_identity");
                         outRot.erase("mask_array");
                         outRot.erase("mask");
+                        InvalidateMergedLocalGeometriesSliding(outRot);
                         outRot["bbox"] = Json::array({ rbox[0], rbox[1], rbox[2], rbox[3], rbox[4] });
                         outRot["with_bbox"] = true;
                         outRot["with_angle"] = true;
@@ -1723,6 +1741,12 @@ private:
                 Json mergedMaskRle = BuildMergedMaskRlePlacements(maskPlacements, unionAabb);
                 const bool hasMergedRle = mergedMaskRle.is_object();
                 Json merged = MappedAabbDetForMerge(*seedDet, unionAabb, true);
+                if (members.size() == 1) {
+                    const auto& singleWrap = wrappers[static_cast<size_t>(members[0].first)];
+                    TransformDetPolygonsAndPolyline(merged, BuildTC2O(singleWrap.TransformState));
+                } else {
+                    InvalidateMergedLocalGeometriesSliding(merged);
+                }
                 merged.erase("mask_min_area_rect");
                 merged["score"] = mergedScore;
                 try { if (catDet.contains("category_id")) merged["category_id"] = catDet.at("category_id"); } catch (...) {}

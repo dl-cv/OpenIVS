@@ -64,5 +64,43 @@ inline Json MapResultPolygon(const std::vector<cv::Point2d>& points, const std::
     return ring;
 }
 
+inline Json MapJsonPointArray2x3(const Json& arr, const std::vector<double>& transform) {
+    if (!arr.is_array() || transform.size() < 6) return arr;
+    Json out = Json::array();
+    for (const auto& pt : arr) {
+        if (!pt.is_array() || pt.size() < 2 || !pt[0].is_number() || !pt[1].is_number()) {
+            return arr;
+        }
+        const double x = pt[0].get<double>();
+        const double y = pt[1].get<double>();
+        if (!std::isfinite(x) || !std::isfinite(y)) return arr;
+        out.push_back(Json::array({
+            transform[0] * x + transform[1] * y + transform[2],
+            transform[3] * x + transform[4] * y + transform[5]
+        }));
+    }
+    return out;
+}
+
+inline void TransformDetPolygonsAndPolyline(Json& det, const std::vector<double>& transform) {
+    if (!det.is_object() || transform.size() < 6) return;
+    if (det.contains("polygon") && det.at("polygon").is_array()) {
+        det["polygon"] = MapJsonPointArray2x3(det.at("polygon"), transform);
+    }
+    if (det.contains("poly") && det.at("poly").is_array()) {
+        Json newPoly = Json::array();
+        for (const auto& ring : det.at("poly")) {
+            newPoly.push_back(MapJsonPointArray2x3(ring, transform));
+        }
+        det["poly"] = std::move(newPoly);
+    }
+    if (det.contains("extra_info") && det.at("extra_info").is_object()) {
+        Json& ei = det.at("extra_info");
+        if (ei.contains("polyline") && ei.at("polyline").is_array()) {
+            ei["polyline"] = MapJsonPointArray2x3(ei.at("polyline"), transform);
+        }
+    }
+}
+
 } // namespace flow
 } // namespace dlcv_infer

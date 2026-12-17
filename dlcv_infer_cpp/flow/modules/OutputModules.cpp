@@ -484,7 +484,7 @@ static void AppendOutResultItemTyped(
     if (d.contains("area")) {
         item.Extra["area"] = d.at("area");
     }
-    const Json extraInfo = MapExtraInfoToGlobal(d, T_c2o);
+    const Json extraInfo = MapExtraInfoToGlobal(d, geometryTransform);
     if (extraInfo.is_object() && !extraInfo.empty()) {
         item.Extra["extra_info"] = extraInfo;
     }

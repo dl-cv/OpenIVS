@@ -1,6 +1,8 @@
 ﻿#pragma once
 
 #include <algorithm>
+#include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
@@ -179,20 +181,38 @@ inline bool TryReadIntLike(const Json& token, int& outVal) {
 }
 
 inline bool TryReadLongLike(const Json& token, long long& outVal) {
-    if (token.is_number_integer() || token.is_number_unsigned()) {
+    if (token.is_number_unsigned()) {
+        const unsigned long long u = token.get<unsigned long long>();
+        outVal = u <= static_cast<unsigned long long>((std::numeric_limits<long long>::max)())
+            ? static_cast<long long>(u)
+            : (std::numeric_limits<long long>::max)();
+        return true;
+    }
+    if (token.is_number_integer()) {
         outVal = token.get<long long>();
         return true;
     }
     if (token.is_number_float()) {
-        outVal = static_cast<long long>(token.get<double>());
+        const double d = token.get<double>();
+        if (!std::isfinite(d)) return false;
+        constexpr double kMaxVal = static_cast<double>((std::numeric_limits<long long>::max)());
+        constexpr double kMinVal = static_cast<double>((std::numeric_limits<long long>::min)());
+        if (d >= kMaxVal) {
+            outVal = (std::numeric_limits<long long>::max)();
+        } else if (d <= kMinVal) {
+            outVal = (std::numeric_limits<long long>::min)();
+        } else {
+            outVal = static_cast<long long>(d);
+        }
         return true;
     }
     if (token.is_string()) {
-        const std::string s = token.get<std::string>();
+        const std::string& s = token.get_ref<const std::string&>();
         if (s.empty()) return false;
         char* endPtr = nullptr;
+        errno = 0;
         const long long v = std::strtoll(s.c_str(), &endPtr, 10);
-        if (endPtr == s.c_str()) return false;
+        if (endPtr == s.c_str() || errno == ERANGE) return false;
         outVal = v;
         return true;
     }
@@ -271,15 +291,7 @@ inline cv::Mat MaskInfoToMat(const Json& maskInfo) {
     int value = 0; // 首段为 0
     for (size_t i = 0; i < runsArr->size() && idx < total; i++) {
         long long count = 0;
-        const Json& tok = (*runsArr)[i];
-        if (tok.is_number_unsigned()) {
-            const unsigned long long u = tok.get<unsigned long long>();
-            count = u <= static_cast<unsigned long long>((std::numeric_limits<long long>::max)())
-                ? static_cast<long long>(u)
-                : (std::numeric_limits<long long>::max)();
-        } else if (tok.is_number_integer()) {
-            count = tok.get<long long>();
-        } else if (!TryReadLongLike(tok, count)) {
+        if (!TryReadLongLike((*runsArr)[i], count)) {
             count = 0;
         }
         if (count <= 0) {
@@ -388,15 +400,7 @@ inline bool TryComputeMinAreaRectFromMaskInfo(const Json& maskInfo, cv::RotatedR
 
     for (size_t i = 0; i < runsArr->size() && idx < total; i++) {
         long long count = 0;
-        const Json& tok = (*runsArr)[i];
-        if (tok.is_number_unsigned()) {
-            const unsigned long long u = tok.get<unsigned long long>();
-            count = u <= static_cast<unsigned long long>((std::numeric_limits<long long>::max)())
-                ? static_cast<long long>(u)
-                : (std::numeric_limits<long long>::max)();
-        } else if (tok.is_number_integer()) {
-            count = tok.get<long long>();
-        } else if (!TryReadLongLike(tok, count)) {
+        if (!TryReadLongLike((*runsArr)[i], count)) {
             count = 0;
         }
         if (count <= 0) {
@@ -476,11 +480,27 @@ inline double CalculateMaskArea(const Json& maskInfo) {
     const Json::array_t* runs = nullptr;
     if (!TryReadMaskInfoHeader(maskInfo, width, height, runs)) return 0.0;
 
+    const long long total = static_cast<long long>(width) * static_cast<long long>(height);
+    if (total <= 0) return 0.0;
+
+    long long idx = 0;
     long long area = 0;
-    for (size_t i = 1; i < runs->size(); i += 2) {
-        long long one = 0;
-        if (!TryReadLongLike((*runs)[i], one)) continue;
-        if (one > 0) area += one;
+    int value = 0; // 首段为 0
+    for (size_t i = 0; i < runs->size() && idx < total; ++i) {
+        long long count = 0;
+        if (!TryReadLongLike((*runs)[i], count)) {
+            count = 0;
+        }
+        if (count <= 0) {
+            value ^= 1;
+            continue;
+        }
+        const long long writeCount = std::min<long long>(count, total - idx);
+        if (value == 1) {
+            area += writeCount;
+        }
+        idx += writeCount;
+        value ^= 1;
     }
     return static_cast<double>(area);
 }

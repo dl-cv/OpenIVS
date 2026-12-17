@@ -484,24 +484,54 @@ inline bool AreJsonValuesDumpEqual(const Json& a, const Json& b) {
     return a == b;
 }
 
-inline bool IsShadowedExtraKey(const FlowResultItem& item, const std::string& key) {
-    if (key == "category_id" || key == "category_name" || key == "score") return true;
-    if (key == "bbox" && item.Bbox.is_array()) return true;
-    if (key == "metadata" && item.Metadata.is_object() && !item.Metadata.empty()) return true;
-    if (key == "mask_rle" && item.MaskRle.is_object() && !item.MaskRle.empty()) return true;
-    if (key == "poly" && item.Poly.is_array() && !item.Poly.empty()) return true;
-    return false;
+inline bool IsStandardTopLevelKey(const std::string& key) {
+    return key == "category_id" || key == "category_name" || key == "score" ||
+           key == "bbox" || key == "metadata" || key == "mask_rle" || key == "poly";
+}
+
+inline const Json* FindExtraKey(const FlowResultItem& item, const char* key) {
+    if (!item.Extra.is_object()) return nullptr;
+    const auto it = item.Extra.find(key);
+    return (it != item.Extra.end()) ? &(*it) : nullptr;
+}
+
+inline const Json* EffectiveBboxField(const FlowResultItem& item) {
+    if (item.Bbox.is_array()) return &item.Bbox;
+    return FindExtraKey(item, "bbox");
+}
+
+inline const Json* EffectiveMetadataField(const FlowResultItem& item) {
+    if (item.Metadata.is_object() && !item.Metadata.empty()) return &item.Metadata;
+    return FindExtraKey(item, "metadata");
+}
+
+inline const Json* EffectiveMaskRleField(const FlowResultItem& item) {
+    if (item.MaskRle.is_object() && !item.MaskRle.empty()) return &item.MaskRle;
+    return FindExtraKey(item, "mask_rle");
+}
+
+inline const Json* EffectivePolyField(const FlowResultItem& item) {
+    if (item.Poly.is_array() && !item.Poly.empty()) return &item.Poly;
+    return FindExtraKey(item, "poly");
 }
 
 inline bool CanDedupFlowResultItem(const FlowResultItem& item) {
     if (!IsValidUtf8(item.CategoryName)) return false;
-    if (item.Bbox.is_array() && !IsJsonValidUtf8(item.Bbox)) return false;
-    if (item.Metadata.is_object() && !item.Metadata.empty() && !IsJsonValidUtf8(item.Metadata)) return false;
-    if (item.MaskRle.is_object() && !item.MaskRle.empty() && !IsJsonValidUtf8(item.MaskRle)) return false;
-    if (item.Poly.is_array() && !item.Poly.empty() && !IsJsonValidUtf8(item.Poly)) return false;
+    if (const Json* p = EffectiveBboxField(item)) {
+        if (!IsJsonValidUtf8(*p)) return false;
+    }
+    if (const Json* p = EffectiveMetadataField(item)) {
+        if (!IsJsonValidUtf8(*p)) return false;
+    }
+    if (const Json* p = EffectiveMaskRleField(item)) {
+        if (!IsJsonValidUtf8(*p)) return false;
+    }
+    if (const Json* p = EffectivePolyField(item)) {
+        if (!IsJsonValidUtf8(*p)) return false;
+    }
     if (item.Extra.is_object() && !item.Extra.empty()) {
         for (auto it = item.Extra.begin(); it != item.Extra.end(); ++it) {
-            if (IsShadowedExtraKey(item, it.key())) continue;
+            if (IsStandardTopLevelKey(it.key())) continue;
             if (!IsValidUtf8(it.key()) || !IsJsonValidUtf8(it.value())) return false;
         }
     }
@@ -515,21 +545,21 @@ inline std::uint64_t HashFlowResultItem(const FlowResultItem& item) {
     detail::HashCombine(h, static_cast<std::uint64_t>(item.CategoryId));
     detail::HashBytes(h, item.CategoryName.data(), item.CategoryName.size());
     detail::HashFiniteDoubleValue(h, item.Score);
-    if (item.Bbox.is_array()) {
+    if (const Json* p = detail::EffectiveBboxField(item)) {
         detail::HashCombine(h, 0xA1ULL);
-        detail::HashJsonValue(h, item.Bbox);
+        detail::HashJsonValue(h, *p);
     }
-    if (item.Metadata.is_object() && !item.Metadata.empty()) {
+    if (const Json* p = detail::EffectiveMetadataField(item)) {
         detail::HashCombine(h, 0xA2ULL);
-        detail::HashJsonValue(h, item.Metadata);
+        detail::HashJsonValue(h, *p);
     }
-    if (item.MaskRle.is_object() && !item.MaskRle.empty()) {
+    if (const Json* p = detail::EffectiveMaskRleField(item)) {
         detail::HashCombine(h, 0xA3ULL);
-        detail::HashJsonValue(h, item.MaskRle);
+        detail::HashJsonValue(h, *p);
     }
-    if (item.Poly.is_array() && !item.Poly.empty()) {
+    if (const Json* p = detail::EffectivePolyField(item)) {
         detail::HashCombine(h, 0xA4ULL);
-        detail::HashJsonValue(h, item.Poly);
+        detail::HashJsonValue(h, *p);
     }
     if (!item.InternalMaskIdentity.empty()) {
         detail::HashCombine(h, 0xA6ULL);
@@ -538,7 +568,7 @@ inline std::uint64_t HashFlowResultItem(const FlowResultItem& item) {
     if (item.Extra.is_object() && !item.Extra.empty()) {
         bool hasEffectiveExtra = false;
         for (auto it = item.Extra.begin(); it != item.Extra.end(); ++it) {
-            if (detail::IsShadowedExtraKey(item, it.key())) continue;
+            if (detail::IsStandardTopLevelKey(it.key())) continue;
             if (!hasEffectiveExtra) {
                 detail::HashCombine(h, 0xA5ULL);
                 hasEffectiveExtra = true;
@@ -562,25 +592,14 @@ inline bool AreFlowResultItemsEqual(const FlowResultItem& a, const FlowResultIte
 
     if (a.InternalMaskIdentity != b.InternalMaskIdentity) return false;
 
-    const bool aHasBbox = a.Bbox.is_array();
-    const bool bHasBbox = b.Bbox.is_array();
-    if (aHasBbox != bHasBbox) return false;
-    if (aHasBbox && !detail::AreJsonValuesDumpEqual(a.Bbox, b.Bbox)) return false;
-
-    const bool aHasMeta = a.Metadata.is_object() && !a.Metadata.empty();
-    const bool bHasMeta = b.Metadata.is_object() && !b.Metadata.empty();
-    if (aHasMeta != bHasMeta) return false;
-    if (aHasMeta && !detail::AreJsonValuesDumpEqual(a.Metadata, b.Metadata)) return false;
-
-    const bool aHasMask = a.MaskRle.is_object() && !a.MaskRle.empty();
-    const bool bHasMask = b.MaskRle.is_object() && !b.MaskRle.empty();
-    if (aHasMask != bHasMask) return false;
-    if (aHasMask && !detail::AreJsonValuesDumpEqual(a.MaskRle, b.MaskRle)) return false;
-
-    const bool aHasPoly = a.Poly.is_array() && !a.Poly.empty();
-    const bool bHasPoly = b.Poly.is_array() && !b.Poly.empty();
-    if (aHasPoly != bHasPoly) return false;
-    if (aHasPoly && !detail::AreJsonValuesDumpEqual(a.Poly, b.Poly)) return false;
+    const auto eqEffective = [](const Json* pa, const Json* pb) -> bool {
+        if ((pa != nullptr) != (pb != nullptr)) return false;
+        return pa == nullptr || detail::AreJsonValuesDumpEqual(*pa, *pb);
+    };
+    if (!eqEffective(detail::EffectiveBboxField(a), detail::EffectiveBboxField(b))) return false;
+    if (!eqEffective(detail::EffectiveMetadataField(a), detail::EffectiveMetadataField(b))) return false;
+    if (!eqEffective(detail::EffectiveMaskRleField(a), detail::EffectiveMaskRleField(b))) return false;
+    if (!eqEffective(detail::EffectivePolyField(a), detail::EffectivePolyField(b))) return false;
 
     const bool aHasExtra = a.Extra.is_object() && !a.Extra.empty();
     const bool bHasExtra = b.Extra.is_object() && !b.Extra.empty();
@@ -589,12 +608,11 @@ inline bool AreFlowResultItemsEqual(const FlowResultItem& a, const FlowResultIte
     size_t aEffectiveCount = 0;
     if (aHasExtra) {
         for (auto it = a.Extra.begin(); it != a.Extra.end(); ++it) {
-            if (detail::IsShadowedExtraKey(a, it.key())) continue;
+            if (detail::IsStandardTopLevelKey(it.key())) continue;
             ++aEffectiveCount;
             if (!bHasExtra) return false;
             const auto bIt = b.Extra.find(it.key());
-            if (bIt == b.Extra.end() || detail::IsShadowedExtraKey(b, it.key()) ||
-                !detail::AreJsonValuesDumpEqual(*bIt, it.value())) {
+            if (bIt == b.Extra.end() || !detail::AreJsonValuesDumpEqual(*bIt, it.value())) {
                 return false;
             }
         }
@@ -602,7 +620,7 @@ inline bool AreFlowResultItemsEqual(const FlowResultItem& a, const FlowResultIte
     size_t bEffectiveCount = 0;
     if (bHasExtra) {
         for (auto it = b.Extra.begin(); it != b.Extra.end(); ++it) {
-            if (!detail::IsShadowedExtraKey(b, it.key())) ++bEffectiveCount;
+            if (!detail::IsStandardTopLevelKey(it.key())) ++bEffectiveCount;
         }
     }
     return aEffectiveCount == bEffectiveCount;

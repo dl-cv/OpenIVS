@@ -23,6 +23,7 @@
 
 #include "opencv2/imgproc.hpp"
 #include "flow/utils/MaskRleUtils.h"
+#include "flow/utils/ResultPolygon.h"
 #if defined(_MSC_VER) && defined(_DEBUG)
 #pragma optimize("gt", on)
 #endif
@@ -382,7 +383,9 @@ public:
                             so["angle"] = -100.0;
                         }
                     }
+                    TransformDetPolygonsAndPolyline(so, A);
                     so.erase("mask_rle");
+                    so.erase("_mask_identity");
                     so.erase("mask");
                     newSrs.push_back(so);
                 }

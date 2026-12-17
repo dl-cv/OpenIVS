@@ -503,34 +503,50 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
     if (hasOverrides || session.HasCustomInferParams || session.PropertiesDirty) {
         const bool needRefresh = session.PropertiesDirty || (!hasOverrides) || (effectiveOverrides != session.LastInferParams);
         if (needRefresh) {
-            session.PropertiesDirty = true;
+            std::vector<Json> newProps(plan.Nodes.size());
             for (size_t i = 0; i < plan.Nodes.size(); i++) {
-                BaseModule* mod = session.Modules[i].get();
-                if (!mod) continue;
                 const CompiledNodePlan& np = plan.Nodes[i];
                 if (hasOverrides) {
                     Json merged = np.RawProperties;
                     ApplyInferParamOverrides(merged, effectiveOverrides);
                     try { NormalizeBboxProperties(merged); } catch (...) {}
-                    mod->Properties = std::move(merged);
+                    newProps[i] = std::move(merged);
                 } else {
-                    mod->Properties = np.BaseProperties;
+                    newProps[i] = np.BaseProperties;
                 }
-                mod->OnPropertiesUpdated();
             }
-            session.HasCustomInferParams = hasOverrides;
-            session.LastInferParams = std::move(effectiveOverrides);
-            session.PropertiesDirty = false;
+
+            std::vector<uint8_t> newReqAlways;
+            std::vector<uint8_t> newReachesOut;
             if (hasOverrides) {
                 detail::ComputeDownstreamMaskRequirements(
                     plan.Nodes,
-                    &session.Modules,
-                    session.SessionDownstreamNeedsMaskAlways,
-                    session.SessionDownstreamReachesOutput);
+                    nullptr,
+                    newReqAlways,
+                    newReachesOut,
+                    &newProps);
+            }
+
+            session.PropertiesDirty = true;
+            for (size_t i = 0; i < plan.Nodes.size(); i++) {
+                BaseModule* mod = session.Modules[i].get();
+                if (!mod) continue;
+                mod->Properties = std::move(newProps[i]);
+                mod->OnPropertiesUpdated();
+            }
+
+            session.HasCustomInferParams = hasOverrides;
+            session.LastInferParams = std::move(effectiveOverrides);
+            if (hasOverrides) {
+                session.SessionDownstreamNeedsMaskAlways = std::move(newReqAlways);
+                session.SessionDownstreamReachesOutput = std::move(newReachesOut);
                 session.HasSessionMaskPolicy = true;
             } else {
+                session.SessionDownstreamNeedsMaskAlways.clear();
+                session.SessionDownstreamReachesOutput.clear();
                 session.HasSessionMaskPolicy = false;
             }
+            session.PropertiesDirty = false;
         }
     }
 

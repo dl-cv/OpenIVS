@@ -330,6 +330,7 @@ static Json ConvertSampleResultToLocalSamples(
     const dlcv_infer::SampleResult& sr,
     bool includeMask,
     bool emitMaskRle,
+    bool emitMaskIdentity,
     bool emitMaskDerivedMeta,
     std::unordered_map<std::string, std::string>& categoryNameCache) {
     Json list = Json::array();
@@ -393,7 +394,7 @@ static Json ConvertSampleResultToLocalSamples(
                         // ignore
                     }
                 }
-            } else if (obj.withMask) {
+            } else if (emitMaskIdentity && obj.withMask) {
                 try {
                     const std::string maskId = MatToMaskIdentity(obj.mask);
                     if (!maskId.empty()) {
@@ -501,6 +502,7 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     const bool preserveMask = ShouldPreserveMaskInFlow();
     const bool includeMask = _includeMask && preserveMask;
     const bool emitMaskRle = includeMask;
+    const bool emitMaskIdentity = ShouldEmitMaskIdentityInFlow();
     const bool emitMaskDerivedMeta = false;
     const bool supportsVarBatch = SupportsVariableSizeBatch();
 
@@ -534,10 +536,7 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
 
         const int h = std::max(0, mat.rows);
         const int w = std::max(0, mat.cols);
-        const int c = std::max(1, mat.channels());
-        const std::string key = supportsVarBatch
-            ? ("var_" + std::to_string(c))
-            : (std::to_string(h) + "x" + std::to_string(w) + "x" + std::to_string(c));
+        const std::string key = detail::MakeDetBucketKey(supportsVarBatch, mat);
         const long long area = static_cast<long long>(h) * static_cast<long long>(w);
         auto it = buckets.find(key);
         if (it == buckets.end()) {
@@ -605,6 +604,7 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
                             batchSamples[static_cast<size_t>(k)],
                             includeMask,
                             emitMaskRle,
+                            emitMaskIdentity,
                             emitMaskDerivedMeta,
                             categoryNameCache);
                 } else {

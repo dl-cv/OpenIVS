@@ -84,6 +84,11 @@ inline int FindMaxBatchSizeRecursively(const Json& token, int current) {
                 }
             }
             for (auto it = token.begin(); it != token.end(); ++it) {
+                const std::string& key = it.key();
+                // 跳过嵌套子流程结构，避免将子阶段批量上限误认为当前模型能力
+                if (key == "pipeline" || key == "nodes" || key == "subflows") {
+                    continue;
+                }
                 best = std::max(best, FindMaxBatchSizeRecursively(it.value(), best));
             }
         } else if (token.is_array()) {
@@ -144,12 +149,7 @@ inline int FindModelBatchLimit(const Json& info) {
     }
     if (best > 0) return best;
 
-    if (!info.is_object() || !info.contains("pipeline")) {
-        return FindMaxBatchSizeRecursively(info, 1);
-    }
-    Json shallow = info;
-    shallow.erase("pipeline");
-    return FindMaxBatchSizeRecursively(shallow, 1);
+    return FindMaxBatchSizeRecursively(info, 1);
 }
 
 inline bool ReadModelSupportsVariableSizeBatch(const Json& info) {
@@ -197,6 +197,16 @@ inline bool ShouldPreserveMaskInFlowPolicy(
         }
     }
     return true;
+}
+
+inline std::string MakeDetBucketKey(bool supportsVarBatch, const cv::Mat& mat) {
+    const int h = std::max(0, mat.rows);
+    const int w = std::max(0, mat.cols);
+    const int c = std::max(1, mat.channels());
+    const int d = mat.depth();
+    return supportsVarBatch
+        ? ("var_" + std::to_string(c) + "_d" + std::to_string(d))
+        : (std::to_string(h) + "x" + std::to_string(w) + "x" + std::to_string(c) + "_d" + std::to_string(d));
 }
 
 } // namespace detail
@@ -339,6 +349,10 @@ protected:
     void EnsureModelCapabilitiesLoaded() const;
     int ResolveEffectiveBatchLimit() const;
     bool SupportsVariableSizeBatch() const;
+    bool ShouldEmitMaskIdentityInFlow() const {
+        return !_hasDownstreamMaskPolicy || _downstreamReachesOutput;
+    }
+
     bool ShouldPreserveMaskInFlow() const {
         return detail::ShouldPreserveMaskInFlowPolicy(
             _hasDownstreamMaskPolicy,

@@ -527,6 +527,7 @@ protected:
             }
 
             outDet["mask_rle"] = MatToMaskInfo(newMask);
+            outDet.erase("_mask_identity");
             outDet["bbox"] = Json::array({newBboxXywh[0], newBboxXywh[1], newBboxXywh[2], newBboxXywh[3]});
             outDet["with_mask"] = true;
             if (outDet.contains("with_bbox")) outDet["with_bbox"] = true;
@@ -691,7 +692,7 @@ class ShapeFitModule final : public ContourSmoothModule {
         auto a = raster(ring), b = raster(fit);
         int common = cv::countNonZero(a & b);
         if (!common || common < threshold * cv::countNonZero(a | b)) return false;
-        for (auto key : {"mask", "mask_array", "mask_rle", "mask_area", "mask_min_area_rect", "poly", "angle"})
+        for (auto key : {"mask", "mask_array", "mask_rle", "_mask_identity", "mask_area", "mask_min_area_rect", "poly", "angle"})
             det.erase(key);
         det["bbox"] = std::move(bbox);
         det["with_mask"] = false;

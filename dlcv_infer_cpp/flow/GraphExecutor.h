@@ -270,7 +270,8 @@ inline void ComputeDownstreamMaskRequirements(
     const std::vector<CompiledNodePlan>& nodes,
     const std::vector<std::unique_ptr<BaseModule>>* sessionModules,
     std::vector<uint8_t>& reqAlways,
-    std::vector<uint8_t>& reachesOut) {
+    std::vector<uint8_t>& reachesOut,
+    const std::vector<Json>* overrideProps = nullptr) {
     reqAlways.assign(nodes.size(), 0);
     reachesOut.assign(nodes.size(), 0);
     if (nodes.empty()) return;
@@ -278,9 +279,11 @@ inline void ComputeDownstreamMaskRequirements(
 
     for (size_t i = 0; i < n; ++i) {
         const std::string lowerType = TrimLowerAscii(nodes[i].Type);
-        const Json& props = (sessionModules != nullptr && i < sessionModules->size() && (*sessionModules)[i])
-            ? (*sessionModules)[i]->Properties
-            : nodes[i].BaseProperties;
+        const Json& props = (overrideProps != nullptr && i < overrideProps->size())
+            ? (*overrideProps)[i]
+            : ((sessionModules != nullptr && i < sessionModules->size() && (*sessionModules)[i])
+                ? (*sessionModules)[i]->Properties
+                : nodes[i].BaseProperties);
         if (IsMaskConsumingModule(lowerType, props)) {
             reqAlways[i] = 1;
         }

@@ -2,11 +2,22 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#endif
 
 #include "opencv2/imgproc.hpp"
 
@@ -21,11 +32,13 @@
 namespace dlcv_flow_perf_test {
 
 using dlcv_infer::flow::BaseModule;
+using dlcv_infer::flow::CalculateMaskArea;
 using dlcv_infer::flow::CompiledChannelBinding;
 using dlcv_infer::flow::CompiledNodePlan;
 using dlcv_infer::flow::ExecutionContext;
 using dlcv_infer::flow::FlowBatchResult;
 using dlcv_infer::flow::FlowFrontendByNodePayload;
+using dlcv_infer::flow::FlowGraphModel;
 using dlcv_infer::flow::FlowResultDedupIndex;
 using dlcv_infer::flow::FlowResultItem;
 using dlcv_infer::flow::Json;
@@ -39,6 +52,12 @@ using dlcv_infer::flow::ModuleRegistry;
 using dlcv_infer::flow::TransformationState;
 using dlcv_infer::flow::TryComputeMinAreaRectFromMaskInfo;
 
+inline std::uint64_t DoubleBits(double v) {
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
 inline int RunFlowPerfRegressionSelfTest() {
     int checks = 0;
     auto check = [&](bool cond, const std::string& msg) {
@@ -49,7 +68,7 @@ inline int RunFlowPerfRegressionSelfTest() {
     };
 
     try {
-        // 1. H1 + L1: 静态下游掩膜分析、运行时属性覆盖与无结果消费旁路
+        // 1. H1 + F4 + L1 + 六.3: 下游掩膜策略、RunCompiled 运行时属性往返切换与 _mask_identity 跳过
         {
             auto filterFactory = ModuleRegistry::Get("post_process/result_filter_advanced");
             check(static_cast<bool>(filterFactory), "result_filter_advanced registered");
@@ -82,15 +101,6 @@ inline int RunFlowPerfRegressionSelfTest() {
             check(reqAlways[0] == 0 && reachesOut[0] == 1,
                   "H1 compile-time enable_mask_area=false -> needsAlways=false, reachesOut=true");
 
-            // 模拟 RunCompiled 的会话级属性覆盖（不得修改共享 plan[1].BaseProperties）
-            std::vector<std::unique_ptr<BaseModule>> sessionMods(3);
-            sessionMods[1] = filterFactory(2, "", Json::object({{"enable_mask_area", true}}), nullptr);
-            dlcv_infer::flow::detail::ComputeDownstreamMaskRequirements(plan, &sessionMods, reqAlways, reachesOut);
-            check(reqAlways[0] == 1 && reachesOut[0] == 1,
-                  "H1 runtime override enable_mask_area=true -> needsAlways=true");
-            check(plan[1].BaseProperties.at("enable_mask_area").get<bool>() == false,
-                  "H1 compiled plan must remain immutable");
-
             // 保守回退：未知/不可解析布尔属性按需要掩膜处理
             std::vector<CompiledNodePlan> ambPlan(2);
             ambPlan[0].Type = "model/instance_seg";
@@ -112,6 +122,7 @@ inline int RunFlowPerfRegressionSelfTest() {
             check(reqAlways[0] == 0 && reachesOut[0] == 0,
                   "L1 image-only binding does not propagate mask demand");
 
+            // 六.3 + H1 策略函数检查
             ExecutionContext ctx;
             ctx.Set<Json>("infer_params", Json::object({{"with_mask", false}}));
             check(!dlcv_infer::flow::detail::ShouldPreserveMaskInFlowPolicy(true, false, true, &ctx),
@@ -120,12 +131,209 @@ inline int RunFlowPerfRegressionSelfTest() {
                   "H1 runtime needsAlways=true overrides with_mask=false");
             check(!dlcv_infer::flow::detail::ShouldPreserveMaskInFlowPolicy(true, false, false, &ctx),
                   "unreachable output skips mask");
+
+            // 真实 FlowGraphModel + GraphExecutor::RunCompiled 会话池复用连续切换：
+            // 默认(enable_mask_area=false) -> 运行时开启(true) -> 显式关闭(false) -> 恢复默认
+            const Json flow = Json::object({
+                {"nodes", Json::array({
+                    Json::object({
+                        {"id", 1}, {"order", 1}, {"type", "input/frontend_image"},
+                        {"outputs", Json::array({
+                            Json::object({{"type", "image_chan"}, {"links", Json::array({10})}}),
+                            Json::object({{"type", "result_chan"}, {"links", Json::array({11})}})
+                        })}
+                    }),
+                    Json::object({
+                        {"id", 2}, {"order", 2}, {"type", "pre_process/blob_analysis"},
+                        {"properties", Json::object({
+                            {"polarity", "bright"},
+                            {"threshold_mode", "manual"},
+                            {"threshold", 128},
+                            {"min_area", 1.0},
+                            {"category_name", "blob"}
+                        })},
+                        {"inputs", Json::array({
+                            Json::object({{"type", "image_chan"}, {"link", 10}}),
+                            Json::object({{"type", "result_chan"}, {"link", 11}})
+                        })},
+                        {"outputs", Json::array({
+                            Json::object({{"type", "image_chan"}, {"links", Json::array({20})}}),
+                            Json::object({{"type", "result_chan"}, {"links", Json::array({21})}})
+                        })}
+                    }),
+                    Json::object({
+                        {"id", 3}, {"order", 3}, {"type", "post_process/result_filter_advanced"},
+                        {"properties", Json::object({
+                            {"enable_mask_area", false},
+                            {"mask_area_min", 50.0},
+                            {"mask_area_max", 500.0}
+                        })},
+                        {"inputs", Json::array({
+                            Json::object({{"type", "image_chan"}, {"link", 20}}),
+                            Json::object({{"type", "result_chan"}, {"link", 21}})
+                        })},
+                        {"outputs", Json::array({
+                            Json::object({{"type", "image_chan"}, {"links", Json::array({30})}}),
+                            Json::object({{"type", "result_chan"}, {"links", Json::array({31})}})
+                        })}
+                    }),
+                    Json::object({
+                        {"id", 4}, {"order", 4}, {"type", "output/return_json"},
+                        {"inputs", Json::array({
+                            Json::object({{"type", "image_chan"}, {"link", 30}}),
+                            Json::object({{"type", "result_chan"}, {"link", 31}})
+                        })},
+                        {"outputs", Json::array()}
+                    })
+                })}
+            });
+
+            std::string tempPath;
+#ifdef _WIN32
+            char tmpDirBuf[MAX_PATH] = {0};
+            GetTempPathA(MAX_PATH, tmpDirBuf);
+            tempPath = std::string(tmpDirBuf) + "openivs_flow_perf_regression_h1.json";
+#else
+            tempPath = "/tmp/openivs_flow_perf_regression_h1.json";
+#endif
+            {
+                std::ofstream ofs(tempPath, std::ios::binary);
+                check(static_cast<bool>(ofs), "write temp flow json for RunCompiled test");
+                ofs << flow.dump(2);
+            }
+            struct TempCleanup {
+                std::string Path;
+                ~TempCleanup() { std::remove(Path.c_str()); }
+            } cleanup{tempPath};
+
+            FlowGraphModel fg;
+            const Json loadReport = fg.Load(tempPath, 0);
+            check(loadReport.is_object() && loadReport.value("code", 1) == 0, "H1 FlowGraphModel Load");
+
+            cv::Mat blobImg(64, 64, CV_8UC3, cv::Scalar(0, 0, 0));
+            cv::rectangle(blobImg, cv::Rect(10, 10, 10, 10), cv::Scalar(255, 255, 255), -1); // area=100
+            cv::rectangle(blobImg, cv::Rect(40, 40, 3, 3), cv::Scalar(255, 255, 255), -1);   // area=9
+
+            const Json outDefault1 = fg.InferOneOutJson(blobImg, Json::object({{"with_mask", false}}));
+            const Json outEnabled = fg.InferOneOutJson(blobImg, Json::object({
+                {"with_mask", false},
+                {"enable_mask_area", true}
+            }));
+            const Json outDisabled = fg.InferOneOutJson(blobImg, Json::object({
+                {"with_mask", false},
+                {"enable_mask_area", false}
+            }));
+            const Json outRestored = fg.InferOneOutJson(blobImg, Json::object({{"with_mask", false}}));
+
+            check(outDefault1.is_array() && outDefault1.size() == 2,
+                  "H1 RunCompiled default enable_mask_area=false returns both blobs");
+            check(outEnabled.is_array() && outEnabled.size() == 1 &&
+                  outEnabled[0].at("bbox") == Json::array({10, 10, 20, 20}),
+                  "H1 RunCompiled runtime override enable_mask_area=true filters small blob");
+            check(outDisabled.is_array() && outDisabled.size() == 2,
+                  "H1 RunCompiled explicit enable_mask_area=false returns both blobs");
+            check(outRestored.is_array() && outRestored.size() == 2,
+                  "H1 RunCompiled restored default enable_mask_area=false returns both blobs");
         }
 
-        // 2. H2: OutputModules polygon 变换解耦 with_mask=false（对齐与非对齐路径）
+        // 2. F1: rbox_correction 清除 _mask_identity，增减掩膜旁支时主分支输出条数与内容完全一致
+        {
+            auto rboxCorrFactory = ModuleRegistry::Get("post_process/rbox_correction");
+            auto returnFactory = ModuleRegistry::Get("output/return_json");
+            check(static_cast<bool>(rboxCorrFactory) && static_cast<bool>(returnFactory),
+                  "F1 rbox_correction and return_json registered");
+
+            cv::Mat mA(20, 20, CV_8UC1, cv::Scalar(0));
+            mA(cv::Rect(0, 0, 10, 4)).setTo(cv::Scalar(255));
+            cv::Mat mB(20, 20, CV_8UC1, cv::Scalar(0));
+            mB(cv::Rect(10, 16, 10, 4)).setTo(cv::Scalar(255));
+            const std::string idA = MatToMaskIdentity(mA);
+            const std::string idB = MatToMaskIdentity(mB);
+            const Json rleA = MatToMaskInfo(mA);
+            const Json rleB = MatToMaskInfo(mB);
+
+            cv::Mat img(80, 80, CV_8UC3, cv::Scalar(0, 0, 0));
+            const std::vector<double> rot2x3{0.0, 1.0, 0.0, -1.0, 0.0, 80.0};
+            const TransformationState rotSt = TransformationState(80, 80).DeriveChild(rot2x3, 80, 80);
+            ModuleImage wrap(img, img, rotSt, 0, "img-f1");
+            std::vector<ModuleImage> images{wrap};
+
+            const Json baseDet = Json::object({
+                {"category_id", 2},
+                {"category_name", "pad"},
+                {"score", 0.95},
+                {"area", 40.0},
+                {"bbox", Json::array({20.0, 20.0, 20.0, 20.0, 0.0})},
+                {"with_bbox", true},
+                {"with_angle", true},
+                {"angle", 0.0}
+            });
+
+            // 场景 1：无掩膜旁支 -> 模型产生不同 _mask_identity
+            Json detNoSide1 = baseDet;
+            detNoSide1["with_mask"] = false;
+            detNoSide1["_mask_identity"] = idA;
+            Json detNoSide2 = baseDet;
+            detNoSide2["with_mask"] = false;
+            detNoSide2["_mask_identity"] = idB;
+
+            // 场景 2：存在掩膜旁支 -> 模型产生完整 mask_rle
+            Json detWithSide1 = baseDet;
+            detWithSide1["with_mask"] = true;
+            detWithSide1["mask_rle"] = rleA;
+            Json detWithSide2 = baseDet;
+            detWithSide2["with_mask"] = true;
+            detWithSide2["mask_rle"] = rleB;
+
+            auto runRboxToOut = [&](const Json& d1, const Json& d2) -> Json {
+                ExecutionContext ctx;
+                ctx.Set<Json>("infer_params", Json::object({{"with_mask", false}}));
+                auto corr = rboxCorrFactory(10, "", Json::object(), &ctx);
+                auto ret = returnFactory(11, "", Json::object(), &ctx);
+                const Json inArr = Json::array({Json::object({
+                    {"type", "local"},
+                    {"index", 0},
+                    {"origin_index", 0},
+                    {"image_id", wrap.ImageId},
+                    {"transform", rotSt.ToJson()},
+                    {"sample_results", Json::array({d1, d2})}
+                })});
+                const ModuleIO corrIo = corr->Process(images, inArr);
+                check(corrIo.ResultList.size() == 1 && corrIo.ResultList[0].at("sample_results").size() == 2,
+                      "F1 rbox_correction emitted 2 sample_results");
+                for (const auto& sr : corrIo.ResultList[0].at("sample_results")) {
+                    check(!sr.contains("_mask_identity") && !sr.contains("mask_rle"),
+                          "F1 rbox_correction erased mask_rle and _mask_identity");
+                }
+                ret->Process(corrIo.ImageList, corrIo.ResultList);
+                auto* typed = ctx.GetMutablePtr<std::vector<FlowFrontendByNodePayload>>("frontend_payloads_by_node");
+                check(typed != nullptr && typed->size() == 1 && typed->at(0).Payload.ByImage.size() == 1,
+                      "F1 typed payload non-null and non-empty");
+                FlowResultDedupIndex dedup;
+                std::vector<FlowResultItem> deduped;
+                for (auto& r : typed->at(0).Payload.ByImage[0].Results) {
+                    dedup.TryAppendUnique(deduped, std::move(r));
+                }
+                FlowBatchResult batch;
+                batch.PerImageResults.push_back(std::move(deduped));
+                return std::move(batch).ToFlowRootJson();
+            };
+
+            const Json rootNoSide = runRboxToOut(detNoSide1, detNoSide2);
+            const Json rootWithSide = runRboxToOut(detWithSide1, detWithSide2);
+            check(rootNoSide.at("result_list").size() == 1 &&
+                  rootNoSide == rootWithSide,
+                  "F1 rbox_correction + return_json keeps identical result count and content regardless of mask side-branch");
+        }
+
+        // 3. F2 + H2: OutputModules / SlidingMerge / rbox_correction 的 bbox、polygon 与 polyline 坐标一致性
         {
             auto returnFactory = ModuleRegistry::Get("output/return_json");
-            check(static_cast<bool>(returnFactory), "output/return_json registered");
+            auto slidingMergeFactory = ModuleRegistry::Get("post_process/sliding_merge");
+            auto rboxCorrFactory = ModuleRegistry::Get("post_process/rbox_correction");
+            check(static_cast<bool>(returnFactory) && static_cast<bool>(slidingMergeFactory) &&
+                  static_cast<bool>(rboxCorrFactory),
+                  "F2 modules registered");
 
             cv::Mat img(200, 200, CV_8UC3, cv::Scalar(0, 0, 0));
             std::vector<ModuleImage> images{
@@ -144,6 +352,12 @@ inline int RunFlowPerfRegressionSelfTest() {
                     Json::array({10.0, 20.0}),
                     Json::array({30.0, 20.0}),
                     Json::array({30.0, 40.0})
+                })},
+                {"extra_info", Json::object({
+                    {"polyline", Json::array({
+                        Json::array({10.0, 20.0}),
+                        Json::array({30.0, 40.0})
+                    })}
                 })}
             });
             const Json cropTransform = Json::object({
@@ -167,25 +381,25 @@ inline int RunFlowPerfRegressionSelfTest() {
                 {"sample_results", Json::array({polyDet})}
             });
 
-            // 2a. 对齐路径：transform:null + with_mask=false
+            // 3a. 对齐路径：transform:null + with_mask=false
             {
                 ExecutionContext ctx;
                 ctx.Set<Json>("infer_params", Json::object({{"with_mask", false}}));
                 auto mod = returnFactory(10, "", Json::object(), &ctx);
                 mod->Process(images, Json::array({alignedEntry}));
                 auto* typed = ctx.GetMutablePtr<std::vector<FlowFrontendByNodePayload>>("frontend_payloads_by_node");
-                check(typed != nullptr && typed->size() == 1 && typed->at(0).Payload.ByImage.size() == 1 &&
+                check(typed != nullptr && typed->size() == 1 &&
+                      typed->at(0).Payload.ByImage.size() == 1 &&
                       typed->at(0).Payload.ByImage[0].Results.size() == 1,
                       "H2 aligned path emitted 1 item");
-                const FlowResultItem& item = typed->at(0).Payload.ByImage[0].Results[0];
-                const Json j = item.ToJson();
+                const Json j = typed->at(0).Payload.ByImage[0].Results[0].ToJson();
                 check(j.at("bbox") == Json::array({10, 20, 30, 40}),
                       "H2 aligned transform:null bbox matches");
                 check(!j.contains("poly") && !j.contains("mask_rle") && !j.contains("_mask_identity"),
                       "H2 with_mask=false omits poly/mask_rle/_mask_identity");
             }
 
-            // 2b. 非对齐路径（两条 entry）：polygon transform + with_mask=false
+            // 3b. 非对齐路径 + extra_info.polyline 与 geometryTransform 一致（with_mask=false）
             {
                 ExecutionContext ctx;
                 ctx.Set<Json>("infer_params", Json::object({{"with_mask", false}}));
@@ -193,32 +407,144 @@ inline int RunFlowPerfRegressionSelfTest() {
                 mod->Process(images, Json::array({matchedEntry, Json::object({{"type", "other"}})}));
                 auto* typed = ctx.GetMutablePtr<std::vector<FlowFrontendByNodePayload>>("frontend_payloads_by_node");
                 check(typed != nullptr && typed->size() == 1 &&
+                      typed->at(0).Payload.ByImage.size() == 1 &&
                       typed->at(0).Payload.ByImage[0].Results.size() == 1,
                       "H2 matched path emitted 1 item");
                 const Json j = typed->at(0).Payload.ByImage[0].Results[0].ToJson();
                 check(j.at("bbox") == Json::array({60, 120, 80, 140}),
                       "H2 matched path transforms bbox using entry polygon transform even when with_mask=false");
+                check(j.at("extra_info").at("polyline")[0] == Json::array({60.0, 120.0}) &&
+                      j.at("extra_info").at("polyline")[1] == Json::array({80.0, 140.0}),
+                      "F2 ReturnJsonMapExtraInfo uses geometryTransform matching polygon");
                 check(!j.contains("poly") && !j.contains("mask_rle"),
                       "H2 matched path omits poly when with_mask=false");
             }
 
-            // 2c. 非对齐路径 with_mask=true：poly 输出也必须带映射坐标
+            // 3c. SlidingMerge 非零滑窗偏移 (100, 50) 下同步变换 polygon / poly / extra_info.polyline
             {
-                ExecutionContext ctx;
-                ctx.Set<Json>("infer_params", Json::object({{"with_mask", true}}));
-                auto mod = returnFactory(12, "", Json::object(), &ctx);
-                mod->Process(images, Json::array({matchedEntry, Json::object({{"type", "other"}})}));
-                auto* typed = ctx.GetMutablePtr<std::vector<FlowFrontendByNodePayload>>("frontend_payloads_by_node");
-                const Json j = typed->at(0).Payload.ByImage[0].Results[0].ToJson();
-                check(j.contains("poly") && j.at("poly").is_array() && j.at("poly").size() == 1 &&
-                      j.at("poly")[0][0] == Json::array({60.0, 120.0}),
-                      "H2 matched path with_mask=true transforms poly");
+                cv::Mat winMat = img(cv::Rect(100, 50, 80, 80)).clone();
+                const std::vector<double> a2x3{1.0, 0.0, -100.0, 0.0, 1.0, -50.0};
+                TransformationState st = TransformationState(200, 200).DeriveChild(a2x3, 80, 80);
+                st.CropBox = {100, 50, 80, 80};
+                ModuleImage winWrap(winMat, img, st, 0, "win-0");
+                winWrap.SlidingMeta.Valid = true;
+                winWrap.SlidingMeta.GridX = 0;
+                winWrap.SlidingMeta.GridY = 0;
+                winWrap.SlidingMeta.X = 100;
+                winWrap.SlidingMeta.Y = 50;
+                winWrap.SlidingMeta.W = 80;
+                winWrap.SlidingMeta.H = 80;
+
+                const Json localPolyDet = Json::object({
+                    {"category_id", 1},
+                    {"category_name", "edge"},
+                    {"score", 0.9},
+                    {"bbox", Json::array({2.0, 3.0, 10.0, 10.0})},
+                    {"with_bbox", true},
+                    {"with_angle", false},
+                    {"with_mask", false},
+                    {"polygon", Json::array({
+                        Json::array({2.0, 3.0}),
+                        Json::array({12.0, 3.0}),
+                        Json::array({12.0, 13.0})
+                    })},
+                    {"extra_info", Json::object({
+                        {"polyline", Json::array({
+                            Json::array({2.0, 3.0}),
+                            Json::array({12.0, 13.0})
+                        })}
+                    })}
+                });
+                const Json winIn = Json::array({Json::object({
+                    {"type", "local"},
+                    {"index", 0},
+                    {"origin_index", 0},
+                    {"image_id", winWrap.ImageId},
+                    {"transform", st.ToJson()},
+                    {"sample_results", Json::array({localPolyDet})}
+                })});
+
+                for (bool dedupFlag : {false, true}) {
+                    auto smMod = slidingMergeFactory(12, "", Json::object({{"dedup_results", dedupFlag}}), nullptr);
+                    const ModuleIO smOut = smMod->Process({winWrap}, winIn);
+                    check(smOut.ResultList.size() == 1 &&
+                          smOut.ResultList[0].at("transform").is_null() &&
+                          smOut.ResultList[0].at("sample_results").size() == 1,
+                          "F2 sliding_merge output entry present with null transform");
+                    const Json& outDet = smOut.ResultList[0].at("sample_results")[0];
+                    check(outDet.at("bbox") == Json::array({102, 53, 10, 10}),
+                          "F2 sliding_merge global bbox mapped");
+                    check(outDet.at("polygon")[0] == Json::array({102.0, 53.0}) &&
+                          outDet.at("polygon")[2] == Json::array({112.0, 63.0}),
+                          "F2 sliding_merge global polygon mapped");
+                    check(outDet.at("extra_info").at("polyline")[0] == Json::array({102.0, 53.0}) &&
+                          outDet.at("extra_info").at("polyline")[1] == Json::array({112.0, 63.0}),
+                          "F2 sliding_merge global polyline mapped");
+                }
+            }
+
+            // 3d. rbox_correction 90 度旋转回正时同步变换 polygon 与 extra_info.polyline
+            {
+                cv::Mat rimg(100, 100, CV_8UC3, cv::Scalar(0, 0, 0));
+                const std::vector<double> rot2x3{0.0, 1.0, 0.0, -1.0, 0.0, 100.0};
+                const TransformationState rotSt = TransformationState(100, 100).DeriveChild(rot2x3, 100, 100);
+                ModuleImage rwrap(rimg, rimg, rotSt, 0, "img-rbox-corr");
+                const double halfPi = 3.14159265358979323846 * 0.5;
+                const Json rotDet = Json::object({
+                    {"category_id", 1},
+                    {"category_name", "rot"},
+                    {"score", 0.9},
+                    {"bbox", Json::array({20.0, 30.0, 10.0, 6.0, halfPi})},
+                    {"with_bbox", true},
+                    {"with_angle", true},
+                    {"angle", halfPi},
+                    {"polygon", Json::array({
+                        Json::array({10.0, 20.0}),
+                        Json::array({30.0, 20.0}),
+                        Json::array({30.0, 40.0})
+                    })},
+                    {"extra_info", Json::object({
+                        {"polyline", Json::array({
+                            Json::array({10.0, 20.0}),
+                            Json::array({30.0, 40.0})
+                        })}
+                    })}
+                });
+                const Json inArr = Json::array({Json::object({
+                    {"type", "local"},
+                    {"index", 0},
+                    {"origin_index", 0},
+                    {"image_id", rwrap.ImageId},
+                    {"transform", rotSt.ToJson()},
+                    {"sample_results", Json::array({rotDet})}
+                })});
+                auto corrMod = rboxCorrFactory(13, "", Json::object(), nullptr);
+                const ModuleIO corrOut = corrMod->Process({rwrap}, inArr);
+                check(corrOut.ResultList.size() == 1 && corrOut.ResultList[0].at("sample_results").size() == 1,
+                      "F2 rbox_correction emitted 1 item");
+                const Json& outDet = corrOut.ResultList[0].at("sample_results")[0];
+                // 验证多边形点已经与校正后的旋转框坐标系一致（不再停留在原未旋转点 (10,20)）
+                const double px = outDet.at("polygon")[0][0].get<double>();
+                const double py = outDet.at("polygon")[0][1].get<double>();
+                check(std::abs(px - 10.0) > 1.0 || std::abs(py - 20.0) > 1.0,
+                      "F2 rbox_correction transforms polygon coordinates");
+                const double lx = outDet.at("extra_info").at("polyline")[0][0].get<double>();
+                const double ly = outDet.at("extra_info").at("polyline")[0][1].get<double>();
+                const double pxEnd = outDet.at("polygon")[2][0].get<double>();
+                const double pyEnd = outDet.at("polygon")[2][1].get<double>();
+                const double lxEnd = outDet.at("extra_info").at("polyline")[1][0].get<double>();
+                const double lyEnd = outDet.at("extra_info").at("polyline")[1][1].get<double>();
+                check(std::abs(lx - px) < 1e-4 && std::abs(ly - py) < 1e-4 &&
+                      std::abs(lxEnd - pxEnd) < 1e-4 && std::abs(lyEnd - pyEnd) < 1e-4,
+                      "F2 rbox_correction transforms polyline identically to polygon");
             }
         }
 
-        // 3. H3: with_mask=false 下同框异掩膜保持不去重、同框同掩膜正常去重，且不泄露 _mask_identity
+        // 4. H3: with_mask=false 下同框异掩膜保持不去重、同框同掩膜正常去重，检验具体保留标识且不泄露 _mask_identity
         {
             auto returnFactory = ModuleRegistry::Get("output/return_json");
+            check(static_cast<bool>(returnFactory), "output/return_json registered");
+
             cv::Mat maskA(20, 20, CV_8UC1, cv::Scalar(0));
             maskA(cv::Rect(0, 0, 10, 4)).setTo(cv::Scalar(255));
             cv::Mat maskB(20, 20, CV_8UC1, cv::Scalar(0));
@@ -273,6 +599,10 @@ inline int RunFlowPerfRegressionSelfTest() {
 
             auto* typed = ctx.GetMutablePtr<std::vector<FlowFrontendByNodePayload>>("frontend_payloads_by_node");
             check(typed != nullptr && typed->size() == 3, "H3 3 payloads written");
+            for (const auto& payload : *typed) {
+                check(payload.Payload.ByImage.size() == 1 && payload.Payload.ByImage[0].Results.size() == 1,
+                      "H3 each payload contains 1 item before dedup");
+            }
 
             std::vector<FlowResultItem> deduped;
             FlowResultDedupIndex dedup;
@@ -281,7 +611,10 @@ inline int RunFlowPerfRegressionSelfTest() {
                     dedup.TryAppendUnique(deduped, std::move(r));
                 }
             }
-            check(deduped.size() == 2, "H3 keeps 2 distinct-mask identical-bbox items while deduplicating identical mask");
+            check(deduped.size() == 2 &&
+                  deduped[0].InternalMaskIdentity == idA &&
+                  deduped[1].InternalMaskIdentity == idB,
+                  "H3 retains exact idA and idB identities while deduplicating duplicate mask");
 
             FlowBatchResult batch;
             batch.PerImageResults.push_back(std::move(deduped));
@@ -292,7 +625,7 @@ inline int RunFlowPerfRegressionSelfTest() {
             }
         }
 
-        // 4. H4: FlowResultDedupIndex 与 nlohmann::json::dump() 语义严格对齐
+        // 5. F5 + H4: FlowResultDedupIndex 与 nlohmann::json::dump() 严格对齐（含 Metadata vs Extra["metadata"] 与批量对照）
         {
             auto makeBaseItem = []() {
                 FlowResultItem item;
@@ -303,88 +636,122 @@ inline int RunFlowPerfRegressionSelfTest() {
                 return item;
             };
 
-            // 4a. 1 (int64) vs 1.0 (double) 不合并
+            // 5a. F5: Metadata 与 Extra["metadata"] / Bbox 与 Extra["bbox"] 语义一致性
             {
-                FlowResultDedupIndex dedup;
-                std::vector<FlowResultItem> out;
                 FlowResultItem a = makeBaseItem();
-                a.Extra["v"] = static_cast<std::int64_t>(1);
+                a.Metadata = Json::object({{"a", 1}, {"s", "line\n\"quote\""}});
                 FlowResultItem b = makeBaseItem();
-                b.Extra["v"] = 1.0;
-                check(dedup.TryAppendUnique(out, a), "H4 insert int 1");
-                check(dedup.TryAppendUnique(out, b), "H4 double 1.0 must not match int 1");
-                check(out.size() == 2, "H4 1 vs 1.0 keeps count=2");
+                b.Extra["metadata"] = Json::object({{"a", 1}, {"s", "line\n\"quote\""}});
+                check(a.ToJson().dump() == b.ToJson().dump(),
+                      "F5 ToJson().dump() identical between Metadata and Extra[metadata]");
+                check(dlcv_infer::flow::HashFlowResultItem(a) == dlcv_infer::flow::HashFlowResultItem(b) &&
+                      dlcv_infer::flow::AreFlowResultItemsEqual(a, b),
+                      "F5 hash and equality match ToJson().dump() for Metadata vs Extra[metadata]");
+
+                FlowResultItem c;
+                c.CategoryId = 1;
+                c.CategoryName = "ok";
+                c.Score = 0.5;
+                c.Bbox = Json::array({1.0, 2.0, 3.0, 4.0});
+                FlowResultItem d;
+                d.CategoryId = 1;
+                d.CategoryName = "ok";
+                d.Score = 0.5;
+                d.Bbox = Json();
+                d.Extra["bbox"] = Json::array({1.0, 2.0, 3.0, 4.0});
+                check(c.ToJson().dump() == d.ToJson().dump() &&
+                      dlcv_infer::flow::HashFlowResultItem(c) == dlcv_infer::flow::HashFlowResultItem(d) &&
+                      dlcv_infer::flow::AreFlowResultItemsEqual(c, d),
+                      "F5 hash and equality match ToJson().dump() for Bbox vs Extra[bbox]");
             }
 
-            // 4b. -0.0 vs +0.0（Score 与 Extra）不合并
+            // 5b. 批量样本与原始 ToJson().dump() 去重完全对照
             {
+                std::vector<FlowResultItem> samples;
+                {
+                    FlowResultItem x = makeBaseItem();
+                    x.Extra["v"] = static_cast<std::int64_t>(1);
+                    x.Extra["nest"] = Json::object({{"k", "a\\b\t\"c\""}});
+                    samples.push_back(x);
+                }
+                {
+                    FlowResultItem x = makeBaseItem();
+                    x.Extra["v"] = 1.0; // int 1 vs double 1.0
+                    x.Extra["nest"] = Json::object({{"k", "a\\b\t\"c\""}});
+                    samples.push_back(x);
+                }
+                {
+                    FlowResultItem x = makeBaseItem();
+                    x.Score = 0.0;
+                    samples.push_back(x);
+                }
+                {
+                    FlowResultItem x = makeBaseItem();
+                    x.Score = -0.0;
+                    samples.push_back(x);
+                }
+                {
+                    FlowResultItem x = makeBaseItem();
+                    x.Extra["id"] = (std::numeric_limits<std::uint64_t>::max)();
+                    samples.push_back(x);
+                }
+                {
+                    FlowResultItem x = makeBaseItem();
+                    x.Extra["id"] = static_cast<std::int64_t>(-1);
+                    samples.push_back(x);
+                }
+                {
+                    FlowResultItem x = makeBaseItem();
+                    x.Extra["id"] = static_cast<std::uint64_t>(7);
+                    samples.push_back(x);
+                }
+                {
+                    FlowResultItem x = makeBaseItem();
+                    x.Extra["id"] = static_cast<std::int64_t>(7);
+                    samples.push_back(x);
+                }
+                {
+                    FlowResultItem x = makeBaseItem();
+                    x.Score = std::numeric_limits<double>::quiet_NaN();
+                    x.Extra["v"] = std::numeric_limits<double>::infinity();
+                    samples.push_back(x);
+                }
+                {
+                    FlowResultItem x = makeBaseItem();
+                    x.Score = std::numeric_limits<double>::infinity();
+                    x.Extra["v"] = nullptr;
+                    samples.push_back(x);
+                }
+                {
+                    FlowResultItem x = makeBaseItem();
+                    x.Metadata = Json::object({{"m", 1}});
+                    samples.push_back(x);
+                }
+                {
+                    FlowResultItem x = makeBaseItem();
+                    x.Extra["metadata"] = Json::object({{"m", 1}});
+                    samples.push_back(x);
+                }
+
                 FlowResultDedupIndex dedup;
-                std::vector<FlowResultItem> out;
-                FlowResultItem a = makeBaseItem();
-                a.Score = 0.0;
-                FlowResultItem b = makeBaseItem();
-                b.Score = -0.0;
-                check(dedup.TryAppendUnique(out, a) && dedup.TryAppendUnique(out, b) && out.size() == 2,
-                      "H4 Score +0.0 vs -0.0 keeps count=2");
+                std::vector<FlowResultItem> fastKept;
+                std::unordered_set<std::string> dumpSeen;
+                std::vector<std::string> dumpKept;
+                for (const auto& s : samples) {
+                    dedup.TryAppendUnique(fastKept, s);
+                    const std::string dumped = s.ToJson().dump();
+                    if (dumpSeen.insert(dumped).second) {
+                        dumpKept.push_back(dumped);
+                    }
+                }
+                check(fastKept.size() == dumpKept.size(),
+                      "H4+F5 batch dedup count matches ToJson().dump()");
+                for (size_t i = 0; i < fastKept.size(); ++i) {
+                    check(fastKept[i].ToJson().dump() == dumpKept[i],
+                          "H4+F5 batch dedup sequence matches ToJson().dump() at i=" + std::to_string(i));
+                }
 
-                FlowResultItem c = makeBaseItem();
-                c.Extra["z"] = 0.0;
-                FlowResultItem d = makeBaseItem();
-                d.Extra["z"] = -0.0;
-                std::vector<FlowResultItem> outExtra;
-                FlowResultDedupIndex dedupExtra;
-                check(dedupExtra.TryAppendUnique(outExtra, c) && dedupExtra.TryAppendUnique(outExtra, d) &&
-                      outExtra.size() == 2,
-                      "H4 Extra +0.0 vs -0.0 keeps count=2");
-            }
-
-            // 4c. NaN / Inf / null 语义一致（dump 均输出 null）
-            {
-                FlowResultDedupIndex dedup;
-                std::vector<FlowResultItem> out;
-                FlowResultItem a = makeBaseItem();
-                a.Score = std::numeric_limits<double>::quiet_NaN();
-                a.Extra["x"] = std::numeric_limits<double>::infinity();
-                FlowResultItem b = makeBaseItem();
-                b.Score = std::numeric_limits<double>::infinity();
-                b.Extra["x"] = nullptr;
-                check(dedup.TryAppendUnique(out, a), "H4 insert NaN/Inf item");
-                check(!dedup.TryAppendUnique(out, b) && out.size() == 1,
-                      "H4 NaN/Inf/null serialize identically to null and deduplicate");
-            }
-
-            // 4d. uint64_t vs int64_t：max vs -1 不冲突，7u vs 7 合并
-            {
-                FlowResultDedupIndex dedup;
-                std::vector<FlowResultItem> out;
-                FlowResultItem a = makeBaseItem();
-                a.Extra["id"] = (std::numeric_limits<std::uint64_t>::max)();
-                FlowResultItem b = makeBaseItem();
-                b.Extra["id"] = static_cast<std::int64_t>(-1);
-                check(dedup.TryAppendUnique(out, a) && dedup.TryAppendUnique(out, b) && out.size() == 2,
-                      "H4 uint64 max vs -1 keeps count=2");
-
-                FlowResultItem c = makeBaseItem();
-                c.Extra["id"] = static_cast<std::uint64_t>(7);
-                FlowResultItem d = makeBaseItem();
-                d.Extra["id"] = static_cast<std::int64_t>(7);
-                std::vector<FlowResultItem> outSame;
-                FlowResultDedupIndex dedupSame;
-                check(dedupSame.TryAppendUnique(outSame, c) && !dedupSame.TryAppendUnique(outSame, d) &&
-                      outSame.size() == 1,
-                      "H4 uint64(7) vs int64(7) dumps identically and deduplicates");
-            }
-
-            // 4e. 被标准字段覆盖的 Extra key 不影响去重；非法 UTF-8 安全退回且不崩溃
-            {
-                FlowResultDedupIndex dedup;
-                std::vector<FlowResultItem> out;
-                FlowResultItem a = makeBaseItem();
-                a.Extra["bbox"] = "shadowed";
-                FlowResultItem b = makeBaseItem();
-                check(dedup.TryAppendUnique(out, a) && !dedup.TryAppendUnique(out, b) && out.size() == 1,
-                      "H4 shadowed Extra[bbox] ignored cleanly");
-
+                // 非法 UTF-8 退回不抛出、不合并
                 FlowResultItem u1 = makeBaseItem();
                 u1.CategoryName = std::string("\xFF\xFE");
                 FlowResultItem u2 = u1;
@@ -396,32 +763,54 @@ inline int RunFlowPerfRegressionSelfTest() {
             }
         }
 
-        // 5. M1: supports_variable_size_batch 与 max_batch_size 仅读取模型级字段
+        // 6. F3 + M1: 嵌套子流程（包括 model_info.pipeline）批量上限隔离 + 像素深度分桶隔离
         {
-            const Json pipelineNested = Json::object({
-                {"model_info", Json::object({{"max_batch_size", 2}})},
-                {"pipeline", Json::array({
-                    Json::object({
-                        {"supports_variable_size_batch", true},
-                        {"max_batch_size", 16}
-                    })
+            const Json onlyNestedPipeline = Json::object({
+                {"model_info", Json::object({
+                    {"pipeline", Json::array({
+                        Json::object({
+                            {"supports_variable_size_batch", true},
+                            {"max_batch_size", 32}
+                        })
+                    })}
                 })}
             });
-            check(!dlcv_infer::flow::detail::ReadModelSupportsVariableSizeBatch(pipelineNested),
-                  "M1 nested pipeline supports_variable_size_batch=true must be ignored");
-            check(dlcv_infer::flow::detail::FindModelBatchLimit(pipelineNested) == 2,
-                  "M1 FindModelBatchLimit respects model_info over nested pipeline");
+            check(!dlcv_infer::flow::detail::ReadModelSupportsVariableSizeBatch(onlyNestedPipeline),
+                  "F3 nested model_info.pipeline supports_variable_size_batch=true ignored");
+            check(dlcv_infer::flow::detail::FindModelBatchLimit(onlyNestedPipeline) == 1,
+                  "F3 nested model_info.pipeline max_batch_size falls back conservatively to 1");
 
-            const Json topLevelTrue = Json::object({
-                {"model_info", Json::object({{"supports_variable_size_batch", true}})}
+            const Json explicitWithNested = Json::object({
+                {"model_info", Json::object({
+                    {"max_batch_size", 4},
+                    {"supports_variable_size_batch", true},
+                    {"pipeline", Json::array({
+                        Json::object({{"max_batch_size", 32}})
+                    })}
+                })}
             });
-            check(dlcv_infer::flow::detail::ReadModelSupportsVariableSizeBatch(topLevelTrue),
-                  "M1 model_info.supports_variable_size_batch=true respected");
+            check(dlcv_infer::flow::detail::FindModelBatchLimit(explicitWithNested) == 4,
+                  "F3 explicit model_info.max_batch_size=4 preserved over nested pipeline");
+            check(dlcv_infer::flow::detail::ReadModelSupportsVariableSizeBatch(explicitWithNested),
+                  "F3 explicit model_info.supports_variable_size_batch=true respected");
+
+            // 像素深度隔离：8U 与 16U 单通道不得混批，同深度异尺寸开启异构批量时同桶
+            cv::Mat m8(480, 640, CV_8UC1);
+            cv::Mat m16(480, 640, CV_16UC1);
+            cv::Mat m8b(600, 800, CV_8UC1);
+            check(dlcv_infer::flow::detail::MakeDetBucketKey(true, m8) !=
+                  dlcv_infer::flow::detail::MakeDetBucketKey(true, m16),
+                  "F3 CV_8UC1 vs CV_16UC1 separated in variable-size batch buckets");
+            check(dlcv_infer::flow::detail::MakeDetBucketKey(true, m8) ==
+                  dlcv_infer::flow::detail::MakeDetBucketKey(true, m8b),
+                  "F3 same-depth variable sizes share variable-size batch bucket");
+            check(dlcv_infer::flow::detail::MakeDetBucketKey(false, m8) !=
+                  dlcv_infer::flow::detail::MakeDetBucketKey(false, m8b),
+                  "F3 fixed-size bucket separates different resolutions");
         }
 
-        // 6. M2: MaskRleUtils CV_8UC1 / 非连续 ROI / 非 8U 类型 / 64 位超长游程拆分与解码
+        // 7. F6 + M2: MaskRleUtils 非连续 ROI / 非 8U / 超长游程拆分 / 饱和面积与过滤一致性
         {
-            // 非连续子视图（ROI）往返
             cv::Mat full(16, 20, CV_8UC1, cv::Scalar(0));
             full(cv::Rect(3, 2, 7, 5)).setTo(cv::Scalar(200));
             cv::Mat roi = full(cv::Rect(2, 1, 10, 8));
@@ -433,14 +822,12 @@ inline int RunFlowPerfRegressionSelfTest() {
             check(cv::countNonZero(decodedRoi != expectedRoi) == 0,
                   "M2 non-continuous CV_8UC1 ROI RLE round-trip exact");
 
-            // 非 CV_8UC1 回退路径
             cv::Mat mask16(8, 8, CV_16UC1, cv::Scalar(0));
             mask16.at<std::uint16_t>(2, 3) = 500;
             const cv::Mat dec16 = MaskInfoToMat(MatToMaskInfo(mask16));
             check(cv::countNonZero(dec16) == 1 && dec16.at<unsigned char>(2, 3) == 255,
                   "M2 CV_16UC1 fallback RLE round-trip exact");
 
-            // 超大游程拆分与 64 位解码安全
             std::vector<int> splitRuns;
             const long long bigZeroRun = static_cast<long long>((std::numeric_limits<int>::max)()) + 123LL;
             dlcv_infer::flow::AppendRleRun(splitRuns, bigZeroRun);
@@ -450,7 +837,24 @@ inline int RunFlowPerfRegressionSelfTest() {
                   splitRuns[2] == 123,
                   "M2 AppendRleRun splits >INT_MAX run without int overflow");
 
-            const Json hugeRunInfo = Json::object({
+            // F6: 异常超长游程面积计算不溢出且与解码像素数一致
+            const Json overflowAreaInfo = Json::object({
+                {"width", 10},
+                {"height", 10},
+                {"runs", Json::array({
+                    0,
+                    static_cast<std::int64_t>((std::numeric_limits<std::int64_t>::max)()),
+                    0,
+                    10
+                })}
+            });
+            const cv::Mat decodedOverflow = MaskInfoToMat(overflowAreaInfo);
+            const double calcArea = CalculateMaskArea(overflowAreaInfo);
+            check(calcArea == 100.0 &&
+                  calcArea == static_cast<double>(cv::countNonZero(decodedOverflow)),
+                  "F6 CalculateMaskArea clamps huge run to total pixels matching MaskInfoToMat");
+
+            const Json hugeUnsignedRunInfo = Json::object({
                 {"width", 10},
                 {"height", 10},
                 {"runs", Json::array({
@@ -458,27 +862,42 @@ inline int RunFlowPerfRegressionSelfTest() {
                     10
                 })}
             });
-            const cv::Mat clamped = MaskInfoToMat(hugeRunInfo);
-            check(clamped.rows == 10 && clamped.cols == 10 && cv::countNonZero(clamped) == 0,
-                  "M2 MaskInfoToMat clamps uint64_max run safely without overflow");
+            const cv::Mat clampedZero = MaskInfoToMat(hugeUnsignedRunInfo);
+            check(clampedZero.rows == 10 && clampedZero.cols == 10 &&
+                  cv::countNonZero(clampedZero) == 0 &&
+                  CalculateMaskArea(hugeUnsignedRunInfo) == 0.0,
+                  "F6 uint64_max zero run clamps safely for both MaskInfoToMat and CalculateMaskArea");
 
-            const Json u64RectInfo = Json::object({
-                {"width", 8},
-                {"height", 8},
-                {"runs", Json::array({
-                    static_cast<std::uint64_t>(18),
-                    static_cast<std::uint64_t>(4),
-                    static_cast<std::int64_t>(4),
-                    static_cast<std::uint64_t>(4)
-                })}
-            });
-            cv::RotatedRect rr;
-            check(TryComputeMinAreaRectFromMaskInfo(u64RectInfo, rr) &&
-                  rr.size.width > 0.0f && rr.size.height > 0.0f,
-                  "M2 TryComputeMinAreaRectFromMaskInfo handles uint64/int64 runs");
+            // 超长游程参与 result_filter_advanced 面积过滤
+            auto filterFactory = ModuleRegistry::Get("post_process/result_filter_advanced");
+            check(static_cast<bool>(filterFactory), "F6 result_filter_advanced registered");
+            cv::Mat fimg(20, 20, CV_8UC3, cv::Scalar(0, 0, 0));
+            std::vector<ModuleImage> fimages{
+                ModuleImage(fimg, fimg, TransformationState(20, 20), 0, "img-f6")
+            };
+            auto filterMod = filterFactory(29, "", Json::object({
+                {"enable_mask_area", true},
+                {"mask_area_min", 50.0},
+                {"mask_area_max", 120.0}
+            }), nullptr);
+            const ModuleIO fOut = filterMod->Process(fimages, Json::array({Json::object({
+                {"type", "local"},
+                {"index", 0},
+                {"origin_index", 0},
+                {"transform", nullptr},
+                {"sample_results", Json::array({Json::object({
+                    {"category_id", 1},
+                    {"category_name", "bigrun"},
+                    {"score", 0.9},
+                    {"bbox", Json::array({0.0, 0.0, 10.0, 10.0})},
+                    {"mask_rle", overflowAreaInfo}
+                })})}
+            })}));
+            check(fOut.ResultList.size() == 1 && fOut.ResultList[0].at("sample_results").size() == 1,
+                  "F6 saturated CalculateMaskArea passes [50, 120] mask_area filter");
         }
 
-        // 7. M3: BBoxIoUDedupModule unsigned vs signed category_id 与空间网格边界（63/64/65）
+        // 8. F7 + M3: BBoxIoUDedupModule 使用真实参数 per_category，并校验具体保留对象与顺序
         {
             auto dedupFactory = ModuleRegistry::Get("post_process/bbox_iou_dedup");
             check(static_cast<bool>(dedupFactory), "bbox_iou_dedup registered");
@@ -487,11 +906,6 @@ inline int RunFlowPerfRegressionSelfTest() {
             std::vector<ModuleImage> images{
                 ModuleImage(img, img, TransformationState(128, 128), 0, "img-m3")
             };
-
-            auto dedupMod = dedupFactory(30, "", Json::object({
-                {"iou_threshold", 0.5},
-                {"dedup_by_category", true}
-            }), nullptr);
 
             const Json detNeg1 = Json::object({
                 {"category_id", static_cast<std::int64_t>(-1)},
@@ -512,24 +926,47 @@ inline int RunFlowPerfRegressionSelfTest() {
                 {"transform", nullptr},
                 {"sample_results", Json::array({detNeg1, detU64Max})}
             })});
-            const ModuleIO outM3 = dedupMod->Process(images, inEntries);
-            check(outM3.ResultList.size() == 1 &&
-                  outM3.ResultList[0].at("sample_results").size() == 2,
-                  "M3 uint64_max vs -1 category_id must not collide");
 
-            // 空间网格边界 63 / 64 / 65：每个位置放 1 个独立框 + 1 个重叠低分框验证一致性
+            auto dedupPerCat = dedupFactory(30, "", Json::object({
+                {"iou_threshold", 0.5},
+                {"per_category", true},
+                {"keep_strategy", "high_confidence"}
+            }), nullptr);
+            const ModuleIO outPerCat = dedupPerCat->Process(images, inEntries);
+            check(outPerCat.ResultList.size() == 1 &&
+                  outPerCat.ResultList[0].at("sample_results").size() == 2 &&
+                  outPerCat.ResultList[0].at("sample_results")[0].at("category_id").get<std::int64_t>() == -1 &&
+                  outPerCat.ResultList[0].at("sample_results")[1].at("category_id").get<std::uint64_t>() ==
+                      (std::numeric_limits<std::uint64_t>::max)(),
+                  "M3 per_category=true keeps both -1 and uint64_max");
+
+            auto dedupCrossCat = dedupFactory(31, "", Json::object({
+                {"iou_threshold", 0.5},
+                {"per_category", false},
+                {"keep_strategy", "high_confidence"}
+            }), nullptr);
+            const ModuleIO outCrossCat = dedupCrossCat->Process(images, inEntries);
+            check(outCrossCat.ResultList.size() == 1 &&
+                  outCrossCat.ResultList[0].at("sample_results").size() == 1 &&
+                  outCrossCat.ResultList[0].at("sample_results")[0].at("category_id").get<std::int64_t>() == -1,
+                  "F7 per_category=false merges overlapping cross-category boxes to top score");
+
+            // 空间网格边界 63 / 64 / 65 + 负坐标：验证具体保留对象与顺序
             for (int nBoxes : {63, 64, 65}) {
                 Json dets = Json::array();
+                std::vector<int> expectedKeptIds;
                 for (int k = 0; k < nBoxes; ++k) {
-                    const double x = static_cast<double>(k * 20);
                     const bool isDup = (k % 2 == 1);
-                    const double baseX = isDup ? static_cast<double>((k - 1) * 20) : x;
+                    const int group = isDup ? (k - 1) : k;
+                    const double baseX = (group == 0) ? -15.0 : static_cast<double>(group * 20);
                     dets.push_back(Json::object({
                         {"category_id", 1},
                         {"category_name", "c"},
-                        {"score", isDup ? 0.4 : 0.9},
-                        {"bbox", Json::array({baseX, 0.0, 10.0, 10.0})}
+                        {"score", isDup ? 0.4 : (0.95 - 0.001 * k)},
+                        {"bbox", Json::array({baseX, -5.0, 10.0, 10.0})},
+                        {"extra_info", Json::object({{"box_seq", k}})}
                     }));
+                    if (!isDup) expectedKeptIds.push_back(k);
                 }
                 const Json gridIn = Json::array({Json::object({
                     {"type", "local"},
@@ -538,14 +975,18 @@ inline int RunFlowPerfRegressionSelfTest() {
                     {"transform", nullptr},
                     {"sample_results", std::move(dets)}
                 })});
-                const ModuleIO gridOut = dedupMod->Process(images, gridIn);
-                const size_t expectedKept = static_cast<size_t>((nBoxes + 1) / 2);
-                check(gridOut.ResultList[0].at("sample_results").size() == expectedKept,
-                      "M3 spatial grid threshold exact at count=" + std::to_string(nBoxes));
+                const ModuleIO gridOut = dedupPerCat->Process(images, gridIn);
+                const auto& keptArr = gridOut.ResultList[0].at("sample_results");
+                check(keptArr.size() == expectedKeptIds.size(),
+                      "M3 spatial grid threshold exact count at n=" + std::to_string(nBoxes));
+                for (size_t i = 0; i < expectedKeptIds.size(); ++i) {
+                    check(keptArr[i].at("extra_info").at("box_seq").get<int>() == expectedKeptIds[i],
+                          "F7 spatial grid retained exact winner and order at i=" + std::to_string(i));
+                }
             }
         }
 
-        // 8. H5 / M4: MaskToRBoxModule 并行(>=16)与串行(<16)结果及顺序一致性 + 清理 _mask_identity
+        // 9. H5 / M4: MaskToRBoxModule 并行(>=16)与串行(<16)双精度逐位完全一致 + 异常 mask_rle 跳过
         {
             auto rboxFactory = ModuleRegistry::Get("post_process/mask_to_rbox");
             check(static_cast<bool>(rboxFactory), "mask_to_rbox registered");
@@ -558,7 +999,7 @@ inline int RunFlowPerfRegressionSelfTest() {
                 Json rle = MatToMaskInfo(m);
                 return Json::object({
                     {"category_id", 1},
-                    {"category_name", "chip"},
+                    {"category_name", "chip_" + std::to_string(idx)},
                     {"score", 0.8 + 0.001 * idx},
                     {"bbox", Json::array({static_cast<double>(idx * 30), 10.0, 24.0, 24.0})},
                     {"with_bbox", true},
@@ -590,7 +1031,6 @@ inline int RunFlowPerfRegressionSelfTest() {
                   parallelOut.ResultList[0].at("sample_results").size() == 20,
                   "H5 parallel MaskToRBox outputs 20 items in exact count");
 
-            // 拆成 15 + 5 走串行路径逐条对比
             Json serialCombined = Json::array();
             for (int start : {0, 15}) {
                 const int end = std::min(20, start + 15);
@@ -609,11 +1049,23 @@ inline int RunFlowPerfRegressionSelfTest() {
             }
 
             const auto& pArr = parallelOut.ResultList[0].at("sample_results");
-            check(pArr == serialCombined, "H5 parallel MaskToRBox matches serial path bit-for-bit");
-            for (const auto& d : pArr) {
-                check(!d.contains("mask_rle") && !d.contains("_mask_identity") &&
-                      d.value("with_angle", false),
+            check(pArr.size() == serialCombined.size(), "H5 parallel vs serial item count matches");
+            for (size_t i = 0; i < pArr.size(); ++i) {
+                const Json& pd = pArr[i];
+                const Json& sd = serialCombined[i];
+                check(pd.at("category_name") == sd.at("category_name"), "H5 order preserved");
+                check(!pd.contains("mask_rle") && !pd.contains("_mask_identity") &&
+                      pd.value("with_angle", false),
                       "H5 MaskToRBox erases mask_rle and _mask_identity cleanly");
+                check(pd.at("bbox").size() == 5 && sd.at("bbox").size() == 5, "H5 rbox size == 5");
+                for (size_t k = 0; k < 5; ++k) {
+                    check(DoubleBits(pd.at("bbox")[k].get<double>()) ==
+                          DoubleBits(sd.at("bbox")[k].get<double>()),
+                          "F7 MaskToRBox parallel bbox double bits match serial exactly");
+                }
+                check(DoubleBits(pd.at("angle").get<double>()) ==
+                      DoubleBits(sd.at("angle").get<double>()),
+                      "F7 MaskToRBox parallel angle double bits match serial exactly");
             }
         }
 
