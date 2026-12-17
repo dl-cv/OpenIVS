@@ -580,6 +580,7 @@ namespace DlcvModules
                     continue;
                 }
 
+                bool entryModified = false;
                 var newDets = new JArray();
                 foreach (var dToken in dets)
                 {
@@ -600,6 +601,7 @@ namespace DlcvModules
                             var d2 = (JObject)d.DeepClone();
                             d2["category_name"] = newCat;
                             newDets.Add(d2);
+                            entryModified = true;
                         }
                         else
                         {
@@ -612,7 +614,18 @@ namespace DlcvModules
                     }
                 }
 
-                var entryNew = (JObject)entry.DeepClone();
+                if (!entryModified)
+                {
+                    outResults.Add(entry);
+                    continue;
+                }
+
+                var entryNew = new JObject();
+                foreach (var prop in entry.Properties())
+                {
+                    if (string.Equals(prop.Name, "sample_results", StringComparison.Ordinal)) continue;
+                    entryNew[prop.Name] = prop.Value.DeepClone();
+                }
                 entryNew["sample_results"] = newDets;
                 outResults.Add(entryNew);
             }

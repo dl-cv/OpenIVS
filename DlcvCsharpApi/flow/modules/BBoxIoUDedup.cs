@@ -175,32 +175,151 @@ namespace DlcvModules
                     return a.DetIndex.CompareTo(b.DetIndex);
                 });
 
-                var keptItems = new List<Candidate>();
-                foreach (var item in items)
+                var keptItems = new List<Candidate>(items.Count);
+                if (items.Count < 64)
                 {
-                    bool shouldDrop = false;
-                    for (int i = 0; i < keptItems.Count; i++)
+                    foreach (var item in items)
                     {
-                        if (IsCandidateOverlapExceeded(item, keptItems[i], threshold, metric))
+                        bool shouldDrop = false;
+                        for (int i = 0; i < keptItems.Count; i++)
                         {
-                            shouldDrop = true;
-                            break;
+                            if (IsCandidateOverlapExceeded(item, keptItems[i], threshold, metric))
+                            {
+                                shouldDrop = true;
+                                break;
+                            }
+                        }
+
+                        if (shouldDrop)
+                        {
+                            if (keepFlags.TryGetValue(item.EntryIndex, out List<bool> flags) &&
+                                item.DetIndex >= 0 &&
+                                item.DetIndex < flags.Count)
+                            {
+                                flags[item.DetIndex] = false;
+                            }
+                            removedCount++;
+                            continue;
+                        }
+
+                        keptItems.Add(item);
+                    }
+                }
+                else
+                {
+                    double sumW = 0.0;
+                    double sumH = 0.0;
+                    for (int i = 0; i < items.Count; i++)
+                    {
+                        var aabb = items[i].Aabb;
+                        sumW += Math.Max(1.0, aabb[2] - aabb[0]);
+                        sumH += Math.Max(1.0, aabb[3] - aabb[1]);
+                    }
+                    double cellSize = Math.Max(32.0, Math.Max(sumW / items.Count, sumH / items.Count) * 1.5);
+                    double invCell = 1.0 / cellSize;
+
+                    var grid = new Dictionary<long, List<int>>(items.Count * 2);
+                    var largeKept = new List<int>();
+                    var seenStamp = new int[items.Count];
+                    int stamp = 0;
+
+                    for (int ii = 0; ii < items.Count; ii++)
+                    {
+                        var item = items[ii];
+                        stamp++;
+                        bool shouldDrop = false;
+
+                        for (int li = 0; li < largeKept.Count; li++)
+                        {
+                            int kIdx = largeKept[li];
+                            seenStamp[kIdx] = stamp;
+                            if (IsCandidateOverlapExceeded(item, keptItems[kIdx], threshold, metric))
+                            {
+                                shouldDrop = true;
+                                break;
+                            }
+                        }
+
+                        int gx0 = (int)Math.Floor(item.Aabb[0] * invCell);
+                        int gy0 = (int)Math.Floor(item.Aabb[1] * invCell);
+                        int gx1 = (int)Math.Floor(item.Aabb[2] * invCell);
+                        int gy1 = (int)Math.Floor(item.Aabb[3] * invCell);
+                        long cellCount = (long)(gx1 - gx0 + 1) * (gy1 - gy0 + 1);
+
+                        if (!shouldDrop)
+                        {
+                            if (cellCount > 64)
+                            {
+                                for (int kIdx = 0; kIdx < keptItems.Count; kIdx++)
+                                {
+                                    if (seenStamp[kIdx] == stamp) continue;
+                                    if (IsCandidateOverlapExceeded(item, keptItems[kIdx], threshold, metric))
+                                    {
+                                        shouldDrop = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                for (int gy = gy0; gy <= gy1 && !shouldDrop; gy++)
+                                {
+                                    for (int gx = gx0; gx <= gx1; gx++)
+                                    {
+                                        long key = ((long)gx << 32) | (uint)gy;
+                                        if (!grid.TryGetValue(key, out List<int> bucket)) continue;
+                                        for (int bi = 0; bi < bucket.Count; bi++)
+                                        {
+                                            int kIdx = bucket[bi];
+                                            if (seenStamp[kIdx] == stamp) continue;
+                                            seenStamp[kIdx] = stamp;
+                                            if (IsCandidateOverlapExceeded(item, keptItems[kIdx], threshold, metric))
+                                            {
+                                                shouldDrop = true;
+                                                break;
+                                            }
+                                        }
+                                        if (shouldDrop) break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (shouldDrop)
+                        {
+                            if (keepFlags.TryGetValue(item.EntryIndex, out List<bool> flags) &&
+                                item.DetIndex >= 0 &&
+                                item.DetIndex < flags.Count)
+                            {
+                                flags[item.DetIndex] = false;
+                            }
+                            removedCount++;
+                            continue;
+                        }
+
+                        int newKIdx = keptItems.Count;
+                        keptItems.Add(item);
+                        if (cellCount > 64)
+                        {
+                            largeKept.Add(newKIdx);
+                        }
+                        else
+                        {
+                            for (int gy = gy0; gy <= gy1; gy++)
+                            {
+                                for (int gx = gx0; gx <= gx1; gx++)
+                                {
+                                    long key = ((long)gx << 32) | (uint)gy;
+                                    if (!grid.TryGetValue(key, out List<int> bucket))
+                                    {
+                                        bucket = new List<int>(4);
+                                        grid[key] = bucket;
+                                    }
+                                    bucket.Add(newKIdx);
+                                }
+                            }
                         }
                     }
-
-                    if (shouldDrop)
-                    {
-                        if (keepFlags.TryGetValue(item.EntryIndex, out List<bool> flags) &&
-                            item.DetIndex >= 0 &&
-                            item.DetIndex < flags.Count)
-                        {
-                            flags[item.DetIndex] = false;
-                        }
-                        removedCount++;
-                        continue;
-                    }
-
-                    keptItems.Add(item);
                 }
             }
 
@@ -245,7 +364,12 @@ namespace DlcvModules
                     continue;
                 }
 
-                var newEntry = (JObject)entry.DeepClone();
+                var newEntry = new JObject();
+                foreach (var prop in entry.Properties())
+                {
+                    if (string.Equals(prop.Name, "sample_results", StringComparison.Ordinal)) continue;
+                    newEntry[prop.Name] = prop.Value.DeepClone();
+                }
                 newEntry["sample_results"] = newDets;
                 outResults.Add(newEntry);
             }
@@ -271,9 +395,24 @@ namespace DlcvModules
             var groups = new Dictionary<int, string>();
             if (images == null) return groups;
 
+            var byMatPtr = new Dictionary<IntPtr, string>();
             for (int i = 0; i < images.Count; i++)
             {
-                string fingerprint = ImageFingerprint(images[i]);
+                var img = images[i];
+                if (img == null) continue;
+                Mat mat = img.OriginalImage;
+                if (mat == null || mat.Empty()) mat = img.ImageObject;
+                if (mat == null || mat.Empty()) continue;
+
+                IntPtr ptr = mat.CvPtr;
+                if (!byMatPtr.TryGetValue(ptr, out string fingerprint))
+                {
+                    fingerprint = ImageFingerprint(img);
+                    if (!string.IsNullOrEmpty(fingerprint))
+                    {
+                        byMatPtr[ptr] = fingerprint;
+                    }
+                }
                 if (!string.IsNullOrEmpty(fingerprint))
                 {
                     groups[i] = fingerprint;

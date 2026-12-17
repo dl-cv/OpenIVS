@@ -2,6 +2,8 @@
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.Threading;
+using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using OpenCvSharp;
 
@@ -676,6 +678,8 @@ namespace DlcvModules
 					}
 				}
 
+				var precomputedLocalGeoms = minRect ? PrecomputeMinAreaLocalGeometries(rootsInOrder, rootToMembers, windowDets) : null;
+
 				void AppendMinAreaGroup(List<Tuple<int, int>> members, Mat kernel)
 				{
 					Tuple<int, int> bestUid = null;
@@ -691,7 +695,45 @@ namespace DlcvModules
 					{
 						var d = windowDets[uid.Item1][uid.Item2];
 						var wrap = wrappers[uid.Item1];
-						var geomM = ExtractGlobalMinAreaGeometry(d, wrap, getT(wrap), winPolys[uid.Item1][uid.Item2], kernel);
+						var tCur = getT(wrap);
+						MinAreaDetGeometry geomM = null;
+						long key = ((long)uid.Item1 << 32) | (uint)uid.Item2;
+						if (precomputedLocalGeoms != null && precomputedLocalGeoms.TryGetValue(key, out MinAreaDetGeometry localGeom) && localGeom != null)
+						{
+							if (IsPureTranslationMatrix(tCur))
+							{
+								double tx = (tCur != null && tCur.Length >= 6) ? tCur[2] : 0.0;
+								double ty = (tCur != null && tCur.Length >= 6) ? tCur[5] : 0.0;
+								var rbLocal = localGeom.Rbox;
+								Point2f[] hullGlobal = null;
+								if (localGeom.Hull != null && localGeom.Hull.Length > 0)
+								{
+									hullGlobal = new Point2f[localGeom.Hull.Length];
+									for (int hi = 0; hi < localGeom.Hull.Length; hi++)
+									{
+										hullGlobal[hi] = new Point2f((float)(localGeom.Hull[hi].X + tx), (float)(localGeom.Hull[hi].Y + ty));
+									}
+								}
+								geomM = new MinAreaDetGeometry
+								{
+									Rbox = new double[] { rbLocal[0] + tx, rbLocal[1] + ty, rbLocal[2], rbLocal[3], rbLocal[4] },
+									Hull = hullGlobal,
+								};
+							}
+							else
+							{
+								var pts = TransformPoints(tCur, localGeom.Hull);
+								var rbox = FitRBoxFromPoints(pts);
+								if (rbox != null)
+								{
+									geomM = new MinAreaDetGeometry { Rbox = rbox, Hull = pts };
+								}
+							}
+						}
+						else
+						{
+							geomM = ExtractGlobalMinAreaGeometry(d, wrap, tCur, winPolys[uid.Item1][uid.Item2], kernel);
+						}
 						if (geomM == null || geomM.Rbox == null) continue;
 						var rb = geomM.Rbox;
 						if (geomM.Hull != null && geomM.Hull.Length > 0)
@@ -2243,12 +2285,116 @@ namespace DlcvModules
 			return Cv2.BoxPoints(rect);
 		}
 
+		private sealed class MinAreaGeomTask
+		{
+			public long Key;
+			public int Width;
+			public int Height;
+			public int[] Runs;
+			public double Bx;
+			public double By;
+			public double Bw;
+			public double Bh;
+			public MinAreaDetGeometry Result;
+		}
+
+		private static readonly ThreadLocal<Mat> _slidingKernel2x2 = new ThreadLocal<Mat>(
+			() => Cv2.GetStructuringElement(MorphShapes.Ellipse, new Size(2, 2)), trackAllValues: false);
+
+		private static Dictionary<long, MinAreaDetGeometry> PrecomputeMinAreaLocalGeometries(
+			List<Tuple<int, int>> rootsInOrder,
+			Dictionary<Tuple<int, int>, List<Tuple<int, int>>> rootToMembers,
+			Dictionary<int, List<JObject>> windowDets)
+		{
+			var tasks = new List<MinAreaGeomTask>(rootsInOrder.Count);
+			var seenKeys = new HashSet<long>();
+			for (int ri = 0; ri < rootsInOrder.Count; ri++)
+			{
+				var members = rootToMembers[rootsInOrder[ri]];
+				for (int mi = 0; mi < members.Count; mi++)
+				{
+					var uid = members[mi];
+					long key = ((long)uid.Item1 << 32) | (uint)uid.Item2;
+					if (!seenKeys.Add(key)) continue;
+					var det = windowDets[uid.Item1][uid.Item2];
+					if (det == null) continue;
+					if (!TryGetLocalBboxXywh(det, out double bx, out double by, out double bwVal, out double bhVal)) continue;
+					var maskRle = det["mask_rle"];
+					if (maskRle == null || maskRle.Type == JTokenType.Null) continue;
+					if (!MaskRleUtils.TryGetMaskRuns(maskRle, out int mw, out int mh, out int[] runs)) continue;
+					tasks.Add(new MinAreaGeomTask
+					{
+						Key = key,
+						Width = mw,
+						Height = mh,
+						Runs = runs,
+						Bx = bx,
+						By = by,
+						Bw = bwVal,
+						Bh = bhVal
+					});
+				}
+			}
+
+			if (tasks.Count == 0) return null;
+
+			if (tasks.Count >= 16)
+			{
+				Parallel.For(0, tasks.Count, ti =>
+				{
+					var t = tasks[ti];
+					using (var srcMask = MaskRleUtils.MaskRunsToMat(t.Width, t.Height, t.Runs))
+					{
+						t.Result = ExtractLocalMinAreaGeometryFromMat(srcMask, t.Bx, t.By, t.Bw, t.Bh, _slidingKernel2x2.Value);
+					}
+				});
+			}
+			else
+			{
+				var k2 = _slidingKernel2x2.Value;
+				for (int ti = 0; ti < tasks.Count; ti++)
+				{
+					var t = tasks[ti];
+					using (var srcMask = MaskRleUtils.MaskRunsToMat(t.Width, t.Height, t.Runs))
+					{
+						t.Result = ExtractLocalMinAreaGeometryFromMat(srcMask, t.Bx, t.By, t.Bw, t.Bh, k2);
+					}
+				}
+			}
+
+			var map = new Dictionary<long, MinAreaDetGeometry>(tasks.Count);
+			for (int ti = 0; ti < tasks.Count; ti++)
+			{
+				if (tasks[ti].Result != null) map[tasks[ti].Key] = tasks[ti].Result;
+			}
+			return map;
+		}
+
 		private static MinAreaDetGeometry ExtractLocalMinAreaGeometry(JObject det, Mat sharedKernel2x2)
 		{
 			if (!TryGetLocalBboxXywh(det, out double bx, out double by, out double bwVal, out double bhVal)) return null;
 
 			Mat srcMask = DecodeDetMaskMat(det);
 			if (srcMask == null) return null;
+			try
+			{
+				return ExtractLocalMinAreaGeometryFromMat(srcMask, bx, by, bwVal, bhVal, sharedKernel2x2);
+			}
+			finally
+			{
+				srcMask.Dispose();
+			}
+		}
+
+		private static MinAreaDetGeometry ExtractLocalMinAreaGeometryFromMat(
+			Mat srcMask,
+			double bx,
+			double by,
+			double bwVal,
+			double bhVal,
+			Mat sharedKernel2x2)
+		{
+			if (srcMask == null || srcMask.Empty()) return null;
 
 			Mat ownedKernel = null;
 			try
@@ -2407,7 +2553,6 @@ namespace DlcvModules
 			finally
 			{
 				if (ownedKernel != null) ownedKernel.Dispose();
-				srcMask.Dispose();
 			}
 		}
 

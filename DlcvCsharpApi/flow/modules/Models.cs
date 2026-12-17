@@ -23,6 +23,19 @@ namespace DlcvModules
 		protected JObject _modelInfo;
 		protected JArray _maxShape;
 		protected int _maxBatchSize = 0;
+		private bool _supportsVariableSizeBatch = false;
+		private bool _variableSizeBatchChecked = false;
+		internal sealed class ClsRescalePadSpec
+		{
+			public int MinW;
+			public int MinH;
+			public int MaxW;
+			public int MaxH;
+			public int SizeDivisor;
+			public double PadValue;
+		}
+		internal ClsRescalePadSpec _clsRescalePadSpec;
+		private bool _clsRescalePadChecked = false;
 		private bool _hasDownstreamMaskPolicy = false;
 		private bool _downstreamNeedsMaskAlways = true;
 		private bool _downstreamReachesOutput = true;
@@ -234,6 +247,126 @@ namespace DlcvModules
 			{
 				try { _maxBatchSize = _model.GetMaxBatchSize(); } catch { _maxBatchSize = 1; }
 			}
+			if (!_variableSizeBatchChecked || (!_clsRescalePadChecked && this is ClsModel))
+			{
+				try
+				{
+					if (_modelInfo == null)
+					{
+						_modelInfo = _model.GetCachedModelInfo() ?? _model.GetModelInfo();
+					}
+					if (!_variableSizeBatchChecked)
+					{
+						_variableSizeBatchChecked = true;
+						_supportsVariableSizeBatch = _modelInfo != null
+							&& (_modelInfo.Value<bool?>("supports_variable_size_batch") ?? false);
+					}
+					if (!_clsRescalePadChecked && this is ClsModel)
+					{
+						_clsRescalePadChecked = true;
+						_clsRescalePadSpec = ParseClsRescalePadSpec(_modelInfo);
+					}
+				}
+				catch
+				{
+					_variableSizeBatchChecked = true;
+					_supportsVariableSizeBatch = false;
+					if (this is ClsModel)
+					{
+						_clsRescalePadChecked = true;
+						_clsRescalePadSpec = null;
+					}
+				}
+			}
+		}
+
+		protected bool SupportsVariableSizeBatch()
+		{
+			return _supportsVariableSizeBatch;
+		}
+
+		private static ClsRescalePadSpec ParseClsRescalePadSpec(JObject modelInfo)
+		{
+			var pipeline = modelInfo != null ? modelInfo["pipeline"] as JArray : null;
+			if (pipeline == null || pipeline.Count == 0) return null;
+
+			bool foundRescale = false;
+			bool foundPadding = false;
+			int minW = 0, minH = 0, maxW = 0, maxH = 0;
+			int sizeDivisor = 0;
+			double padValue = 0.0;
+
+			foreach (var stepTok in pipeline)
+			{
+				var step = stepTok as JObject;
+				if (step == null) continue;
+				string type = (step.Value<string>("type") ?? string.Empty).Trim();
+				if (type == "LoadImageFromFile" || type == "ImagePreprocess" ||
+					type == "Normalize" || type == "NormalizeMean" ||
+					type == "ToNHWCHalf" || type == "ImageToTensor" ||
+					type == "Collect" || type == "DefaultFormatBundle" ||
+					type == "PackInputs")
+				{
+					continue;
+				}
+
+				if (type == "Rescale" || type == "mmdet.Rescale")
+				{
+					if (foundRescale) return null;
+					bool keepRatio = step.Value<bool?>("keep_ratio") ?? true;
+					double scaleFactor = step.Value<double?>("scale_factor") ?? 1.0;
+					if (!keepRatio || Math.Abs(scaleFactor - 1.0) > 1e-6) return null;
+					if (!TryReadSizePair(step["min_size"], out minW, out minH)) return null;
+					if (!TryReadSizePair(step["max_size"], out maxW, out maxH)) return null;
+					foundRescale = true;
+					continue;
+				}
+
+				if (type == "Padding" || type == "Pad")
+				{
+					if (foundPadding) return null;
+					sizeDivisor = step.Value<int?>("size_divisor") ?? 0;
+					padValue = step.Value<double?>("pad_value") ?? 0.0;
+					if (sizeDivisor <= 1) return null;
+					foundPadding = true;
+					continue;
+				}
+
+				return null;
+			}
+
+			if (!foundRescale || !foundPadding || minW <= 0 || minH <= 0 || maxW < minW || maxH < minH)
+			{
+				return null;
+			}
+
+			return new ClsRescalePadSpec
+			{
+				MinW = minW,
+				MinH = minH,
+				MaxW = maxW,
+				MaxH = maxH,
+				SizeDivisor = sizeDivisor,
+				PadValue = padValue
+			};
+		}
+
+		private static bool TryReadSizePair(JToken tok, out int w, out int h)
+		{
+			w = 0; h = 0;
+			if (tok == null) return false;
+			if (tok.Type == JTokenType.Integer || tok.Type == JTokenType.Float)
+			{
+				w = h = tok.Value<int>();
+				return w > 0;
+			}
+			if (tok is JArray arr && arr.Count >= 1)
+			{
+				w = arr[0].Value<int>();
+				h = arr.Count >= 2 ? arr[1].Value<int>() : w;
+				return w > 0 && h > 0;
+			}
+			return false;
 		}
 
 		protected static JArray CloneResultList(JArray resultList)
@@ -388,7 +521,9 @@ namespace DlcvModules
 					int h = Math.Max(0, rgbMat.Height);
 					int w = Math.Max(0, rgbMat.Width);
 					int c = Math.Max(1, rgbMat.Channels());
-					string key = h.ToString() + "x" + w.ToString() + "x" + c.ToString();
+					string key = SupportsVariableSizeBatch()
+						? "var_" + c.ToString()
+						: h.ToString() + "x" + w.ToString() + "x" + c.ToString();
 					if (!buckets.ContainsKey(key))
 					{
 						buckets[key] = new List<int>();
@@ -680,93 +815,160 @@ namespace DlcvModules
 				sourceImages,
 				_useAffineImg,
 				out sourceByInferImage);
-			var baseIo = base.Process(inferImages, resultList);
-			var imagesOut = baseIo != null ? (baseIo.ImageList ?? new List<ModuleImage>()) : new List<ModuleImage>();
-			var resultsOut = baseIo != null ? (baseIo.ResultList ?? new JArray()) : new JArray();
-
-			if (sourceByInferImage != null)
+			LoadModel();
+			var paddedMatsToDispose = new List<Mat>();
+			try
 			{
-				for (int i = 0; i < imagesOut.Count; i++)
+				var spec = _clsRescalePadSpec;
+				if (spec != null && ResolveEffectiveBatchLimit() > 1 && inferImages.Count > 1 && !SupportsVariableSizeBatch())
 				{
-					ModuleImage sourceImage;
-					if (imagesOut[i] != null && sourceByInferImage.TryGetValue(imagesOut[i], out sourceImage))
+					if (sourceByInferImage == null)
 					{
-						imagesOut[i] = sourceImage;
+						sourceByInferImage = new Dictionary<ModuleImage, ModuleImage>();
+					}
+					for (int i = 0; i < inferImages.Count; i++)
+					{
+						var curWrap = inferImages[i];
+						var mat = curWrap != null ? curWrap.ImageObject : null;
+						if (mat == null || mat.Empty()) continue;
+
+						int w = mat.Width;
+						int h = mat.Height;
+						if (w < spec.MinW || h < spec.MinH || w > spec.MaxW || h > spec.MaxH) continue;
+
+						int targetW = ((w + spec.SizeDivisor - 1) / spec.SizeDivisor) * spec.SizeDivisor;
+						int targetH = ((h + spec.SizeDivisor - 1) / spec.SizeDivisor) * spec.SizeDivisor;
+						if (targetW > spec.MaxW || targetH > spec.MaxH || (targetW == w && targetH == h)) continue;
+
+						var padded = new Mat();
+						Cv2.CopyMakeBorder(
+							mat,
+							padded,
+							0,
+							targetH - h,
+							0,
+							targetW - w,
+							BorderTypes.Constant,
+							Scalar.All(spec.PadValue));
+						paddedMatsToDispose.Add(padded);
+
+						ModuleImage origSource = sourceByInferImage.TryGetValue(curWrap, out ModuleImage mappedOrig)
+							? mappedOrig
+							: curWrap;
+
+						var paddedWrap = new ModuleImage(
+							padded,
+							curWrap.OriginalImage,
+							curWrap.TransformState,
+							curWrap.OriginalIndex,
+							imageId: curWrap.ImageId,
+							parentImageId: curWrap.ParentImageId,
+							targetId: curWrap.TargetId)
+						{
+							AffineImage = curWrap.AffineImage,
+							UniqueId = curWrap.UniqueId,
+							SlidingMeta = curWrap.SlidingMeta
+						};
+						inferImages[i] = paddedWrap;
+						sourceByInferImage[paddedWrap] = origSource;
 					}
 				}
-			}
-			int topK = _topK;
 
-			int n = Math.Min(resultsOut.Count, imagesOut.Count);
-			for (int i = 0; i < n; i++)
-			{
-				var entry = resultsOut[i] as JObject;
-				if (entry == null) continue;
-				var samples = entry["sample_results"] as JArray;
-				if (samples == null) continue;
-				KeepTopKByScore(samples, topK);
+				var baseIo = base.Process(inferImages, resultList);
+				var imagesOut = baseIo != null ? (baseIo.ImageList ?? new List<ModuleImage>()) : new List<ModuleImage>();
+				var resultsOut = baseIo != null ? (baseIo.ResultList ?? new JArray()) : new JArray();
 
-				var imgMat = imagesOut[i] != null ? imagesOut[i].ImageObject : null;
-				int iw = imgMat != null ? Math.Max(1, imgMat.Width) : 1;
-				int ih = imgMat != null ? Math.Max(1, imgMat.Height) : 1;
-
-				foreach (var s in samples)
+				if (sourceByInferImage != null)
 				{
-					var so = s as JObject;
-					if (so == null) continue;
-
-					var bboxArr = so["bbox"] as JArray;
-					bool withBbox = so.Value<bool?>("with_bbox") ?? false;
-					bool validDims = false;
-					if (bboxArr != null && bboxArr.Count >= 4)
+					for (int i = 0; i < imagesOut.Count; i++)
 					{
-						try
+						ModuleImage sourceImage;
+						if (imagesOut[i] != null && sourceByInferImage.TryGetValue(imagesOut[i], out sourceImage))
 						{
-							double bw = bboxArr[2].Value<double>();
-							double bh = bboxArr[3].Value<double>();
-							validDims = (bw > 0.0 && bh > 0.0);
+							imagesOut[i] = sourceImage;
 						}
-						catch { validDims = false; }
-					}
-					if (!withBbox || !validDims)
-					{
-						so["bbox"] = new JArray(0, 0, iw, ih);
-						so["with_bbox"] = true;
-						so["with_angle"] = false;
-						so["angle"] = -100.0;
 					}
 				}
-			}
+				int topK = _topK;
 
-			if (resultList != null && resultList.Count > 0)
-			{
-				var clsLookup = LookupResults(resultsOut, imagesOut, allowParent: true);
-				var overlaidResults = new JArray();
-				foreach (var token in resultList)
+				int n = Math.Min(resultsOut.Count, imagesOut.Count);
+				for (int i = 0; i < n; i++)
 				{
-					var sourceEntry = token as JObject;
-					var overlaidEntry = sourceEntry != null ? (JObject)sourceEntry.DeepClone() : null;
-					string categoryName = (overlaidEntry != null && FlowIndex.IsLocalEntry(sourceEntry))
-						? clsLookup.Top1Label(sourceEntry, imagesOut)
-						: null;
-					if (overlaidEntry != null && categoryName != null)
+					var entry = resultsOut[i] as JObject;
+					if (entry == null) continue;
+					var samples = entry["sample_results"] as JArray;
+					if (samples == null) continue;
+					KeepTopKByScore(samples, topK);
+
+					var imgMat = imagesOut[i] != null ? imagesOut[i].ImageObject : null;
+					int iw = imgMat != null ? Math.Max(1, imgMat.Width) : 1;
+					int ih = imgMat != null ? Math.Max(1, imgMat.Height) : 1;
+
+					foreach (var s in samples)
 					{
-						var samples = overlaidEntry["sample_results"] as JArray;
-						if (samples != null)
+						var so = s as JObject;
+						if (so == null) continue;
+
+						var bboxArr = so["bbox"] as JArray;
+						bool withBbox = so.Value<bool?>("with_bbox") ?? false;
+						bool validDims = false;
+						if (bboxArr != null && bboxArr.Count >= 4)
 						{
-							foreach (var sample in samples)
+							try
 							{
-								var sampleObject = sample as JObject;
-								if (sampleObject != null) sampleObject["category_name"] = categoryName;
+								double bw = bboxArr[2].Value<double>();
+								double bh = bboxArr[3].Value<double>();
+								validDims = (bw > 0.0 && bh > 0.0);
+							}
+							catch { validDims = false; }
+						}
+						if (!withBbox || !validDims)
+						{
+							so["bbox"] = new JArray(0, 0, iw, ih);
+							so["with_bbox"] = true;
+							so["with_angle"] = false;
+							so["angle"] = -100.0;
+						}
+					}
+				}
+
+				if (resultList != null && resultList.Count > 0)
+				{
+					var clsLookup = LookupResults(resultsOut, imagesOut, allowParent: true);
+					var overlaidResults = new JArray();
+					foreach (var token in resultList)
+					{
+						var sourceEntry = token as JObject;
+						var overlaidEntry = sourceEntry != null ? (JObject)sourceEntry.DeepClone() : null;
+						string categoryName = (overlaidEntry != null && FlowIndex.IsLocalEntry(sourceEntry))
+							? clsLookup.Top1Label(sourceEntry, imagesOut)
+							: null;
+						if (overlaidEntry != null && categoryName != null)
+						{
+							var samples = overlaidEntry["sample_results"] as JArray;
+							if (samples != null)
+							{
+								foreach (var sample in samples)
+								{
+									var sampleObject = sample as JObject;
+									if (sampleObject != null) sampleObject["category_name"] = categoryName;
+								}
 							}
 						}
+						overlaidResults.Add(overlaidEntry != null ? (JToken)overlaidEntry : token.DeepClone());
 					}
-					overlaidResults.Add(overlaidEntry != null ? (JToken)overlaidEntry : token.DeepClone());
+					return new ModuleIO(imagesOut, overlaidResults);
 				}
-				return new ModuleIO(imagesOut, overlaidResults);
-			}
 
-			return new ModuleIO(imagesOut, resultsOut);
+				return new ModuleIO(imagesOut, resultsOut);
+			}
+			finally
+			{
+				for (int i = 0; i < paddedMatsToDispose.Count; i++)
+				{
+					try { paddedMatsToDispose[i].Dispose(); } catch { }
+				}
+			}
 		}
 
 		private static List<ModuleImage> PrepareInferenceImages(
