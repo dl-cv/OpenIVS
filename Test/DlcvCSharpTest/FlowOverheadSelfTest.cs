@@ -726,21 +726,22 @@ namespace DlcvCSharpTest
                 root["result_list"][0]["_mask_id"] = 42;
                 var converted = graph.ConvertFlowResultsToCSharp((JArray)root["result_list"], false, root);
                 var field = typeof(Utils.CSharpResult).GetField("_json", BindingFlags.NonPublic | BindingFlags.Instance);
-                Check(field.GetValue(converted) is Lazy<string>, "deferred root");
+                var lazyObj = (Lazy<string>)field.GetValue(converted);
                 var copy = converted;
-                var set = new HashSet<Utils.CSharpResult> { converted };
                 var expected = root.ToString(Formatting.None);
-                Check(root["result_list"][0]["_mask_id"] == null && (int)root["extra_info"]["items"][0]["_mask_id"] == 13, "conversion boundary");
-                Check(converted.Equals(copy) && converted.GetHashCode() == copy.GetHashCode(), "value before");
+                Check(!lazyObj.IsValueCreated && root["result_list"][0]["_mask_id"] == null && (int)root["extra_info"]["items"][0]["_mask_id"] == 13, "conversion boundary");
                 var parallel = System.Threading.Tasks.Task.WhenAll(Enumerable.Range(0, 8).Select(_ => System.Threading.Tasks.Task.Run(() => converted.JsonText))).GetAwaiter().GetResult();
-                Check(parallel.All(t => t == expected) && converted.Equals(copy) && set.Contains(converted) && converted.Equals(new Utils.CSharpResult(converted.SampleResults, expected)), "value after");
-                copy.JsonText = "override";
-                Check(converted.JsonText == expected && copy.JsonText == "override", "setter isolation");
-                copy.JsonText = null;
-                Check(converted.JsonText == expected && copy.JsonText == null, "clear isolation");
+                var set = new HashSet<Utils.CSharpResult> { converted };
+                Check(parallel.All(t => t == expected) && converted.Equals(copy) && set.Contains(converted) && converted.Equals(new Utils.CSharpResult(converted.SampleResults, expected)), "value");
+                copy.JsonText = "override"; Check(converted.JsonText == expected && copy.JsonText == "override", "setter isolation");
+                copy.JsonText = null; Check(converted.JsonText == expected && copy.JsonText == null, "clear isolation");
+                var eqA = new CustomSampleList(converted.SampleResults); var eqB = new CustomSampleList(converted.SampleResults);
+                Check(new Utils.CSharpResult(eqA, "x").Equals(new Utils.CSharpResult(eqB, "x")), "derived list equals");
                 converted.SampleResults[0].Results[0].Mask?.Dispose();
             }
         }
+
+        private sealed class CustomSampleList : List<Utils.CSharpSampleResult> { internal CustomSampleList(IEnumerable<Utils.CSharpSampleResult> s) : base(s) { } public override bool Equals(object o) => o is CustomSampleList l && Count == l.Count; public override int GetHashCode() => Count; }
 
         private static void Classification()
         {
@@ -785,24 +786,15 @@ namespace DlcvCSharpTest
                     Check(ReferenceEquals(spec.Apply(wide, owned), wide) && ReferenceEquals(spec.Apply(bgra, owned), bgra)
                         && spec.Apply(raw, owned).Size() == new Size(128,64)
                         && ClsRescalePadSpec.Parse(directInfo).Apply(raw, owned).Size() == new Size(128,64), "cls type");
-                    for (int k = 0; k < 12; k++)
-                    {
-                        var bad = info.DeepClone();
-                        var pipe = (JArray)bad["model_info"]["pipeline"];
-                        if (k == 0) pipe[3]["type"] = "CenterCrop";
-                        if (k == 1) pipe[1]["scale_factor"] = 0.9999991;
-                        if (k == 2) pipe.Insert(2, new JObject { ["type"] = "Normalize" });
-                        if (k == 3) pipe[2]["pad_to_square"] = false;
-                        if (k == 4) bad["model_info"]["input_shapes"]["input"]["max_shape"][3] = 100;
-                        if (k == 5) bad["task_type"] = "det";
-                        if (k == 6) pipe[1]["keep_ratio"] = false;
-                        if (k == 7) bad["model_info"]["input_shapes"]["other"] = null;
-                        if (k == 8) pipe[1]["max_size"][0] = 100;
-                        if (k == 9) pipe[1]["align_corners"] = true;
-                        if (k == 10) bad["model_info"]["input_shapes"]["input"]["opt_shape"] = new JArray(-1);
-                        if (k == 11) bad["model_info"]["input_shapes"]["input"]["extra"] = 1;
-                        Check(ReferenceEquals(ClsRescalePadSpec.Parse((JObject)bad).Apply(raw, owned), raw), "cls fallback " + k);
-                    }
+                    Action<JObject>[] bads = {
+                        b => b["model_info"]["pipeline"][3]["type"] = "CenterCrop", b => b["model_info"]["pipeline"][1]["scale_factor"] = 0.9999991,
+                        b => ((JArray)b["model_info"]["pipeline"]).Insert(2, new JObject { ["type"] = "Normalize" }), b => b["model_info"]["pipeline"][2]["pad_to_square"] = false,
+                        b => b["model_info"]["input_shapes"]["input"]["max_shape"][3] = 100, b => b["task_type"] = "det",
+                        b => b["model_info"]["pipeline"][1]["keep_ratio"] = false, b => b["model_info"]["input_shapes"]["other"] = null,
+                        b => b["model_info"]["pipeline"][1]["max_size"][0] = 100, b => b["model_info"]["pipeline"][1]["align_corners"] = true,
+                        b => b["model_info"]["input_shapes"]["input"]["opt_shape"] = new JArray(-1), b => b["model_info"]["input_shapes"]["input"]["extra"] = 1,
+                        b => b["input_shapes"] = JObject.Parse("{min_shape:[1,1,32,32],max_shape:[8,1,320,320]}") };
+                    for (int k = 0; k < bads.Length; k++) { var bad = (JObject)info.DeepClone(); bads[k](bad); Check(ReferenceEquals(ClsRescalePadSpec.Parse(bad).Apply(raw, owned), raw), "cls fallback " + k); }
                 }
             }
             finally { foreach (var mat in owned) mat.Dispose(); }
@@ -855,6 +847,11 @@ namespace DlcvCSharpTest
                 Check((bool)Params(sem, false, false)["with_mask"], "semantic seg keeps mask");
                 var parseCh = typeof(Model).GetMethod("ParseInputChFromModelInfo", BindingFlags.Static | BindingFlags.NonPublic);
                 Check((int)parseCh.Invoke(null, new object[] { JObject.Parse("{input_shapes:{max_shape:[4,1,32,32]}}") }) == 1, "direct ch");
+                var okObj = new Utils.CSharpObjectResult(0, "a", 1, 9, new List<double> { 1, 2, 3, 3 }, false, null, true);
+                var zeroArea = new Utils.CSharpObjectResult(0, "a", 1, 0, new List<double> { 1, 2, 3, 3 }, false, null, true);
+                var noBox = new Utils.CSharpObjectResult(0, "a", 1, 9, null, false, null, false);
+                bool Need(Utils.CSharpObjectResult o) => DetModel.NeedsMaskFallback(new List<Utils.CSharpSampleResult> { new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { o }) });
+                Check(!Need(okObj) && Need(zeroArea) && Need(noBox), "mask fallback");
             }
             Check(FlowParallel.Degree >= 1 && FlowParallel.Degree <= 8, "parallel degree");
             foreach (var p in new[] { (0.0, 1.0, -72.5 - .5 / 1024, -33.125), (1e-13, 1.0, -72.5 - .5 / 1024, -33.125), (0.0, 1048570.0, -10.0, -10.000488281357423) })
@@ -874,7 +871,8 @@ namespace DlcvCSharpTest
             var distinct = items.Select(o => o.ToString(Formatting.None)).Distinct().ToArray();
             Check(FlowGraphModel.DistinctResults(items).Select(o => o.ToString(Formatting.None)).SequenceEqual(distinct), "collision");
             var rawEq = new JArray(new JObject { ["score"] = new JRaw("1") }, new JObject { ["score"] = new JValue(1) });
-            Check(FlowGraphModel.DistinctResults(rawEq).Count == 1, "raw json distinct");
+            var rawBox = new JArray(new JObject { ["bbox"] = new JArray(new JRaw("1,2")) }, new JObject { ["bbox"] = new JArray(1, 2) });
+            Check(FlowGraphModel.DistinctResults(rawEq).Count == 1 && FlowGraphModel.DistinctResults(rawBox).Count == 1, "raw json distinct");
             var method = typeof(BBoxIoUDedup).GetMethod("EnsureClockwise", BindingFlags.Static | BindingFlags.NonPublic);
             var quad = new RotatedRect(new Point2f(41,53), new Size2f(45,18), 31).Points();
             foreach (var q in new[] { quad, quad.Reverse().ToArray() }) { object[] args = { q, null }; var ordered = (Point2f[])method.Invoke(null, args); Check(BitConverter.DoubleToInt64Bits((double)args[1]) == BitConverter.DoubleToInt64Bits(Cv2.ContourArea(ordered)), "shoelace exact"); }

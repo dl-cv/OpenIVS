@@ -15,8 +15,7 @@ namespace DlcvModules
             get
             {
                 int limit = Math.Min(8, Environment.ProcessorCount), count = 0;
-                try { using (var p = System.Diagnostics.Process.GetCurrentProcess()) for (ulong b = (ulong)p.ProcessorAffinity.ToInt64(); b != 0 && count < limit; b &= b - 1) count++; }
-                catch { return limit; }
+                try { using (var p = System.Diagnostics.Process.GetCurrentProcess()) for (ulong b = (ulong)p.ProcessorAffinity.ToInt64(); b != 0 && count < limit; b &= b - 1) count++; } catch { return limit; }
                 return count == 0 ? limit : count;
             }
         }

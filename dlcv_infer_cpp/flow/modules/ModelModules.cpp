@@ -8,6 +8,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
+#include <typeinfo>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -520,10 +521,10 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     FlowMaskPolicy* deferred = need == FlowMaskPolicy::DedupOnly ? policy.get() : nullptr;
 
     const int effectiveBatch = ResolveEffectiveBatchLimit();
-    const bool inferWithMask = includeMask || IsClsModel() ||
-        dynamic_cast<const SemanticSegModelModule*>(this) != nullptr ||
-        dynamic_cast<const OcrModelModule*>(this) != nullptr ||
-        !detail::ClsRescalePadSpec::CanOmitInferMask(LoadedModel()->GetModelInfo());
+    auto safeInfo = [&]() -> Json { try { return LoadedModel()->GetModelInfo(); } catch (...) { return Json::object(); } };
+    const auto& ti = typeid(*this);
+    const bool boxType = ti == typeid(DetModelModule) || ti == typeid(InstanceSegModelModule) || ti == typeid(RotatedBBoxModelModule);
+    bool inferWithMask = includeMask || _forceInferMask || !boxType || !detail::ClsRescalePadSpec::CanOmitInferMask(safeInfo());
     if (_cachedInferParamsBatch != effectiveBatch || _cachedInferParams.at("with_mask") != inferWithMask) {
         _cachedInferParams = _baseInferParams;
         _cachedInferParams["batch_size"] = effectiveBatch;
@@ -532,8 +533,10 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     }
 
     detail::ClsRescalePadSpec spec{};
-    if (IsClsModel() && effectiveBatch > 1 && images.size() >= 2)
-        spec = detail::ClsRescalePadSpec::Parse(LoadedModel()->GetModelInfo());
+    size_t validCount = 0;
+    for (const auto& img : images) if (!img.ImageObject.empty() && ++validCount >= 2) break;
+    if (IsClsModel() && effectiveBatch > 1 && validCount >= 2)
+        spec = detail::ClsRescalePadSpec::Parse(safeInfo());
     std::vector<cv::Mat> rgbInputs;
     std::vector<ModuleImage> wraps;
     std::vector<int> sourceIndices;
@@ -594,6 +597,9 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
             }
 
             dlcv_infer::Result res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, paramsToPass);
+            if (!inferWithMask && std::any_of(res.sampleResults.begin(), res.sampleResults.end(), [](const dlcv_infer::SampleResult& sr) {
+                return std::any_of(sr.results.begin(), sr.results.end(), [](const dlcv_infer::ObjectResult& o) { return o.area <= 0.0f || !o.withBbox || o.bbox.size() < 4 || o.bbox[2] <= 0 || o.bbox[3] <= 0; });
+            })) { _forceInferMask = true; inferWithMask = true; _cachedInferParams["with_mask"] = true; res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, _cachedInferParams); }
             try {
                 if (Context != nullptr) {
                     double prev = Context->Get<double>("flow_dlcv_infer_ms_acc", 0.0);
@@ -716,13 +722,18 @@ ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     EnsureBboxForAllSamples(baseIo.ImageList, baseIo.ResultList);
 
     if (resultList.is_array() && !resultList.empty()) {
-        FlowResultLookup clsLookup = LookupResults(baseIo.ResultList, baseIo.ImageList, false, true);
+        const bool hasSkipped = sourceIndices.size() < imageList.size();
+        std::vector<bool> validSlot(hasSkipped ? imageList.size() : 0, false);
+        if (hasSkipped) for (size_t k = 0; k < sourceIndices.size(); ++k) { validSlot[sourceIndices[k]] = true; if (k < baseIo.ResultList.size() && baseIo.ResultList[k].is_object()) baseIo.ResultList[k]["index"] = static_cast<int>(sourceIndices[k]); }
+        FlowResultLookup clsLookup = LookupResults(baseIo.ResultList, hasSkipped ? imageList : baseIo.ImageList, false, true);
         Json overlaidResults = Json::array();
         int fallbackIdx = 0;
         for (const auto& token : resultList) {
             Json overlaid = token;
             if (overlaid.is_object() && overlaid.value("type", std::string()) == "local") {
-                const std::string label = clsLookup.Top1Label(overlaid, &imageList, fallbackIdx);
+                const int slot = overlaid.contains("index") && overlaid["index"].is_number_integer() ? overlaid["index"].get<int>() : fallbackIdx;
+                const bool skipEmpty = hasSkipped && (!overlaid.contains("image_id") || ParsePositiveImageId(overlaid["image_id"]) <= 0) && (!overlaid.contains("unique_id") || !overlaid["unique_id"].is_string() || overlaid["unique_id"].get<std::string>().empty()) && (slot < 0 || slot >= static_cast<int>(validSlot.size()) || !validSlot[static_cast<size_t>(slot)]);
+                const std::string label = skipEmpty ? std::string() : clsLookup.Top1Label(overlaid, &imageList, fallbackIdx);
                 if (!label.empty()
                     && overlaid.contains("sample_results")
                     && overlaid["sample_results"].is_array()) {

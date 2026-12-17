@@ -18,7 +18,8 @@ class MaskSemanticsSourceTest(unittest.TestCase):
         cpp = read_source(MODEL_SOURCE.parent / "flow/modules/ModelModules.cpp")
         cs = read_source(REPOSITORY_ROOT / "DlcvCsharpApi/flow/modules/Models.cs")
         self.assertIn('_cachedInferParams["with_mask"] = inferWithMask;', cpp)
-        self.assertIn('built["with_mask"] = inferWithMask;', cs)
+        self.assertIn('GetInferParams(effectiveBatch, inferWithMask)', cs)
+        self.assertIn('b["with_mask"] = withMask;', cs)
         self.assertIn('CanOmitInferMask', cpp)
         self.assertIn('CanOmitInferMask', cs)
 

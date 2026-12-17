@@ -203,7 +203,7 @@ namespace dlcv_infer_csharp
                 => new CSharpResult(samples) { _json = json == null ? null : new Lazy<string>(() => json.ToString(Formatting.None), System.Threading.LazyThreadSafetyMode.ExecutionAndPublication) };
 
             public override bool Equals(object obj) => obj is CSharpResult o &&
-                ReferenceEquals(SampleResults, o.SampleResults) && string.Equals(JsonText, o.JsonText, StringComparison.Ordinal);
+                Equals(SampleResults, o.SampleResults) && string.Equals(JsonText, o.JsonText, StringComparison.Ordinal);
 
             public override int GetHashCode() => unchecked(
                 ((SampleResults?.GetHashCode() ?? 0) * 397) ^ (JsonText is string t ? StringComparer.Ordinal.GetHashCode(t) : 0));
