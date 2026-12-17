@@ -539,31 +539,30 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     std::vector<ModuleImage> wraps;
     std::vector<int> sourceIndices;
     std::unordered_map<std::string, std::vector<int>> buckets;
-    std::unordered_map<std::string, int64_t> bucketAreas;
+    std::unordered_map<std::string, int64_t> bucketAreas, bucketBytes;
 
-    // 单次模型调用内限制在途预缩放临时图像峰值总量为 256 MiB，Process 退出即释放 rgbInputs。
-    int64_t prescaleBudget = 268435456LL;
-    // 1) 收集可用输入并按 shape 分桶
+    // 1) 收集可用输入并仅按目标 shape 分桶，零临时图像预分配。
     for (size_t i = 0; i < images.size(); i++) {
         const ModuleImage& wrap = images[i];
         const cv::Mat& mat = wrap.ImageObject;
         if (mat.empty()) continue;
 
-        cv::Mat rgbMat = spec.Apply(mat, &prescaleBudget);
-
+        int nw = 0, nh = 0, pw = 0, ph = 0; int64_t bytes = 0;
+        const bool planned = spec.TryPlan(mat, nw, nh, pw, ph, bytes);
         const int localIdx = static_cast<int>(rgbInputs.size());
-        rgbInputs.push_back(rgbMat);
+        rgbInputs.push_back(mat);
         wraps.push_back(wrap);
         sourceIndices.push_back(static_cast<int>(i));
 
-        const int h = std::max(0, rgbMat.rows);
-        const int w = std::max(0, rgbMat.cols);
-        const int c = std::max(1, rgbMat.channels());
+        const int h = planned ? ph : std::max(0, mat.rows);
+        const int w = planned ? pw : std::max(0, mat.cols);
+        const int c = std::max(1, mat.channels());
         const std::string key = std::to_string(h) + "x" + std::to_string(w) + "x" + std::to_string(c);
         auto it = buckets.find(key);
         if (it == buckets.end()) {
             buckets[key] = std::vector<int>();
             bucketAreas[key] = static_cast<int64_t>(h) * w;
+            bucketBytes[key] = bytes;
         }
         buckets[key].push_back(localIdx);
     }
@@ -594,8 +593,9 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     };
     for (const auto& key : bucketKeys) {
         const auto& localIndices = buckets[key];
-        for (int start = 0; start < static_cast<int>(localIndices.size()); start += effectiveBatch) {
-            const int take = std::min(effectiveBatch, static_cast<int>(localIndices.size()) - start);
+        const int chunkStep = detail::ClsRescalePadSpec::ChunkLimit(effectiveBatch, bucketBytes[key]);
+        for (int start = 0; start < static_cast<int>(localIndices.size()); start += chunkStep) {
+            const int take = std::min(chunkStep, static_cast<int>(localIndices.size()) - start);
             std::vector<int> chunkLocals;
             std::vector<cv::Mat> chunkMats;
             chunkLocals.reserve(static_cast<size_t>(take));
@@ -603,7 +603,7 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
             for (int k = 0; k < take; k++) {
                 const int localIdx = localIndices[static_cast<size_t>(start + k)];
                 chunkLocals.push_back(localIdx);
-                chunkMats.push_back(rgbInputs[static_cast<size_t>(localIdx)]);
+                chunkMats.push_back(spec.Apply(rgbInputs[static_cast<size_t>(localIdx)]));
             }
 
             dlcv_infer::Result res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, paramsToPass);
@@ -621,7 +621,7 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
                 const int localIdx = chunkLocals[static_cast<size_t>(k)];
                 if (k < static_cast<int>(batchSamples.size())) {
                     auto& sr = batchSamples[static_cast<size_t>(k)];
-                    const bool spatial = rgbInputs[static_cast<size_t>(localIdx)].data != wraps[static_cast<size_t>(localIdx)].ImageObject.data &&
+                    const bool spatial = chunkMats[static_cast<size_t>(k)].data != wraps[static_cast<size_t>(localIdx)].ImageObject.data &&
                         detail::ClsRescalePadSpec::HasSpatialOutput(sr);
                     if (spatial) {
                         sr.results.clear();

@@ -390,26 +390,30 @@ namespace DlcvModules
 			return steps != null && shape != null ? new ClsRescalePadSpec { lo = lo, hi = hi, min = min, max = max, divisor = div, pad = pad } : default;
 		}
 
-		internal Mat Apply(Mat src, List<Mat> owned) { long b = 268435456L; return Apply(src, owned, ref b); }
-		internal Mat Apply(Mat src, List<Mat> owned, ref long budget)
+		internal int ChunkLimit(int batch, long bytes) => bytes > 0 ? Math.Max(1, (int)Math.Min(batch, 268435456L / bytes)) : batch;
+		internal bool TryPlan(Mat src, out int nw, out int nh, out int pw, out int ph, out long bytes)
 		{
+			nw = nh = pw = ph = 0; bytes = 0;
 			int w = src.Width, h = src.Height, ch = Math.Max(1, src.Channels());
-			if (lo == null || src.Depth() != MatType.CV_8U || (ch != lo[1] && ch != 1) || w <= 0 || h <= 0 || w > 16777216 || h > 16777216) return src;
+			if (lo == null || src.Depth() != MatType.CV_8U || (ch != lo[1] && ch != 1) || w <= 0 || h <= 0 || w > 16777216 || h > 16777216) return false;
 			long Rd(float x) => (long)Math.Round(x, MidpointRounding.AwayFromZero);
-			long nw = Math.Max(min[0], Math.Min(max[0], (long)w)), nh = Math.Max(min[1], Math.Min(max[1], (long)h));
-			float sc = Math.Min((float)nw / w, (float)nh / h); nw = Rd(w * sc); nh = Rd(h * sc);
-			if (nw < min[0]) { nw = min[0]; nh = Rd(h * nw / (float)w); } if (nh < min[1]) { nh = min[1]; nw = Rd(w * nh / (float)h); }
-			if (nw > max[0]) { nw = max[0]; nh = Rd(h * nw / (float)w); } if (nh > max[1]) { nh = max[1]; nw = Rd(w * nh / (float)h); }
-			long pw = (nw + divisor - 1) / divisor * divisor, ph = (nh + divisor - 1) / divisor * divisor, maxCh = Math.Max(ch, lo[1]);
-			if (nw < 1 || nh < 1 || pw > 16777216 || ph > 16777216 || pw * ph > 268435456L / maxCh || pw < Math.Max(lo[3], min[0]) || ph < Math.Max(lo[2], min[1]) || pw > Math.Min(hi[3], max[0]) || ph > Math.Min(hi[2], max[1])) return src;
-			if (nw == w && nh == h && nw == pw && nh == ph) return src;
-			long bytes = pw * ph * maxCh; if (bytes > budget) return src; budget -= bytes;
+			long rw = Math.Max(min[0], Math.Min(max[0], (long)w)), rh = Math.Max(min[1], Math.Min(max[1], (long)h));
+			float sc = Math.Min((float)rw / w, (float)rh / h); rw = Rd(w * sc); rh = Rd(h * sc);
+			if (rw < min[0]) { rw = min[0]; rh = Rd(h * rw / (float)w); } if (rh < min[1]) { rh = min[1]; rw = Rd(w * rh / (float)h); }
+			if (rw > max[0]) { rw = max[0]; rh = Rd(h * rw / (float)w); } if (rh > max[1]) { rh = max[1]; rw = Rd(w * rh / (float)h); }
+			long ow = (rw + divisor - 1) / divisor * divisor, oh = (rh + divisor - 1) / divisor * divisor, maxCh = Math.Max(ch, lo[1]);
+			if (rw < 1 || rh < 1 || ow > 16777216 || oh > 16777216 || ow * oh > 268435456L / maxCh || ow < Math.Max(lo[3], min[0]) || oh < Math.Max(lo[2], min[1]) || ow > Math.Min(hi[3], max[0]) || oh > Math.Min(hi[2], max[1])) return false;
+			nw = (int)rw; nh = (int)rh; pw = (int)ow; ph = (int)oh; bytes = ow * oh * maxCh; return true;
+		}
+		internal Mat Apply(Mat src, List<Mat> owned)
+		{
+			if (!TryPlan(src, out int nw, out int nh, out int pw, out int ph, out _) || (nw == src.Width && nh == src.Height && nw == pw && nh == ph)) return src;
 			Mat resized = src, dst = null;
 			try
 			{
-				if (nw != w || nh != h) { resized = new Mat(); Cv2.Resize(src, resized, new Size((int)nw, (int)nh), 0, 0, InterpolationFlags.Linear); }
+				if (nw != src.Width || nh != src.Height) { resized = new Mat(); Cv2.Resize(src, resized, new Size(nw, nh), 0, 0, InterpolationFlags.Linear); }
 				if (nw == pw && nh == ph) { owned.Add(resized); var ret = resized; resized = src; return ret; }
-				dst = new Mat(); Cv2.CopyMakeBorder(resized, dst, 0, (int)(ph - nh), 0, (int)(pw - nw), BorderTypes.Constant | BorderTypes.Isolated, Scalar.All(pad));
+				dst = new Mat(); Cv2.CopyMakeBorder(resized, dst, 0, ph - nh, 0, pw - nw, BorderTypes.Constant | BorderTypes.Isolated, Scalar.All(pad));
 				owned.Add(dst); var outMat = dst; dst = null; return outMat;
 			}
 			finally { dst?.Dispose(); if (!ReferenceEquals(resized, src)) resized?.Dispose(); }
@@ -461,20 +465,18 @@ namespace DlcvModules
 			if (spec.MaxBatch > 0) effectiveBatch = Math.Min(effectiveBatch, spec.MaxBatch);
 			JObject p = GetInferParams(effectiveBatch, inferWithMask);
 			var rgbInputs = new List<Mat>();
-			var convertedRgbToDispose = new List<Mat>();
 			var wraps = new List<ModuleImage>();
 			var sourceIndices = new List<int>();
 			var buckets = new Dictionary<string, List<int>>();
 			var bucketAreas = new Dictionary<string, long>();
+			var bucketBytes = new Dictionary<string, long>();
 			var sampleByLocal = new List<Utils.CSharpSampleResult>();
 			int inferCallCount = 0;
 			int maxActualBatch = 0;
 
 			try
 			{
-				// 单次模型调用内限制在途预缩放临时图像峰值总量为 256 MiB，Process 退出即统一释放。
-				long prescaleBudget = 268435456L;
-				// 1) 收集可用输入并按 shape 分桶
+				// 1) 收集可用输入并仅按目标 shape 分桶，零临时矩阵预分配。
 				for (int i = 0; i < images.Count; i++)
 				{
 					var tup = Unwrap(images[i]);
@@ -482,21 +484,21 @@ namespace DlcvModules
 					var mat = tup.Item2;
 					if (mat == null || mat.Empty()) continue;
 
-					Mat rgbMat = spec.Apply(mat, convertedRgbToDispose, ref prescaleBudget);
-
+					bool planned = spec.TryPlan(mat, out _, out _, out int pw, out int ph, out long bytes);
 					int localIdx = rgbInputs.Count;
-					rgbInputs.Add(rgbMat);
+					rgbInputs.Add(mat);
 					wraps.Add(wrap);
 					sourceIndices.Add(i);
 
-					int h = Math.Max(0, rgbMat.Height);
-					int w = Math.Max(0, rgbMat.Width);
-					int c = Math.Max(1, rgbMat.Channels());
+					int h = planned ? ph : Math.Max(0, mat.Height);
+					int w = planned ? pw : Math.Max(0, mat.Width);
+					int c = Math.Max(1, mat.Channels());
 					string key = h.ToString() + "x" + w.ToString() + "x" + c.ToString();
 					if (!buckets.ContainsKey(key))
 					{
 						buckets[key] = new List<int>();
 						bucketAreas[key] = (long)h * w;
+						bucketBytes[key] = bytes;
 					}
 					buckets[key].Add(localIdx);
 				}
@@ -506,51 +508,58 @@ namespace DlcvModules
 					sampleByLocal.Add(new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>()));
 				}
 
-				// 2) 按桶面积从大到小执行 batch，并回填到 local 下标
+				// 2) 按桶面积从大到小执行 batch，按实际批次生成并立即释放预缩放临时图像（峰值 <= min(batch*img, 256 MiB)）。
 				var bucketKeys = new List<string>(buckets.Keys);
 				bucketKeys.Sort((a, b) => bucketAreas[b].CompareTo(bucketAreas[a]));
 				foreach (var key in bucketKeys)
 				{
 					var localIndices = buckets[key];
-					for (int start = 0; start < localIndices.Count; start += effectiveBatch)
+					int chunkStep = spec.ChunkLimit(effectiveBatch, bucketBytes[key]);
+					for (int start = 0; start < localIndices.Count; start += chunkStep)
 					{
-						int take = Math.Min(effectiveBatch, localIndices.Count - start);
+						int take = Math.Min(chunkStep, localIndices.Count - start);
 						var chunkLocals = localIndices.GetRange(start, take);
 						var chunkMats = new List<Mat>(chunkLocals.Count);
-						for (int k = 0; k < chunkLocals.Count; k++)
+						var chunkOwned = new List<Mat>();
+						try
 						{
-							chunkMats.Add(rgbInputs[chunkLocals[k]]);
-						}
-						inferCallCount += 1;
-						maxActualBatch = Math.Max(maxActualBatch, chunkMats.Count);
+							for (int k = 0; k < chunkLocals.Count; k++) chunkMats.Add(spec.Apply(rgbInputs[chunkLocals[k]], chunkOwned));
+							inferCallCount += 1;
+							maxActualBatch = Math.Max(maxActualBatch, chunkMats.Count);
 
-                        var inferSw = Stopwatch.StartNew();
-                        Utils.CSharpResult res = _model.InferBatchPreservingOriginalMask(chunkMats, p.Count > 0 ? p : null);
-                        if (!inferWithMask && NeedsMaskFallback(res.SampleResults))
-                        {
-                            if (res.SampleResults != null) foreach (var sr in res.SampleResults) DisposeSampleMasks(sr);
-                            forceInferMask = true; inferWithMask = true; p = GetInferParams(effectiveBatch, true); inferCallCount += 1;
-                            res = _model.InferBatchPreservingOriginalMask(chunkMats, p.Count > 0 ? p : null);
-                        }
-                        inferSw.Stop();
-                        InferTiming.AddDlcvInferMs(inferSw.Elapsed.TotalMilliseconds);
-						var batchSamples = res.SampleResults ?? new List<Utils.CSharpSampleResult>();
-						for (int k = 0; k < chunkLocals.Count; k++)
-						{
-							int localIdx = chunkLocals[k];
-							if (k < batchSamples.Count)
+							var inferSw = Stopwatch.StartNew();
+							Utils.CSharpResult res = _model.InferBatchPreservingOriginalMask(chunkMats, p.Count > 0 ? p : null);
+							if (!inferWithMask && NeedsMaskFallback(res.SampleResults))
 							{
-								sampleByLocal[localIdx] = batchSamples[k];
+								if (res.SampleResults != null) foreach (var sr in res.SampleResults) DisposeSampleMasks(sr);
+								forceInferMask = true; inferWithMask = true; p = GetInferParams(effectiveBatch, true); inferCallCount += 1;
+								res = _model.InferBatchPreservingOriginalMask(chunkMats, p.Count > 0 ? p : null);
 							}
-							else
+							inferSw.Stop();
+							InferTiming.AddDlcvInferMs(inferSw.Elapsed.TotalMilliseconds);
+							var batchSamples = res.SampleResults ?? new List<Utils.CSharpSampleResult>();
+							for (int k = 0; k < chunkLocals.Count; k++)
 							{
-								sampleByLocal[localIdx] = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>());
+								int localIdx = chunkLocals[k];
+								if (k < batchSamples.Count)
+								{
+									// 分类预缩放结果若包含任何框/角度/掩膜/折线/正面积，先释放再以原图单张回退，确保坐标与掩膜不污染存储。
+									if (!ReferenceEquals(chunkMats[k], rgbInputs[localIdx]) && HasSpatialOutput(batchSamples[k]))
+									{
+										DisposeSampleMasks(batchSamples[k]);
+										var fbSw = Stopwatch.StartNew();
+										var fb = _model.InferBatchPreservingOriginalMask(new List<Mat> { rgbInputs[localIdx] }, p.Count > 0 ? p : null);
+										fbSw.Stop(); InferTiming.AddDlcvInferMs(fbSw.Elapsed.TotalMilliseconds); inferCallCount += 1;
+										if (fb.SampleResults != null) for (int m = 1; m < fb.SampleResults.Count; m++) DisposeSampleMasks(fb.SampleResults[m]);
+										sampleByLocal[localIdx] = fb.SampleResults != null && fb.SampleResults.Count > 0 ? fb.SampleResults[0] : new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>());
+									}
+									else sampleByLocal[localIdx] = batchSamples[k];
+								}
+								else sampleByLocal[localIdx] = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>());
 							}
+							for (int k = chunkLocals.Count; k < batchSamples.Count; k++) DisposeSampleMasks(batchSamples[k]);
 						}
-						for (int k = chunkLocals.Count; k < batchSamples.Count; k++)
-						{
-							DisposeSampleMasks(batchSamples[k]);
-						}
+						finally { for (int m = 0; m < chunkOwned.Count; m++) try { chunkOwned[m].Dispose(); } catch { } }
 					}
 				}
 
@@ -561,17 +570,6 @@ namespace DlcvModules
 					int srcIdx = sourceIndices[localIdx];
 					var wrap = wraps[localIdx];
 					outImages.Add(images[srcIdx]);
-
-					// 分类预缩放结果若包含任何框/角度/掩膜/正面积，先释放再以原图单张回退，确保坐标与掩膜不污染存储。
-					if (!ReferenceEquals(rgbInputs[localIdx], wrap.ImageObject) && HasSpatialOutput(sampleByLocal[localIdx]))
-					{
-						DisposeSampleMasks(sampleByLocal[localIdx]);
-						var fbSw = Stopwatch.StartNew();
-						var fb = _model.InferBatchPreservingOriginalMask(new List<Mat> { wrap.ImageObject }, p.Count > 0 ? p : null);
-						fbSw.Stop(); InferTiming.AddDlcvInferMs(fbSw.Elapsed.TotalMilliseconds); inferCallCount += 1;
-						if (fb.SampleResults != null) for (int k = 1; k < fb.SampleResults.Count; k++) DisposeSampleMasks(fb.SampleResults[k]);
-						sampleByLocal[localIdx] = fb.SampleResults != null && fb.SampleResults.Count > 0 ? fb.SampleResults[0] : new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>());
-					}
 					var entry = MakeLocalResult(
 						wrap,
 						ConvertToLocalSamplesInternal(sampleByLocal[localIdx], preserveMask, Context?.Masks),
@@ -593,14 +591,7 @@ namespace DlcvModules
 			}
 			finally
 			{
-				for (int i = 0; i < sampleByLocal.Count; i++)
-				{
-					DisposeSampleMasks(sampleByLocal[i]);
-				}
-				for (int i = 0; i < convertedRgbToDispose.Count; i++)
-				{
-					try { convertedRgbToDispose[i].Dispose(); } catch { }
-				}
+				for (int i = 0; i < sampleByLocal.Count; i++) DisposeSampleMasks(sampleByLocal[i]);
 			}
 		}
 

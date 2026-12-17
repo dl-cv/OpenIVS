@@ -109,23 +109,31 @@ struct ClsRescalePadSpec {
         return {lo[1], hi[0], mnW, mnH, mxW, mxH, lo[3], lo[2], hi[3], hi[2], dv, pd};
     } catch (const Json::exception&) { return {}; }
 
-    cv::Mat Apply(const cv::Mat& src, int64_t* budget = nullptr) const {
+    static int ChunkLimit(int batch, int64_t bytes) {
+        return bytes > 0 ? std::max(1, int(std::min<int64_t>(batch, 268435456LL / bytes))) : batch;
+    }
+
+    bool TryPlan(const cv::Mat& src, int& nwOut, int& nhOut, int& pwOut, int& phOut, int64_t& bytesOut) const {
+        nwOut = nhOut = pwOut = phOut = 0; bytesOut = 0;
         const int w = src.cols, h = src.rows, ch = std::max(1, src.channels());
-        if (!channels || src.depth() != CV_8U || (ch != channels && ch != 1) || w <= 0 || h <= 0 || w > 16777216 || h > 16777216) return src;
+        if (!channels || src.depth() != CV_8U || (ch != channels && ch != 1) || w <= 0 || h <= 0 || w > 16777216 || h > 16777216) return false;
         auto rd = [](float x) { return int64_t(std::round(x)); };
         auto nw = std::max<int64_t>(minW, std::min<int64_t>(w, maxW)), nh = std::max<int64_t>(minH, std::min<int64_t>(h, maxH));
         float sc = std::min(float(nw) / w, float(nh) / h); nw = rd(w * sc); nh = rd(h * sc);
         if (nw < minW) { nw = minW; nh = rd(h * nw / float(w)); } if (nh < minH) { nh = minH; nw = rd(w * nh / float(h)); }
         if (nw > maxW) { nw = maxW; nh = rd(h * nw / float(w)); } if (nh > maxH) { nh = maxH; nw = rd(w * nh / float(h)); }
         const auto pw = (nw + divisor - 1) / divisor * divisor, ph = (nh + divisor - 1) / divisor * divisor, maxCh = int64_t(std::max(ch, channels));
-        if (nw < 1 || nh < 1 || pw > 16777216 || ph > 16777216 || pw * ph > 268435456LL / maxCh || pw < std::max(loW, minW) || ph < std::max(loH, minH) || pw > std::min(hiW, maxW) || ph > std::min(hiH, maxH)) return src;
-        if (nw == w && nh == h && nw == pw && nh == ph) return src;
-        const int64_t bytes = pw * ph * maxCh;
-        if (budget != nullptr) { if (bytes > *budget) return src; *budget -= bytes; }
-        cv::Mat resized = (nw == w && nh == h) ? src : cv::Mat(), padded;
-        if (resized.empty()) cv::resize(src, resized, cv::Size(int(nw), int(nh)), 0, 0, cv::INTER_LINEAR);
+        if (nw < 1 || nh < 1 || pw > 16777216 || ph > 16777216 || pw * ph > 268435456LL / maxCh || pw < std::max(loW, minW) || ph < std::max(loH, minH) || pw > std::min(hiW, maxW) || ph > std::min(hiH, maxH)) return false;
+        nwOut = int(nw); nhOut = int(nh); pwOut = int(pw); phOut = int(ph); bytesOut = pw * ph * maxCh; return true;
+    }
+
+    cv::Mat Apply(const cv::Mat& src) const {
+        int nw = 0, nh = 0, pw = 0, ph = 0; int64_t bytes = 0;
+        if (!TryPlan(src, nw, nh, pw, ph, bytes) || (nw == src.cols && nh == src.rows && nw == pw && nh == ph)) return src;
+        cv::Mat resized = (nw == src.cols && nh == src.rows) ? src : cv::Mat(), padded;
+        if (resized.empty()) cv::resize(src, resized, cv::Size(nw, nh), 0, 0, cv::INTER_LINEAR);
         if (nw == pw && nh == ph) return resized;
-        cv::copyMakeBorder(resized, padded, 0, int(ph-nh), 0, int(pw-nw), cv::BORDER_CONSTANT | cv::BORDER_ISOLATED, cv::Scalar::all(pad));
+        cv::copyMakeBorder(resized, padded, 0, ph - nh, 0, pw - nw, cv::BORDER_CONSTANT | cv::BORDER_ISOLATED, cv::Scalar::all(pad));
         return padded;
     }
 };
