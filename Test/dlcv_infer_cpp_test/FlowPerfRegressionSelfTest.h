@@ -1544,8 +1544,9 @@ inline int RunFlowPerfRegressionSelfTest() {
                 check(spawnedCount.load() == 1 && completedAll == 20,
                       "H5/M4 std::system_error on worker spawn falls back to serial completion for all remaining items");
 
-                // 第 0 个已派生线程抛异常 + 第 1 个线程创建失败（若真实系统在 worker0 即失败，亦兼容完整串行回退）
+                // 第 0 个已派生线程抛异常 + 第 1 个线程创建失败（若真实系统在 worker0 即失败，精确校验串行回退计数）
                 std::atomic<int> fallbackRan{0};
+                std::atomic<bool> firstWorkerSpawned{false};
                 bool caughtWithSpawnFail = false;
                 try {
                     dlcv_infer::flow::detail::RunIndexedWorkersWithSpawner(
@@ -1560,14 +1561,20 @@ inline int RunFlowPerfRegressionSelfTest() {
                                 throw std::system_error(
                                     std::make_error_code(std::errc::resource_unavailable_try_again));
                             }
-                            return std::thread(std::forward<decltype(task)>(task));
+                            std::thread th(std::forward<decltype(task)>(task));
+                            firstWorkerSpawned.store(true);
+                            return th;
                         },
                         true);
                 } catch (const std::runtime_error& e) {
                     caughtWithSpawnFail = (std::string(e.what()) == "worker0_boom");
                 }
-                check(caughtWithSpawnFail && fallbackRan.load() >= 2 && fallbackRan.load() <= 19,
-                      "H5/M4 worker0 exception propagates cleanly after partial or immediate spawn failure");
+                const int ranCount = fallbackRan.load();
+                const bool partialSpawnCountOk = firstWorkerSpawned.load()
+                    ? (ranCount == 17 || ranCount == 18)
+                    : (ranCount == 2);
+                check(caughtWithSpawnFail && partialSpawnCountOk,
+                      "H5/M4 worker0 exception propagates cleanly with exact partial/serial item count");
 
                 // 确定性零线程退化路径：workerIndex == 0 即抛 system_error，验证全部 20 项串行完成及 idx==2 异常传播
                 std::vector<int> zeroThreadDone(20, 0);
