@@ -1,4 +1,5 @@
 #include "flow/modules/ModelModules.h"
+#include "flow/GraphExecutor.h"
 
 #include <algorithm>
 #include <cmath>
@@ -326,88 +327,13 @@ static Json ModelInferParams(const Json& properties) {
     return params;
 }
 
-static Json ConvertToLocalSamples(
-    const dlcv_infer::Result& res,
-    bool includeMask,
-    bool emitMaskRle,
-    bool emitMaskDerivedMeta) {
-    Json list = Json::array();
-    if (res.sampleResults.empty()) return list;
-    const auto& sr = res.sampleResults[0];
-    std::unordered_map<std::string, std::string> categoryNameCache;
-    categoryNameCache.reserve(16);
-    for (const auto& obj : sr.results) {
-        Json o = Json::object();
-        o["category_id"] = obj.categoryId;
-        // dlcv_infer::Model 侧把 categoryName 从 UTF-8 转为 GBK 了；FlowGraph 内统一使用 UTF-8
-        auto itCachedName = categoryNameCache.find(obj.categoryName);
-        if (itCachedName == categoryNameCache.end()) {
-            const std::string utf8Name = dlcv_infer::convertGbkToUtf8(obj.categoryName);
-            itCachedName = categoryNameCache.emplace(obj.categoryName, utf8Name).first;
-        }
-        o["category_name"] = itCachedName->second;
-        o["score"] = obj.score;
-        o["area"] = obj.area;
-        o["bbox"] = obj.bbox;
-        o["with_bbox"] = obj.withBbox;
-        const bool withMask = includeMask && obj.withMask;
-        o["with_mask"] = withMask;
-        o["with_angle"] = obj.withAngle;
-        o["angle"] = obj.withAngle ? obj.angle : -100.0;
-        if (obj.extraInfo.is_object() && !obj.extraInfo.empty()) {
-            o["extra_info"] = obj.extraInfo;
-        }
-
-        if (withMask && !obj.mask.empty()) {
-            if (emitMaskDerivedMeta) {
-                double maskArea = static_cast<double>(obj.area);
-                if (maskArea <= 0.0) {
-                    try {
-                        if (obj.mask.channels() == 1) {
-                            maskArea = static_cast<double>(cv::countNonZero(obj.mask));
-                        } else {
-                            cv::Mat gray;
-                            cv::cvtColor(obj.mask, gray, cv::COLOR_BGR2GRAY);
-                            maskArea = static_cast<double>(cv::countNonZero(gray));
-                        }
-                    } catch (...) {
-                        maskArea = 0.0;
-                    }
-                }
-                o["mask_area"] = maskArea;
-                cv::RotatedRect rr;
-                if (TryComputeMinAreaRect(obj.mask, rr)) {
-                    o["mask_min_area_rect"] = Json::array({
-                        rr.center.x,
-                        rr.center.y,
-                        rr.size.width,
-                        rr.size.height,
-                        rr.angle
-                    });
-                }
-            }
-            if (emitMaskRle) {
-                try {
-                    o["mask_rle"] = MatToMaskInfo(obj.mask);
-                } catch (...) {
-                    // ignore
-                }
-            }
-        }
-        list.push_back(o);
-    }
-    return list;
-}
-
 static Json ConvertSampleResultToLocalSamples(
-    const dlcv_infer::SampleResult& sr,
-    bool includeMask,
-    bool emitMaskRle,
-    bool emitMaskDerivedMeta) {
+    dlcv_infer::SampleResult& sr, bool includeMask, FlowMaskPolicy* deferred) {
     Json list = Json::array();
+    list.get_ref<Json::array_t&>().reserve(sr.results.size());
     std::unordered_map<std::string, std::string> categoryNameCache;
     categoryNameCache.reserve(16);
-    for (const auto& obj : sr.results) {
+    for (auto& obj : sr.results) {
         Json o = Json::object();
         o["category_id"] = obj.categoryId;
         // dlcv_infer::Model 侧把 categoryName 从 UTF-8 转为 GBK 了；FlowGraph 内统一使用 UTF-8
@@ -422,50 +348,26 @@ static Json ConvertSampleResultToLocalSamples(
         o["bbox"] = obj.bbox;
         o["with_bbox"] = obj.withBbox;
         const bool withMask = includeMask && obj.withMask;
-        o["with_mask"] = withMask;
         o["with_angle"] = obj.withAngle;
         o["angle"] = obj.withAngle ? obj.angle : -100.0;
         if (obj.extraInfo.is_object() && !obj.extraInfo.empty()) {
             o["extra_info"] = obj.extraInfo;
         }
 
+        size_t deferredIndex = 0;
         if (withMask && !obj.mask.empty()) {
-            if (emitMaskDerivedMeta) {
-                double maskArea = static_cast<double>(obj.area);
-                if (maskArea <= 0.0) {
-                    try {
-                        if (obj.mask.channels() == 1) {
-                            maskArea = static_cast<double>(cv::countNonZero(obj.mask));
-                        } else {
-                            cv::Mat gray;
-                            cv::cvtColor(obj.mask, gray, cv::COLOR_BGR2GRAY);
-                            maskArea = static_cast<double>(cv::countNonZero(gray));
-                        }
-                    } catch (...) {
-                        maskArea = 0.0;
-                    }
-                }
-                o["mask_area"] = maskArea;
-                cv::RotatedRect rr;
-                if (TryComputeMinAreaRect(obj.mask, rr)) {
-                    o["mask_min_area_rect"] = Json::array({
-                        rr.center.x,
-                        rr.center.y,
-                        rr.size.width,
-                        rr.size.height,
-                        rr.angle
-                    });
-                }
+            if (deferred && deferred->TryDefer(obj.mask, deferredIndex)) {
+                o["_flow_mask_index"] = deferredIndex;
+                o["with_mask"] = false;
+            } else {
+                o["with_mask"] = withMask;
+                o["mask_rle"] = MatToMaskInfo(obj.mask);
             }
-            if (emitMaskRle) {
-                try {
-                    o["mask_rle"] = MatToMaskInfo(obj.mask);
-                } catch (...) {
-                    // ignore
-                }
-            }
+        } else {
+            o["with_mask"] = withMask && !deferred;
         }
-        list.push_back(o);
+        obj.mask.release();
+        list.push_back(std::move(o));
     }
     return list;
 }
@@ -607,11 +509,14 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
 
     LoadModel();
 
-    const bool includeMask = _includeMask;
-    // 入口 infer_params.with_mask 只控制最终返回格式，不能关闭流程内部 mask_rle。
-    // 否则 mask_to_rbox 等后处理节点会拿不到分割 mask 并丢失结果。
-    const bool emitMaskRle = includeMask;
-    const bool emitMaskDerivedMeta = false;
+    auto policy = Context ? Context->Get<std::shared_ptr<FlowMaskPolicy>>("flow_mask_policy") : nullptr;
+    auto need = FlowMaskPolicy::Preserve;
+    if (policy) {
+        const auto it = policy->Models.find(NodeId);
+        if (it != policy->Models.end()) need = it->second;
+    }
+    const bool includeMask = _includeMask && need != FlowMaskPolicy::Skip;
+    FlowMaskPolicy* deferred = need == FlowMaskPolicy::DedupOnly ? policy.get() : nullptr;
 
     const int effectiveBatch = ResolveEffectiveBatchLimit();
     if (_cachedInferParamsBatch != effectiveBatch) {
@@ -693,16 +598,14 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
                     }
                 }
             } catch (...) {}
-            const auto& batchSamples = res.sampleResults;
+            auto& batchSamples = res.sampleResults;
             for (int k = 0; k < static_cast<int>(chunkLocals.size()); k++) {
                 const int localIdx = chunkLocals[static_cast<size_t>(k)];
                 if (k < static_cast<int>(batchSamples.size())) {
                     sampleByLocal[static_cast<size_t>(localIdx)] =
                         ConvertSampleResultToLocalSamples(
                             batchSamples[static_cast<size_t>(k)],
-                            includeMask,
-                            emitMaskRle,
-                            emitMaskDerivedMeta);
+                            includeMask, deferred);
                 } else {
                     sampleByLocal[static_cast<size_t>(localIdx)] = Json::array();
                 }

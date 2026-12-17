@@ -1,7 +1,10 @@
 ﻿#pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
+#include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -15,7 +18,7 @@ namespace flow {
 
 /// <summary>
 /// 将单通道掩膜 Mat 按行优先展开为数字 RLE：首段永远为 0，随后每段在 0/1 间切换。
-/// 仅存储 width, height, runs（像素值非零视为 1）。对齐 OpenIVS/DlcvCsharpApi/MaskRleUtils.cs。
+/// 仅存储 width, height, runs（0/1 数据与灰度数据分别处理）。对齐 OpenIVS/DlcvCsharpApi/MaskRleUtils.cs。
 /// </summary>
 inline Json MatToMaskInfo(const cv::Mat& mask) {
     int width = 0;
@@ -25,7 +28,7 @@ inline Json MatToMaskInfo(const cv::Mat& mask) {
     if (!mask.empty()) {
         height = std::max(0, mask.rows);
         width = std::max(0, mask.cols);
-        if (width > 0 && height > 0) {
+        if (width > 0 && height > 0 && width <= INT_MAX / height) {
             cv::Mat src = mask;
             cv::Mat single;
             if (src.channels() == 1) {
@@ -38,33 +41,46 @@ inline Json MatToMaskInfo(const cv::Mat& mask) {
                 cv::extractChannel(src, single, 0);
             }
 
-            double minValue = 0.0;
-            double maxValue = 0.0;
-            cv::minMaxLoc(single, &minValue, &maxValue);
             cv::Mat u8;
-            if (minValue >= 0.0 && maxValue <= 1.0) {
-                cv::compare(single, cv::Scalar(0.5), u8, cv::CMP_GE);
+            uint8_t threshold = 0;
+            if (single.type() == CV_8UC1) {
+                u8 = single;
+                // 先判断整幅图是否为 0/1，子矩阵不能读取行尾填充。
+                for (int y = 0; y < height; ++y) {
+                    const auto* row = single.ptr<uint8_t>(y);
+                    if (std::find_if(row, row + width, [](uint8_t v) { return v > 1; }) != row + width) {
+                        threshold = 127;
+                        break;
+                    }
+                }
             } else {
-                cv::compare(single, cv::Scalar(127.0), u8, cv::CMP_GT);
+                double lo, hi;
+                cv::minMaxLoc(single, &lo, &hi);
+                if (lo >= 0.0 && hi <= 1.0) cv::compare(single, cv::Scalar(0.5), u8, cv::CMP_GE);
+                else cv::compare(single, cv::Scalar(127.0), u8, cv::CMP_GT);
             }
-            if (!u8.isContinuous()) u8 = u8.clone();
 
-            const int total = width * height;
-            const uint8_t* buf = reinterpret_cast<const uint8_t*>(u8.data);
-
-            int currentValue = 0; // 首段固定为 0
+            runs.reserve(64);
+            bool foreground = false;
             int count = 0;
-            for (int i = 0; i < total; i++) {
-                const int bit = buf[i] != 0 ? 1 : 0;
-                if (bit == currentValue) {
-                    count += 1;
-                } else {
-                    runs.push_back(count);
-                    currentValue = bit;
-                    count = 1;
+            const bool flat = u8.isContinuous();
+            const size_t length = flat ? u8.total() : static_cast<size_t>(width);
+            for (int y = 0; y < (flat ? 1 : height); ++y) {
+                const auto* row = u8.ptr<uint8_t>(y);
+                for (size_t x = 0; x < length; ++x) {
+                    const bool bit = row[x] > threshold;
+                    if (bit != foreground) {
+                        runs.push_back(count);
+                        foreground = bit;
+                        count = 0;
+                    }
+                    ++count;
                 }
             }
             runs.push_back(count);
+        } else {
+            width = 0;
+            height = 0;
         }
     }
 
@@ -76,17 +92,20 @@ inline Json MatToMaskInfo(const cv::Mat& mask) {
 }
 
 inline bool TryReadIntLike(const Json& token, int& outVal) {
-    if (token.is_number_integer()) {
-        outVal = token.get<int>();
-        return true;
-    }
     if (token.is_number_unsigned()) {
         const unsigned long long u = token.get<unsigned long long>();
         outVal = static_cast<int>(std::min<unsigned long long>(u, static_cast<unsigned long long>(std::numeric_limits<int>::max())));
         return true;
     }
+    if (token.is_number_integer()) {
+        const auto v = token.get<int64_t>();
+        outVal = v > INT_MAX ? INT_MAX : (v < INT_MIN ? INT_MIN : static_cast<int>(v));
+        return true;
+    }
     if (token.is_number_float()) {
-        outVal = static_cast<int>(token.get<double>());
+        const double v = token.get<double>();
+        if (!std::isfinite(v)) return false;
+        outVal = static_cast<int>((std::max)(double(INT_MIN), (std::min)(double(INT_MAX), v)));
         return true;
     }
     if (token.is_string()) {
@@ -95,6 +114,8 @@ inline bool TryReadIntLike(const Json& token, int& outVal) {
         char* endPtr = nullptr;
         const long long v = std::strtoll(s.c_str(), &endPtr, 10);
         if (endPtr == s.c_str()) return false;
+        while (*endPtr && std::isspace(static_cast<unsigned char>(*endPtr))) ++endPtr;
+        if (*endPtr != '\0') return false;
         if (v > static_cast<long long>(std::numeric_limits<int>::max())) {
             outVal = std::numeric_limits<int>::max();
         } else if (v < static_cast<long long>(std::numeric_limits<int>::min())) {
@@ -108,12 +129,23 @@ inline bool TryReadIntLike(const Json& token, int& outVal) {
 }
 
 inline bool TryReadLongLike(const Json& token, long long& outVal) {
-    if (token.is_number_integer() || token.is_number_unsigned()) {
+    if (token.is_number_unsigned()) {
+        const unsigned long long u = token.get<unsigned long long>();
+        outVal = static_cast<long long>((std::min)(u, static_cast<unsigned long long>((std::numeric_limits<long long>::max)())));
+        return true;
+    }
+    if (token.is_number_integer()) {
         outVal = token.get<long long>();
         return true;
     }
     if (token.is_number_float()) {
-        outVal = static_cast<long long>(token.get<double>());
+        const double v = token.get<double>();
+        if (!std::isfinite(v)) return false;
+        constexpr double maxLl = 9223372036854774784.0;
+        constexpr double minLl = -9223372036854775808.0;
+        if (v >= maxLl) outVal = (std::numeric_limits<long long>::max)();
+        else if (v <= minLl) outVal = (std::numeric_limits<long long>::min)();
+        else outVal = static_cast<long long>(v);
         return true;
     }
     if (token.is_string()) {
@@ -122,6 +154,8 @@ inline bool TryReadLongLike(const Json& token, long long& outVal) {
         char* endPtr = nullptr;
         const long long v = std::strtoll(s.c_str(), &endPtr, 10);
         if (endPtr == s.c_str()) return false;
+        while (*endPtr && std::isspace(static_cast<unsigned char>(*endPtr))) ++endPtr;
+        if (*endPtr != '\0') return false;
         outVal = v;
         return true;
     }
@@ -139,13 +173,12 @@ inline bool TryReadMaskInfoHeader(const Json& maskInfo, int& width, int& height,
     const auto itRuns = maskInfo.find("runs");
     if (itW == maskInfo.end() || itH == maskInfo.end() || itRuns == maskInfo.end()) return false;
     if (!itRuns->is_array()) return false;
-    if (itW->is_number_integer() && itH->is_number_integer()) {
-        width = itW->get<int>();
-        height = itH->get<int>();
-    } else {
-        if (!TryReadIntLike(*itW, width) || !TryReadIntLike(*itH, height)) return false;
-    }
-    if (width <= 0 || height <= 0) return false;
+    long long w = 0;
+    long long h = 0;
+    if (!TryReadLongLike(*itW, w) || !TryReadLongLike(*itH, h)) return false;
+    if (w <= 0 || h <= 0 || w > INT_MAX || h > INT_MAX || w > INT_MAX / h) return false;
+    width = static_cast<int>(w);
+    height = static_cast<int>(h);
     runsArr = &itRuns->get_ref<const Json::array_t&>();
     return true;
 }
@@ -335,13 +368,9 @@ inline bool TryComputeMinAreaRectFromMaskInfo(const Json& maskInfo, cv::RotatedR
         return true;
     }
 
-    // 兜底路径：与原实现保持一致。
-    cv::Mat binaryMask = MaskInfoToMat(maskInfo);
-    if (binaryMask.empty()) {
-        rotatedRect = cv::RotatedRect();
-        return false;
-    }
-    return TryComputeMinAreaRectInplace(binaryMask, rotatedRect);
+    // 任一前景行至少产生四个角点；无前景时无需再解码整幅图。
+    rotatedRect = cv::RotatedRect();
+    return false;
 }
 
 /// <summary>
@@ -353,13 +382,56 @@ inline double CalculateMaskArea(const Json& maskInfo) {
     const Json::array_t* runs = nullptr;
     if (!TryReadMaskInfoHeader(maskInfo, width, height, runs)) return 0.0;
 
+    const int total = width * height;
+    int idx = 0;
+    int value = 0;
     long long area = 0;
-    for (size_t i = 1; i < runs->size(); i += 2) {
-        long long one = 0;
-        if (!TryReadLongLike((*runs)[i], one)) continue;
-        if (one > 0) area += one;
+    for (size_t i = 0; i < runs->size() && idx < total; ++i) {
+        int count = 0;
+        if (!TryReadIntLike((*runs)[i], count)) count = 0;
+        if (count > 0) {
+            const int writeCount = (std::min)(count, total - idx);
+            if (value == 1) area += writeCount;
+            idx += writeCount;
+        }
+        value ^= 1;
     }
     return static_cast<double>(area);
+}
+
+inline Json MaskArrayToMaskInfo(const Json& maskArray) {
+    if (!maskArray.is_array() || maskArray.empty()) return Json();
+    const size_t height = maskArray.size();
+    size_t width = 0;
+    for (size_t y = 0; y < height; ++y) {
+        if (!maskArray.at(y).is_array()) return Json();
+        if (y == 0) {
+            width = maskArray.at(y).size();
+        } else if (maskArray.at(y).size() != width) {
+            return Json();
+        }
+    }
+    if (width == 0 || height > static_cast<size_t>(INT_MAX) || width > static_cast<size_t>(INT_MAX) ||
+        width > static_cast<size_t>(INT_MAX) / height) {
+        return Json();
+    }
+
+    cv::Mat mask(static_cast<int>(height), static_cast<int>(width), CV_8UC1, cv::Scalar(0));
+    for (size_t y = 0; y < height; ++y) {
+        const Json& row = maskArray.at(y);
+        for (size_t x = 0; x < width; ++x) {
+            int value = 0;
+            try {
+                value = row.at(x).get<int>();
+            } catch (...) {
+                return Json();
+            }
+            if (value < 0) value = 0;
+            else if (value > 255) value = 255;
+            mask.at<unsigned char>(static_cast<int>(y), static_cast<int>(x)) = static_cast<unsigned char>(value);
+        }
+    }
+    return MatToMaskInfo(mask);
 }
 
 } // namespace flow

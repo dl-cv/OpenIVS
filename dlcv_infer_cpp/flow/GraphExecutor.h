@@ -1,10 +1,13 @@
 ﻿#pragma once
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -143,6 +146,86 @@ struct CompiledNodePlan final {
 
 struct CompiledGraphPlan final {
     std::vector<CompiledNodePlan> Nodes;
+};
+
+// 每次执行单独持有，避免会话复用时沿用上一次的属性覆盖或掩膜。
+struct FlowMaskPolicy final {
+    enum Need { Skip, DedupOnly, Preserve };
+    static constexpr size_t MaxDeferredBytes = 64u * 1024u * 1024u;
+
+    bool EmitMask = true;
+    std::unordered_map<int, Need> Models;
+    std::vector<cv::Mat> Deferred;
+    size_t DeferredBytes = 0;
+
+    static bool IsDisabled(const Json& v) {
+        if (v.is_boolean()) return !v.get<bool>();
+        if (v.is_number_unsigned()) return v.get<uint64_t>() == 0;
+        if (v.is_number_integer()) return v.get<int64_t>() == 0;
+        if (!v.is_string()) return false;
+        std::string s = v.get<std::string>();
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s == "0" || s == "false";
+    }
+
+    static bool ShouldEmitMask(const Json& params) {
+        return !params.is_object() || !params.contains("with_mask") || !IsDisabled(params.at("with_mask"));
+    }
+
+    bool TryDefer(cv::Mat& mask, size_t& outIndex) {
+        const size_t bytes = mask.total() * mask.elemSize();
+        if (bytes > MaxDeferredBytes - DeferredBytes) return false;
+        if (mask.isSubmatrix()) mask = mask.clone();
+        outIndex = Deferred.size();
+        Deferred.push_back(std::move(mask));
+        DeferredBytes += bytes;
+        return true;
+    }
+
+    FlowMaskPolicy(const CompiledGraphPlan& plan, const Json& params)
+        : EmitMask(ShouldEmitMask(params)) {
+        static const std::unordered_set<std::string> passthrough = {
+            "post_process/result_filter", "features/result_filter",
+            "post_process/multi_category_filter", "features/multi_category_filter",
+            "post_process/bbox_iou_dedup", "features/bbox_iou_dedup",
+            "post_process/merge_results", "features/merge_results",
+            "post_process/text_replacement", "features/text_replacement",
+            "post_process/count_results", "features/count_results",
+            "post_process/category_block", "post_process/category_count_check",
+            "post_process/region_category_check", "post_process/defect_check",
+            "output/preview", "output/save_image"
+        };
+        std::vector<Need> needs(plan.Nodes.size(), Skip);
+        for (size_t i = plan.Nodes.size(); i-- > 0;) {
+            const auto& node = plan.Nodes[i];
+            if (node.IsModelNode) {
+                if (!Models.emplace(node.NodeId, needs[i]).second) Models[node.NodeId] = Preserve;
+            }
+            const auto& type = node.Type;
+            Need input = needs[i];
+            if (type == "output/return_json") {
+                input = (std::max)(input, EmitMask ? Preserve : DedupOnly);
+            } else if (type == "post_process/result_filter_advanced" || type == "features/result_filter_advanced") {
+                // 与执行器一样只覆盖基础属性。无法确定关闭时保留掩膜。
+                const char* key = "enable_mask_area";
+                const auto& props = params.is_object() && params.contains(key) && params.at(key).is_primitive()
+                    ? params : node.BaseProperties;
+                if (props.is_object() && props.contains(key) && !IsDisabled(props.at(key))) input = Preserve;
+            } else if (!passthrough.count(type)) {
+                // mask_to_rbox、contour_smooth、poly_filter 和未知模块一律保守处理。
+                input = Preserve;
+            }
+            for (const auto& edge : node.ChannelInputs) {
+                if (edge.ChannelKind != 1) continue;
+                if (edge.SrcNodeIdx < 0 || static_cast<size_t>(edge.SrcNodeIdx) >= i) {
+                    Models.clear(); // 非拓扑顺序无法安全推断
+                    return;
+                }
+                auto& src = needs[edge.SrcNodeIdx];
+                src = (std::max)(src, input);
+            }
+        }
+    }
 };
 
 struct GraphExecutionSession final {
