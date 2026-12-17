@@ -88,18 +88,6 @@ public:
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
         const Json emptyResults = Json::array();
         const Json& inResults = resultList.is_array() ? resultList : emptyResults;
-        return ProcessCore(imageList, inResults, nullptr);
-    }
-
-    ModuleIO ProcessOwned(const std::vector<ModuleImage>& imageList, Json&& resultList) override {
-        const Json emptyResults = Json::array();
-        const bool hasOwned = resultList.is_array();
-        const Json& inResults = hasOwned ? resultList : emptyResults;
-        return ProcessCore(imageList, inResults, hasOwned ? &resultList : nullptr);
-    }
-
-private:
-    ModuleIO ProcessCore(const std::vector<ModuleImage>& imageList, const Json& inResults, Json* ownedResults) {
         const auto& keepSet = _keepSet;
 
         PackedFlowChannel packed = PackItems(imageList, inResults, false);
@@ -107,7 +95,6 @@ private:
         std::vector<FlowItem> failItems;
         passItems.reserve(packed.Items.size());
         failItems.reserve(packed.Items.size());
-        (void)ownedResults;
 
         for (auto& item : packed.Items) {
             if (!item.HasImage || item.Image.ImageObject.empty() || !item.HasLocalEntry) continue;

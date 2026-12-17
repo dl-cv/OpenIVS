@@ -77,7 +77,14 @@ private:
         if (!det.is_object()) return "null";
         const auto it = det.find(key);
         if (it == det.end() || it->is_null()) return "null";
-        if (it->is_number_integer()) return std::to_string(it->get<std::int64_t>());
+        if (it->is_number_unsigned()) {
+            const std::uint64_t uv = it->get<std::uint64_t>();
+            if (uv <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                return "i:" + std::to_string(uv);
+            }
+            return "u:" + std::to_string(uv);
+        }
+        if (it->is_number_integer()) return "i:" + std::to_string(it->get<std::int64_t>());
         if (it->is_string()) {
             const std::string& s = it->get_ref<const std::string&>();
             return std::to_string(s.size()) + ":" + s;
@@ -646,60 +653,6 @@ private:
 
         bbox = {x1, y1, x2, y2};
         return true;
-    }
-
-    static BoxGeometry TransformGeometryToGlobal(const BoxGeometry& geom, const Json* transform) {
-        if (transform == nullptr || transform->is_null() || IsIdentityTransform(*transform)) return geom;
-
-        std::array<double, 6> t = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
-        if (!TryBuildCurrentToOriginal(*transform, t)) return geom;
-
-        const bool hasRotOrShear = std::abs(t[1]) > 1e-6 || std::abs(t[3]) > 1e-6;
-        if (geom.IsRotated || hasRotOrShear) {
-            const std::vector<cv::Point2f> srcPoly = !geom.Polygon.empty() ? geom.Polygon : XyxyToPolygon(geom.Xyxy);
-            std::vector<cv::Point2f> dstPoly(4);
-            for (size_t i = 0; i < 4; ++i) {
-                const double gx = t[0] * srcPoly[i].x + t[1] * srcPoly[i].y + t[2];
-                const double gy = t[3] * srcPoly[i].x + t[4] * srcPoly[i].y + t[5];
-                dstPoly[i] = cv::Point2f(static_cast<float>(gx), static_cast<float>(gy));
-            }
-            EnsureClockwise(dstPoly);
-            const double area = cv::contourArea(dstPoly);
-            if (area <= 0.0 || !std::isfinite(area)) return geom;
-            BoxGeometry out;
-            out.IsRotated = true;
-            out.Polygon = std::move(dstPoly);
-            out.Aabb = PolygonAabb(out.Polygon);
-            out.Area = area;
-            return out;
-        }
-
-        auto mapPoint = [&t](double x, double y) -> std::pair<double, double> {
-            return {
-                t[0] * x + t[1] * y + t[2],
-                t[3] * x + t[4] * y + t[5]
-            };
-        };
-        const std::array<std::pair<double, double>, 4> points = {
-            mapPoint(geom.Xyxy[0], geom.Xyxy[1]),
-            mapPoint(geom.Xyxy[2], geom.Xyxy[1]),
-            mapPoint(geom.Xyxy[2], geom.Xyxy[3]),
-            mapPoint(geom.Xyxy[0], geom.Xyxy[3])
-        };
-        double minX = points[0].first, minY = points[0].second;
-        double maxX = points[0].first, maxY = points[0].second;
-        for (size_t i = 1; i < points.size(); ++i) {
-            minX = std::min(minX, points[i].first);
-            minY = std::min(minY, points[i].second);
-            maxX = std::max(maxX, points[i].first);
-            maxY = std::max(maxY, points[i].second);
-        }
-        BoxGeometry out;
-        out.IsRotated = false;
-        out.Xyxy = {minX, minY, maxX, maxY};
-        out.Aabb = out.Xyxy;
-        out.Area = BBoxArea(out.Xyxy);
-        return out;
     }
 
     static bool IsCandidateOverlapExceeded(const Candidate& cand,

@@ -896,20 +896,10 @@ static bool ExtractGlobalMinAreaGeometrySliding(
     return true;
 }
 
-static bool ExtractGlobalMinAreaRBoxSliding(const Json& det, const ModuleImage& wrap,
-                                            std::array<double, 5>& outRbox) {
-    const std::vector<double> tC2O = BuildTC2O(wrap.TransformState);
-    MinAreaGeomSliding geom;
-    if (!ExtractGlobalMinAreaGeometrySliding(det, tC2O, IsPureTranslation2x3Sliding(tC2O), geom)) {
-        return false;
-    }
-    outRbox = geom.Rbox;
-    return true;
-}
-
 static Json BuildMinAreaRectOutputDetSliding(const Json& repDet, const std::array<double, 5>& rbox) {
     Json d2 = CloneDetForMergeOutput(repDet);
     d2.erase("mask_rle");
+    d2.erase("_mask_identity");
     d2.erase("mask_array");
     d2.erase("mask");
     d2.erase("mask_min_area_rect");
@@ -1367,7 +1357,6 @@ private:
                     if (pos >= 0 && pos < nWin) {
                         auto& list = windowDets[static_cast<size_t>(pos)];
                         auto& mutableDets = (*mutableInArr)[entryIdx]["sample_results"].get_ref<Json::array_t&>();
-                        list.reserve(list.size() + mutableDets.size());
                         for (auto& s : mutableDets) {
                             if (s.is_object()) list.push_back(std::move(s));
                         }
@@ -1376,7 +1365,6 @@ private:
                     for (int pos : positions) {
                         if (pos < 0 || pos >= nWin) continue;
                         auto& list = windowDets[static_cast<size_t>(pos)];
-                        list.reserve(list.size() + dets.size());
                         for (const auto& s : dets) {
                             if (s.is_object()) list.push_back(s);
                         }
@@ -1426,7 +1414,6 @@ private:
             if (dets.empty()) return;
             const std::vector<double> tC2O = BuildTC2O(wrap.TransformState);
             const bool isPureTrans = minRect && IsPureTranslation2x3Sliding(tC2O);
-            outItems.reserve(outItems.size() + dets.size());
             for (const auto& det : dets) {
                 if (minRect) {
                     MinAreaGeomSliding geom;
@@ -1643,7 +1630,6 @@ private:
             }
 
             std::vector<Json>& outItems = originIdxToItems[g.first];
-            outItems.reserve(outItems.size() + rootsInOrder.size());
             for (const int64_t root : rootsInOrder) {
                 const auto& members = rootToMembers.at(root);
                 if (minRect) {
@@ -1685,6 +1671,7 @@ private:
                         const std::array<double, 5> rbox = FitRBoxFromPointsSliding(memberPts);
                         outRot = CloneDetForMergeOutput(repDet);
                         outRot.erase("mask_rle");
+                        outRot.erase("_mask_identity");
                         outRot.erase("mask_array");
                         outRot.erase("mask");
                         outRot["bbox"] = Json::array({ rbox[0], rbox[1], rbox[2], rbox[3], rbox[4] });
@@ -1746,11 +1733,13 @@ private:
                     merged["area"] = maskArea;
                     if (merged.contains("mask_area")) merged["mask_area"] = maskArea;
                     merged["mask_rle"] = std::move(mergedMaskRle);
+                    merged.erase("_mask_identity");
                     merged.erase("mask_array");
                 } else {
                     merged["with_mask"] = false;
                     merged.erase("mask_area");
                     merged.erase("mask_rle");
+                    merged.erase("_mask_identity");
                     merged.erase("mask_array");
                 }
                 if (!merged.contains("metadata") || !merged["metadata"].is_object()) merged["metadata"] = Json::object();

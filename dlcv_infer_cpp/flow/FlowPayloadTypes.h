@@ -1,13 +1,34 @@
 #pragma once
 
 #include <climits>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
 #include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "flow/FlowTypes.h"
 
 namespace dlcv_infer {
 namespace flow {
+
+namespace detail {
+
+template <typename T>
+inline const T& ForwardField(const T& v, std::false_type) noexcept {
+    return v;
+}
+
+template <typename T>
+inline T&& ForwardField(T& v, std::true_type) noexcept {
+    return std::move(v);
+}
+
+} // namespace detail
 
 struct FlowResultItem final {
     int CategoryId = 0;
@@ -18,42 +39,45 @@ struct FlowResultItem final {
     Json MaskRle = Json::object();
     Json Poly = Json::array();
     Json Extra = Json::object();
+    // 内部去重用掩膜身份键（with_mask=false 省略 mask_rle/poly 时仍用于区分同框异掩膜目标，不输出到 JSON）
+    std::string InternalMaskIdentity;
 
     Json ToJson() const & {
-        Json out = Json::object();
-        out["category_id"] = CategoryId;
-        out["category_name"] = CategoryName;
-        out["score"] = Score;
-        if (Bbox.is_array()) out["bbox"] = Bbox;
-        if (Metadata.is_object() && !Metadata.empty()) out["metadata"] = Metadata;
-        if (MaskRle.is_object() && !MaskRle.empty()) out["mask_rle"] = MaskRle;
-        if (Poly.is_array() && !Poly.empty()) out["poly"] = Poly;
-        if (Extra.is_object()) {
-            for (auto it = Extra.begin(); it != Extra.end(); ++it) {
-                if (out.contains(it.key())) continue;
-                out[it.key()] = it.value();
-            }
-        }
-        return out;
+        return ToJsonImpl(*this);
     }
 
     Json ToJson() && {
+        return ToJsonImpl(std::move(*this));
+    }
+
+private:
+    template <typename Self>
+    static Json ToJsonImpl(Self&& self) {
+        using IsMove = std::integral_constant<bool, !std::is_lvalue_reference<Self>::value>;
         Json out = Json::object();
-        out["category_id"] = CategoryId;
-        out["category_name"] = std::move(CategoryName);
-        out["score"] = Score;
-        if (Bbox.is_array()) out["bbox"] = std::move(Bbox);
-        if (Metadata.is_object() && !Metadata.empty()) out["metadata"] = std::move(Metadata);
-        if (MaskRle.is_object() && !MaskRle.empty()) out["mask_rle"] = std::move(MaskRle);
-        if (Poly.is_array() && !Poly.empty()) out["poly"] = std::move(Poly);
-        if (Extra.is_object()) {
-            for (auto it = Extra.begin(); it != Extra.end(); ++it) {
+        out["category_id"] = self.CategoryId;
+        out["category_name"] = detail::ForwardField(self.CategoryName, IsMove{});
+        out["score"] = self.Score;
+        if (self.Bbox.is_array()) out["bbox"] = detail::ForwardField(self.Bbox, IsMove{});
+        if (self.Metadata.is_object() && !self.Metadata.empty()) {
+            out["metadata"] = detail::ForwardField(self.Metadata, IsMove{});
+        }
+        if (self.MaskRle.is_object() && !self.MaskRle.empty()) {
+            out["mask_rle"] = detail::ForwardField(self.MaskRle, IsMove{});
+        }
+        if (self.Poly.is_array() && !self.Poly.empty()) {
+            out["poly"] = detail::ForwardField(self.Poly, IsMove{});
+        }
+        if (self.Extra.is_object()) {
+            for (auto it = self.Extra.begin(); it != self.Extra.end(); ++it) {
                 if (out.contains(it.key())) continue;
-                out[it.key()] = std::move(it.value());
+                out[it.key()] = detail::ForwardField(it.value(), IsMove{});
             }
         }
         return out;
     }
+
+public:
 
     static FlowResultItem FromJson(const Json& src) {
         FlowResultItem out;
@@ -216,71 +240,401 @@ struct FlowBatchResult final {
     std::vector<FlowInspectionStatus> PerImageStatuses;
 
     Json ToFlowRootJson() const & {
+        return ToFlowRootJsonImpl(*this);
+    }
+
+    Json ToFlowRootJson() && {
+        return ToFlowRootJsonImpl(std::move(*this));
+    }
+
+private:
+    template <typename Self>
+    static Json ToFlowRootJsonImpl(Self&& self) {
+        using IsMove = std::integral_constant<bool, !std::is_lvalue_reference<Self>::value>;
         Json out = Json::object();
-        if (PerImageResults.size() <= 1) {
-            out["result_list"] = PerImageResults.empty()
-                ? Json::array() : FlowResultItemsToJsonArray(PerImageResults[0]);
-            if (!PerImageStatuses.empty() && !PerImageStatuses[0].ExtraInfo.empty())
-                out["extra_info"] = PerImageStatuses[0].ExtraInfo;
-            if (!PerImageStatuses.empty() && PerImageStatuses[0].HasOk) {
-                out["ok"] = PerImageStatuses[0].Ok;
-                const Json& reason = PerImageStatuses[0].Reason;
+        if (self.PerImageResults.size() <= 1) {
+            out["result_list"] = self.PerImageResults.empty()
+                ? Json::array()
+                : FlowResultItemsToJsonArray(detail::ForwardField(self.PerImageResults[0], IsMove{}));
+            if (!self.PerImageStatuses.empty() && !self.PerImageStatuses[0].ExtraInfo.empty()) {
+                out["extra_info"] = detail::ForwardField(self.PerImageStatuses[0].ExtraInfo, IsMove{});
+            }
+            if (!self.PerImageStatuses.empty() && self.PerImageStatuses[0].HasOk) {
+                out["ok"] = self.PerImageStatuses[0].Ok;
+                auto& reason = self.PerImageStatuses[0].Reason;
                 out["reason"] = reason.is_null() || (reason.is_array() && reason.empty())
-                    ? Json() : reason;
+                    ? Json()
+                    : Json(detail::ForwardField(reason, IsMove{}));
             }
             return out;
         }
 
         Json batch = Json::array();
         auto& batchVec = batch.get_ref<Json::array_t&>();
-        batchVec.reserve(PerImageResults.size());
-        for (size_t i = 0; i < PerImageResults.size(); ++i) {
-            Json one = Json::object({ {"result_list", FlowResultItemsToJsonArray(PerImageResults[i])} });
-            if (i < PerImageStatuses.size() && !PerImageStatuses[i].ExtraInfo.empty())
-                one["extra_info"] = PerImageStatuses[i].ExtraInfo;
-            if (i < PerImageStatuses.size() && PerImageStatuses[i].HasOk) {
-                one["ok"] = PerImageStatuses[i].Ok;
-                one["reason"] = PerImageStatuses[i].Reason.is_array() && !PerImageStatuses[i].Reason.empty()
-                    ? PerImageStatuses[i].Reason : Json();
+        batchVec.reserve(self.PerImageResults.size());
+        for (size_t i = 0; i < self.PerImageResults.size(); ++i) {
+            Json one = Json::object({
+                {"result_list", FlowResultItemsToJsonArray(detail::ForwardField(self.PerImageResults[i], IsMove{}))}
+            });
+            if (i < self.PerImageStatuses.size() && !self.PerImageStatuses[i].ExtraInfo.empty()) {
+                one["extra_info"] = detail::ForwardField(self.PerImageStatuses[i].ExtraInfo, IsMove{});
+            }
+            if (i < self.PerImageStatuses.size() && self.PerImageStatuses[i].HasOk) {
+                one["ok"] = self.PerImageStatuses[i].Ok;
+                auto& reason = self.PerImageStatuses[i].Reason;
+                one["reason"] = reason.is_array() && !reason.empty()
+                    ? Json(detail::ForwardField(reason, IsMove{}))
+                    : Json();
             }
             batchVec.push_back(std::move(one));
         }
         out["result_list"] = std::move(batch);
         return out;
     }
+};
 
-    Json ToFlowRootJson() && {
-        Json out = Json::object();
-        if (PerImageResults.size() <= 1) {
-            out["result_list"] = PerImageResults.empty()
-                ? Json::array() : FlowResultItemsToJsonArray(std::move(PerImageResults[0]));
-            if (!PerImageStatuses.empty() && !PerImageStatuses[0].ExtraInfo.empty())
-                out["extra_info"] = std::move(PerImageStatuses[0].ExtraInfo);
-            if (!PerImageStatuses.empty() && PerImageStatuses[0].HasOk) {
-                out["ok"] = PerImageStatuses[0].Ok;
-                Json& reason = PerImageStatuses[0].Reason;
-                out["reason"] = reason.is_null() || (reason.is_array() && reason.empty())
-                    ? Json() : std::move(reason);
-            }
-            return out;
-        }
+namespace detail {
 
-        Json batch = Json::array();
-        auto& batchVec = batch.get_ref<Json::array_t&>();
-        batchVec.reserve(PerImageResults.size());
-        for (size_t i = 0; i < PerImageResults.size(); ++i) {
-            Json one = Json::object({ {"result_list", FlowResultItemsToJsonArray(std::move(PerImageResults[i]))} });
-            if (i < PerImageStatuses.size() && !PerImageStatuses[i].ExtraInfo.empty())
-                one["extra_info"] = std::move(PerImageStatuses[i].ExtraInfo);
-            if (i < PerImageStatuses.size() && PerImageStatuses[i].HasOk) {
-                one["ok"] = PerImageStatuses[i].Ok;
-                one["reason"] = PerImageStatuses[i].Reason.is_array() && !PerImageStatuses[i].Reason.empty()
-                    ? std::move(PerImageStatuses[i].Reason) : Json();
-            }
-            batchVec.push_back(std::move(one));
+inline bool IsValidUtf8(const std::string& s) {
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
+    const size_t n = s.size();
+    size_t i = 0;
+    while (i < n) {
+        const unsigned char b0 = p[i];
+        if (b0 < 0x80) {
+            ++i;
+            continue;
         }
-        out["result_list"] = std::move(batch);
-        return out;
+        if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 >= n) return false;
+            const unsigned char b1 = p[i + 1];
+            if ((b1 & 0xC0) != 0x80) return false;
+            i += 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (i + 2 >= n) return false;
+            const unsigned char b1 = p[i + 1];
+            const unsigned char b2 = p[i + 2];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+            if (b0 == 0xE0 && b1 < 0xA0) return false;
+            if (b0 == 0xED && b1 >= 0xA0) return false;
+            i += 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (i + 3 >= n) return false;
+            const unsigned char b1 = p[i + 1];
+            const unsigned char b2 = p[i + 2];
+            const unsigned char b3 = p[i + 3];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+            if (b0 == 0xF0 && b1 < 0x90) return false;
+            if (b0 == 0xF4 && b1 > 0x8F) return false;
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool IsJsonValidUtf8(const Json& v) {
+    if (v.is_string()) {
+        return IsValidUtf8(v.get_ref<const std::string&>());
+    }
+    if (v.is_array()) {
+        for (const auto& elem : v) {
+            if (!IsJsonValidUtf8(elem)) return false;
+        }
+        return true;
+    }
+    if (v.is_object()) {
+        for (auto it = v.begin(); it != v.end(); ++it) {
+            if (!IsValidUtf8(it.key()) || !IsJsonValidUtf8(it.value())) return false;
+        }
+        return true;
+    }
+    return true;
+}
+
+inline void HashCombine(std::uint64_t& seed, std::uint64_t value) {
+    seed ^= value + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+}
+
+inline void HashBytes(std::uint64_t& seed, const void* data, size_t size) {
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    std::uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < size; ++i) {
+        h ^= static_cast<std::uint64_t>(bytes[i]);
+        h *= 1099511628211ULL;
+    }
+    HashCombine(seed, h);
+}
+
+inline bool IsJsonNullOrNonFiniteFloat(const Json& v) {
+    return v.is_null() || (v.is_number_float() && !std::isfinite(v.get<double>()));
+}
+
+inline std::uint64_t DoubleToBits(double val) {
+    std::uint64_t bits = 0;
+    static_assert(sizeof(bits) == sizeof(val), "double size mismatch");
+    std::memcpy(&bits, &val, sizeof(bits));
+    return bits;
+}
+
+inline bool DoubleBitEqual(double a, double b) {
+    return DoubleToBits(a) == DoubleToBits(b);
+}
+
+inline void HashFiniteDoubleValue(std::uint64_t& seed, double val) {
+    if (!std::isfinite(val)) {
+        HashCombine(seed, 0x01ULL);
+        return;
+    }
+    HashCombine(seed, 0x13ULL);
+    HashCombine(seed, DoubleToBits(val));
+}
+
+inline void HashJsonValue(std::uint64_t& seed, const Json& v) {
+    if (IsJsonNullOrNonFiniteFloat(v)) {
+        HashCombine(seed, 0x01ULL);
+    } else if (v.is_boolean()) {
+        HashCombine(seed, v.get<bool>() ? 0x02ULL : 0x03ULL);
+    } else if (v.is_number_unsigned()) {
+        const std::uint64_t uv = v.get<std::uint64_t>();
+        if (uv <= static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
+            HashCombine(seed, 0x10ULL);
+            HashCombine(seed, uv);
+        } else {
+            HashCombine(seed, 0x11ULL);
+            HashCombine(seed, uv);
+        }
+    } else if (v.is_number_integer()) {
+        const std::int64_t iv = v.get<std::int64_t>();
+        if (iv >= 0) {
+            HashCombine(seed, 0x10ULL);
+            HashCombine(seed, static_cast<std::uint64_t>(iv));
+        } else {
+            HashCombine(seed, 0x12ULL);
+            HashCombine(seed, static_cast<std::uint64_t>(iv));
+        }
+    } else if (v.is_number_float()) {
+        HashFiniteDoubleValue(seed, v.get<double>());
+    } else if (v.is_string()) {
+        const std::string& s = v.get_ref<const std::string&>();
+        HashCombine(seed, 0x04ULL);
+        HashBytes(seed, s.data(), s.size());
+    } else if (v.is_array()) {
+        HashCombine(seed, 0x05ULL);
+        HashCombine(seed, static_cast<std::uint64_t>(v.size()));
+        for (const auto& elem : v) {
+            HashJsonValue(seed, elem);
+        }
+    } else if (v.is_object()) {
+        HashCombine(seed, 0x06ULL);
+        HashCombine(seed, static_cast<std::uint64_t>(v.size()));
+        for (auto it = v.begin(); it != v.end(); ++it) {
+            HashBytes(seed, it.key().data(), it.key().size());
+            HashJsonValue(seed, it.value());
+        }
+    }
+}
+
+inline bool AreJsonValuesDumpEqual(const Json& a, const Json& b) {
+    const bool aNull = IsJsonNullOrNonFiniteFloat(a);
+    const bool bNull = IsJsonNullOrNonFiniteFloat(b);
+    if (aNull || bNull) return aNull && bNull;
+
+    if (a.is_boolean() || b.is_boolean()) {
+        return a.is_boolean() && b.is_boolean() && (a.get<bool>() == b.get<bool>());
+    }
+    if (a.is_number_float() || b.is_number_float()) {
+        return a.is_number_float() && b.is_number_float() && DoubleBitEqual(a.get<double>(), b.get<double>());
+    }
+    const bool aUnsigned = a.is_number_unsigned();
+    const bool bUnsigned = b.is_number_unsigned();
+    const bool aSigned = !aUnsigned && a.is_number_integer();
+    const bool bSigned = !bUnsigned && b.is_number_integer();
+    if (aUnsigned || aSigned || bUnsigned || bSigned) {
+        if (!(aUnsigned || aSigned) || !(bUnsigned || bSigned)) return false;
+        if (aUnsigned && bUnsigned) return a.get<std::uint64_t>() == b.get<std::uint64_t>();
+        if (aSigned && bSigned) return a.get<std::int64_t>() == b.get<std::int64_t>();
+        if (aUnsigned) {
+            const std::int64_t bi = b.get<std::int64_t>();
+            return bi >= 0 && a.get<std::uint64_t>() == static_cast<std::uint64_t>(bi);
+        }
+        const std::int64_t ai = a.get<std::int64_t>();
+        return ai >= 0 && static_cast<std::uint64_t>(ai) == b.get<std::uint64_t>();
+    }
+    if (a.is_string() || b.is_string()) {
+        return a.is_string() && b.is_string() &&
+               a.get_ref<const std::string&>() == b.get_ref<const std::string&>();
+    }
+    if (a.is_array() || b.is_array()) {
+        if (!a.is_array() || !b.is_array() || a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!AreJsonValuesDumpEqual(a[i], b[i])) return false;
+        }
+        return true;
+    }
+    if (a.is_object() || b.is_object()) {
+        if (!a.is_object() || !b.is_object() || a.size() != b.size()) return false;
+        for (auto it = a.begin(); it != a.end(); ++it) {
+            const auto bIt = b.find(it.key());
+            if (bIt == b.end() || !AreJsonValuesDumpEqual(it.value(), *bIt)) return false;
+        }
+        return true;
+    }
+    return a == b;
+}
+
+inline bool IsShadowedExtraKey(const FlowResultItem& item, const std::string& key) {
+    if (key == "category_id" || key == "category_name" || key == "score") return true;
+    if (key == "bbox" && item.Bbox.is_array()) return true;
+    if (key == "metadata" && item.Metadata.is_object() && !item.Metadata.empty()) return true;
+    if (key == "mask_rle" && item.MaskRle.is_object() && !item.MaskRle.empty()) return true;
+    if (key == "poly" && item.Poly.is_array() && !item.Poly.empty()) return true;
+    return false;
+}
+
+inline bool CanDedupFlowResultItem(const FlowResultItem& item) {
+    if (!IsValidUtf8(item.CategoryName)) return false;
+    if (item.Bbox.is_array() && !IsJsonValidUtf8(item.Bbox)) return false;
+    if (item.Metadata.is_object() && !item.Metadata.empty() && !IsJsonValidUtf8(item.Metadata)) return false;
+    if (item.MaskRle.is_object() && !item.MaskRle.empty() && !IsJsonValidUtf8(item.MaskRle)) return false;
+    if (item.Poly.is_array() && !item.Poly.empty() && !IsJsonValidUtf8(item.Poly)) return false;
+    if (item.Extra.is_object() && !item.Extra.empty()) {
+        for (auto it = item.Extra.begin(); it != item.Extra.end(); ++it) {
+            if (IsShadowedExtraKey(item, it.key())) continue;
+            if (!IsValidUtf8(it.key()) || !IsJsonValidUtf8(it.value())) return false;
+        }
+    }
+    return true;
+}
+
+} // namespace detail
+
+inline std::uint64_t HashFlowResultItem(const FlowResultItem& item) {
+    std::uint64_t h = 0x517cc1b727220a95ULL;
+    detail::HashCombine(h, static_cast<std::uint64_t>(item.CategoryId));
+    detail::HashBytes(h, item.CategoryName.data(), item.CategoryName.size());
+    detail::HashFiniteDoubleValue(h, item.Score);
+    if (item.Bbox.is_array()) {
+        detail::HashCombine(h, 0xA1ULL);
+        detail::HashJsonValue(h, item.Bbox);
+    }
+    if (item.Metadata.is_object() && !item.Metadata.empty()) {
+        detail::HashCombine(h, 0xA2ULL);
+        detail::HashJsonValue(h, item.Metadata);
+    }
+    if (item.MaskRle.is_object() && !item.MaskRle.empty()) {
+        detail::HashCombine(h, 0xA3ULL);
+        detail::HashJsonValue(h, item.MaskRle);
+    }
+    if (item.Poly.is_array() && !item.Poly.empty()) {
+        detail::HashCombine(h, 0xA4ULL);
+        detail::HashJsonValue(h, item.Poly);
+    }
+    if (!item.InternalMaskIdentity.empty()) {
+        detail::HashCombine(h, 0xA6ULL);
+        detail::HashBytes(h, item.InternalMaskIdentity.data(), item.InternalMaskIdentity.size());
+    }
+    if (item.Extra.is_object() && !item.Extra.empty()) {
+        bool hasEffectiveExtra = false;
+        for (auto it = item.Extra.begin(); it != item.Extra.end(); ++it) {
+            if (detail::IsShadowedExtraKey(item, it.key())) continue;
+            if (!hasEffectiveExtra) {
+                detail::HashCombine(h, 0xA5ULL);
+                hasEffectiveExtra = true;
+            }
+            detail::HashBytes(h, it.key().data(), it.key().size());
+            detail::HashJsonValue(h, it.value());
+        }
+    }
+    return h;
+}
+
+inline bool AreFlowResultItemsEqual(const FlowResultItem& a, const FlowResultItem& b) {
+    if (a.CategoryId != b.CategoryId || a.CategoryName != b.CategoryName) return false;
+    const bool aScoreFinite = std::isfinite(a.Score);
+    const bool bScoreFinite = std::isfinite(b.Score);
+    if (!aScoreFinite || !bScoreFinite) {
+        if (aScoreFinite != bScoreFinite) return false;
+    } else if (!detail::DoubleBitEqual(a.Score, b.Score)) {
+        return false;
+    }
+
+    if (a.InternalMaskIdentity != b.InternalMaskIdentity) return false;
+
+    const bool aHasBbox = a.Bbox.is_array();
+    const bool bHasBbox = b.Bbox.is_array();
+    if (aHasBbox != bHasBbox) return false;
+    if (aHasBbox && !detail::AreJsonValuesDumpEqual(a.Bbox, b.Bbox)) return false;
+
+    const bool aHasMeta = a.Metadata.is_object() && !a.Metadata.empty();
+    const bool bHasMeta = b.Metadata.is_object() && !b.Metadata.empty();
+    if (aHasMeta != bHasMeta) return false;
+    if (aHasMeta && !detail::AreJsonValuesDumpEqual(a.Metadata, b.Metadata)) return false;
+
+    const bool aHasMask = a.MaskRle.is_object() && !a.MaskRle.empty();
+    const bool bHasMask = b.MaskRle.is_object() && !b.MaskRle.empty();
+    if (aHasMask != bHasMask) return false;
+    if (aHasMask && !detail::AreJsonValuesDumpEqual(a.MaskRle, b.MaskRle)) return false;
+
+    const bool aHasPoly = a.Poly.is_array() && !a.Poly.empty();
+    const bool bHasPoly = b.Poly.is_array() && !b.Poly.empty();
+    if (aHasPoly != bHasPoly) return false;
+    if (aHasPoly && !detail::AreJsonValuesDumpEqual(a.Poly, b.Poly)) return false;
+
+    const bool aHasExtra = a.Extra.is_object() && !a.Extra.empty();
+    const bool bHasExtra = b.Extra.is_object() && !b.Extra.empty();
+    if (!aHasExtra && !bHasExtra) return true;
+
+    size_t aEffectiveCount = 0;
+    if (aHasExtra) {
+        for (auto it = a.Extra.begin(); it != a.Extra.end(); ++it) {
+            if (detail::IsShadowedExtraKey(a, it.key())) continue;
+            ++aEffectiveCount;
+            if (!bHasExtra) return false;
+            const auto bIt = b.Extra.find(it.key());
+            if (bIt == b.Extra.end() || detail::IsShadowedExtraKey(b, it.key()) ||
+                !detail::AreJsonValuesDumpEqual(*bIt, it.value())) {
+                return false;
+            }
+        }
+    }
+    size_t bEffectiveCount = 0;
+    if (bHasExtra) {
+        for (auto it = b.Extra.begin(); it != b.Extra.end(); ++it) {
+            if (!detail::IsShadowedExtraKey(b, it.key())) ++bEffectiveCount;
+        }
+    }
+    return aEffectiveCount == bEffectiveCount;
+}
+
+struct FlowResultDedupIndex final {
+    static constexpr size_t kInvalidIdx = static_cast<size_t>(-1);
+    std::unordered_map<std::uint64_t, size_t> HeadByHash;
+    std::vector<size_t> NextSameHash;
+
+    bool TryAppendUnique(std::vector<FlowResultItem>& target, FlowResultItem item) {
+        if (!detail::CanDedupFlowResultItem(item)) {
+            target.push_back(std::move(item));
+            NextSameHash.push_back(kInvalidIdx);
+            return true;
+        }
+        const std::uint64_t h = HashFlowResultItem(item);
+        const auto itHead = HeadByHash.find(h);
+        if (itHead != HeadByHash.end()) {
+            size_t idx = itHead->second;
+            while (idx != kInvalidIdx) {
+                if (AreFlowResultItemsEqual(target[idx], item)) {
+                    return false;
+                }
+                idx = NextSameHash[idx];
+            }
+        }
+        const size_t newIdx = target.size();
+        target.push_back(std::move(item));
+        NextSameHash.push_back(itHead != HeadByHash.end() ? itHead->second : kInvalidIdx);
+        HeadByHash[h] = newIdx;
+        return true;
     }
 };
 

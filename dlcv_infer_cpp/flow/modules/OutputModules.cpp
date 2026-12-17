@@ -133,18 +133,6 @@ static Json RBoxValuesLocalToGlobal(double cx, double cy, double w, double h, do
     return Json::array({ ncx, ncy, nw, nh, nang });
 }
 
-static Json RBoxLocalToGlobal(const Json& rbox, const std::vector<double>& T) {
-    // rbox: [cx, cy, w, h, angle(rad)]
-    if (!rbox.is_array() || rbox.size() < 5) return Json();
-    return RBoxValuesLocalToGlobal(
-        rbox[0].get<double>(),
-        rbox[1].get<double>(),
-        rbox[2].get<double>(),
-        rbox[3].get<double>(),
-        rbox[4].get<double>(),
-        T);
-}
-
 static std::uint64_t GetCurrentOutputMask(const ExecutionContext* ctx) {
     if (ctx == nullptr) return std::numeric_limits<std::uint64_t>::max();
     try {
@@ -406,7 +394,6 @@ static void AppendOutResultItemTyped(
     const std::vector<double>& T_c2o,
     bool isAxisAlignedTransform,
     bool includeMask,
-    bool includePolygon,
     const Json* polygonEntry,
     std::vector<FlowResultItem>& outResults) {
     if (!d.is_object()) return;
@@ -419,7 +406,7 @@ static void AppendOutResultItemTyped(
         item.Metadata = d.at("metadata");
     }
 
-    const bool polygonOnly = (includeMask || includePolygon) && HasResultPolygon(d) && !HasResultMask(d);
+    const bool polygonOnly = HasResultPolygon(d) && !HasResultMask(d);
     std::vector<double> polygonTransform;
     if (polygonOnly && polygonEntry && polygonEntry->contains("transform")) {
         polygonTransform = PolygonToOriginalTransform(polygonEntry->at("transform"));
@@ -466,14 +453,32 @@ static void AppendOutResultItemTyped(
         }
     }
 
-    if (includeMask && d.contains("mask_rle") && d.at("mask_rle").is_object()) {
-        item.MaskRle = d.at("mask_rle");
-    } else if (includeMask && d.contains("mask_array") && !d.at("mask_array").is_null()) {
-        const Json maskInfo = MaskArrayToMaskInfo(d.at("mask_array"));
-        if (maskInfo.is_object() && !maskInfo.empty()) item.MaskRle = maskInfo;
-    } else if (includePolygon && polygonOnly) {
-        const auto polygon = ReadResultPolygon(d);
-        if (!polygon.empty()) item.Poly.push_back(MapResultPolygon(polygon, geometryTransform));
+    if (includeMask) {
+        if (d.contains("mask_rle") && d.at("mask_rle").is_object()) {
+            item.MaskRle = d.at("mask_rle");
+        } else if (d.contains("mask_array") && !d.at("mask_array").is_null()) {
+            const Json maskInfo = MaskArrayToMaskInfo(d.at("mask_array"));
+            if (maskInfo.is_object() && !maskInfo.empty()) item.MaskRle = maskInfo;
+        } else if (polygonOnly) {
+            const auto polygon = ReadResultPolygon(d);
+            if (!polygon.empty()) item.Poly.push_back(MapResultPolygon(polygon, geometryTransform));
+        }
+    } else {
+        if (d.contains("mask_rle") && d.at("mask_rle").is_object()) {
+            item.InternalMaskIdentity = MaskInfoToIdentity(d.at("mask_rle"));
+        } else if (d.contains("_mask_identity") && d.at("_mask_identity").is_string()) {
+            item.InternalMaskIdentity = d.at("_mask_identity").get<std::string>();
+        } else if (d.contains("mask_array") && !d.at("mask_array").is_null()) {
+            const Json maskInfo = MaskArrayToMaskInfo(d.at("mask_array"));
+            if (maskInfo.is_object() && !maskInfo.empty()) {
+                item.InternalMaskIdentity = MaskInfoToIdentity(maskInfo);
+            }
+        } else if (polygonOnly) {
+            const auto polygon = ReadResultPolygon(d);
+            if (!polygon.empty()) {
+                item.InternalMaskIdentity = "poly:" + MapResultPolygon(polygon, geometryTransform).dump();
+            }
+        }
     }
 
     if (d.contains("area")) {
@@ -487,7 +492,7 @@ static void AppendOutResultItemTyped(
     outResults.push_back(std::move(item));
 }
 
-static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& wrap, const Json& entry, bool includeMask, bool includePolygon) {
+static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& wrap, const Json& entry, bool includeMask) {
     const auto& dets = entry.at("sample_results");
     std::vector<FlowResultItem> outResults;
     if (!dets.is_array() || dets.empty()) return outResults;
@@ -496,13 +501,13 @@ static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& w
     const bool isAxisAlignedTransform = IsAxisAlignedTransform(T_c2o);
     outResults.reserve(dets.size());
     for (const auto& d : dets) {
-        AppendOutResultItemTyped(d, T_c2o, isAxisAlignedTransform, includeMask, includePolygon, &entry, outResults);
+        AppendOutResultItemTyped(d, T_c2o, isAxisAlignedTransform, includeMask, &entry, outResults);
     }
     return outResults;
 }
 
 static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& wrap, const std::vector<const Json*>& dets,
-    bool includeMask, bool includePolygon, const std::unordered_map<const Json*, const Json*>& polygonEntries) {
+    bool includeMask, const std::unordered_map<const Json*, const Json*>& polygonEntries) {
     std::vector<FlowResultItem> outResults;
     if (dets.empty()) return outResults;
 
@@ -512,7 +517,7 @@ static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& w
     for (const Json* d : dets) {
         if (d == nullptr) continue;
         const auto entry = polygonEntries.find(d);
-        AppendOutResultItemTyped(*d, T_c2o, isAxisAlignedTransform, includeMask, includePolygon,
+        AppendOutResultItemTyped(*d, T_c2o, isAxisAlignedTransform, includeMask,
             entry == polygonEntries.end() ? nullptr : entry->second, outResults);
     }
     return outResults;
@@ -592,16 +597,13 @@ private:
         bool includeMask = true;
         if (inferParamsPtr != nullptr && inferParamsPtr->is_object()) {
             const auto itWm = inferParamsPtr->find("with_mask");
-            if (itWm != inferParamsPtr->end() && !itWm->is_null()) {
-                if (itWm->is_boolean()) includeMask = itWm->get<bool>();
-                else if (itWm->is_number_integer()) includeMask = (itWm->get<int>() != 0);
-                else if (itWm->is_string()) {
-                    const std::string& s = itWm->get_ref<const std::string&>();
-                    if (s == "false" || s == "False" || s == "FALSE" || s == "0") includeMask = false;
+            if (itWm != inferParamsPtr->end()) {
+                bool parsed = true;
+                if (TryParseBoolJson(*itWm, parsed, true)) {
+                    includeMask = parsed;
                 }
             }
         }
-        const bool includePolygon = includeMask;
 
         if (CanUseAlignedFastPath(images, results)) {
             for (size_t i = 0; i < images.size(); i++) {
@@ -613,7 +615,7 @@ private:
                     if (entry.is_object()) {
                         ApplyInspectionStatus(ReadInspectionStatus(entry), byImageEntry);
                         if (entry.contains("sample_results") && entry.at("sample_results").is_array()) {
-                            byImageEntry.Results = BuildOutResultItemsTyped(wrap, entry, includeMask, includePolygon);
+                            byImageEntry.Results = BuildOutResultItemsTyped(wrap, entry, includeMask);
                         }
                     }
                 } catch (...) {}
@@ -647,7 +649,7 @@ private:
                     for (const auto& d : entry.at("sample_results")) {
                         if (!d.is_object()) continue;
                         detList.push_back(&d);
-                        if ((includeMask || includePolygon) && HasResultPolygon(d) && !HasResultMask(d)) {
+                        if (HasResultPolygon(d) && !HasResultMask(d)) {
                             polygonEntries.emplace(&d, &entry);
                         }
                     }
@@ -671,7 +673,7 @@ private:
                 FlowByImageEntry byImageEntry;
                 InitializeByImageEntry(wrap, byImageEntry);
                 if (!detsByImage[i].empty()) {
-                    byImageEntry.Results = BuildOutResultItemsTyped(wrap, detsByImage[i], includeMask, includePolygon, polygonEntries);
+                    byImageEntry.Results = BuildOutResultItemsTyped(wrap, detsByImage[i], includeMask, polygonEntries);
                 }
                 if (hasStatusByImage[i]) {
                     ApplyInspectionStatus(statusByImage[i], byImageEntry);

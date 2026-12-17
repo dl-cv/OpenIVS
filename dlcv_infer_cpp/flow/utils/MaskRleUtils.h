@@ -13,6 +13,122 @@
 namespace dlcv_infer {
 namespace flow {
 
+inline void AppendRleRun(std::vector<int>& runs, long long count) {
+    constexpr long long kMaxRun = static_cast<long long>((std::numeric_limits<int>::max)());
+    while (count > kMaxRun) {
+        runs.push_back(static_cast<int>(kMaxRun));
+        runs.push_back(0);
+        count -= kMaxRun;
+    }
+    runs.push_back(static_cast<int>(count));
+}
+
+inline void EncodeMaskRuns(const cv::Mat& mask, int& width, int& height, std::vector<int>& runs) {
+    width = 0;
+    height = 0;
+    runs.clear();
+    if (mask.empty()) return;
+
+    height = std::max(0, mask.rows);
+    width = std::max(0, mask.cols);
+    if (width <= 0 || height <= 0) return;
+
+    cv::Mat single;
+    if (mask.channels() == 1) {
+        single = mask;
+    } else if (mask.channels() == 3) {
+        cv::cvtColor(mask, single, cv::COLOR_BGR2GRAY);
+    } else if (mask.channels() == 4) {
+        cv::cvtColor(mask, single, cv::COLOR_BGRA2GRAY);
+    } else {
+        cv::extractChannel(mask, single, 0);
+    }
+
+    runs.reserve(64);
+    if (single.type() == CV_8UC1) {
+        bool hasGtOne = false;
+        for (int r = 0; r < height && !hasGtOne; ++r) {
+            const uint8_t* row = single.ptr<uint8_t>(r);
+            for (int c = 0; c < width; ++c) {
+                if (row[c] > 1) {
+                    hasGtOne = true;
+                    break;
+                }
+            }
+        }
+        const uint8_t thresholdExclusive = hasGtOne ? 127 : 0;
+        int currentValue = 0; // 首段固定为 0
+        long long count = 0;
+        for (int r = 0; r < height; ++r) {
+            const uint8_t* row = single.ptr<uint8_t>(r);
+            for (int c = 0; c < width; ++c) {
+                const int bit = row[c] > thresholdExclusive ? 1 : 0;
+                if (bit == currentValue) {
+                    count += 1;
+                } else {
+                    AppendRleRun(runs, count);
+                    currentValue = bit;
+                    count = 1;
+                }
+            }
+        }
+        AppendRleRun(runs, count);
+        return;
+    }
+
+    double minValue = 0.0;
+    double maxValue = 0.0;
+    cv::minMaxLoc(single, &minValue, &maxValue);
+    cv::Mat u8;
+    if (minValue >= 0.0 && maxValue <= 1.0) {
+        cv::compare(single, cv::Scalar(0.5), u8, cv::CMP_GE);
+    } else {
+        cv::compare(single, cv::Scalar(127.0), u8, cv::CMP_GT);
+    }
+
+    const long long total = static_cast<long long>(width) * static_cast<long long>(height);
+    int currentValue = 0; // 首段固定为 0
+    long long count = 0;
+    long long processed = 0;
+    for (int r = 0; r < height && processed < total; ++r) {
+        const uint8_t* row = u8.ptr<uint8_t>(r);
+        for (int c = 0; c < width && processed < total; ++c, ++processed) {
+            const int bit = row[c] != 0 ? 1 : 0;
+            if (bit == currentValue) {
+                count += 1;
+            } else {
+                AppendRleRun(runs, count);
+                currentValue = bit;
+                count = 1;
+            }
+        }
+    }
+    AppendRleRun(runs, count);
+}
+
+inline std::string FormatMaskIdentity(int width, int height, const std::vector<int>& runs) {
+    if (width <= 0 || height <= 0) return std::string();
+    std::string out;
+    out.reserve(24 + runs.size() * 4);
+    out += std::to_string(width);
+    out.push_back('x');
+    out += std::to_string(height);
+    out.push_back(':');
+    for (size_t i = 0; i < runs.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out += std::to_string(runs[i]);
+    }
+    return out;
+}
+
+inline std::string MatToMaskIdentity(const cv::Mat& mask) {
+    int width = 0;
+    int height = 0;
+    std::vector<int> runs;
+    EncodeMaskRuns(mask, width, height, runs);
+    return FormatMaskIdentity(width, height, runs);
+}
+
 /// <summary>
 /// 将单通道掩膜 Mat 按行优先展开为数字 RLE：首段永远为 0，随后每段在 0/1 间切换。
 /// 仅存储 width, height, runs（像素值非零视为 1）。对齐 OpenIVS/DlcvCsharpApi/MaskRleUtils.cs。
@@ -21,83 +137,7 @@ inline Json MatToMaskInfo(const cv::Mat& mask) {
     int width = 0;
     int height = 0;
     std::vector<int> runs;
-
-    if (!mask.empty()) {
-        height = std::max(0, mask.rows);
-        width = std::max(0, mask.cols);
-        if (width > 0 && height > 0) {
-            cv::Mat single;
-            if (mask.channels() == 1) {
-                single = mask;
-            } else if (mask.channels() == 3) {
-                cv::cvtColor(mask, single, cv::COLOR_BGR2GRAY);
-            } else if (mask.channels() == 4) {
-                cv::cvtColor(mask, single, cv::COLOR_BGRA2GRAY);
-            } else {
-                cv::extractChannel(mask, single, 0);
-            }
-
-            runs.reserve(64);
-            if (single.type() == CV_8UC1) {
-                bool hasGtOne = false;
-                for (int r = 0; r < height && !hasGtOne; ++r) {
-                    const uint8_t* row = single.ptr<uint8_t>(r);
-                    for (int c = 0; c < width; ++c) {
-                        if (row[c] > 1) {
-                            hasGtOne = true;
-                            break;
-                        }
-                    }
-                }
-                const uint8_t thresholdExclusive = hasGtOne ? 127 : 0;
-                int currentValue = 0; // 首段固定为 0
-                int count = 0;
-                for (int r = 0; r < height; ++r) {
-                    const uint8_t* row = single.ptr<uint8_t>(r);
-                    for (int c = 0; c < width; ++c) {
-                        const int bit = row[c] > thresholdExclusive ? 1 : 0;
-                        if (bit == currentValue) {
-                            count += 1;
-                        } else {
-                            runs.push_back(count);
-                            currentValue = bit;
-                            count = 1;
-                        }
-                    }
-                }
-                runs.push_back(count);
-            } else {
-                double minValue = 0.0;
-                double maxValue = 0.0;
-                cv::minMaxLoc(single, &minValue, &maxValue);
-                cv::Mat u8;
-                if (minValue >= 0.0 && maxValue <= 1.0) {
-                    cv::compare(single, cv::Scalar(0.5), u8, cv::CMP_GE);
-                } else {
-                    cv::compare(single, cv::Scalar(127.0), u8, cv::CMP_GT);
-                }
-
-                const long long total = static_cast<long long>(width) * static_cast<long long>(height);
-                int currentValue = 0; // 首段固定为 0
-                int count = 0;
-                long long processed = 0;
-                for (int r = 0; r < height && processed < total; ++r) {
-                    const uint8_t* row = u8.ptr<uint8_t>(r);
-                    for (int c = 0; c < width && processed < total; ++c, ++processed) {
-                        const int bit = row[c] != 0 ? 1 : 0;
-                        if (bit == currentValue) {
-                            count += 1;
-                        } else {
-                            runs.push_back(count);
-                            currentValue = bit;
-                            count = 1;
-                        }
-                    }
-                }
-                runs.push_back(count);
-            }
-        }
-    }
+    EncodeMaskRuns(mask, width, height, runs);
 
     Json obj = Json::object();
     obj["width"] = width;
@@ -181,6 +221,37 @@ inline bool TryReadMaskInfoHeader(const Json& maskInfo, int& width, int& height,
     return true;
 }
 
+inline std::string MaskInfoToIdentity(const Json& maskInfo) {
+    int width = 0;
+    int height = 0;
+    const Json::array_t* runsArr = nullptr;
+    if (!TryReadMaskInfoHeader(maskInfo, width, height, runsArr)) return std::string();
+
+    std::string out;
+    out.reserve(24 + runsArr->size() * 4);
+    out += std::to_string(width);
+    out.push_back('x');
+    out += std::to_string(height);
+    out.push_back(':');
+    for (size_t i = 0; i < runsArr->size(); ++i) {
+        if (i > 0) out.push_back(',');
+        long long count = 0;
+        const Json& tok = (*runsArr)[i];
+        if (tok.is_number_unsigned()) {
+            const unsigned long long u = tok.get<unsigned long long>();
+            count = u <= static_cast<unsigned long long>((std::numeric_limits<long long>::max)())
+                ? static_cast<long long>(u)
+                : (std::numeric_limits<long long>::max)();
+        } else if (tok.is_number_integer()) {
+            count = tok.get<long long>();
+        } else if (!TryReadLongLike(tok, count)) {
+            count = 0;
+        }
+        out += std::to_string(count);
+    }
+    return out;
+}
+
 /// <summary>
 /// 从数字 RLE 信息还原单通道掩膜（CV_8UC1），1 段写入 255，0 段写入 0。
 /// 期望字段：width(int), height(int), runs(int[])；首段为 0。
@@ -199,18 +270,23 @@ inline cv::Mat MaskInfoToMat(const Json& maskInfo) {
     long long idx = 0;
     int value = 0; // 首段为 0
     for (size_t i = 0; i < runsArr->size() && idx < total; i++) {
-        int count = 0;
+        long long count = 0;
         const Json& tok = (*runsArr)[i];
-        if (tok.is_number_integer()) {
-            count = tok.get<int>();
-        } else if (!TryReadIntLike(tok, count)) {
+        if (tok.is_number_unsigned()) {
+            const unsigned long long u = tok.get<unsigned long long>();
+            count = u <= static_cast<unsigned long long>((std::numeric_limits<long long>::max)())
+                ? static_cast<long long>(u)
+                : (std::numeric_limits<long long>::max)();
+        } else if (tok.is_number_integer()) {
+            count = tok.get<long long>();
+        } else if (!TryReadLongLike(tok, count)) {
             count = 0;
         }
         if (count <= 0) {
             value ^= 1;
             continue;
         }
-        const long long writeCount = std::min<long long>(static_cast<long long>(count), total - idx);
+        const long long writeCount = std::min<long long>(count, total - idx);
         if (value == 1 && writeCount > 0) {
             std::memset(basePtr + idx, 0xFF, static_cast<size_t>(writeCount));
         }
@@ -311,11 +387,16 @@ inline bool TryComputeMinAreaRectFromMaskInfo(const Json& maskInfo, cv::RotatedR
     int value = 0;
 
     for (size_t i = 0; i < runsArr->size() && idx < total; i++) {
-        int count = 0;
+        long long count = 0;
         const Json& tok = (*runsArr)[i];
-        if (tok.is_number_integer()) {
-            count = tok.get<int>();
-        } else if (!TryReadIntLike(tok, count)) {
+        if (tok.is_number_unsigned()) {
+            const unsigned long long u = tok.get<unsigned long long>();
+            count = u <= static_cast<unsigned long long>((std::numeric_limits<long long>::max)())
+                ? static_cast<long long>(u)
+                : (std::numeric_limits<long long>::max)();
+        } else if (tok.is_number_integer()) {
+            count = tok.get<long long>();
+        } else if (!TryReadLongLike(tok, count)) {
             count = 0;
         }
         if (count <= 0) {
@@ -323,7 +404,7 @@ inline bool TryComputeMinAreaRectFromMaskInfo(const Json& maskInfo, cv::RotatedR
             continue;
         }
 
-        const long long writeCount = std::min<long long>(static_cast<long long>(count), total - idx);
+        const long long writeCount = std::min<long long>(count, total - idx);
         long long remain = writeCount;
         while (remain > 0 && curY < height) {
             const int seg = static_cast<int>(std::min<long long>(remain, static_cast<long long>(width - curX)));

@@ -54,6 +54,7 @@
 #include "MaskAreaSelfTest.h"
 #include "SlidingMergeSelfTest.h"
 #include "FlowIndexSelfTest.h"
+#include "FlowPerfRegressionSelfTest.h"
 #include "ContourSmoothSelfTest.h"
 #include "AlgorithmModulesSelfTest.h"
 #include "Demo2ParallelSelfTest.h"
@@ -7007,6 +7008,9 @@ int wmain(int argc, wchar_t* argv[]) {
 
     if (argc >= 2 && std::wstring(argv[1]) == L"flow-index-selftest") {
         return dlcv_flow_index_test::RunFlowIndexSelfTest();
+    }
+    if (argc >= 2 && std::wstring(argv[1]) == L"flow-perf-regression-selftest") {
+        return dlcv_flow_perf_test::RunFlowPerfRegressionSelfTest();
     }
 
     if (argc >= 2 && std::wstring(argv[1]) == L"load-three-models") {

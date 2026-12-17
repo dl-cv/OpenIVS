@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include <cctype>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -152,6 +153,9 @@ struct GraphExecutionSession final {
     bool HasCustomInferParams = false;
     bool PropertiesDirty = false;
     Json LastInferParams = Json::object();
+    bool HasSessionMaskPolicy = false;
+    std::vector<uint8_t> SessionDownstreamNeedsMaskAlways;
+    std::vector<uint8_t> SessionDownstreamReachesOutput;
     std::vector<GraphExecutor::NodeTiming> LastNodeTimings;
     std::vector<GraphExecutor::UnregisteredNodeInfo> LastUnregisteredNodes;
 
@@ -161,6 +165,150 @@ struct GraphExecutionSession final {
         }
     }
 };
+
+namespace detail {
+
+inline std::string TrimLowerAscii(const std::string& input) {
+    size_t start = 0;
+    while (start < input.size() && std::isspace(static_cast<unsigned char>(input[start])) != 0) {
+        ++start;
+    }
+    size_t end = input.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(input[end - 1])) != 0) {
+        --end;
+    }
+    std::string out = input.substr(start, end - start);
+    for (char& ch : out) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+inline bool ReadOptionalBoolProp(const Json& props, const char* key, bool defaultVal) {
+    if (!props.is_object()) return defaultVal;
+    const auto it = props.find(key);
+    if (it == props.end() || it->is_null()) return defaultVal;
+    bool parsed = defaultVal;
+    if (TryParseBoolJson(*it, parsed, true)) return parsed;
+    if (it->is_string() && TrimLowerAscii(it->get_ref<const std::string&>()).empty()) {
+        return defaultVal;
+    }
+    // 非空且无法解析时按保守策略返回 true，避免静态分析漏判下游掩膜需求
+    return true;
+}
+
+inline bool IsMaskConsumingModule(const std::string& typeLower, const Json& props) {
+    if (typeLower.empty()) return true;
+    if (typeLower == "post_process/mask_to_rbox" || typeLower == "features/mask_to_rbox" ||
+        typeLower == "post_process/sliding_merge" || typeLower == "pre_process/sliding_merge" ||
+        typeLower == "features/sliding_merge" ||
+        typeLower == "post_process/contour_smooth" || typeLower == "features/contour_smooth" ||
+        typeLower == "pre_process/blob_analysis" || typeLower == "post_process/blob_analysis" ||
+        typeLower == "features/blob_analysis" ||
+        typeLower == "post_process/poly_filter" || typeLower == "features/poly_filter" ||
+        typeLower == "post_process/foreground_background_statistics" ||
+        typeLower == "features/foreground_background_statistics" ||
+        typeLower == "post_process/ring_width_std" || typeLower == "features/ring_width_std" ||
+        typeLower == "other/shape_fit" || typeLower == "post_process/shape_fit" ||
+        typeLower == "features/shape_fit" ||
+        typeLower == "post_process/stroke_to_points" || typeLower == "features/stroke_to_points" ||
+        typeLower == "pre_process/curve_text_affine" || typeLower == "post_process/curve_text_affine" ||
+        typeLower == "features/curve_text_affine" ||
+        typeLower == "post_process/image_rotate_by_classification" ||
+        typeLower == "features/image_rotate_by_classification" ||
+        typeLower == "post_process/result_filter_region" || typeLower == "features/result_filter_region" ||
+        typeLower == "post_process/result_filter_region_global" ||
+        typeLower == "features/result_filter_region_global" ||
+        typeLower == "pre_process/circular_region" || typeLower == "post_process/circular_region" ||
+        typeLower == "features/circular_region" ||
+        typeLower == "post_process/component_size_measure" || typeLower == "features/component_size_measure" ||
+        typeLower == "output/visualize" || typeLower == "output/visualize_local" || typeLower == "visualize" ||
+        typeLower == "other/instance_crop") {
+        return true;
+    }
+    if (typeLower == "pre_process/image_generation" || typeLower == "features/image_generation") {
+        return ReadOptionalBoolProp(props, "mask_mode", false);
+    }
+    if (typeLower == "post_process/result_filter_advanced" || typeLower == "features/result_filter_advanced") {
+        return ReadOptionalBoolProp(props, "enable_mask_area", false);
+    }
+    if (typeLower == "output/return_json" || typeLower == "output/save_image" || typeLower == "output/preview" ||
+        typeLower == "post_process/merge_results" || typeLower == "features/merge_results" ||
+        typeLower == "post_process/result_label_merge" || typeLower == "features/result_label_merge" ||
+        typeLower == "post_process/cross_model_label_merge" || typeLower == "features/cross_model_label_merge" ||
+        typeLower == "post_process/result_category_override" || typeLower == "features/result_category_override" ||
+        typeLower == "post_process/bbox_iou_dedup" || typeLower == "features/bbox_iou_dedup" ||
+        typeLower == "post_process/text_replacement" || typeLower == "features/text_replacement" ||
+        typeLower == "post_process/category_override" || typeLower == "post_process/category_block" ||
+        typeLower == "post_process/result_filter" || typeLower == "features/result_filter" ||
+        typeLower == "post_process/multi_category_filter" || typeLower == "features/multi_category_filter" ||
+        typeLower == "post_process/count_results" || typeLower == "features/count_results" ||
+        typeLower == "post_process/pad_post_process" || typeLower == "features/pad_post_process" ||
+        typeLower == "post_process/rbox_correction" || typeLower == "features/rbox_correction" ||
+        typeLower == "post_process/category_count_check" || typeLower == "post_process/defect_check" ||
+        typeLower == "post_process/offset_distance" || typeLower == "post_process/region_category_check" ||
+        typeLower == "post_process/sequence_check" || typeLower == "post_process/wire_sequence_check" ||
+        typeLower == "pre_process/sliding_window" || typeLower == "features/sliding_window" ||
+        typeLower == "pre_process/image_flip" || typeLower == "features/image_flip" ||
+        typeLower == "pre_process/coordinate_crop" || typeLower == "features/coordinate_crop" ||
+        typeLower == "pre_process/rect_image_correction" ||
+        typeLower == "pre_process/image_rescale" || typeLower == "features/image_rescale" ||
+        typeLower == "post_process/image_angle" ||
+        typeLower == "features/template_from_results" || typeLower == "features/template_save" ||
+        typeLower == "features/template_load" || typeLower == "features/template_match" ||
+        typeLower == "features/printed_template_match" || typeLower == "features/barcode_reader" ||
+        typeLower == "input/image" || typeLower == "input/frontend_image" || typeLower == "input/build_results" ||
+        typeLower == "model/det" || typeLower == "model/rotated_bbox" ||
+        typeLower == "model/instance_seg" || typeLower == "model/semantic_seg" ||
+        typeLower == "model/cls" || typeLower == "model/ocr") {
+        return false;
+    }
+    return true;
+}
+
+inline void ComputeDownstreamMaskRequirements(
+    const std::vector<CompiledNodePlan>& nodes,
+    const std::vector<std::unique_ptr<BaseModule>>* sessionModules,
+    std::vector<uint8_t>& reqAlways,
+    std::vector<uint8_t>& reachesOut) {
+    reqAlways.assign(nodes.size(), 0);
+    reachesOut.assign(nodes.size(), 0);
+    if (nodes.empty()) return;
+    const size_t n = nodes.size();
+
+    for (size_t i = 0; i < n; ++i) {
+        const std::string lowerType = TrimLowerAscii(nodes[i].Type);
+        const Json& props = (sessionModules != nullptr && i < sessionModules->size() && (*sessionModules)[i])
+            ? (*sessionModules)[i]->Properties
+            : nodes[i].BaseProperties;
+        if (IsMaskConsumingModule(lowerType, props)) {
+            reqAlways[i] = 1;
+        }
+        if (lowerType == "output/return_json") {
+            reachesOut[i] = 1;
+        }
+    }
+
+    for (size_t rev = n; rev > 0; --rev) {
+        const size_t i = rev - 1;
+        const bool selfAlways = (reqAlways[i] != 0);
+        const bool selfOut = (reachesOut[i] != 0);
+        if (!selfAlways && !selfOut) {
+            continue;
+        }
+
+        for (const auto& binding : nodes[i].ChannelInputs) {
+            if (binding.ChannelKind != 1) continue; // 1 = result_chan
+            const int src = binding.SrcNodeIdx;
+            if (src >= 0 && static_cast<size_t>(src) < i) {
+                if (selfAlways) reqAlways[static_cast<size_t>(src)] = 1;
+                if (selfOut) reachesOut[static_cast<size_t>(src)] = 1;
+            }
+        }
+    }
+}
+
+} // namespace detail
 
 } // namespace flow
 } // namespace dlcv_infer

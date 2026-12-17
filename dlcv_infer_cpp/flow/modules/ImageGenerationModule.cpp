@@ -299,7 +299,10 @@ public:
                 Json outDet = sr;
                 outDet.erase("mask_array");
                 const bool keepMask = KeepInstanceMask() && !withAngle && outDet.contains("mask_rle") && outDet.at("mask_rle").is_object();
-                if (!keepMask) outDet.erase("mask_rle");
+                if (!keepMask) {
+                    outDet.erase("mask_rle");
+                    outDet.erase("_mask_identity");
+                }
                 outDet.erase("mask");
                 if (KeepInstanceMask() && !withAngle && HasResultPolygon(sr))
                     outDet["polygon"] = MapResultPolygon(ReadResultPolygon(sr), childA2x3);

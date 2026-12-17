@@ -8,11 +8,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <iomanip>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -127,54 +129,68 @@ private:
             }
         }
 
+        auto evaluateMaskWorkItem = [](WorkItem& item) {
+            item.Valid = (item.MaskInfoPtr != nullptr) &&
+                TryComputeMinAreaRectFromMaskInfo(*item.MaskInfoPtr, item.Rect);
+        };
+
         if (maskComputeIndices.size() >= 16) {
+            struct ThreadJoinGuard final {
+                std::vector<std::thread>& Threads;
+                ~ThreadJoinGuard() {
+                    for (auto& th : Threads) {
+                        if (th.joinable()) th.join();
+                    }
+                }
+            };
             const unsigned int hw = std::thread::hardware_concurrency();
             const size_t maxWorkers = std::min<size_t>(8, hw > 0 ? static_cast<size_t>(hw) : 4);
-            const size_t workerCount = std::min(maxWorkers, std::max<size_t>(1, maskComputeIndices.size() / 4));
+            const size_t total = maskComputeIndices.size();
+            const size_t workerCount = std::min(maxWorkers, std::max<size_t>(1, total / 4));
             if (workerCount > 1) {
                 std::vector<std::thread> workers;
                 workers.reserve(workerCount);
-                const size_t total = maskComputeIndices.size();
+                std::vector<std::exception_ptr> workerExceptions(workerCount);
+                ThreadJoinGuard joinGuard{ workers };
                 const size_t chunkSize = (total + workerCount - 1) / workerCount;
+                size_t coveredEnd = 0;
                 for (size_t w = 0; w < workerCount; ++w) {
                     const size_t beginIdx = w * chunkSize;
                     if (beginIdx >= total) break;
                     const size_t endIdx = std::min(total, beginIdx + chunkSize);
-                    workers.emplace_back([&, beginIdx, endIdx]() {
-                        for (size_t m = beginIdx; m < endIdx; ++m) {
-                            WorkItem& item = workItems[maskComputeIndices[m]];
+                    try {
+                        workers.emplace_back([&, w, beginIdx, endIdx]() {
                             try {
-                                item.Valid = item.MaskInfoPtr != nullptr &&
-                                    TryComputeMinAreaRectFromMaskInfo(*item.MaskInfoPtr, item.Rect);
+                                for (size_t m = beginIdx; m < endIdx; ++m) {
+                                    evaluateMaskWorkItem(workItems[maskComputeIndices[m]]);
+                                }
                             } catch (...) {
-                                item.Valid = false;
+                                workerExceptions[w] = std::current_exception();
                             }
-                        }
-                    });
+                        });
+                        coveredEnd = endIdx;
+                    } catch (const std::system_error&) {
+                        // 线程派生受限时，由当前线程串行完成剩余分片。
+                        break;
+                    }
+                }
+                for (size_t m = coveredEnd; m < total; ++m) {
+                    evaluateMaskWorkItem(workItems[maskComputeIndices[m]]);
                 }
                 for (auto& th : workers) {
                     if (th.joinable()) th.join();
                 }
+                for (const auto& ex : workerExceptions) {
+                    if (ex) std::rethrow_exception(ex);
+                }
             } else {
                 for (size_t idx : maskComputeIndices) {
-                    WorkItem& item = workItems[idx];
-                    try {
-                        item.Valid = item.MaskInfoPtr != nullptr &&
-                            TryComputeMinAreaRectFromMaskInfo(*item.MaskInfoPtr, item.Rect);
-                    } catch (...) {
-                        item.Valid = false;
-                    }
+                    evaluateMaskWorkItem(workItems[idx]);
                 }
             }
         } else {
             for (size_t idx : maskComputeIndices) {
-                WorkItem& item = workItems[idx];
-                try {
-                    item.Valid = item.MaskInfoPtr != nullptr &&
-                        TryComputeMinAreaRectFromMaskInfo(*item.MaskInfoPtr, item.Rect);
-                } catch (...) {
-                    item.Valid = false;
-                }
+                evaluateMaskWorkItem(workItems[idx]);
             }
         }
 
@@ -202,6 +218,7 @@ private:
 
             Json& d = *item.DetPtr;
             d.erase("mask_rle");
+            d.erase("_mask_identity");
             d.erase("mask");
             d.erase("mask_min_area_rect");
             d.erase("mask_area");

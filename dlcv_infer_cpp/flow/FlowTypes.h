@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -340,6 +341,44 @@ inline int ClampToInt(double v, int dv = 0) {
     if (v > static_cast<double>(INT32_MAX)) return INT32_MAX;
     if (v < static_cast<double>(INT32_MIN)) return INT32_MIN;
     return static_cast<int>(std::llround(v));
+}
+
+inline bool TryParseBoolJson(const Json& token, bool& outVal, bool acceptWords = false) {
+    if (token.is_null()) return false;
+    try {
+        if (token.is_boolean()) {
+            outVal = token.get<bool>();
+            return true;
+        }
+        if (token.is_number_integer()) {
+            outVal = token.get<std::int64_t>() != 0;
+            return true;
+        }
+        if (token.is_number()) {
+            const double d = token.get<double>();
+            if (!std::isfinite(d)) return false;
+            outVal = d != 0.0;
+            return true;
+        }
+        if (token.is_string()) {
+            const std::string& raw = token.get_ref<const std::string&>();
+            size_t start = 0;
+            while (start < raw.size() && std::isspace(static_cast<unsigned char>(raw[start])) != 0) ++start;
+            size_t end = raw.size();
+            while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1])) != 0) --end;
+            std::string s = raw.substr(start, end - start);
+            for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (s == "true" || s == "1" || (acceptWords && (s == "yes" || s == "y" || s == "on"))) {
+                outVal = true;
+                return true;
+            }
+            if (s == "false" || s == "0" || (acceptWords && (s == "no" || s == "n" || s == "off"))) {
+                outVal = false;
+                return true;
+            }
+        }
+    } catch (...) {}
+    return false;
 }
 
 } // namespace flow

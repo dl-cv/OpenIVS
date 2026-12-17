@@ -57,197 +57,6 @@ static int ResolvePerImageTargetIndex(const FlowByImageEntry& item, int position
     return position >= 0 ? (position % imageCount) : -1;
 }
 
-static void HashCombine(std::uint64_t& seed, std::uint64_t value) {
-    seed ^= value + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
-}
-
-static void HashBytes(std::uint64_t& seed, const void* data, size_t size) {
-    const auto* bytes = static_cast<const unsigned char*>(data);
-    std::uint64_t h = 1469598103934665603ULL;
-    for (size_t i = 0; i < size; ++i) {
-        h ^= static_cast<std::uint64_t>(bytes[i]);
-        h *= 1099511628211ULL;
-    }
-    HashCombine(seed, h);
-}
-
-static void HashDoubleValue(std::uint64_t& seed, double val) {
-    if (std::isnan(val)) {
-        HashCombine(seed, 0x7ff8000000000001ULL);
-        return;
-    }
-    if (val == 0.0) val = 0.0;
-    if (std::isfinite(val) && val >= -9007199254740992.0 && val <= 9007199254740992.0) {
-        const double truncVal = std::trunc(val);
-        if (truncVal == val) {
-            const std::int64_t iv = static_cast<std::int64_t>(truncVal);
-            HashCombine(seed, 0x101ULL);
-            HashCombine(seed, static_cast<std::uint64_t>(iv));
-            return;
-        }
-    }
-    std::uint64_t bits = 0;
-    static_assert(sizeof(bits) == sizeof(val), "double size mismatch");
-    std::memcpy(&bits, &val, sizeof(bits));
-    HashCombine(seed, 0x102ULL);
-    HashCombine(seed, bits);
-}
-
-static void HashJsonValue(std::uint64_t& seed, const Json& v) {
-    if (v.is_null()) {
-        HashCombine(seed, 0x01ULL);
-    } else if (v.is_boolean()) {
-        HashCombine(seed, v.get<bool>() ? 0x02ULL : 0x03ULL);
-    } else if (v.is_number_integer()) {
-        HashCombine(seed, 0x101ULL);
-        HashCombine(seed, static_cast<std::uint64_t>(v.get<std::int64_t>()));
-    } else if (v.is_number_unsigned()) {
-        const std::uint64_t uv = v.get<std::uint64_t>();
-        if (uv <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-            HashCombine(seed, 0x101ULL);
-            HashCombine(seed, uv);
-        } else {
-            HashCombine(seed, 0x103ULL);
-            HashCombine(seed, uv);
-        }
-    } else if (v.is_number_float()) {
-        HashDoubleValue(seed, v.get<double>());
-    } else if (v.is_string()) {
-        const std::string& s = v.get_ref<const std::string&>();
-        HashCombine(seed, 0x04ULL);
-        HashBytes(seed, s.data(), s.size());
-    } else if (v.is_array()) {
-        HashCombine(seed, 0x05ULL);
-        HashCombine(seed, static_cast<std::uint64_t>(v.size()));
-        for (const auto& elem : v) {
-            HashJsonValue(seed, elem);
-        }
-    } else if (v.is_object()) {
-        HashCombine(seed, 0x06ULL);
-        HashCombine(seed, static_cast<std::uint64_t>(v.size()));
-        for (auto it = v.begin(); it != v.end(); ++it) {
-            HashBytes(seed, it.key().data(), it.key().size());
-            HashJsonValue(seed, it.value());
-        }
-    }
-}
-
-static bool IsShadowedExtraKey(const FlowResultItem& item, const std::string& key) {
-    if (key == "category_id" || key == "category_name" || key == "score") return true;
-    if (key == "bbox" && item.Bbox.is_array()) return true;
-    if (key == "metadata" && item.Metadata.is_object() && !item.Metadata.empty()) return true;
-    if (key == "mask_rle" && item.MaskRle.is_object() && !item.MaskRle.empty()) return true;
-    if (key == "poly" && item.Poly.is_array() && !item.Poly.empty()) return true;
-    return false;
-}
-
-static std::uint64_t HashFlowResultItem(const FlowResultItem& item) {
-    std::uint64_t h = 0x517cc1b727220a95ULL;
-    HashCombine(h, static_cast<std::uint64_t>(item.CategoryId));
-    HashBytes(h, item.CategoryName.data(), item.CategoryName.size());
-    HashDoubleValue(h, item.Score);
-    if (item.Bbox.is_array()) {
-        HashCombine(h, 0xA1ULL);
-        HashJsonValue(h, item.Bbox);
-    }
-    if (item.Metadata.is_object() && !item.Metadata.empty()) {
-        HashCombine(h, 0xA2ULL);
-        HashJsonValue(h, item.Metadata);
-    }
-    if (item.MaskRle.is_object() && !item.MaskRle.empty()) {
-        HashCombine(h, 0xA3ULL);
-        HashJsonValue(h, item.MaskRle);
-    }
-    if (item.Poly.is_array() && !item.Poly.empty()) {
-        HashCombine(h, 0xA4ULL);
-        HashJsonValue(h, item.Poly);
-    }
-    if (item.Extra.is_object() && !item.Extra.empty()) {
-        HashCombine(h, 0xA5ULL);
-        for (auto it = item.Extra.begin(); it != item.Extra.end(); ++it) {
-            if (IsShadowedExtraKey(item, it.key())) continue;
-            HashBytes(h, it.key().data(), it.key().size());
-            HashJsonValue(h, it.value());
-        }
-    }
-    return h;
-}
-
-static bool AreFlowResultItemsEqual(const FlowResultItem& a, const FlowResultItem& b) {
-    if (a.CategoryId != b.CategoryId || a.CategoryName != b.CategoryName) return false;
-    if (std::isnan(a.Score) != std::isnan(b.Score)) return false;
-    if (!std::isnan(a.Score) && a.Score != b.Score) return false;
-
-    const bool aHasBbox = a.Bbox.is_array();
-    const bool bHasBbox = b.Bbox.is_array();
-    if (aHasBbox != bHasBbox) return false;
-    if (aHasBbox && a.Bbox != b.Bbox) return false;
-
-    const bool aHasMeta = a.Metadata.is_object() && !a.Metadata.empty();
-    const bool bHasMeta = b.Metadata.is_object() && !b.Metadata.empty();
-    if (aHasMeta != bHasMeta) return false;
-    if (aHasMeta && a.Metadata != b.Metadata) return false;
-
-    const bool aHasMask = a.MaskRle.is_object() && !a.MaskRle.empty();
-    const bool bHasMask = b.MaskRle.is_object() && !b.MaskRle.empty();
-    if (aHasMask != bHasMask) return false;
-    if (aHasMask && a.MaskRle != b.MaskRle) return false;
-
-    const bool aHasPoly = a.Poly.is_array() && !a.Poly.empty();
-    const bool bHasPoly = b.Poly.is_array() && !b.Poly.empty();
-    if (aHasPoly != bHasPoly) return false;
-    if (aHasPoly && a.Poly != b.Poly) return false;
-
-    const bool aHasExtra = a.Extra.is_object() && !a.Extra.empty();
-    const bool bHasExtra = b.Extra.is_object() && !b.Extra.empty();
-    if (!aHasExtra && !bHasExtra) return true;
-
-    size_t aEffectiveCount = 0;
-    if (aHasExtra) {
-        for (auto it = a.Extra.begin(); it != a.Extra.end(); ++it) {
-            if (IsShadowedExtraKey(a, it.key())) continue;
-            ++aEffectiveCount;
-            if (!bHasExtra) return false;
-            const auto bIt = b.Extra.find(it.key());
-            if (bIt == b.Extra.end() || IsShadowedExtraKey(b, it.key()) || *bIt != it.value()) {
-                return false;
-            }
-        }
-    }
-    size_t bEffectiveCount = 0;
-    if (bHasExtra) {
-        for (auto it = b.Extra.begin(); it != b.Extra.end(); ++it) {
-            if (!IsShadowedExtraKey(b, it.key())) ++bEffectiveCount;
-        }
-    }
-    return aEffectiveCount == bEffectiveCount;
-}
-
-struct FlowResultDedupIndex final {
-    static constexpr size_t kInvalidIdx = static_cast<size_t>(-1);
-    std::unordered_map<std::uint64_t, size_t> HeadByHash;
-    std::vector<size_t> NextSameHash;
-
-    bool TryAppendUnique(std::vector<FlowResultItem>& target, FlowResultItem item) {
-        const std::uint64_t h = HashFlowResultItem(item);
-        const auto itHead = HeadByHash.find(h);
-        if (itHead != HeadByHash.end()) {
-            size_t idx = itHead->second;
-            while (idx != kInvalidIdx) {
-                if (AreFlowResultItemsEqual(target[idx], item)) {
-                    return false;
-                }
-                idx = NextSameHash[idx];
-            }
-        }
-        const size_t newIdx = target.size();
-        target.push_back(std::move(item));
-        NextSameHash.push_back(itHead != HeadByHash.end() ? itHead->second : kInvalidIdx);
-        HeadByHash[h] = newIdx;
-        return true;
-    }
-};
-
 static std::string GetFileNameOnlyLocal(const std::string& path) {
     if (path.empty()) return std::string();
     const size_t pos = path.find_last_of("/\\");
@@ -543,7 +352,6 @@ static void MergeByImageEntries(
         const size_t tIdx = static_cast<size_t>(targetIndex);
         auto& target = batch.PerImageResults[tIdx];
         if (!item.Results.empty()) {
-            target.reserve(target.size() + item.Results.size());
             auto& dedup = dedupByImage[tIdx];
             for (auto& resItem : item.Results) {
                 dedup.TryAppendUnique(target, std::move(resItem));
@@ -580,6 +388,28 @@ static void MergeByImageEntries(
     }
 }
 
+static void ReservePerImageResults(
+    const std::vector<FlowFrontendByNodePayload>& payloads,
+    int imageCount,
+    FlowBatchResult& batch) {
+    if (imageCount <= 0) return;
+    std::vector<size_t> expectedCounts(static_cast<size_t>(imageCount), 0);
+    for (const auto& payload : payloads) {
+        const auto& byImage = payload.Payload.ByImage;
+        for (int i = 0; i < static_cast<int>(byImage.size()); ++i) {
+            const int targetIndex = ResolvePerImageTargetIndex(byImage[static_cast<size_t>(i)], i, imageCount);
+            if (targetIndex < 0 || targetIndex >= imageCount) continue;
+            expectedCounts[static_cast<size_t>(targetIndex)] += byImage[static_cast<size_t>(i)].Results.size();
+        }
+    }
+    for (int i = 0; i < imageCount; ++i) {
+        const size_t n = expectedCounts[static_cast<size_t>(i)];
+        if (n > 0) {
+            batch.PerImageResults[static_cast<size_t>(i)].reserve(n);
+        }
+    }
+}
+
 static FlowBatchResult AggregateFrontendResults(ExecutionContext& ctx, int imageCount) {
     FlowBatchResult batch;
     if (imageCount <= 0) return batch;
@@ -593,6 +423,7 @@ static FlowBatchResult AggregateFrontendResults(ExecutionContext& ctx, int image
                 if (a.NodeOrder != b.NodeOrder) return a.NodeOrder < b.NodeOrder;
                 return a.FallbackOrder < b.FallbackOrder;
             });
+            ReservePerImageResults(*typedPtr, imageCount, batch);
             for (auto& payload : *typedPtr) {
                 MergeByImageEntries(payload.Payload.ByImage, imageCount, batch, dedupByImage);
             }
@@ -601,6 +432,7 @@ static FlowBatchResult AggregateFrontendResults(ExecutionContext& ctx, int image
     }
 
     std::vector<FlowFrontendByNodePayload> fallbackPayloads = CollectFallbackFrontendPayloads(ctx);
+    ReservePerImageResults(fallbackPayloads, imageCount, batch);
     for (auto& payload : fallbackPayloads) {
         MergeByImageEntries(payload.Payload.ByImage, imageCount, batch, dedupByImage);
     }

@@ -1,5 +1,7 @@
 ﻿#pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -51,6 +53,150 @@ inline int ReadModelIndexProperty(const Json& properties) {
         }
     }
     throw std::invalid_argument("model_index 必须是 int 范围内的非负 JSON 整数");
+}
+
+inline int ReadCapabilityIntLike(const Json& v, int dv) {
+    try {
+        if (v.is_number_integer()) return v.get<int>();
+        if (v.is_number()) return static_cast<int>(std::llround(v.get<double>()));
+        if (v.is_string()) return std::stoi(v.get<std::string>());
+    } catch (...) {}
+    return dv;
+}
+
+inline int FindMaxBatchSizeRecursively(const Json& token, int current) {
+    int best = std::max(1, current);
+    try {
+        if (token.is_object()) {
+            if (token.contains("max_batch_size")) {
+                best = std::max(best, std::max(1, ReadCapabilityIntLike(token.at("max_batch_size"), 1)));
+            }
+            if (token.contains("max_batch")) {
+                best = std::max(best, std::max(1, ReadCapabilityIntLike(token.at("max_batch"), 1)));
+            }
+            if (token.contains("batch_size")) {
+                best = std::max(best, std::max(1, ReadCapabilityIntLike(token.at("batch_size"), 1)));
+            }
+            if (token.contains("max_shape")) {
+                const Json& ms = token.at("max_shape");
+                if (ms.is_array() && !ms.empty()) {
+                    best = std::max(best, std::max(1, ReadCapabilityIntLike(ms.at(0), 1)));
+                }
+            }
+            for (auto it = token.begin(); it != token.end(); ++it) {
+                best = std::max(best, FindMaxBatchSizeRecursively(it.value(), best));
+            }
+        } else if (token.is_array()) {
+            for (const auto& one : token) {
+                best = std::max(best, FindMaxBatchSizeRecursively(one, best));
+            }
+        }
+    } catch (...) {}
+    return std::max(1, best);
+}
+
+inline int ReadBatchLimitFromFields(const Json& obj) {
+    if (!obj.is_object()) return 0;
+    int best = 0;
+    if (obj.contains("max_batch_size")) {
+        best = std::max(best, ReadCapabilityIntLike(obj.at("max_batch_size"), 0));
+    }
+    if (obj.contains("max_batch")) {
+        best = std::max(best, ReadCapabilityIntLike(obj.at("max_batch"), 0));
+    }
+    if (obj.contains("batch_size")) {
+        best = std::max(best, ReadCapabilityIntLike(obj.at("batch_size"), 0));
+    }
+    if (obj.contains("max_shape")) {
+        const Json& ms = obj.at("max_shape");
+        if (ms.is_array() && !ms.empty()) {
+            best = std::max(best, ReadCapabilityIntLike(ms.at(0), 0));
+        }
+    }
+    if (obj.contains("input_shapes")) {
+        const Json& shapes = obj.at("input_shapes");
+        if (shapes.is_object()) {
+            best = std::max(best, ReadBatchLimitFromFields(shapes));
+            for (auto it = shapes.begin(); it != shapes.end(); ++it) {
+                if (it.value().is_object()) {
+                    best = std::max(best, ReadBatchLimitFromFields(it.value()));
+                } else if (it.value().is_array() && !it.value().empty() && it.key() == "max_shape") {
+                    best = std::max(best, ReadCapabilityIntLike(it.value().at(0), 0));
+                }
+            }
+        } else if (shapes.is_array()) {
+            for (const auto& entry : shapes) {
+                best = std::max(best, ReadBatchLimitFromFields(entry));
+            }
+        }
+    }
+    return best;
+}
+
+inline int FindModelBatchLimit(const Json& info) {
+    int best = ReadBatchLimitFromFields(info);
+    if (info.is_object() && info.contains("model_info") && info.at("model_info").is_object()) {
+        const Json& mi = info.at("model_info");
+        best = std::max(best, ReadBatchLimitFromFields(mi));
+        if (mi.contains("model_info") && mi.at("model_info").is_object()) {
+            best = std::max(best, ReadBatchLimitFromFields(mi.at("model_info")));
+        }
+    }
+    if (best > 0) return best;
+
+    if (!info.is_object() || !info.contains("pipeline")) {
+        return FindMaxBatchSizeRecursively(info, 1);
+    }
+    Json shallow = info;
+    shallow.erase("pipeline");
+    return FindMaxBatchSizeRecursively(shallow, 1);
+}
+
+inline bool ReadModelSupportsVariableSizeBatch(const Json& info) {
+    auto checkObj = [](const Json& obj, bool& outVal) -> bool {
+        if (!obj.is_object()) return false;
+        const auto it = obj.find("supports_variable_size_batch");
+        if (it == obj.end()) return false;
+        return TryParseBoolJson(*it, outVal, true);
+    };
+
+    bool parsed = false;
+    if (checkObj(info, parsed)) return parsed;
+    if (info.is_object() && info.contains("model_info") && info.at("model_info").is_object()) {
+        const Json& mi = info.at("model_info");
+        if (checkObj(mi, parsed)) return parsed;
+        if (mi.contains("model_info") && checkObj(mi.at("model_info"), parsed)) {
+            return parsed;
+        }
+    }
+    return false;
+}
+
+inline bool ShouldPreserveMaskInFlowPolicy(
+    bool hasDownstreamMaskPolicy,
+    bool downstreamNeedsMaskAlways,
+    bool downstreamReachesOutput,
+    const ExecutionContext* context) {
+    if (!hasDownstreamMaskPolicy || downstreamNeedsMaskAlways) {
+        return true;
+    }
+    if (!downstreamReachesOutput) {
+        return false;
+    }
+    if (context != nullptr) {
+        if (const Json* inferParams = context->GetPtr<Json>("infer_params")) {
+            if (inferParams->is_object()) {
+                const auto it = inferParams->find("with_mask");
+                if (it != inferParams->end()) {
+                    bool parsed = true;
+                    if (TryParseBoolJson(*it, parsed, true)) {
+                        return parsed;
+                    }
+                }
+            }
+        }
+    }
+    return true;
 }
 
 } // namespace detail
@@ -193,7 +339,13 @@ protected:
     void EnsureModelCapabilitiesLoaded() const;
     int ResolveEffectiveBatchLimit() const;
     bool SupportsVariableSizeBatch() const;
-    bool ShouldPreserveMaskInFlow() const;
+    bool ShouldPreserveMaskInFlow() const {
+        return detail::ShouldPreserveMaskInFlowPolicy(
+            _hasDownstreamMaskPolicy,
+            _downstreamNeedsMaskAlways,
+            _downstreamReachesOutput,
+            Context);
+    }
 
 public:
     BaseModelModule(int nodeId,

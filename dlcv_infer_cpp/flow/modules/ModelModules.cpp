@@ -357,37 +357,48 @@ static Json ConvertSampleResultToLocalSamples(
             o["extra_info"] = obj.extraInfo;
         }
 
-        if (withMask && !obj.mask.empty()) {
-            if (emitMaskDerivedMeta) {
-                double maskArea = static_cast<double>(obj.area);
-                if (maskArea <= 0.0) {
-                    try {
-                        if (obj.mask.channels() == 1) {
-                            maskArea = static_cast<double>(cv::countNonZero(obj.mask));
-                        } else {
-                            cv::Mat gray;
-                            cv::cvtColor(obj.mask, gray, cv::COLOR_BGR2GRAY);
-                            maskArea = static_cast<double>(cv::countNonZero(gray));
+        if (!obj.mask.empty()) {
+            if (withMask) {
+                if (emitMaskDerivedMeta) {
+                    double maskArea = static_cast<double>(obj.area);
+                    if (maskArea <= 0.0) {
+                        try {
+                            if (obj.mask.channels() == 1) {
+                                maskArea = static_cast<double>(cv::countNonZero(obj.mask));
+                            } else {
+                                cv::Mat gray;
+                                cv::cvtColor(obj.mask, gray, cv::COLOR_BGR2GRAY);
+                                maskArea = static_cast<double>(cv::countNonZero(gray));
+                            }
+                        } catch (...) {
+                            maskArea = 0.0;
                         }
-                    } catch (...) {
-                        maskArea = 0.0;
+                    }
+                    o["mask_area"] = maskArea;
+                    cv::RotatedRect rr;
+                    if (TryComputeMinAreaRect(obj.mask, rr)) {
+                        o["mask_min_area_rect"] = Json::array({
+                            rr.center.x,
+                            rr.center.y,
+                            rr.size.width,
+                            rr.size.height,
+                            rr.angle
+                        });
                     }
                 }
-                o["mask_area"] = maskArea;
-                cv::RotatedRect rr;
-                if (TryComputeMinAreaRect(obj.mask, rr)) {
-                    o["mask_min_area_rect"] = Json::array({
-                        rr.center.x,
-                        rr.center.y,
-                        rr.size.width,
-                        rr.size.height,
-                        rr.angle
-                    });
+                if (emitMaskRle) {
+                    try {
+                        o["mask_rle"] = MatToMaskInfo(obj.mask);
+                    } catch (...) {
+                        // ignore
+                    }
                 }
-            }
-            if (emitMaskRle) {
+            } else if (obj.withMask) {
                 try {
-                    o["mask_rle"] = MatToMaskInfo(obj.mask);
+                    const std::string maskId = MatToMaskIdentity(obj.mask);
+                    if (!maskId.empty()) {
+                        o["_mask_identity"] = maskId;
+                    }
                 } catch (...) {
                     // ignore
                 }
@@ -396,75 +407,6 @@ static Json ConvertSampleResultToLocalSamples(
         listArr.push_back(std::move(o));
     }
     return list;
-}
-
-static int ReadIntLike(const Json& v, int dv) {
-    try {
-        if (v.is_number_integer()) return v.get<int>();
-        if (v.is_number()) return static_cast<int>(std::llround(v.get<double>()));
-        if (v.is_string()) return std::stoi(v.get<std::string>());
-    } catch (...) {}
-    return dv;
-}
-
-static int FindMaxBatchSizeRecursively(const Json& token, int current) {
-    int best = std::max(1, current);
-    try {
-        if (token.is_object()) {
-            if (token.contains("max_batch_size")) {
-                best = std::max(best, std::max(1, ReadIntLike(token.at("max_batch_size"), 1)));
-            }
-            if (token.contains("max_batch")) {
-                best = std::max(best, std::max(1, ReadIntLike(token.at("max_batch"), 1)));
-            }
-            if (token.contains("batch_size")) {
-                best = std::max(best, std::max(1, ReadIntLike(token.at("batch_size"), 1)));
-            }
-            if (token.contains("max_shape")) {
-                const Json& ms = token.at("max_shape");
-                if (ms.is_array() && !ms.empty()) {
-                    best = std::max(best, std::max(1, ReadIntLike(ms.at(0), 1)));
-                }
-            }
-            for (auto it = token.begin(); it != token.end(); ++it) {
-                best = std::max(best, FindMaxBatchSizeRecursively(it.value(), best));
-            }
-        } else if (token.is_array()) {
-            for (const auto& one : token) {
-                best = std::max(best, FindMaxBatchSizeRecursively(one, best));
-            }
-        }
-    } catch (...) {}
-    return std::max(1, best);
-}
-
-static bool FindSupportsVariableSizeBatchRecursively(const Json& token) {
-    try {
-        if (token.is_object()) {
-            const auto it = token.find("supports_variable_size_batch");
-            if (it != token.end() && !it->is_null()) {
-                if (it->is_boolean()) return it->get<bool>();
-                if (it->is_number_integer()) return it->get<int>() != 0;
-                if (it->is_string()) {
-                    const std::string& s = it->get_ref<const std::string&>();
-                    if (s == "true" || s == "True" || s == "TRUE" || s == "1") return true;
-                    if (s == "false" || s == "False" || s == "FALSE" || s == "0") return false;
-                }
-            }
-            for (auto child = token.begin(); child != token.end(); ++child) {
-                if (FindSupportsVariableSizeBatchRecursively(child.value())) {
-                    return true;
-                }
-            }
-        } else if (token.is_array()) {
-            for (const auto& one : token) {
-                if (FindSupportsVariableSizeBatchRecursively(one)) {
-                    return true;
-                }
-            }
-        }
-    } catch (...) {}
-    return false;
 }
 
 void BaseModelModule::EnsureModelCapabilitiesLoaded() const {
@@ -476,8 +418,8 @@ void BaseModelModule::EnsureModelCapabilitiesLoaded() const {
     bool supportsVarBatch = false;
     try {
         const Json info = model->GetModelInfo();
-        limit = FindMaxBatchSizeRecursively(info, 1);
-        supportsVarBatch = FindSupportsVariableSizeBatchRecursively(info);
+        limit = detail::FindModelBatchLimit(info);
+        supportsVarBatch = detail::ReadModelSupportsVariableSizeBatch(info);
     } catch (...) {
         limit = 1;
         supportsVarBatch = false;
@@ -497,34 +439,6 @@ int BaseModelModule::ResolveEffectiveBatchLimit() const {
 bool BaseModelModule::SupportsVariableSizeBatch() const {
     EnsureModelCapabilitiesLoaded();
     return _cachedSupportsVariableSizeBatch;
-}
-
-bool BaseModelModule::ShouldPreserveMaskInFlow() const {
-    if (!_hasDownstreamMaskPolicy || _downstreamNeedsMaskAlways) {
-        return true;
-    }
-    if (!_downstreamReachesOutput) {
-        return false;
-    }
-    if (Context != nullptr) {
-        if (const Json* inferParams = Context->GetPtr<Json>("infer_params")) {
-            if (inferParams->is_object()) {
-                const auto it = inferParams->find("with_mask");
-                if (it != inferParams->end() && !it->is_null()) {
-                    try {
-                        if (it->is_boolean()) return it->get<bool>();
-                        if (it->is_number_integer()) return it->get<int>() != 0;
-                        if (it->is_string()) {
-                            const std::string& s = it->get_ref<const std::string&>();
-                            if (s == "false" || s == "False" || s == "FALSE" || s == "0") return false;
-                            if (s == "true" || s == "True" || s == "TRUE" || s == "1") return true;
-                        }
-                    } catch (...) {}
-                }
-            }
-        }
-    }
-    return true;
 }
 
 void DetModelModule::RefreshDetProperties(bool isClsModel) {
