@@ -731,7 +731,7 @@ namespace DlcvCSharpTest
                 var copy = converted;
                 var expected = root.ToString(Formatting.None);
                 Check(!lazyObj.IsValueCreated && root["result_list"][0]["_mask_id"] == null && (int)root["extra_info"]["items"][0]["_mask_id"] == 13, "conversion boundary");
-                var parallel = System.Threading.Tasks.Task.WhenAll(Enumerable.Range(0, 8).Select(_ => System.Threading.Tasks.Task.Run(() => converted.JsonText))).GetAwaiter().GetResult();
+                var parallel = System.Threading.Tasks.Task.WhenAll(Enumerable.Range(0, 8).Select(index => System.Threading.Tasks.Task.Run(() => converted.JsonText))).GetAwaiter().GetResult();
                 var set = new HashSet<Utils.CSharpResult> { converted };
                 var eager = new Utils.CSharpResult(converted.SampleResults, expected);
                 Check(parallel.All(t => t == expected) && converted.Equals(copy) && set.Contains(converted) && converted.Equals(eager) && converted.GetHashCode() == eager.GetHashCode(), "value");
@@ -794,7 +794,8 @@ namespace DlcvCSharpTest
                         b => { var p = b["model_info"]["pipeline"]; b["pipeline"] = p.DeepClone(); b["pipeline"][3]["tag"] = JToken.Parse("18446744073709551615"); b["model_info"]["model_info"] = new JObject { ["pipeline"] = p.DeepClone() }; p[3]["tag"] = -1L; b["model_info"]["model_info"]["pipeline"][3]["tag"] = -1.0; } };
                     for (int k = 0; k < bads.Length; k++) { var bad = (JObject)info.DeepClone(); bads[k](bad); Check(ReferenceEquals(ClsRescalePadSpec.Parse(bad).Apply(raw, owned), raw), "cls fallback " + k); }
                     var numEq = (JObject)info.DeepClone(); numEq["pipeline"] = numEq["model_info"]["pipeline"].DeepClone(); numEq["model_info"]["pipeline"][2]["pad_value"] = 0.0;
-                    Check(ClsRescalePadSpec.Parse(numEq).Apply(raw, owned).Size() == new Size(128, 64), "cls pad num eq");
+                    long tinyBudget = 100;
+                    Check(ReferenceEquals(spec.Apply(raw, owned, ref tinyBudget), raw) && ClsRescalePadSpec.Parse(numEq).Apply(raw, owned).Size() == new Size(128, 64), "cls pad num eq and budget");
                     var deep = (JObject)info.DeepClone(); var tail = deep; for (int d = 0; d < 3; d++) { if (tail["model_info"] == null) tail["model_info"] = new JObject(); tail = (JObject)tail["model_info"]; }
                     Check(ReferenceEquals(ClsRescalePadSpec.Parse(deep).Apply(raw, owned), raw), "cls depth");
                 }
@@ -851,7 +852,8 @@ namespace DlcvCSharpTest
                 var clsPure = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, -1, new List<double> { -1, -1, -1, -1 }, false, null, false) });
                 var clsRot = model.ParseToStructResultInternal(JObject.Parse("{sample_results:[{results:[{category_name:'a',score:1,area:0,angle:0.5}]}]}"), true, false).SampleResults[0];
                 var clsArea = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, 10, null, false, null, false) });
-                Check(!Need(9, true, new List<double> { 1, 2, 3, 3 }) && Need(0, true, new List<double> { 1, 2, 3, 3 }) && Need(9, false, null) && !DetModel.HasSpatialOutput(clsPure) && clsRot.Results[0].WithAngle && DetModel.HasSpatialOutput(clsRot) && DetModel.HasSpatialOutput(clsArea) && ClsRescalePadSpec.ReadTaskType(JObject.Parse("{task_type:'目标检测',model_info:{task_type:'语义分割'}}")) == null, "fallbacks");
+                var clsPoly = model.ParseToStructResultInternal(JObject.Parse("{sample_results:[{results:[{category_name:'a',score:1,area:0,extra_info:{polyline:[[10,20],[30,40]]}}]}]}"), true, false).SampleResults[0];
+                Check(!Need(9, true, new List<double> { 1, 2, 3, 3 }) && Need(0, true, new List<double> { 1, 2, 3, 3 }) && Need(9, false, null) && !DetModel.HasSpatialOutput(clsPure) && clsRot.Results[0].WithAngle && DetModel.HasSpatialOutput(clsRot) && DetModel.HasSpatialOutput(clsPoly) && DetModel.HasSpatialOutput(clsArea) && ClsRescalePadSpec.ReadTaskType(JObject.Parse("{task_type:'目标检测',model_info:{task_type:'语义分割'}}")) == null, "fallbacks");
             }
             Check(FlowParallel.Degree >= 1 && FlowParallel.Degree <= 8, "parallel degree");
             foreach (var p in new[] { (0.0, 1.0, -72.5 - .5 / 1024, -33.125), (1e-13, 1.0, -72.5 - .5 / 1024, -33.125), (0.0, 1048570.0, -10.0, -10.000488281357423) })

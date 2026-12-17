@@ -67,12 +67,12 @@ static int RunFlowOverheadSelfTest() {
         else { Json* tail = &bad; for (int d = 0; d < 3; ++d) { if (!tail->contains("model_info")) (*tail)["model_info"] = Json::object(); tail = &((*tail)["model_info"]); } }
         require(ClsRescalePadSpec::Parse(bad).Apply(raw).data == raw.data, "cls fallback");
     }
-    auto numEq = info; numEq["pipeline"] = info["model_info"]["pipeline"]; numEq["model_info"]["pipeline"][2]["pad_value"] = 0.0;
-    require(ClsRescalePadSpec::Parse(numEq).Apply(raw).size() == cv::Size(128, 64), "cls pad num eq");
+    auto numEq = info; numEq["pipeline"] = info["model_info"]["pipeline"]; numEq["model_info"]["pipeline"][2]["pad_value"] = 0.0; int64_t tinyBudget = 100;
+    require(ClsRescalePadSpec::Parse(numEq).Apply(raw).size() == cv::Size(128, 64) && spec.Apply(raw, &tinyBudget).data == raw.data, "cls pad num eq and budget");
     struct ParseModel : dlcv_infer::Model { using Model::ParseToStructResultPreservingOriginalMask; } pm;
-    Json badCpp = Json::parse(R"({"sample_results":[{"results":[{"category_id":0,"category_name":"a","score":0.5,"area":0,"bbox":[1,2],"with_mask":null,"angle":0.5},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_bbox":null,"with_mask":true,"mask":null},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_mask":true,"mask":{"width":4,"height":4,"mask_ptr":-1}},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_mask":true,"mask":{"width":1,"height":1,"mask_ptr":9223372036854775808}},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_mask":true,"mask":{"width":65537,"height":65537,"mask_ptr":1}}]}]})");
+    Json badCpp = Json::parse(R"({"sample_results":[{"results":[{"category_id":0,"category_name":"a","score":0.5,"area":0,"bbox":[1,2],"with_mask":null,"angle":0.5,"extra_info":{"polyline":[[10,20],[30,40]]}},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_bbox":null,"with_mask":true,"mask":null},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_mask":true,"mask":{"width":4,"height":4,"mask_ptr":-1}},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_mask":true,"mask":{"width":1,"height":1,"mask_ptr":9223372036854775808}},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_mask":true,"mask":{"width":65537,"height":65537,"mask_ptr":1}}]}]})");
     const auto cr = pm.ParseToStructResultPreservingOriginalMask(badCpp).sampleResults.at(0).results;
-    require(cr.size() == 5 && !cr[0].withBbox && cr[0].area == 0.0f && cr[0].withAngle && !cr[1].withBbox && std::all_of(cr.begin(), cr.end(), [](const dlcv_infer::ObjectResult& o) { return !o.withMask && o.mask.empty(); }), "cpp bad masks");
+    require(cr.size() == 5 && !cr[0].withBbox && cr[0].area == 0.0f && cr[0].withAngle && cr[0].extraInfo.is_object() && !cr[0].extraInfo.at("polyline").empty() && !cr[1].withBbox && std::all_of(cr.begin(), cr.end(), [](const dlcv_infer::ObjectResult& o) { return !o.withMask && o.mask.empty(); }), "cpp bad masks");
     cv::Mat src(317, 509, CV_8UC3);
     cv::RNG rng(127);
     rng.fill(src, cv::RNG::UNIFORM, 0, 256);

@@ -390,7 +390,8 @@ namespace DlcvModules
 			return steps != null && shape != null ? new ClsRescalePadSpec { lo = lo, hi = hi, min = min, max = max, divisor = div, pad = pad } : default;
 		}
 
-		internal Mat Apply(Mat src, List<Mat> owned)
+		internal Mat Apply(Mat src, List<Mat> owned) { long b = 268435456L; return Apply(src, owned, ref b); }
+		internal Mat Apply(Mat src, List<Mat> owned, ref long budget)
 		{
 			int w = src.Width, h = src.Height, ch = Math.Max(1, src.Channels());
 			if (lo == null || src.Depth() != MatType.CV_8U || (ch != lo[1] && ch != 1) || w <= 0 || h <= 0 || w > 16777216 || h > 16777216) return src;
@@ -399,15 +400,18 @@ namespace DlcvModules
 			float sc = Math.Min((float)nw / w, (float)nh / h); nw = Rd(w * sc); nh = Rd(h * sc);
 			if (nw < min[0]) { nw = min[0]; nh = Rd(h * nw / (float)w); } if (nh < min[1]) { nh = min[1]; nw = Rd(w * nh / (float)h); }
 			if (nw > max[0]) { nw = max[0]; nh = Rd(h * nw / (float)w); } if (nh > max[1]) { nh = max[1]; nw = Rd(w * nh / (float)h); }
-			long pw = (nw + divisor - 1) / divisor * divisor, ph = (nh + divisor - 1) / divisor * divisor;
-			if (nw < 1 || nh < 1 || pw > 16777216 || ph > 16777216 || pw * ph > 268435456L / Math.Max(ch, lo[1]) || pw < Math.Max(lo[3], min[0]) || ph < Math.Max(lo[2], min[1]) || pw > Math.Min(hi[3], max[0]) || ph > Math.Min(hi[2], max[1])) return src;
-			Mat Alloc() { var m = new Mat(); owned.Add(m); return m; }
+			long pw = (nw + divisor - 1) / divisor * divisor, ph = (nh + divisor - 1) / divisor * divisor, maxCh = Math.Max(ch, lo[1]);
+			if (nw < 1 || nh < 1 || pw > 16777216 || ph > 16777216 || pw * ph > 268435456L / maxCh || pw < Math.Max(lo[3], min[0]) || ph < Math.Max(lo[2], min[1]) || pw > Math.Min(hi[3], max[0]) || ph > Math.Min(hi[2], max[1])) return src;
+			if (nw == w && nh == h && nw == pw && nh == ph) return src;
+			long bytes = pw * ph * maxCh; if (bytes > budget) return src; budget -= bytes;
 			var resized = src;
-			if (nw != w || nh != h) { resized = Alloc(); Cv2.Resize(src, resized, new Size((int)nw, (int)nh), 0, 0, InterpolationFlags.Linear); }
-			if (nw == pw && nh == ph) return resized;
-			var dst = Alloc();
-			Cv2.CopyMakeBorder(resized, dst, 0, (int)(ph - nh), 0, (int)(pw - nw), BorderTypes.Constant | BorderTypes.Isolated, Scalar.All(pad));
-			return dst;
+			if (nw != w || nh != h) { resized = new Mat(); try { Cv2.Resize(src, resized, new Size((int)nw, (int)nh), 0, 0, InterpolationFlags.Linear); } catch { resized.Dispose(); throw; } }
+			if (nw == pw && nh == ph) { owned.Add(resized); return resized; }
+			var dst = new Mat();
+			try { Cv2.CopyMakeBorder(resized, dst, 0, (int)(ph - nh), 0, (int)(pw - nw), BorderTypes.Constant | BorderTypes.Isolated, Scalar.All(pad)); }
+			catch { dst.Dispose(); throw; }
+			finally { if (!ReferenceEquals(resized, src)) resized.Dispose(); }
+			owned.Add(dst); return dst;
 		}
 	}
 
@@ -467,6 +471,7 @@ namespace DlcvModules
 
 			try
 			{
+				long prescaleBudget = 268435456L;
 				// 1) 收集可用输入并按 shape 分桶
 				for (int i = 0; i < images.Count; i++)
 				{
@@ -475,7 +480,7 @@ namespace DlcvModules
 					var mat = tup.Item2;
 					if (mat == null || mat.Empty()) continue;
 
-					Mat rgbMat = spec.Apply(mat, convertedRgbToDispose);
+					Mat rgbMat = spec.Apply(mat, convertedRgbToDispose, ref prescaleBudget);
 
 					int localIdx = rgbInputs.Count;
 					rgbInputs.Add(rgbMat);
@@ -713,7 +718,7 @@ namespace DlcvModules
 		private JObject SafeModelInfo() { if (_modelInfo != null) return _modelInfo; try { return _modelInfo = _model?.GetCachedModelInfo(); } catch { return null; } }
 		private JObject GetInferParams(int batch, bool withMask) { lock (_inferParamsCacheLock) { if (_cachedInferParams == null || _cachedInferParamsBatch != batch || (bool)_cachedInferParams["with_mask"] != withMask) { var b = _baseInferParams != null ? (JObject)_baseInferParams.DeepClone() : new JObject(); b["batch_size"] = batch; b["with_mask"] = withMask; _cachedInferParams = b; _cachedInferParamsBatch = batch; } return _cachedInferParams; } }
 		internal static bool HasSpatialOutput(Utils.CSharpSampleResult sr) => sr.Results != null &&
-			sr.Results.Any(o => o.WithMask || (o.Mask != null && !o.Mask.Empty()) || o.WithBbox || o.WithAngle || o.Area > 0f);
+			sr.Results.Any(o => o.WithMask || (o.Mask != null && !o.Mask.Empty()) || o.WithBbox || o.WithAngle || o.Area > 0f || (o.ExtraInfo?["polyline"] is JArray pl && pl.Count > 0));
 		internal static bool NeedsMaskFallback(List<Utils.CSharpSampleResult> samples) => samples != null && samples.Any(s => s.Results != null && s.Results.Any(o => o.Area <= 0f || !o.WithBbox || o.Bbox == null || o.Bbox.Count < 4 || o.Bbox[2] <= 0 || o.Bbox[3] <= 0));
 		private bool CanOmitInferMask() { var t = GetType(); return (t == typeof(DetModel) || t == typeof(RotatedBBoxModel)) && ClsRescalePadSpec.ReadTaskType(SafeModelInfo()) is string task && BoxTasks.Contains(task); }
 

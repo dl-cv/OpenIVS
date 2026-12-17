@@ -102,7 +102,7 @@ struct ClsRescalePadSpec {
         return {lo[1], hi[0], mnW, mnH, mxW, mxH, lo[3], lo[2], hi[3], hi[2], dv, pd};
     } catch (const Json::exception&) { return {}; }
 
-    cv::Mat Apply(const cv::Mat& src) const {
+    cv::Mat Apply(const cv::Mat& src, int64_t* budget = nullptr) const {
         const int w = src.cols, h = src.rows, ch = std::max(1, src.channels());
         if (!channels || src.depth() != CV_8U || (ch != channels && ch != 1) || w <= 0 || h <= 0 || w > 16777216 || h > 16777216) return src;
         auto rd = [](float x) { return int64_t(std::round(x)); };
@@ -110,8 +110,11 @@ struct ClsRescalePadSpec {
         float sc = std::min(float(nw) / w, float(nh) / h); nw = rd(w * sc); nh = rd(h * sc);
         if (nw < minW) { nw = minW; nh = rd(h * nw / float(w)); } if (nh < minH) { nh = minH; nw = rd(w * nh / float(h)); }
         if (nw > maxW) { nw = maxW; nh = rd(h * nw / float(w)); } if (nh > maxH) { nh = maxH; nw = rd(w * nh / float(h)); }
-        const auto pw = (nw + divisor - 1) / divisor * divisor, ph = (nh + divisor - 1) / divisor * divisor;
-        if (nw < 1 || nh < 1 || pw > 16777216 || ph > 16777216 || pw * ph > 268435456LL / std::max(ch, channels) || pw < std::max(loW, minW) || ph < std::max(loH, minH) || pw > std::min(hiW, maxW) || ph > std::min(hiH, maxH)) return src;
+        const auto pw = (nw + divisor - 1) / divisor * divisor, ph = (nh + divisor - 1) / divisor * divisor, maxCh = int64_t(std::max(ch, channels));
+        if (nw < 1 || nh < 1 || pw > 16777216 || ph > 16777216 || pw * ph > 268435456LL / maxCh || pw < std::max(loW, minW) || ph < std::max(loH, minH) || pw > std::min(hiW, maxW) || ph > std::min(hiH, maxH)) return src;
+        if (nw == w && nh == h && nw == pw && nh == ph) return src;
+        const int64_t bytes = pw * ph * maxCh;
+        if (budget != nullptr) { if (bytes > *budget) return src; *budget -= bytes; }
         cv::Mat resized = (nw == w && nh == h) ? src : cv::Mat(), padded;
         if (resized.empty()) cv::resize(src, resized, cv::Size(int(nw), int(nh)), 0, 0, cv::INTER_LINEAR);
         if (nw == pw && nh == ph) return resized;
