@@ -66,6 +66,8 @@ namespace DlcvModules
 		public ChannelInputBinding[] ChannelInputs;
 		public ScalarInputBinding[] ScalarInputs;
 		public ScalarOutputBinding[] ScalarOutputs;
+		public bool DownstreamNeedsMaskAlways;
+		public bool DownstreamReachesOutput;
 	}
 
 	internal sealed class CompiledGraphPlan
@@ -440,7 +442,155 @@ namespace DlcvModules
 				compiledNodes[i].ScalarInputs = scList.ToArray();
 			}
 
+			ComputeDownstreamMaskRequirements(compiledNodes);
+
 			return new CompiledGraphPlan(compiledNodes);
+		}
+
+		private static bool IsMaskConsumingModule(string type, Dictionary<string, object> props)
+		{
+			if (string.IsNullOrWhiteSpace(type)) return true;
+			string t = type.Trim().ToLowerInvariant();
+			switch (t)
+			{
+				case "post_process/mask_to_rbox":
+				case "features/mask_to_rbox":
+				case "post_process/sliding_merge":
+				case "pre_process/sliding_merge":
+				case "features/sliding_merge":
+				case "post_process/contour_smooth":
+				case "features/contour_smooth":
+				case "post_process/blob_analysis":
+				case "features/blob_analysis":
+				case "post_process/poly_filter":
+				case "features/poly_filter":
+				case "post_process/foreground_background_statistics":
+				case "features/foreground_background_statistics":
+				case "post_process/ring_width_std":
+				case "features/ring_width_std":
+				case "post_process/shape_fit":
+				case "features/shape_fit":
+				case "post_process/stroke_to_points":
+				case "features/stroke_to_points":
+				case "post_process/curve_text_affine":
+				case "features/curve_text_affine":
+				case "post_process/image_rotate_by_classification":
+				case "features/image_rotate_by_classification":
+				case "post_process/result_filter_region":
+				case "features/result_filter_region":
+				case "post_process/circular_region":
+				case "features/circular_region":
+				case "post_process/component_size_measure":
+				case "features/component_size_measure":
+				case "output/visualize":
+				case "visualize":
+				case "other/instance_crop":
+					return true;
+				case "pre_process/image_generation":
+				case "features/image_generation":
+					if (props != null && props.TryGetValue("mask_mode", out object mm) && mm != null)
+					{
+						if (mm is bool mb) return mb;
+						if (bool.TryParse(mm.ToString(), out bool parsed)) return parsed;
+					}
+					return false;
+				case "post_process/result_filter_advanced":
+				case "features/result_filter_advanced":
+					if (props != null && props.TryGetValue("enable_mask_area", out object ema) && ema != null)
+					{
+						if (ema is bool eb) return eb;
+						if (bool.TryParse(ema.ToString(), out bool parsed)) return parsed;
+					}
+					return false;
+				case "output/return_json":
+				case "output/save_image":
+				case "output/preview":
+				case "post_process/merge_results":
+				case "features/merge_results":
+				case "post_process/bbox_iou_dedup":
+				case "features/bbox_iou_dedup":
+				case "post_process/text_replacement":
+				case "features/text_replacement":
+				case "post_process/category_override":
+				case "post_process/result_filter":
+				case "features/result_filter":
+				case "post_process/multi_category_filter":
+				case "features/multi_category_filter":
+				case "post_process/pad_post_process":
+				case "features/pad_post_process":
+				case "post_process/category_count_check":
+				case "post_process/defect_check":
+				case "post_process/offset_distance":
+				case "post_process/region_category_check":
+				case "post_process/sequence_check":
+				case "pre_process/sliding_window":
+				case "features/sliding_window":
+				case "input/image":
+				case "model/det":
+				case "model/rotated_bbox":
+				case "model/instance_seg":
+				case "model/semantic_seg":
+				case "model/cls":
+				case "model/ocr":
+					return false;
+				default:
+					return true;
+			}
+		}
+
+		private static bool IsPureDetectionModel(string type)
+		{
+			if (string.IsNullOrWhiteSpace(type)) return false;
+			string t = type.Trim().ToLowerInvariant();
+			return t == "model/det" || t == "model/rotated_bbox" || t == "model/instance_seg" || t == "model/semantic_seg";
+		}
+
+		private static void ComputeDownstreamMaskRequirements(CompiledNodePlan[] nodes)
+		{
+			if (nodes == null || nodes.Length == 0) return;
+			int n = nodes.Length;
+			var reqAlways = new bool[n];
+			var reachesOut = new bool[n];
+
+			for (int i = 0; i < n; i++)
+			{
+				string t = nodes[i].Type != null ? nodes[i].Type.Trim().ToLowerInvariant() : string.Empty;
+				if (IsMaskConsumingModule(t, nodes[i].BaseProperties))
+				{
+					reqAlways[i] = true;
+				}
+				if (t == "output/return_json")
+				{
+					reachesOut[i] = true;
+				}
+			}
+
+			for (int i = n - 1; i >= 0; i--)
+			{
+				bool selfAlways = reqAlways[i];
+				bool selfOut = reachesOut[i];
+				nodes[i].DownstreamNeedsMaskAlways = selfAlways;
+				nodes[i].DownstreamReachesOutput = selfOut;
+
+				if ((!selfAlways && !selfOut) || IsPureDetectionModel(nodes[i].Type))
+				{
+					continue;
+				}
+
+				var chInputs = nodes[i].ChannelInputs;
+				if (chInputs == null) continue;
+				for (int ci = 0; ci < chInputs.Length; ci++)
+				{
+					ref readonly var binding = ref chInputs[ci];
+					if (binding.Kind != CompiledChannelKind.Result) continue;
+					int src = binding.SrcNodeIndex;
+					if (src >= 0 && src < i)
+					{
+						if (selfAlways) reqAlways[src] = true;
+						if (selfOut) reachesOut[src] = true;
+					}
+				}
+			}
 		}
 
 		public Dictionary<int, Dictionary<string, object>> Run()
@@ -482,6 +632,17 @@ namespace DlcvModules
 
 				long nodeSetupStart = Stopwatch.GetTimestamp();
 				module.BindExecutionContext(context);
+				if (module is BaseModelModule modelModule)
+				{
+					if (buildPublicOutputs)
+					{
+						modelModule.SetDownstreamMaskPolicy(true, true);
+					}
+					else
+					{
+						modelModule.SetDownstreamMaskPolicy(node.DownstreamNeedsMaskAlways, node.DownstreamReachesOutput);
+					}
+				}
 
 				// 聚合并注入当前节点输入（主对 + 额外对）
 				List<ModuleImage> mainImages = null;

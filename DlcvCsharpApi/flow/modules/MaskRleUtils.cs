@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Newtonsoft.Json.Linq;
 using OpenCvSharp;
 using System.Runtime.InteropServices;
@@ -8,15 +9,17 @@ namespace DlcvModules
 {
 	public static class MaskRleUtils
 	{
+		private static readonly ConditionalWeakTable<JObject, int[]> _runsCache = new ConditionalWeakTable<JObject, int[]>();
+
 		/// <summary>
 		/// 将单通道掩膜 Mat 按行优先展开为数字 RLE：首段永远为 0，随后每段在 0/1 间切换。
 		/// 仅存储 width, height, runs（像素值非零视为 1）。
 		/// </summary>
-		public static JObject MatToMaskInfo(Mat mask)
+		public static unsafe JObject MatToMaskInfo(Mat mask)
 		{
 			int width = 0;
 			int height = 0;
-			var runs = new List<int>();
+			int[] runsArray = null;
 
 			if (mask != null && !mask.Empty())
 			{
@@ -25,12 +28,16 @@ namespace DlcvModules
 				if (width > 0 && height > 0)
 				{
 					Mat single = null;
-					Mat binary = null;
 					try
 					{
-						if (mask.Channels() == 1)
+						if (mask.Channels() == 1 && mask.Type() == MatType.CV_8UC1)
 						{
 							single = mask;
+						}
+						else if (mask.Channels() == 1)
+						{
+							single = new Mat();
+							mask.ConvertTo(single, MatType.CV_8UC1);
 						}
 						else
 						{
@@ -41,37 +48,44 @@ namespace DlcvModules
 								Cv2.CvtColor(mask, single, ColorConversionCodes.BGRA2GRAY);
 							else
 								Cv2.ExtractChannel(mask, single, 0);
+							if (single.Type() != MatType.CV_8UC1)
+							{
+								var u8 = new Mat();
+								single.ConvertTo(u8, MatType.CV_8UC1);
+								single.Dispose();
+								single = u8;
+							}
 						}
 
-						Cv2.MinMaxLoc(single, out double minValue, out double maxValue);
-						binary = new Mat();
-						if (minValue >= 0.0 && maxValue <= 1.0)
-							Cv2.Compare(single, Scalar.All(0.5), binary, CmpType.GE);
-						else
-							Cv2.Compare(single, Scalar.All(127.0), binary, CmpType.GT);
-
-						Mat src = binary;
-						Mat continuous = null;
-						try
+						long step = single.Step();
+						byte* basePtr = (byte*)single.Data;
+						bool hasGtOne = false;
+						for (int r = 0; r < height && !hasGtOne; r++)
 						{
-							if (!binary.IsContinuous())
+							byte* row = basePtr + (long)r * step;
+							for (int c = 0; c < width; c++)
 							{
-								continuous = binary.Clone();
-								src = continuous;
+								if (row[c] > 1)
+								{
+									hasGtOne = true;
+									break;
+								}
 							}
+						}
 
-							int total = width * height;
-							var buf = new byte[total];
-							Marshal.Copy(src.Data, buf, 0, total);
-
-							int currentValue = 0; // 首段固定为 0
-							int count = 0;
-							for (int i = 0; i < total; i++)
+						byte thresholdExclusive = hasGtOne ? (byte)127 : (byte)0;
+						var runs = new List<int>(64);
+						int currentValue = 0; // 首段固定为 0
+						int count = 0;
+						for (int r = 0; r < height; r++)
+						{
+							byte* row = basePtr + (long)r * step;
+							for (int c = 0; c < width; c++)
 							{
-								int bit = buf[i] != 0 ? 1 : 0;
+								int bit = row[c] > thresholdExclusive ? 1 : 0;
 								if (bit == currentValue)
 								{
-									count += 1;
+									count++;
 								}
 								else
 								{
@@ -80,18 +94,23 @@ namespace DlcvModules
 									count = 1;
 								}
 							}
-							runs.Add(count);
 						}
-						finally
-						{
-							continuous?.Dispose();
-						}
+						runs.Add(count);
+						runsArray = runs.ToArray();
 					}
 					finally
 					{
-						binary?.Dispose();
 						if (!ReferenceEquals(single, mask)) single?.Dispose();
 					}
+				}
+			}
+
+			var runsJArray = new JArray();
+			if (runsArray != null && runsArray.Length > 0)
+			{
+				for (int i = 0; i < runsArray.Length; i++)
+				{
+					runsJArray.Add(runsArray[i]);
 				}
 			}
 
@@ -99,9 +118,90 @@ namespace DlcvModules
 			{
 				["width"] = width,
 				["height"] = height,
-				["runs"] = new JArray(runs)
+				["runs"] = runsJArray
 			};
+			if (runsArray != null)
+			{
+				_runsCache.Add(obj, runsArray);
+			}
 			return obj;
+		}
+
+		internal static bool TryGetMaskRuns(JToken maskInfo, out int width, out int height, out int[] runs)
+		{
+			width = 0;
+			height = 0;
+			runs = null;
+			var obj = maskInfo as JObject;
+			if (obj == null) return false;
+
+			var wTok = obj["width"];
+			var hTok = obj["height"];
+			if (wTok == null || hTok == null) return false;
+			try
+			{
+				width = wTok.Value<int>();
+				height = hTok.Value<int>();
+			}
+			catch
+			{
+				return false;
+			}
+			if (width <= 0 || height <= 0) return false;
+
+			if (_runsCache.TryGetValue(obj, out runs) && runs != null)
+			{
+				return true;
+			}
+
+			var runsArr = obj["runs"] as JArray;
+			if (runsArr == null) return false;
+			var parsedRuns = new int[runsArr.Count];
+			for (int i = 0; i < runsArr.Count; i++)
+			{
+				var tok = runsArr[i];
+				if (tok is JValue jv && jv.Value is long lv)
+				{
+					parsedRuns[i] = (int)lv;
+				}
+				else if (tok is JValue jv2 && jv2.Value is int iv)
+				{
+					parsedRuns[i] = iv;
+				}
+				else
+				{
+					try { parsedRuns[i] = tok.Value<int>(); } catch { parsedRuns[i] = 0; }
+				}
+			}
+			runs = _runsCache.GetValue(obj, _ => parsedRuns);
+			return true;
+		}
+
+		internal static Mat MaskRunsToMat(int width, int height, int[] runs)
+		{
+			if (width <= 0 || height <= 0 || runs == null) return new Mat();
+			var dst = new Mat(height, width, MatType.CV_8UC1, Scalar.Black);
+			int total = width * height;
+			IntPtr basePtr = dst.Data;
+			int idx = 0;
+			int value = 0; // 首段为 0
+			for (int i = 0; i < runs.Length && idx < total; i++)
+			{
+				int count = runs[i];
+				if (count <= 0)
+				{
+					value ^= 1;
+					continue;
+				}
+				int writeCount = count <= (total - idx) ? count : (total - idx);
+				if (value == 1 && writeCount > 0)
+				{
+					memset(IntPtr.Add(basePtr, idx), 0xFF, (UIntPtr)writeCount);
+				}
+				idx += writeCount;
+				value ^= 1;
+			}
+			return dst;
 		}
 
 		/// <summary>
@@ -110,54 +210,11 @@ namespace DlcvModules
 		/// </summary>
 		public static Mat MaskInfoToMat(JToken maskInfo)
 		{
-			if (maskInfo == null) return new Mat();
-			int width = 0;
-			int height = 0;
-			JArray runsArr = null;
-			try
-			{
-				var obj = maskInfo as JObject;
-				if (obj == null) return new Mat();
-				width = obj.Value<int?>("width") ?? 0;
-				height = obj.Value<int?>("height") ?? 0;
-				runsArr = obj["runs"] as JArray;
-			}
-			catch
+			if (!TryGetMaskRuns(maskInfo, out int width, out int height, out int[] runs))
 			{
 				return new Mat();
 			}
-
-			if (width <= 0 || height <= 0 || runsArr == null) return new Mat();
-			var dst = new Mat(height, width, MatType.CV_8UC1, Scalar.Black);
-			int total = width * height;
-
-			// 直接对 Mat 的底层数据指针进行分段填充（参考 C++ memset 实现）
-			IntPtr basePtr = dst.Data;
-			int idx = 0;
-			int value = 0; // 首段为 0
-			for (int i = 0; i < runsArr.Count && idx < total; i++)
-			{
-				int count = 0;
-				try { count = runsArr[i].Value<int>(); } catch { count = 0; }
-				if (count <= 0)
-				{
-					value ^= 1;
-					continue;
-				}
-				int writeCount = Math.Min(count, total - idx);
-				if (value == 1 && writeCount > 0)
-				{
-					try
-					{
-						IntPtr curPtr = IntPtr.Add(basePtr, idx);
-						memset(curPtr, 0xFF, (UIntPtr)writeCount);
-					}
-					catch { }
-				}
-				idx += writeCount;
-				value ^= 1;
-			}
-			return dst;
+			return MaskRunsToMat(width, height, runs);
 		}
 
 		/// <summary>
