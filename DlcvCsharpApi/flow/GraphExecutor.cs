@@ -488,20 +488,10 @@ namespace DlcvModules
 					return true;
 				case "pre_process/image_generation":
 				case "features/image_generation":
-					if (props != null && props.TryGetValue("mask_mode", out object mm) && mm != null)
-					{
-						if (mm is bool mb) return mb;
-						if (bool.TryParse(mm.ToString(), out bool parsed)) return parsed;
-					}
-					return false;
+					return ParseModuleBoolProperty(props, "mask_mode", false);
 				case "post_process/result_filter_advanced":
 				case "features/result_filter_advanced":
-					if (props != null && props.TryGetValue("enable_mask_area", out object ema) && ema != null)
-					{
-						if (ema is bool eb) return eb;
-						if (bool.TryParse(ema.ToString(), out bool parsed)) return parsed;
-					}
-					return false;
+					return ParseModuleBoolProperty(props, "enable_mask_area", false);
 				case "output/return_json":
 				case "output/save_image":
 				case "output/preview":
@@ -538,11 +528,47 @@ namespace DlcvModules
 			}
 		}
 
+		private static bool ParseModuleBoolProperty(Dictionary<string, object> props, string key, bool defaultValue)
+		{
+			if (props == null || !props.TryGetValue(key, out object v) || v == null || v == DBNull.Value)
+			{
+				return defaultValue;
+			}
+			if (v is bool b) return b;
+			if (v is JValue jv)
+			{
+				if (jv.Type == JTokenType.Null) return defaultValue;
+				try { return Convert.ToBoolean(jv.Value); } catch { }
+			}
+			try
+			{
+				return Convert.ToBoolean(v);
+			}
+			catch
+			{
+				string s = (v.ToString() ?? string.Empty).Trim().ToLowerInvariant();
+				if (s == "1" || s == "true" || s == "yes" || s == "y" || s == "on") return true;
+				if (s == "0" || s == "false" || s == "no" || s == "n" || s == "off") return false;
+				// 非空且无法解析时按保守策略返回 true，避免静态分析漏判下游掩膜需求
+				return !string.IsNullOrEmpty(s) || defaultValue;
+			}
+		}
+
 		private static bool IsPureDetectionModel(string type)
 		{
 			if (string.IsNullOrWhiteSpace(type)) return false;
 			string t = type.Trim().ToLowerInvariant();
 			return t == "model/det" || t == "model/rotated_bbox" || t == "model/instance_seg" || t == "model/semantic_seg";
+		}
+
+		private static bool HasResultInputBinding(ChannelInputBinding[] chInputs)
+		{
+			if (chInputs == null || chInputs.Length == 0) return false;
+			for (int i = 0; i < chInputs.Length; i++)
+			{
+				if (chInputs[i].Kind == CompiledChannelKind.Result) return true;
+			}
+			return false;
 		}
 
 		private static void ComputeDownstreamMaskRequirements(CompiledNodePlan[] nodes)
@@ -572,12 +598,12 @@ namespace DlcvModules
 				nodes[i].DownstreamNeedsMaskAlways = selfAlways;
 				nodes[i].DownstreamReachesOutput = selfOut;
 
-				if ((!selfAlways && !selfOut) || IsPureDetectionModel(nodes[i].Type))
+				var chInputs = nodes[i].ChannelInputs;
+				if ((!selfAlways && !selfOut) || (IsPureDetectionModel(nodes[i].Type) && !HasResultInputBinding(chInputs)))
 				{
 					continue;
 				}
 
-				var chInputs = nodes[i].ChannelInputs;
 				if (chInputs == null) continue;
 				for (int ci = 0; ci < chInputs.Length; ci++)
 				{

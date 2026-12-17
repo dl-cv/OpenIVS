@@ -1454,13 +1454,12 @@ namespace DlcvModules
                 }
 
                 // 同一张图同一次请求内，跳过重复结果，避免 batch>1 时可视化和文本翻倍
-                if (sig != null && seen != null && seen.Contains(sig))
+                if (sig != null && seen != null && !seen.Add(sig))
                 {
                     continue;
                 }
 
                 target.Add(token.Parent == null ? token : token.DeepClone());
-                if (sig != null && seen != null) seen.Add(sig);
             }
         }
 

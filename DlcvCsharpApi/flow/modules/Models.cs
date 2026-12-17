@@ -340,9 +340,8 @@ namespace DlcvModules
 			LoadModel();
 
 			// 入口阈值在最终结果层处理。
-			// 注意：with_mask 仅控制最终返回格式，不在这里传给子模型。
-			// 流程内部需要始终保留 mask_rle，否则 mask_to_rbox 等后处理节点会丢失结果。
-			// output/return_json 会根据 infer_params.with_mask 决定是否把 mask 暴露给前端/JSON。
+			// with_mask 控制最终返回是否保留 mask；流程内部结合下游静态需求分析按需保留 mask_rle，
+			// 无掩膜消费且不输出到前端时跳过 RLE 编码，以兼顾性能与 mask_to_rbox 等后处理正确性。
 			int effectiveBatch = ResolveEffectiveBatchLimit();
 			bool preserveMask = ShouldPreserveMaskInFlow();
 			JObject p;
@@ -364,6 +363,7 @@ namespace DlcvModules
 			var sourceIndices = new List<int>();
 			var buckets = new Dictionary<string, List<int>>();
 			var bucketAreas = new Dictionary<string, int>();
+			var sampleByLocal = new List<Utils.CSharpSampleResult>();
 			int inferCallCount = 0;
 			int maxActualBatch = 0;
 
@@ -397,7 +397,6 @@ namespace DlcvModules
 					buckets[key].Add(localIdx);
 				}
 
-				var sampleByLocal = new List<Utils.CSharpSampleResult>();
 				for (int i = 0; i < rgbInputs.Count; i++)
 				{
 					sampleByLocal.Add(new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>()));
@@ -438,6 +437,10 @@ namespace DlcvModules
 								sampleByLocal[localIdx] = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>());
 							}
 						}
+						for (int k = chunkLocals.Count; k < batchSamples.Count; k++)
+						{
+							DisposeSampleMasks(batchSamples[k]);
+						}
 					}
 				}
 
@@ -451,7 +454,7 @@ namespace DlcvModules
 
 					var entry = MakeLocalResult(
 						wrap,
-						ConvertToLocalSamples(sampleByLocal[localIdx], preserveMask),
+						ConvertToLocalSamplesInternal(sampleByLocal[localIdx], preserveMask),
 						index: outIndex,
 						originIndex: wrap != null ? wrap.OriginalIndex : srcIdx);
 					outResults.Add(entry);
@@ -470,6 +473,10 @@ namespace DlcvModules
 			}
 			finally
 			{
+				for (int i = 0; i < sampleByLocal.Count; i++)
+				{
+					DisposeSampleMasks(sampleByLocal[i]);
+				}
 				for (int i = 0; i < convertedRgbToDispose.Count; i++)
 				{
 					try { convertedRgbToDispose[i].Dispose(); } catch { }
@@ -477,7 +484,25 @@ namespace DlcvModules
 			}
 		}
 
-		internal static JArray ConvertToLocalSamples(Utils.CSharpSampleResult sr, bool preserveMask = true)
+		private static void DisposeSampleMasks(Utils.CSharpSampleResult sr)
+		{
+			if (sr.Results == null) return;
+			for (int i = 0; i < sr.Results.Count; i++)
+			{
+				var m = sr.Results[i].Mask;
+				if (m != null && !m.IsDisposed)
+				{
+					try { m.Dispose(); } catch { }
+				}
+			}
+		}
+
+		internal static JArray ConvertToLocalSamples(Utils.CSharpSampleResult sr)
+		{
+			return ConvertToLocalSamplesInternal(sr, preserveMask: true);
+		}
+
+		private static JArray ConvertToLocalSamplesInternal(Utils.CSharpSampleResult sr, bool preserveMask)
 		{
 			var list = new JArray();
 			if (sr.Results == null) return list;
@@ -502,22 +527,15 @@ namespace DlcvModules
 					["angle"] = obj.Angle
 				};
 				// 将 mask 以 RLE 的形式存储到 JSON（mask_rle），避免直接写入原始像素或多边形点集
-				if (obj.Mask != null)
+				if (preserveMask && obj.WithMask && obj.Mask != null && !obj.Mask.Empty())
 				{
 					try
 					{
-						if (preserveMask && obj.WithMask && !obj.Mask.Empty())
-						{
-							var maskInfo = MaskRleUtils.MatToMaskInfo(obj.Mask);
-							o["mask_rle"] = maskInfo;
-						}
+						var maskInfo = MaskRleUtils.MatToMaskInfo(obj.Mask);
+						o["mask_rle"] = maskInfo;
 					}
 					catch
 					{
-					}
-					finally
-					{
-						try { obj.Mask.Dispose(); } catch { }
 					}
 				}
 				var extraInfo = obj.ExtraInfo;

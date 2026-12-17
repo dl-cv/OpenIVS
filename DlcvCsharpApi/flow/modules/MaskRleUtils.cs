@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Runtime.CompilerServices;
 using Newtonsoft.Json.Linq;
 using OpenCvSharp;
 using System.Runtime.InteropServices;
@@ -9,8 +8,6 @@ namespace DlcvModules
 {
 	public static class MaskRleUtils
 	{
-		private static readonly ConditionalWeakTable<JObject, int[]> _runsCache = new ConditionalWeakTable<JObject, int[]>();
-
 		/// <summary>
 		/// 将单通道掩膜 Mat 按行优先展开为数字 RLE：首段永远为 0，随后每段在 0/1 间切换。
 		/// 仅存储 width, height, runs（像素值非零视为 1）。
@@ -27,53 +24,79 @@ namespace DlcvModules
 				width = Math.Max(0, mask.Cols);
 				if (width > 0 && height > 0)
 				{
-					Mat single = null;
+					Mat ownedSingle = null;
+					Mat bin = null;
+					Mat u8ToEncode = null;
 					try
 					{
+						Mat srcToEncode;
+						bool needMinMaxThreshold = false;
 						if (mask.Channels() == 1 && mask.Type() == MatType.CV_8UC1)
 						{
-							single = mask;
+							srcToEncode = mask;
 						}
 						else if (mask.Channels() == 1)
 						{
-							single = new Mat();
-							mask.ConvertTo(single, MatType.CV_8UC1);
+							needMinMaxThreshold = true;
+							srcToEncode = mask;
 						}
 						else
 						{
-							single = new Mat();
+							ownedSingle = new Mat();
 							if (mask.Channels() == 3)
-								Cv2.CvtColor(mask, single, ColorConversionCodes.BGR2GRAY);
+								Cv2.CvtColor(mask, ownedSingle, ColorConversionCodes.BGR2GRAY);
 							else if (mask.Channels() == 4)
-								Cv2.CvtColor(mask, single, ColorConversionCodes.BGRA2GRAY);
+								Cv2.CvtColor(mask, ownedSingle, ColorConversionCodes.BGRA2GRAY);
 							else
-								Cv2.ExtractChannel(mask, single, 0);
-							if (single.Type() != MatType.CV_8UC1)
-							{
-								var u8 = new Mat();
-								single.ConvertTo(u8, MatType.CV_8UC1);
-								single.Dispose();
-								single = u8;
-							}
+								Cv2.ExtractChannel(mask, ownedSingle, 0);
+							srcToEncode = ownedSingle;
+							needMinMaxThreshold = ownedSingle.Type() != MatType.CV_8UC1;
 						}
 
-						long step = single.Step();
-						byte* basePtr = (byte*)single.Data;
-						bool hasGtOne = false;
-						for (int r = 0; r < height && !hasGtOne; r++)
+						byte thresholdExclusive;
+						Mat u8Mat;
+						if (!needMinMaxThreshold)
 						{
-							byte* row = basePtr + (long)r * step;
-							for (int c = 0; c < width; c++)
+							long preStep = srcToEncode.Step();
+							byte* preBase = (byte*)srcToEncode.Data;
+							bool hasGtOne = false;
+							for (int r = 0; r < height && !hasGtOne; r++)
 							{
-								if (row[c] > 1)
+								byte* row = preBase + (long)r * preStep;
+								for (int c = 0; c < width; c++)
 								{
-									hasGtOne = true;
-									break;
+									if (row[c] > 1)
+									{
+										hasGtOne = true;
+										break;
+									}
 								}
 							}
+							thresholdExclusive = hasGtOne ? (byte)127 : (byte)0;
+							u8Mat = srcToEncode;
+						}
+						else
+						{
+							// 非 CV_8UC1 掩膜保留原有在原始精度下的 MinMaxLoc + Threshold 语义
+							Cv2.MinMaxLoc(srcToEncode, out double minVal, out double maxVal);
+							double thresh = (maxVal <= 1.0 && minVal >= 0.0) ? 0.5 : 127.0;
+							bin = new Mat();
+							Cv2.Threshold(srcToEncode, bin, thresh, 255.0, ThresholdTypes.Binary);
+							if (bin.Type() == MatType.CV_8UC1)
+							{
+								u8Mat = bin;
+							}
+							else
+							{
+								u8ToEncode = new Mat();
+								bin.ConvertTo(u8ToEncode, MatType.CV_8UC1);
+								u8Mat = u8ToEncode;
+							}
+							thresholdExclusive = 0;
 						}
 
-						byte thresholdExclusive = hasGtOne ? (byte)127 : (byte)0;
+						long step = u8Mat.Step();
+						byte* basePtr = (byte*)u8Mat.Data;
 						var runs = new List<int>(64);
 						int currentValue = 0; // 首段固定为 0
 						int count = 0;
@@ -100,7 +123,9 @@ namespace DlcvModules
 					}
 					finally
 					{
-						if (!ReferenceEquals(single, mask)) single?.Dispose();
+						u8ToEncode?.Dispose();
+						bin?.Dispose();
+						ownedSingle?.Dispose();
 					}
 				}
 			}
@@ -114,17 +139,12 @@ namespace DlcvModules
 				}
 			}
 
-			var obj = new JObject
+			return new JObject
 			{
 				["width"] = width,
 				["height"] = height,
 				["runs"] = runsJArray
 			};
-			if (runsArray != null)
-			{
-				_runsCache.Add(obj, runsArray);
-			}
-			return obj;
 		}
 
 		internal static bool TryGetMaskRuns(JToken maskInfo, out int width, out int height, out int[] runs)
@@ -149,18 +169,13 @@ namespace DlcvModules
 			}
 			if (width <= 0 || height <= 0) return false;
 
-			if (_runsCache.TryGetValue(obj, out runs) && runs != null)
-			{
-				return true;
-			}
-
 			var runsArr = obj["runs"] as JArray;
 			if (runsArr == null) return false;
 			var parsedRuns = new int[runsArr.Count];
 			for (int i = 0; i < runsArr.Count; i++)
 			{
 				var tok = runsArr[i];
-				if (tok is JValue jv && jv.Value is long lv)
+				if (tok is JValue jv && jv.Value is long lv && lv >= int.MinValue && lv <= int.MaxValue)
 				{
 					parsedRuns[i] = (int)lv;
 				}
@@ -173,35 +188,46 @@ namespace DlcvModules
 					try { parsedRuns[i] = tok.Value<int>(); } catch { parsedRuns[i] = 0; }
 				}
 			}
-			runs = _runsCache.GetValue(obj, _ => parsedRuns);
+			runs = parsedRuns;
 			return true;
 		}
 
 		internal static Mat MaskRunsToMat(int width, int height, int[] runs)
 		{
 			if (width <= 0 || height <= 0 || runs == null) return new Mat();
+			long totalLong = (long)width * height;
+			if (totalLong <= 0 || totalLong > int.MaxValue) return new Mat();
+			int total = (int)totalLong;
+
 			var dst = new Mat(height, width, MatType.CV_8UC1, Scalar.Black);
-			int total = width * height;
-			IntPtr basePtr = dst.Data;
-			int idx = 0;
-			int value = 0; // 首段为 0
-			for (int i = 0; i < runs.Length && idx < total; i++)
+			try
 			{
-				int count = runs[i];
-				if (count <= 0)
+				IntPtr basePtr = dst.Data;
+				int idx = 0;
+				int value = 0; // 首段为 0
+				for (int i = 0; i < runs.Length && idx < total; i++)
 				{
+					int count = runs[i];
+					if (count <= 0)
+					{
+						value ^= 1;
+						continue;
+					}
+					int writeCount = count <= (total - idx) ? count : (total - idx);
+					if (value == 1 && writeCount > 0)
+					{
+						memset(IntPtr.Add(basePtr, idx), 0xFF, (UIntPtr)writeCount);
+					}
+					idx += writeCount;
 					value ^= 1;
-					continue;
 				}
-				int writeCount = count <= (total - idx) ? count : (total - idx);
-				if (value == 1 && writeCount > 0)
-				{
-					memset(IntPtr.Add(basePtr, idx), 0xFF, (UIntPtr)writeCount);
-				}
-				idx += writeCount;
-				value ^= 1;
+				return dst;
 			}
-			return dst;
+			catch
+			{
+				dst.Dispose();
+				throw;
+			}
 		}
 
 		/// <summary>

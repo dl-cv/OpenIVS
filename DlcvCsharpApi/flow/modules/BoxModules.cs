@@ -41,15 +41,12 @@ namespace DlcvModules
             public RotatedRect Rect;
         }
 
-        private static readonly ThreadLocal<Mat> _kernel2x2 = new ThreadLocal<Mat>(
-            () => Cv2.GetStructuringElement(MorphShapes.Ellipse, new Size(2, 2)), trackAllValues: false);
-
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
         {
             var images = imageList ?? new List<ModuleImage>();
             var results = resultList ?? new JArray();
             var outResults = new JArray();
-            var entryDets = new List<JObject>[results.Count];
+            var hasEntryDets = new bool[results.Count];
             var workItems = new List<MaskRBoxWorkItem>(results.Count * 2);
 
             for (int i = 0; i < results.Count; i++)
@@ -70,7 +67,7 @@ namespace DlcvModules
                     continue;
                 }
 
-                entryDets[i] = new List<JObject>(dets.Count);
+                hasEntryDets[i] = true;
                 for (int j = 0; j < dets.Count; j++)
                 {
                     var dToken = dets[j];
@@ -97,7 +94,6 @@ namespace DlcvModules
                         Runs = runs
                     };
                     workItems.Add(item);
-                    entryDets[i].Add(d);
                 }
 
                 results[i] = null;
@@ -106,31 +102,32 @@ namespace DlcvModules
 
             if (workItems.Count >= 16)
             {
-                Parallel.For(0, workItems.Count, k =>
+                var parallelOptions = new ParallelOptions
                 {
-                    var item = workItems[k];
-                    try
+                    MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8)
+                };
+                Parallel.For<Mat>(
+                    0,
+                    workItems.Count,
+                    parallelOptions,
+                    () => Cv2.GetStructuringElement(MorphShapes.Ellipse, new Size(2, 2)),
+                    (k, loopState, kernel2x2) =>
                     {
-                        item.Valid = TryComputeLargestComponentRect(item.Width, item.Height, item.Runs, out item.Rect);
-                    }
-                    catch
+                        EvaluateWorkItem(workItems[k], kernel2x2);
+                        return kernel2x2;
+                    },
+                    kernel2x2 =>
                     {
-                        item.Valid = false;
-                    }
-                });
+                        try { kernel2x2?.Dispose(); } catch { }
+                    });
             }
-            else
+            else if (workItems.Count > 0)
             {
-                for (int k = 0; k < workItems.Count; k++)
+                using (var kernel2x2 = Cv2.GetStructuringElement(MorphShapes.Ellipse, new Size(2, 2)))
                 {
-                    var item = workItems[k];
-                    try
+                    for (int k = 0; k < workItems.Count; k++)
                     {
-                        item.Valid = TryComputeLargestComponentRect(item.Width, item.Height, item.Runs, out item.Rect);
-                    }
-                    catch
-                    {
-                        item.Valid = false;
+                        EvaluateWorkItem(workItems[k], kernel2x2);
                     }
                 }
             }
@@ -174,7 +171,7 @@ namespace DlcvModules
 
             for (int i = 0; i < results.Count; i++)
             {
-                if (entryDets[i] != null && i < outResults.Count && outResults[i] is JObject entry)
+                if (hasEntryDets[i] && i < outResults.Count && outResults[i] is JObject entry)
                 {
                     entry["sample_results"] = newDetsBySlot[i] ?? new JArray();
                 }
@@ -183,7 +180,19 @@ namespace DlcvModules
             return new ModuleIO(images, outResults);
         }
 
-        private static bool TryComputeLargestComponentRect(int width, int height, int[] runs, out RotatedRect rotatedRect)
+        private static void EvaluateWorkItem(MaskRBoxWorkItem item, Mat kernel2x2)
+        {
+            try
+            {
+                item.Valid = TryComputeLargestComponentRect(item.Width, item.Height, item.Runs, kernel2x2, out item.Rect);
+            }
+            catch
+            {
+                item.Valid = false;
+            }
+        }
+
+        private static bool TryComputeLargestComponentRect(int width, int height, int[] runs, Mat kernel2x2, out RotatedRect rotatedRect)
         {
             rotatedRect = default(RotatedRect);
             using (var mask = MaskRleUtils.MaskRunsToMat(width, height, runs))
@@ -216,7 +225,7 @@ namespace DlcvModules
                     {
                         if (needErode)
                         {
-                            Cv2.Erode(mask, mask, _kernel2x2.Value);
+                            Cv2.Erode(mask, mask, kernel2x2);
                         }
                         return MaskRleUtils.TryComputeMinAreaRect(mask, out rotatedRect);
                     }
@@ -226,7 +235,7 @@ namespace DlcvModules
                         Cv2.Compare(labels, Scalar.All(maxLabel), largest, CmpType.EQ);
                         if (needErode)
                         {
-                            Cv2.Erode(largest, largest, _kernel2x2.Value);
+                            Cv2.Erode(largest, largest, kernel2x2);
                         }
                         return MaskRleUtils.TryComputeMinAreaRect(largest, out rotatedRect);
                     }
