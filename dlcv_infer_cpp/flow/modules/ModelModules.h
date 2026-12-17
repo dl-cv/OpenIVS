@@ -29,43 +29,83 @@ struct FixedStretchResizeSpec {
     int Channels = 0, MaxN = std::numeric_limits<int>::max();
     bool IsValid() const { return Channels != 0; }
 
+    int ResolveBatch(int fallback, int configured = 0) const {
+        int n = std::max(1, std::min(fallback, MaxN));
+        return configured > 0 ? std::max(1, std::min(n, configured)) : n;
+    }
+
     static FixedStretchResizeSpec Parse(const Json& root) {
         FixedStretchResizeSpec spec;
-        std::vector<const Json*> layers;
-        const Json *shapes = nullptr, *pipeline = nullptr;
-        bool duplicatePipeline = false;
-        for (auto node = &root; node; node = node->contains("model_info") ? &node->at("model_info") : nullptr) {
-            if (layers.size() == 64 || !node->is_object()) return spec;
-            layers.push_back(node);
-            if (shapes && node->contains("input_shapes")) return spec;
-            if (pipeline && node->contains("pipeline")) duplicatePipeline = true;
-            if (node->contains("input_shapes")) shapes = &node->at("input_shapes");
-            if (node->contains("pipeline")) pipeline = &node->at("pipeline");
-        }
-        if (!shapes || !shapes->is_object() || shapes->size() != 1) return spec;
-        const auto& tensor = *shapes->begin();
+        if (!root.is_object()) return spec;
         auto num = [](const Json& t) {
-            return t.is_number_integer() && t.get<double>() > 0 && t.get<double>() <= std::numeric_limits<int>::max()
-                ? t.get<int>() : 0;
+            return t.is_number_integer() && t.get<double>() > 0 && t.get<double>() <= std::numeric_limits<int>::max() ? t.get<int>() : 0;
         };
-        if (!tensor.contains("max_shape")) return spec;
-        const auto& hi = tensor.at("max_shape");
-        if (!hi.is_array() || hi.size() != 4 || !num(hi[0])) return spec;
-        spec.MaxN = num(hi[0]);
+        std::vector<const Json*> layers, tensors;
+        const Json *firstTensor = nullptr, *pipeline = nullptr;
+        bool bad = false;
+        int tensorMaxN = std::numeric_limits<int>::max();
+        auto recordShape = [&](const Json& s) {
+            if (!s.is_array() || s.size() != 4) { bad = true; return; }
+            int n = num(s[0]);
+            if (n < 1) { bad = true; spec.MaxN = 1; return; }
+            spec.MaxN = std::min(spec.MaxN, n);
+            tensorMaxN = std::min(tensorMaxN, n);
+        };
+        for (const Json* node = &root; node;) {
+            if (layers.size() == 64) { bad = true; break; }
+            layers.push_back(node);
+            if (node->contains("max_shape") && !node->at("max_shape").is_null()) recordShape(node->at("max_shape"));
+            if (node->contains("pipeline") && !node->at("pipeline").is_null()) {
+                if (!pipeline) pipeline = &node->at("pipeline");
+                else if (*pipeline != node->at("pipeline")) bad = true;
+            }
+            if (node->contains("input_shapes") && !node->at("input_shapes").is_null()) {
+                const auto& sh = node->at("input_shapes");
+                const Json* tensor = nullptr;
+                if (sh.is_object() && sh.contains("max_shape")) { tensor = &sh; recordShape(sh.at("max_shape")); }
+                else if (sh.is_object()) {
+                    for (auto it = sh.begin(); it != sh.end(); ++it)
+                        if (it.value().is_object() && it.value().contains("max_shape")) recordShape(it.value().at("max_shape"));
+                    if (sh.size() == 1 && sh.begin()->is_object() && sh.begin()->contains("max_shape")) tensor = &(*sh.begin());
+                    else bad = true;
+                } else bad = true;
+                if (tensor) {
+                    tensors.push_back(tensor);
+                    if (!firstTensor) firstTensor = tensor;
+                    else if (tensor->at("max_shape") != firstTensor->at("max_shape") ||
+                             tensor->contains("min_shape") != firstTensor->contains("min_shape") ||
+                             (tensor->contains("min_shape") && tensor->at("min_shape") != firstTensor->at("min_shape"))) bad = true;
+                }
+            }
+            if (!node->contains("model_info") || node->at("model_info").is_null()) break;
+            if (!node->at("model_info").is_object()) { bad = true; break; }
+            node = &node->at("model_info");
+        }
+        layers.insert(layers.end(), tensors.begin(), tensors.end());
+        for (auto layer : layers)
+            for (auto key : {"max_batch_size", "max_batch", "batch_size"})
+                if (layer->contains(key) && !layer->at(key).is_null()) {
+                    int v = num(layer->at(key));
+                    if (v < 1) { bad = true; spec.MaxN = 1; }
+                    else { if (tensorMaxN < std::numeric_limits<int>::max() && v > tensorMaxN) bad = true; spec.MaxN = std::min(spec.MaxN, v); }
+                }
+        if (bad || !firstTensor || spec.MaxN <= 1 || !firstTensor->at("max_shape").is_array() || firstTensor->at("max_shape").size() != 4) return spec;
+        const auto& hi = firstTensor->at("max_shape");
         int c = num(hi[1]), h = num(hi[2]), w = num(hi[3]);
         auto matches = [&](const Json& obj, const char* key, Json dims) {
             if (!obj.contains(key) || obj.at(key) != dims) return false;
             for (const auto& d : obj.at(key)) if (!num(d)) return false;
             return true;
         };
-        if (spec.MaxN == 1 || (c != 1 && c != 3) || !w || !h || !matches(tensor, "min_shape", {1,c,h,w}) ||
-            duplicatePipeline || !pipeline || !pipeline->is_array()) return spec;
-        layers.push_back(&tensor);
+        if ((c != 1 && c != 3) || !w || !h || !matches(*firstTensor, "min_shape", {1,c,h,w}) || !pipeline || !pipeline->is_array()) return spec;
         for (auto layer : layers) {
-            if ((layer->contains("in_channels") && num(layer->at("in_channels")) != c) ||
-                (layer->contains("input_layout") && layer->at("input_layout") != "NCHW")) return spec;
-            for (auto key : {"max_batch_size", "max_batch", "batch_size"})
-                if (layer->contains(key) && (!num(layer->at(key)) || num(layer->at(key)) > spec.MaxN)) return spec;
+            if ((layer->contains("in_channels") && !layer->at("in_channels").is_null() && num(layer->at("in_channels")) != c) ||
+                (layer->contains("input_layout") && !layer->at("input_layout").is_null() && layer->at("input_layout") != "NCHW")) return spec;
+            if (layer->contains("task_type") && !layer->at("task_type").is_null()) {
+                if (!layer->at("task_type").is_string()) return spec;
+                const auto& t = layer->at("task_type").get_ref<const std::string&>();
+                if (t != "目标检测" && t != "实例分割" && t != "旋转框检测" && t != "det" && t != "detection" && t != "instance_seg" && t != "rotated_bbox" && t != "rotated_det") return spec;
+            }
         }
         bool resized = false;
         for (const auto& op : *pipeline) {
@@ -73,25 +113,17 @@ struct FixedStretchResizeSpec {
             const auto& type = op.at("type");
             if (!resized && type == "LoadImageFromFile") continue;
             if (!resized && type == "Resize") {
-                if (!op.contains("keep_ratio") || !op.at("keep_ratio").is_boolean() ||
-                    op.at("keep_ratio") != false || !matches(op, "size", {w,h})) return spec;
-                for (auto key : {"interpolation", "interp"})
-                    if (op.contains(key) && op.at(key) != "linear" && op.at(key) != "bilinear") return spec;
-                for (auto key : {"ocr_mode", "antialias"})
-                    if (op.contains(key) && (!op.at(key).is_boolean() || op.at(key) != false)) return spec;
-                for (auto key : {"scale_factor", "ratio_range", "max_size", "short_edge", "long_edge",
-                                 "pad", "multiscale_mode", "img_scale", "limited_max_width", "limited_min_width"})
-                    if (op.contains(key)) return spec;
+                if (!op.contains("keep_ratio") || !op.at("keep_ratio").is_boolean() || op.at("keep_ratio") != false || !matches(op, "size", {w,h})) return spec;
+                for (auto key : {"interpolation", "interp"}) if (op.contains(key) && op.at(key) != "linear" && op.at(key) != "bilinear") return spec;
+                for (auto key : {"ocr_mode", "antialias"}) if (op.contains(key) && (!op.at(key).is_boolean() || op.at(key) != false)) return spec;
+                for (auto key : {"scale_factor", "ratio_range", "max_size", "short_edge", "long_edge", "pad", "multiscale_mode", "img_scale", "limited_max_width", "limited_min_width"}) if (op.contains(key)) return spec;
                 resized = true;
             } else if (!resized) return spec;
             else if (type == "Pad") {
                 auto mode = op.value("mode", Json("size_divisor"));
                 int d = op.contains("size_divisor") ? num(op.at("size_divisor")) : 0;
-                if (op.contains("size") || op.contains("pad_to_square")) return spec;
-                if (mode == "target" ? !matches(op, "target_size", {w,h}) :
-                    mode != "size_divisor" || !d || w % d || h % d) return spec;
-            } else if (type != "Normalize" && type != "NormalizeMean" && type != "ToNHWCHalf" &&
-                       type != "ImageToTensor" && type != "Collect" && type != "DefaultFormatBundle" && type != "PackInputs") return spec;
+                if (op.contains("size") || op.contains("pad_to_square") || (mode == "target" ? !matches(op, "target_size", {w,h}) : mode != "size_divisor" || !d || w % d || h % d)) return spec;
+            } else if (type != "Normalize" && type != "NormalizeMean" && type != "ToNHWCHalf" && type != "ImageToTensor" && type != "Collect" && type != "DefaultFormatBundle" && type != "PackInputs") return spec;
         }
         if (resized) { spec.Target = cv::Size(w,h); spec.Channels = c; }
         return spec;
@@ -114,10 +146,11 @@ struct FixedStretchResizeSpec {
     bool TryRestoreSample(SampleResult& sample, cv::Size original, bool preserveMask = true) const {
         double sx = double(original.width) / Target.width, sy = double(original.height) / Target.height;
         auto polygon = [](const Json& e) { return e.contains("polygon") || e.contains("poly") || e.contains("polyline"); };
+        auto snap = [](double v) { double r = std::round(v); return std::abs(v - r) <= 1e-9 ? r : v; };
         if (polygon(sample.extraInfo)) return false;
         for (auto& o : sample.results) {
             auto& b = o.bbox;
-            if (!o.withBbox || b.size() < 4 || polygon(o.extraInfo) || !std::isfinite(o.angle)) return false;
+            if (!o.withBbox || b.size() < 4 || polygon(o.extraInfo) || (!o.withAngle && o.angle > -99) || !std::isfinite(o.angle)) return false;
             for (double v : b) if (!std::isfinite(v)) return false;
             double x = b[0], y = b[1], w = b[2], h = b[3], angle = o.angle;
             bool mask = o.withMask && !o.mask.empty();
@@ -135,6 +168,9 @@ struct FixedStretchResizeSpec {
                     nh = len == 0 ? 0 : std::abs(ux * vy - uy * vx) / len;
                     if (nw < nh) { std::swap(nw, nh); angle += CV_PI / 2; }
                     angle -= CV_PI * std::floor(angle / CV_PI + 0.5);
+                    float af = static_cast<float>(angle);
+                    if (double(af) >= CV_PI / 2 || double(af) < -CV_PI / 2) af = -1.57079625f;
+                    angle = af;
                 }
                 o.angle = static_cast<float>(angle);
                 b = {x * sx, y * sy, nw, nh, angle};
@@ -147,18 +183,20 @@ struct FixedStretchResizeSpec {
                 if (!mask) area *= w > 0 && h > 0 ? (x2 - x1) * (y2 - y1) / (w * sx * h * sy) : 0;
                 else {
                     constexpr double eps = 1e-4;
-                    int mw = int(std::ceil(x2) - std::floor(x1)), mh = int(std::ceil(y2) - std::floor(y1));
+                    int mw = int(std::ceil(snap(x2)) - std::floor(snap(x1))), mh = int(std::ceil(snap(y2)) - std::floor(snap(y1)));
+                    bool synthesized = o.mask.size() != Target &&
+                        x == std::floor(x) && y == std::floor(y) && w == std::floor(w) && h == std::floor(h) &&
+                        x >= 0 && y >= 0 && x + w <= o.mask.cols && y + h <= o.mask.rows;
                     if (o.mask.type() != CV_8UC1 || x < -eps || y < -eps || x + w > Target.width + eps ||
-                        y + h > Target.height + eps || mw <= 0 || mh <= 0 || int64_t(mw) * mh > 16777216 ||
+                        y + h > Target.height + eps || mw <= 0 || mh <= 0 ||
+                        int64_t(mw) * mh > 16777216 || int64_t(o.mask.cols) * o.mask.rows > 16777216 || synthesized ||
                         (o.mask.size() == Target && (std::abs(x) > eps || std::abs(y) > eps ||
                          std::abs(w - Target.width) > eps || std::abs(h - Target.height) > eps))) return false;
                     cv::Mat tmp;
                     cv::inRange(o.mask, cv::Scalar(2), cv::Scalar(254), tmp);
                     bool binary = cv::countNonZero(tmp) == 0;
                     cv::resize(o.mask, tmp, {mw, mh}, 0, 0, binary ? cv::INTER_NEAREST : cv::INTER_LINEAR);
-                    double maxVal;
-                    cv::minMaxLoc(o.mask, nullptr, &maxVal);
-                    if (!binary || maxVal == 1) cv::threshold(tmp, tmp, binary ? 0 : 127, 255, cv::THRESH_BINARY);
+                    cv::threshold(tmp, tmp, binary ? 0 : 127, 255, cv::THRESH_BINARY);
                     area = cv::countNonZero(tmp);
                     if (preserveMask) o.mask = std::move(tmp);
                     else o.mask.release();

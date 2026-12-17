@@ -81,8 +81,7 @@ namespace DlcvCSharpTest
         private static int FixedStretchSelfTest()
         {
             void Check(bool ok, string label) { if (!ok) throw new Exception("fixed-stretch " + label); }
-            var info = JObject.Parse(@"{'model_info':{'input_shapes':{'input':{'min_shape':[1,3,4,4],'max_shape':[3,3,4,4]}},
-                'pipeline':[{'type':'Resize','size':[4,4],'keep_ratio':false},{'type':'Pad','size_divisor':2}]}}");
+            var info = JObject.Parse(@"{'model_info':{'input_shapes':{'input':{'min_shape':[1,3,4,4],'max_shape':[3,3,4,4]}},'pipeline':[{'type':'Resize','size':[4,4],'keep_ratio':false},{'type':'Pad','size_divisor':2}]}}");
             var spec = FixedStretchResizeSpec.Parse(info);
             Check(spec.IsValid && spec.MaxN == 3, "valid");
             var targetPad = (JObject)info.DeepClone();
@@ -96,48 +95,41 @@ namespace DlcvCSharpTest
                 j => j["max_batch"] = 4, j => j["in_channels"] = 1, j => j["input_layout"] = "NHWC",
                 j => j["pipeline"][1]["size_divisor"] = 3, j => j["pipeline"][0]["interpolation"] = "nearest" })
             {
-                var bad = (JObject)info.DeepClone();
-                change((JObject)bad["model_info"]);
+                var bad = (JObject)info.DeepClone(); change((JObject)bad["model_info"]);
                 var rejected = FixedStretchResizeSpec.Parse(bad);
                 Check(!rejected.IsValid && rejected.MaxN == 3, bad.ToString());
             }
-            Utils.CSharpSampleResult Sample(Utils.CSharpObjectResult o) =>
-                new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { o });
+            Utils.CSharpSampleResult Sample(Utils.CSharpObjectResult o) => new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { o });
             var wide = new Size(8, 4);
             var box = new Utils.CSharpObjectResult(0, "", 1, 2, new List<double> { 1, 1, 2, 1 }, false, null, true);
-            var clipped = box;
-            clipped.Bbox = new List<double> { -1, 1, 2, 1 };
+            var clipped = box; clipped.Bbox = new List<double> { -1, 1, 2, 1 };
             var result = Sample(clipped);
-            Check(spec.TryRestoreSample(result, wide) && result.Results[0].Area == 2 &&
-                  result.Results[0].Bbox.SequenceEqual(new double[] { 0, 1, 2, 1 }), "clip");
+            Check(spec.TryRestoreSample(result, wide) && result.Results[0].Area == 2 && result.Results[0].Bbox.SequenceEqual(new double[] { 0, 1, 2, 1 }), "clip");
             using (var mask = new Mat(1, 2, MatType.CV_8UC1, Scalar.All(0)))
             using (var full = new Mat(4, 4, MatType.CV_8UC1, Scalar.All(0)))
             {
-                var masked = box;
-                masked.WithMask = true; masked.Mask = mask;
-                var bad = masked; bad.WithAngle = true; bad.Angle = 0;
-                Check(!spec.TryRestoreSample(Sample(bad), wide), "rotated mask");
-                bad = masked; bad.Bbox = clipped.Bbox;
-                Check(!spec.TryRestoreSample(Sample(bad), wide), "outside");
-                bad = masked; bad.Mask = full;
-                Check(!spec.TryRestoreSample(Sample(bad), wide), "full mask");
+                var masked = box; masked.WithMask = true; masked.Mask = mask;
+                var bad = masked; bad.WithAngle = true; bad.Angle = 0; Check(!spec.TryRestoreSample(Sample(bad), wide), "rotated mask");
+                bad = masked; bad.Bbox = clipped.Bbox; Check(!spec.TryRestoreSample(Sample(bad), wide), "outside");
+                bad = masked; bad.Mask = full; Check(!spec.TryRestoreSample(Sample(bad), wide), "full mask");
                 Check(!spec.TryRestoreSample(Sample(masked), new Size(16384, 16384)), "large");
-                bad = box; bad.ExtraInfo = new JObject { ["polygon"] = new JArray() };
-                Check(!spec.TryRestoreSample(Sample(bad), wide), "polygon");
-                bad = box; bad.WithBbox = false;
-                Check(!spec.TryRestoreSample(Sample(bad), wide), "missing");
+                bad = box; bad.ExtraInfo = new JObject { ["polygon"] = new JArray() }; Check(!spec.TryRestoreSample(Sample(bad), wide), "polygon");
+                bad = box; bad.WithBbox = false; Check(!spec.TryRestoreSample(Sample(bad), wide), "missing");
             }
-            foreach (byte hi in new byte[] { 1, 255, 128 })
-            using (var m = new Mat(1, 2, MatType.CV_8UC1, Scalar.All(hi == 128 ? 127 : 0)))
+            foreach (byte[] pair in new[] { new byte[] { 0, 1 }, new byte[] { 0, 255 }, new byte[] { 127, 128 }, new byte[] { 1, 255 } })
+            using (var m = new Mat(1, 2, MatType.CV_8UC1, Scalar.All(pair[0])))
             {
-                m.Set(0, 1, hi);
+                m.Set(0, 1, pair[1]);
+                int expect = pair[0] == 1 ? 4 : 2;
                 var o = box; o.WithMask = true; o.Mask = m;
                 var skip = Sample(o);
-                Check(spec.TryRestoreSample(skip, wide, false) && skip.Results[0].Area == 2, "skip");
+                Check(spec.TryRestoreSample(skip, wide, false) && skip.Results[0].Area == expect, "skip");
                 var s = Sample(o);
                 Check(spec.TryRestoreSample(s, wide) && m.Size() == new Size(4, 1) && m.At<byte>(0, 2) == 255, "mask");
                 var hidden = DetModel.ConvertToLocalSamplesInternal(skip, false)[0];
-                Check((int)hidden["area"] == 2 && hidden["mask_rle"] == null && DetModel.ConvertToLocalSamples(s)[0]["mask_rle"] != null, "area");
+                var rle = DetModel.ConvertToLocalSamples(s)[0]["mask_rle"];
+                using (var dec = MaskRleUtils.MaskInfoToMat(rle))
+                    Check((int)hidden["area"] == expect && hidden["mask_rle"] == null && dec.Size() == new Size(4, 1) && Cv2.CountNonZero(dec) == expect, "rle");
             }
             var rot = box; rot.WithAngle = true; rot.Angle = (float)(Math.PI / 4);
             var iso = Sample(rot);
@@ -175,7 +167,39 @@ namespace DlcvCSharpTest
                 }, output);
                 Check(calls == 3 && a.At<byte>(0, 1) == 100 && output[3].Results[0].Bbox[2] == 4, "restore");
                 Check(output.Select(s => s.Results[0].CategoryId).SequenceEqual(new[] { 3, 2, 1, 1 }), "order");
+                Mat leaked = null;
+                try { DetModel.RunBucket(spec, new List<Mat> { a, valid }, new List<int> { 0, 1 }, 2, true, (c, _) => { leaked = c[0]; throw new InvalidOperationException(); }, output); Check(false, "throw"); }
+                catch (InvalidOperationException) { Check(leaked != null && leaked.IsDisposed && !a.IsDisposed, "dispose"); }
             }
+            var real = FixedStretchResizeSpec.Parse(JObject.Parse(@"{'backend':'tensorrt','input_shapes':{'min_shape':[1,3,336,672],'max_shape':[16,3,336,672],'opt_shape':[8,3,336,672]},
+                'model_info':{'in_channels':3,'input_shape':[1,3,336,672],'task_type':'实例分割','input_shapes':{'input':{'min_shape':[1,3,336,672],'max_shape':[16,3,336,672]}}},
+                'pipeline':[{'type':'LoadImageFromFile'},{'type':'Resize','size':[672,336],'keep_ratio':false},{'type':'Normalize'},{'type':'ImageToTensor'},{'type':'Pad','size_divisor':24},{'type':'Collect'}]}"));
+            Check(real.IsValid && real.Target == new Size(672, 336) && real.Channels == 3 && real.MaxN == 16, "real trt");
+            var dupC = FixedStretchResizeSpec.Parse(JObject.Parse(@"{'max_batch_size':8,'input_shapes':{'min_shape':[1,3,4,4],'max_shape':[1,3,4,4]},'model_info':{'input_shapes':{'input':{'min_shape':[1,3,4,4],'max_shape':[1,3,4,4]}},'pipeline':[{'type':'Resize','size':[4,4],'keep_ratio':false}]}}"));
+            var lowC = FixedStretchResizeSpec.Parse(JObject.Parse(@"{'model_info':{'max_batch_size':1,'input_shapes':{'input':{'min_shape':[1,3,4,4],'max_shape':[8,3,4,4]}},'pipeline':[{'type':'Resize','size':[4,4],'keep_ratio':false}]}}"));
+            var badTask = (JObject)info.DeepClone(); badTask["model_info"]["task_type"] = "语义分割";
+            Check(!dupC.IsValid && dupC.MaxN == 1 && dupC.ResolveBatch(8) == 1 && !lowC.IsValid && lowC.MaxN == 1 && lowC.ResolveBatch(8) == 1 && !FixedStretchResizeSpec.Parse(badTask).IsValid, "ceilings");
+            var snapSpec = FixedStretchResizeSpec.Parse(JObject.Parse(@"{'input_shapes':{'min_shape':[1,3,640,640],'max_shape':[8,3,640,640]},'pipeline':[{'type':'Resize','size':[640,640],'keep_ratio':false}]}"));
+            using (var m50 = new Mat(1, 50, MatType.CV_8UC1, Scalar.All(255)))
+            using (var big = new Mat(4096, 4097, MatType.CV_8UC1, Scalar.All(0)))
+            using (var syn = new Mat(1, 2, MatType.CV_8UC1, Scalar.All(255)))
+            {
+                var s50 = Sample(new Utils.CSharpObjectResult(0, "", 1, 50, new List<double> { 100, 10, 50, 1 }, true, m50, true));
+                Check(snapSpec.TryRestoreSample(s50, new Size(704, 640)) && m50.Size() == new Size(55, 1) && s50.Results[0].Area == 55, "snap 55");
+                var oBig = box; oBig.WithMask = true; oBig.Mask = big;
+                var oSyn = new Utils.CSharpObjectResult(0, "", 1, 2, new List<double> { 0, 0, 2, 1 }, true, syn, true);
+                Check(!spec.TryRestoreSample(Sample(oBig), wide) && !spec.TryRestoreSample(Sample(oSyn), wide), "src16m/syn");
+            }
+            var samplePoly = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { box }, null, null, new JObject { ["poly"] = new JArray() });
+            var badNan = box; badNan.Bbox = new List<double> { double.NaN, 1, 2, 1 };
+            var badAng = box; badAng.WithAngle = false; badAng.Angle = 0.5f;
+            var deg = box; deg.WithAngle = true; deg.Angle = 0; deg.Bbox = new List<double> { 1, 1, 0, 0 };
+            var degS = Sample(deg);
+            var n90 = box; n90.WithAngle = true; n90.Angle = (float)(Math.PI / 2 - 1e-7); n90.Bbox = new List<double> { 1, 1, 2, 1 };
+            var s90 = Sample(n90);
+            Check(!spec.TryRestoreSample(samplePoly, wide) && !spec.TryRestoreSample(Sample(badNan), wide) && !spec.TryRestoreSample(Sample(badAng), wide), "guards");
+            Check(spec.TryRestoreSample(degS, wide) && degS.Results[0].Bbox[2] == 0 && degS.Results[0].Bbox[3] == 0, "deg rot");
+            Check(spec.TryRestoreSample(s90, wide) && s90.Results[0].Angle >= -Math.PI / 2 && s90.Results[0].Angle < Math.PI / 2 && s90.Results[0].Bbox[4] == s90.Results[0].Angle, "f32 pi/2");
             Console.WriteLine("fixed-stretch passed");
             return 0;
         }

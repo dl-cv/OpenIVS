@@ -431,7 +431,7 @@ static int GetCachedModelBatchLimit(const std::shared_ptr<dlcv_infer::Model>& mo
     try {
         const Json info = model->GetModelInfo();
         stretch = detail::FixedStretchResizeSpec::Parse(info);
-        limit = std::min(stretch.MaxN, FindMaxBatchSizeRecursively(info, 1));
+        limit = stretch.ResolveBatch(FindMaxBatchSizeRecursively(info, 1));
     } catch (...) {
         limit = 1;
     }
@@ -529,6 +529,15 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
         _cachedInferParamsBatch = effectiveBatch;
     }
 
+    const bool allowStretch = effectiveBatch > 1 &&
+        !dynamic_cast<const SemanticSegModelModule*>(this) &&
+        !dynamic_cast<const ClsModelModule*>(this) &&
+        !dynamic_cast<const OcrModelModule*>(this) &&
+        !(_cachedInferParams.contains("return_polygon") && _cachedInferParams.at("return_polygon").is_boolean() &&
+          _cachedInferParams.at("return_polygon").get<bool>());
+    const detail::FixedStretchResizeSpec emptyStretch;
+    const auto& activeStretch = allowStretch ? _stretch : emptyStretch;
+
     std::vector<cv::Mat> rgbInputs;
     std::vector<ModuleImage> wraps;
     std::vector<int> sourceIndices;
@@ -549,7 +558,7 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
         wraps.push_back(wrap);
         sourceIndices.push_back(static_cast<int>(i));
 
-        const auto key = _stretch.BucketKey(rgbMat);
+        const auto key = activeStretch.BucketKey(rgbMat);
         auto it = buckets.find(key);
         if (it == buckets.end()) {
             buckets[key] = std::vector<int>();
@@ -572,7 +581,7 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     });
 
     for (const auto& key : bucketKeys) {
-        _stretch.RunBucket(rgbInputs, buckets[key], effectiveBatch, includeMask, [&](const std::vector<cv::Mat>& chunkMats, bool retry) {
+        activeStretch.RunBucket(rgbInputs, buckets[key], effectiveBatch, includeMask, [&](const std::vector<cv::Mat>& chunkMats, bool retry) {
             Json single;
             if (retry) {
                 single = _cachedInferParams;

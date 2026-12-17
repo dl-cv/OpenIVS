@@ -7149,28 +7149,21 @@ static int RunFixedStretchSelfTest() {
         SampleResult s({o});
         return !spec.TryRestoreSample(s, size);
     };
-    auto masked = box;
-    masked.withMask = true; masked.mask = cv::Mat::ones(1,2,CV_8U);
-    auto bad = masked; bad.withAngle = true; bad.angle = 0;
-    check(fallback(bad), "rotated mask");
-    bad = masked; bad.bbox = clipped.bbox;
-    check(fallback(bad), "outside");
-    bad = masked; bad.mask = cv::Mat::ones(4,4,CV_8U);
-    check(fallback(bad), "full mask");
-    check(fallback(masked, {16384,16384}), "large");
-    bad = box; bad.extraInfo = {{"polygon", json::array()}};
-    check(fallback(bad), "polygon");
-    bad = box; bad.withBbox = false;
-    check(fallback(bad), "missing");
-    for (int hi : {1, 255, 128}) {
-        masked.mask = (cv::Mat_<uchar>(1,2) << (hi == 128 ? 127 : 0), hi);
-        SampleResult s({masked});
-        check(spec.TryRestoreSample(s, wide), "mask");
+    auto masked = box; masked.withMask = true; masked.mask = cv::Mat::ones(1,2,CV_8U);
+    auto bad = masked; bad.withAngle = true; bad.angle = 0; check(fallback(bad), "rotated mask");
+    bad = masked; bad.bbox = clipped.bbox; check(fallback(bad), "outside");
+    bad = masked; bad.mask = cv::Mat::ones(4,4,CV_8U); check(fallback(bad) && fallback(masked, {16384,16384}), "full/large");
+    bad = box; bad.extraInfo = {{"polygon", json::array()}}; check(fallback(bad), "polygon");
+    bad = box; bad.withBbox = false; check(fallback(bad), "missing");
+    for (auto pair : std::vector<std::pair<int,int>>{{0,1}, {0,255}, {127,128}, {1,255}}) {
+        int expect = pair.first == 1 ? 4 : 2;
+        masked.mask = (cv::Mat_<uchar>(1,2) << pair.first, pair.second);
+        SampleResult s({masked}), hidden({masked});
+        check(spec.TryRestoreSample(s, wide) && spec.TryRestoreSample(hidden, wide, false), "mask");
         auto& item = s.results.front();
-        check(item.mask.size() == cv::Size(4,1) && item.mask.at<uchar>(0,2) == 255, "mask grid");
-        SampleResult hidden({masked});
-        check(spec.TryRestoreSample(hidden, wide, false) && hidden.results[0].mask.empty() &&
-              hidden.results[0].area == 2 && item.area == 2, "hidden mask area");
+        auto dec = dlcv_infer::flow::MaskInfoToMat(dlcv_infer::flow::MatToMaskInfo(item.mask));
+        check(item.mask.size() == cv::Size(4,1) && item.mask.at<uchar>(0,2) == 255 && hidden.results[0].mask.empty() &&
+              hidden.results[0].area == expect && item.area == expect && dec.size() == cv::Size(4,1) && cv::countNonZero(dec) == expect, "rle");
     }
     auto rot = box; rot.withAngle = true; rot.angle = float(CV_PI / 4);
     SampleResult iso({rot}), fit({rot});
@@ -7208,6 +7201,28 @@ static int RunFixedStretchSelfTest() {
         output[id] = s.results[0].categoryId;
     });
     check(calls == 3 && a.at<uchar>(0,1) == 100 && output == std::vector<int>{3,2,1,1}, "order");
+    auto real = Spec::Parse(json::parse(R"({"backend":"tensorrt","input_shapes":{"min_shape":[1,3,336,672],"max_shape":[16,3,336,672],"opt_shape":[8,3,336,672]},
+        "model_info":{"in_channels":3,"input_shape":[1,3,336,672],"task_type":"实例分割","input_shapes":{"input":{"min_shape":[1,3,336,672],"max_shape":[16,3,336,672]}}},
+        "pipeline":[{"type":"LoadImageFromFile"},{"type":"Resize","size":[672,336],"keep_ratio":false},{"type":"Normalize"},{"type":"ImageToTensor"},{"type":"Pad","size_divisor":24},{"type":"Collect"}]})"));
+    check(real.IsValid() && real.Target == cv::Size(672,336) && real.Channels == 3 && real.MaxN == 16, "real trt");
+    auto dupC = Spec::Parse(json::parse(R"({"max_batch_size":8,"input_shapes":{"min_shape":[1,3,4,4],"max_shape":[1,3,4,4]},
+        "model_info":{"input_shapes":{"input":{"min_shape":[1,3,4,4],"max_shape":[1,3,4,4]}},"pipeline":[{"type":"Resize","size":[4,4],"keep_ratio":false}]}})"));
+    auto lowC = Spec::Parse(json::parse(R"({"model_info":{"max_batch_size":1,"input_shapes":{"input":{"min_shape":[1,3,4,4],"max_shape":[8,3,4,4]}},"pipeline":[{"type":"Resize","size":[4,4],"keep_ratio":false}]}})"));
+    auto badTask = info; badTask["model_info"]["task_type"] = "语义分割";
+    check(!dupC.IsValid() && dupC.MaxN == 1 && dupC.ResolveBatch(8) == 1 && !lowC.IsValid() && lowC.MaxN == 1 && lowC.ResolveBatch(8) == 1 && !Spec::Parse(badTask).IsValid(), "ceilings");
+    auto snapSpec = Spec::Parse(json::parse(R"({"input_shapes":{"min_shape":[1,3,640,640],"max_shape":[8,3,640,640]},"pipeline":[{"type":"Resize","size":[640,640],"keep_ratio":false}]})"));
+    SampleResult s50({ObjectResult(0, "", 1, 50, {100,10,50,1}, true, cv::Mat(1,50,CV_8U,cv::Scalar(255)), true)});
+    check(snapSpec.TryRestoreSample(s50, {704,640}) && s50.results[0].mask.size() == cv::Size(55,1) && s50.results[0].area == 55, "snap 55");
+    auto oBig = box; oBig.withMask = true; oBig.mask = cv::Mat(4096, 4097, CV_8U, cv::Scalar(0));
+    auto oSyn = ObjectResult(0, "", 1, 2, {0,0,2,1}, true, cv::Mat(1,2,CV_8U,cv::Scalar(255)), true);
+    auto badNan = box; badNan.bbox[0] = std::numeric_limits<double>::quiet_NaN();
+    auto badAng = box; badAng.withAngle = false; badAng.angle = 0.5f;
+    SampleResult sPoly({box}, json{{"poly", json::array()}});
+    check(fallback(oBig) && fallback(oSyn) && fallback(badNan) && fallback(badAng) && !spec.TryRestoreSample(sPoly, wide), "extra guards");
+    auto deg = box; deg.withAngle = true; deg.angle = 0; deg.bbox = {1,1,0,0};
+    SampleResult sDeg({deg}); check(spec.TryRestoreSample(sDeg, wide) && sDeg.results[0].bbox[2] == 0 && sDeg.results[0].bbox[3] == 0, "deg rot");
+    auto n90 = box; n90.withAngle = true; n90.angle = float(CV_PI / 2 - 1e-7);
+    SampleResult s90({n90}); check(spec.TryRestoreSample(s90, wide) && s90.results[0].angle >= -CV_PI/2 && s90.results[0].angle < CV_PI/2 && s90.results[0].bbox[4] == s90.results[0].angle, "f32 pi/2");
     std::cout << "fixed-stretch passed" << std::endl;
     return 0;
 }
