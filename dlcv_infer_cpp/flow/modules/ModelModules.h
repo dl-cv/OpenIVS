@@ -79,6 +79,11 @@ inline int ReadExplicitBatchFields(const Json& obj) {
     return best;
 }
 
+inline bool IsExcludedBatchSectionKey(const std::string& key) {
+    return key == "pipeline" || key == "nodes" || key == "subflows" ||
+           key == "training" || key == "train" || key == "train_config" || key == "dataset";
+}
+
 inline int Read4DMaxShapeBatch(const Json& obj) {
     if (!obj.is_object() || !obj.contains("max_shape")) return 0;
     const Json& ms = obj.at("max_shape");
@@ -89,17 +94,15 @@ inline int Read4DMaxShapeBatch(const Json& obj) {
     return 0;
 }
 
-inline int ReadBatchLimitFromFields(const Json& obj) {
+inline int ReadInputShapeBatchFields(const Json& obj) {
     if (!obj.is_object()) return 0;
-    const int explicitLimit = ReadExplicitBatchFields(obj);
-    if (explicitLimit > 0) return explicitLimit;
-
     int best = Read4DMaxShapeBatch(obj);
     if (obj.contains("input_shapes")) {
         const Json& shapes = obj.at("input_shapes");
         if (shapes.is_object()) {
             best = std::max(best, Read4DMaxShapeBatch(shapes));
             for (auto it = shapes.begin(); it != shapes.end(); ++it) {
+                if (IsExcludedBatchSectionKey(it.key())) continue;
                 if (it.value().is_object()) {
                     best = std::max(best, Read4DMaxShapeBatch(it.value()));
                 } else if (it.key() == "max_shape" && it.value().is_array() && it.value().size() == 4) {
@@ -116,20 +119,25 @@ inline int ReadBatchLimitFromFields(const Json& obj) {
 }
 
 inline int FindModelBatchLimit(const Json& info) {
-    auto readContainer = [](const Json& obj) -> int {
-        return ReadBatchLimitFromFields(obj);
-    };
-    int best = readContainer(info);
-    if (info.is_object() && info.contains("model_info") && info.at("model_info").is_object()) {
-        const Json& mi = info.at("model_info");
-        const int miLimit = readContainer(mi);
-        if (miLimit > 0) best = (best > 0) ? std::max(best, miLimit) : miLimit;
-        if (mi.contains("model_info") && mi.at("model_info").is_object()) {
-            const int innerLimit = readContainer(mi.at("model_info"));
-            if (innerLimit > 0) best = (best > 0) ? std::max(best, innerLimit) : innerLimit;
-        }
-    }
-    return std::max(1, best);
+    if (!info.is_object()) return 1;
+    const Json* mi = (info.contains("model_info") && info.at("model_info").is_object())
+        ? &info.at("model_info")
+        : nullptr;
+    const Json* innerMi = (mi && mi->contains("model_info") && mi->at("model_info").is_object())
+        ? &mi->at("model_info")
+        : nullptr;
+
+    // 1) 优先读取各层级显式声明的批量字段，命中则不再被 input_shapes 放大
+    int explicitBest = ReadExplicitBatchFields(info);
+    if (mi) explicitBest = std::max(explicitBest, ReadExplicitBatchFields(*mi));
+    if (innerMi) explicitBest = std::max(explicitBest, ReadExplicitBatchFields(*innerMi));
+    if (explicitBest > 0) return explicitBest;
+
+    // 2) 仅在全层级均无显式批量声明时，从可信 4 维 input_shapes 回退推导
+    int shapeBest = ReadInputShapeBatchFields(info);
+    if (mi) shapeBest = std::max(shapeBest, ReadInputShapeBatchFields(*mi));
+    if (innerMi) shapeBest = std::max(shapeBest, ReadInputShapeBatchFields(*innerMi));
+    return std::max(1, shapeBest);
 }
 
 inline bool ReadModelSupportsVariableSizeBatch(const Json& info) {

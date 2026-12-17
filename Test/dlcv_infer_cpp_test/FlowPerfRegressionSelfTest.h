@@ -314,6 +314,14 @@ inline int RunFlowPerfRegressionSelfTest() {
             const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
             std::string tempPath;
             const std::string flowText = flow.dump(2);
+            struct TempCleanup {
+                std::string Path;
+                ~TempCleanup() {
+                    if (!Path.empty()) {
+                        std::remove(Path.c_str());
+                    }
+                }
+            };
 #ifdef _WIN32
             char tmpDirBuf[MAX_PATH] = {0};
             const DWORD tmpDirLen = GetTempPathA(MAX_PATH, tmpDirBuf);
@@ -336,6 +344,7 @@ inline int RunFlowPerfRegressionSelfTest() {
                 check(GetLastError() == ERROR_FILE_EXISTS, "CreateFileA exclusive create failed");
             }
             check(hFile != INVALID_HANDLE_VALUE, "CreateFileA exclusive temp file acquired");
+            TempCleanup cleanup{tempPath};
             DWORD bytesWritten = 0;
             const BOOL wroteOk = WriteFile(
                 hFile,
@@ -350,16 +359,13 @@ inline int RunFlowPerfRegressionSelfTest() {
             const std::uint64_t seq = ++s_tempSeq;
             tempPath = "/tmp/openivs_perf_reg_" +
                 std::to_string(tick) + "_" + std::to_string(seq) + ".json";
+            TempCleanup cleanup{tempPath};
             {
                 std::ofstream ofs(tempPath, std::ios::binary);
                 check(static_cast<bool>(ofs), "write unique temp flow json for RunCompiled test");
                 ofs << flowText;
             }
 #endif
-            struct TempCleanup {
-                std::string Path;
-                ~TempCleanup() { std::remove(Path.c_str()); }
-            } cleanup{tempPath};
 
             FlowGraphModel fg;
             const Json loadReport = fg.Load(tempPath, 0);
@@ -1171,6 +1177,27 @@ inline int RunFlowPerfRegressionSelfTest() {
             check(dlcv_infer::flow::detail::FindModelBatchLimit(validationBypass) == 1,
                   "F3 input_shapes.validation.batch_size=32 falls back conservatively to 1");
 
+            const Json inputShapes4DPipelineBypass = Json::object({
+                {"model_info", Json::object({
+                    {"input_shapes", Json::object({
+                        {"pipeline", Json::object({{"max_shape", Json::array({32, 3, 640, 640})}})}
+                    })}
+                })}
+            });
+            check(dlcv_infer::flow::detail::FindModelBatchLimit(inputShapes4DPipelineBypass) == 1,
+                  "F3 model_info.input_shapes.pipeline.max_shape 4D is still excluded and falls back to 1");
+
+            const Json explicitModelInfoBeatsRootShape = Json::object({
+                {"input_shapes", Json::object({
+                    {"input", Json::object({{"max_shape", Json::array({8, 3, 640, 640})}})}
+                })},
+                {"model_info", Json::object({
+                    {"max_batch_size", 1}
+                })}
+            });
+            check(dlcv_infer::flow::detail::FindModelBatchLimit(explicitModelInfoBeatsRootShape) == 1,
+                  "F3 explicit model_info.max_batch_size=1 is not overridden by root input_shapes");
+
             const Json nchwShape4D = Json::object({
                 {"model_info", Json::object({
                     {"input_shapes", Json::object({
@@ -1517,7 +1544,7 @@ inline int RunFlowPerfRegressionSelfTest() {
                 check(spawnedCount.load() == 1 && completedAll == 20,
                       "H5/M4 std::system_error on worker spawn falls back to serial completion for all remaining items");
 
-                // 第 0 个已派生线程抛异常 + 第 1 个线程创建失败：仍回收已创建线程、串行跑完剩余分片并传播工作线程异常
+                // 第 0 个已派生线程抛异常 + 第 1 个线程创建失败（若真实系统在 worker0 即失败，亦兼容完整串行回退）
                 std::atomic<int> fallbackRan{0};
                 bool caughtWithSpawnFail = false;
                 try {
@@ -1539,8 +1566,44 @@ inline int RunFlowPerfRegressionSelfTest() {
                 } catch (const std::runtime_error& e) {
                     caughtWithSpawnFail = (std::string(e.what()) == "worker0_boom");
                 }
-                check(caughtWithSpawnFail && fallbackRan.load() >= 15,
-                      "H5/M4 worker0 exception still propagates cleanly after partial spawn failure");
+                check(caughtWithSpawnFail && fallbackRan.load() >= 2 && fallbackRan.load() <= 19,
+                      "H5/M4 worker0 exception propagates cleanly after partial or immediate spawn failure");
+
+                // 确定性零线程退化路径：workerIndex == 0 即抛 system_error，验证全部 20 项串行完成及 idx==2 异常传播
+                std::vector<int> zeroThreadDone(20, 0);
+                dlcv_infer::flow::detail::RunIndexedWorkersWithSpawner(
+                    20,
+                    16,
+                    [&](size_t idx) { zeroThreadDone[idx] = 1; },
+                    [&](size_t /*workerIndex*/, auto&& /*task*/) -> std::thread {
+                        throw std::system_error(
+                            std::make_error_code(std::errc::resource_unavailable_try_again));
+                    },
+                    true);
+                int zeroThreadTotal = 0;
+                for (int f : zeroThreadDone) zeroThreadTotal += f;
+                check(zeroThreadTotal == 20, "H5/M4 zero-thread fallback completes all 20 items serially");
+
+                std::atomic<int> zeroErrCount{0};
+                bool caughtZeroErr = false;
+                try {
+                    dlcv_infer::flow::detail::RunIndexedWorkersWithSpawner(
+                        20,
+                        16,
+                        [&](size_t idx) {
+                            if (idx == 2) throw std::runtime_error("zero_thread_boom");
+                            ++zeroErrCount;
+                        },
+                        [&](size_t /*workerIndex*/, auto&& /*task*/) -> std::thread {
+                            throw std::system_error(
+                                std::make_error_code(std::errc::resource_unavailable_try_again));
+                        },
+                        true);
+                } catch (const std::runtime_error& e) {
+                    caughtZeroErr = (std::string(e.what()) == "zero_thread_boom");
+                }
+                check(caughtZeroErr && zeroErrCount.load() == 2,
+                      "H5/M4 zero-thread deterministic fallback runs [0,2) then propagates exception");
             }
         }
 
