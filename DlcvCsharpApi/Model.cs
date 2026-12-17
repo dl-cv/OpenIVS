@@ -2337,6 +2337,11 @@ namespace dlcv_infer_csharp
         // 处理推理结果到CSharpResult对象
         public Utils.CSharpResult ParseToStructResult(JObject resultObject)
         {
+            return ParseToStructResultInternal(resultObject, false);
+        }
+
+        internal Utils.CSharpResult ParseToStructResultInternal(JObject resultObject, bool preserveOriginalMask)
+        {
             // 解析 json 结果
             var sampleResults = new List<Utils.CSharpSampleResult>();
             var sampleResultsArray = resultObject["sample_results"] as JArray;
@@ -2464,9 +2469,8 @@ namespace dlcv_infer_csharp
                         }
                     }
 
-                    // DVT 模式：将 mask resize 到 bbox 尺寸
-                    // DVP 的 mask 已经是 bbox 尺寸，不需要 resize
-                    if (!_isDvpMode && !mask_img.Empty() && bbox != null && bbox.Count >= 4)
+                    // 流程后处理需要 DVT 的原始像素网格，普通推理仍按 bbox 尺寸缩放。
+                    if (!preserveOriginalMask && !_isDvpMode && !mask_img.Empty() && bbox != null && bbox.Count >= 4)
                     {
                         int bboxW = (int)bbox[2];
                         int bboxH = (int)bbox[3];
@@ -2653,6 +2657,16 @@ namespace dlcv_infer_csharp
 
         public Utils.CSharpResult InferBatch(List<Mat> image_list, JObject params_json = null)
         {
+            return InferBatchInternal(image_list, params_json, false);
+        }
+
+        internal Utils.CSharpResult InferBatchPreservingOriginalMask(List<Mat> image_list, JObject params_json)
+        {
+            return InferBatchInternal(image_list, params_json, true);
+        }
+
+        private Utils.CSharpResult InferBatchInternal(List<Mat> image_list, JObject params_json, bool preserveOriginalMask)
+        {
             EnsureExternalIndexReady();
             if (_isDvsMode)
             {
@@ -2671,7 +2685,7 @@ namespace dlcv_infer_csharp
             var resultTuple = InferInternal(image_list, params_json);
             try
             {
-                return ParseToStructResult(resultTuple.Item1);
+                return ParseToStructResultInternal(resultTuple.Item1, preserveOriginalMask);
             }
             finally
             {

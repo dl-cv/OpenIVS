@@ -387,7 +387,7 @@ namespace DlcvModules
 						maxActualBatch = Math.Max(maxActualBatch, chunkMats.Count);
 
                         var inferSw = Stopwatch.StartNew();
-                        Utils.CSharpResult res = p.Count > 0 ? _model.InferBatch(chunkMats, p) : _model.InferBatch(chunkMats, null);
+                        Utils.CSharpResult res = _model.InferBatchPreservingOriginalMask(chunkMats, p.Count > 0 ? p : null);
                         inferSw.Stop();
                         InferTiming.AddDlcvInferMs(inferSw.Elapsed.TotalMilliseconds);
 						var batchSamples = res.SampleResults ?? new List<Utils.CSharpSampleResult>();
@@ -442,7 +442,7 @@ namespace DlcvModules
 			}
 		}
 
-		private static JArray ConvertToLocalSamples(Utils.CSharpSampleResult sr)
+		internal static JArray ConvertToLocalSamples(Utils.CSharpSampleResult sr)
 		{
 			var list = new JArray();
 			if (sr.Results == null) return list;
