@@ -1431,18 +1431,14 @@ namespace DlcvModules
             if (source.Count < 2) return source;
             bool useScore = true, useX = true, useY = true, useName = true, singleScore = false, singleX = false, singleY = false;
             bool NumOrNull(JToken t) => t == null || t.Type == JTokenType.Null || t.Type == JTokenType.Integer || t.Type == JTokenType.Float;
+            bool HasRaw(JToken t) { if (t.Type == JTokenType.Raw) return true; if (t is JContainer c) for (var ch = c.First; ch != null; ch = ch.Next) if (HasRaw(ch)) return true; return false; }
             foreach (var token in source)
             {
-                if (!(token is JObject o)) { useScore = useX = useY = useName = false; break; }
+                if (!(token is JObject o) || HasRaw(o)) { useScore = useX = useY = useName = false; break; }
                 var s = o["score"]; var b = o["bbox"]; var c = o["category_name"];
                 if (!NumOrNull(s)) useScore = false; else singleScore |= (s as JValue)?.Value is float;
-                if (b is JArray a)
-                {
-                    for (int j = 0; j < a.Count; j++) if (a[j].Type == JTokenType.Raw) { useX = useY = false; break; }
-                    if (useX && a.Count >= 2) { if (!NumOrNull(a[0])) useX = false; else singleX |= (a[0] as JValue)?.Value is float; }
-                    if (useY && a.Count >= 2) { if (!NumOrNull(a[1])) useY = false; else singleY |= (a[1] as JValue)?.Value is float; }
-                }
-                else if (b != null && b.Type != JTokenType.Null) useX = useY = false;
+                if (b is JArray a && a.Count >= 2) { if (!NumOrNull(a[0])) useX = false; else singleX |= (a[0] as JValue)?.Value is float; if (!NumOrNull(a[1])) useY = false; else singleY |= (a[1] as JValue)?.Value is float; }
+                else if (b != null && b.Type != JTokenType.Null && !(b is JArray)) useX = useY = false;
                 if (c != null && c.Type != JTokenType.Null && c.Type != JTokenType.String) useName = false;
             }
             double Num(JToken t, bool on, bool flt) { if (!on || (t?.Type != JTokenType.Integer && t?.Type != JTokenType.Float)) return 0; double n = flt ? (float)(double)t : (double)t; return double.IsNaN(n) || double.IsInfinity(n) ? 0 : n; }

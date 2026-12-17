@@ -194,13 +194,13 @@ namespace dlcv_infer_csharp
             /// </summary>
             public string JsonText
             {
-                get => _json is Lazy<string> lazy ? lazy.Value : (string)_json;
-                set => _json = value;
+                get => jsonStorage is Lazy<string> lazy ? lazy.Value : (string)jsonStorage;
+                set => jsonStorage = value;
             }
-            private object _json;
+            private object jsonStorage;
 
             internal static CSharpResult FromOwnedJson(List<CSharpSampleResult> samples, JToken json)
-                => new CSharpResult(samples) { _json = json == null ? null : new Lazy<string>(() => json.ToString(Formatting.None), System.Threading.LazyThreadSafetyMode.ExecutionAndPublication) };
+                => new CSharpResult(samples) { jsonStorage = json == null ? null : new Lazy<string>(() => json.ToString(Formatting.None), System.Threading.LazyThreadSafetyMode.ExecutionAndPublication) };
 
             public override bool Equals(object obj) => obj is CSharpResult o &&
                 Equals(SampleResults, o.SampleResults) && string.Equals(JsonText, o.JsonText, StringComparison.Ordinal);
@@ -213,7 +213,7 @@ namespace dlcv_infer_csharp
             public CSharpResult(List<CSharpSampleResult> sampleResults, string jsonText)
             {
                 SampleResults = sampleResults;
-                _json = jsonText;
+                jsonStorage = jsonText;
             }
         }
     }

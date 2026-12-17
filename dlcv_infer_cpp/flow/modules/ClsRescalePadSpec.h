@@ -39,9 +39,10 @@ struct ClsRescalePadSpec {
         auto task = ReadTaskType(info);
         if (task != "分类" && task != "cls") return {};
         const Json *stepsPtr = nullptr, *shapePtr = nullptr, *cur = &info;
-        for (int d = 0; d < 16 && cur->is_object(); ++d) {
+        for (int d = 0; cur->is_object(); ++d) {
+            if (d >= 16) return {};
             auto pi = cur->find("pipeline");
-            if (!stepsPtr && pi != cur->end() && !pi->is_null()) stepsPtr = &(*pi);
+            if (!stepsPtr && pi != cur->end() && !pi->is_null()) { if (!pi->is_array()) return {}; stepsPtr = &(*pi); }
             auto si = cur->find("input_shapes");
             if (si != cur->end() && !si->is_null()) {
                 if (!si->is_object()) return {};
@@ -52,7 +53,8 @@ struct ClsRescalePadSpec {
                 shapePtr = cand;
             }
             auto mi = cur->find("model_info");
-            if (mi == cur->end() || !mi->is_object()) break;
+            if (mi == cur->end() || mi->is_null()) break;
+            if (!mi->is_object()) return {};
             cur = &(*mi);
         }
         if (!stepsPtr || !stepsPtr->is_array() || !shapePtr) return {};

@@ -3075,9 +3075,9 @@ namespace dlcv_infer {
                 std::string categoryName = result["category_name"].get<std::string>();
                 categoryName = convertUtf8ToGbk(categoryName);
                 float score = static_cast<float>(result["score"].get<double>());
-                float area = static_cast<float>(result["area"].get<double>());
-                std::vector<double> bbox = result["bbox"].get<std::vector<double>>();
-                bool withMask = result["with_mask"].get<bool>();
+                float area = result.contains("area") && result["area"].is_number() ? static_cast<float>(result["area"].get<double>()) : 0.0f;
+                std::vector<double> bbox = result.contains("bbox") && result["bbox"].is_array() ? result["bbox"].get<std::vector<double>>() : std::vector<double>();
+                bool withMask = result.contains("with_mask") && result["with_mask"].is_boolean() ? result["with_mask"].get<bool>() : false;
                 bool withBbox = false;
                 bool withAngle = false;
                 float angle = -100.0f;
@@ -3134,13 +3134,12 @@ namespace dlcv_infer {
                     else angle = -100.0f;
                 }
 
-                auto mask = result["mask"];
-                int mask_width = mask["width"].get<int>();
-                int mask_height = mask["height"].get<int>();
                 cv::Mat mask_img;
-
-                if (withMask)
+                if (withMask && result.contains("mask") && result["mask"].is_object())
                 {
+                    const auto& mask = result["mask"];
+                    const int mask_width = mask["width"].get<int>();
+                    const int mask_height = mask["height"].get<int>();
                     void* mask_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(mask["mask_ptr"].get<uint64_t>()));
                     mask_img = cv::Mat(mask_height, mask_width, CV_8UC1, mask_ptr).clone();
                 }
@@ -3150,6 +3149,8 @@ namespace dlcv_infer {
                 {
                     mask_img = mask_utils::ResizeMaskToBboxGrid(mask_img, bbox);
                 }
+
+                if (area <= 0.0f && !mask_img.empty()) area = static_cast<float>(cv::countNonZero(mask_img));
 
                 if ((bbox.size() < 4) && !mask_img.empty())
                 {

@@ -524,7 +524,7 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     auto safeInfo = [&]() -> Json { try { return LoadedModel()->GetModelInfo(); } catch (...) { return Json::object(); } };
     const auto& ti = typeid(*this);
     const bool boxType = ti == typeid(DetModelModule) || ti == typeid(InstanceSegModelModule) || ti == typeid(RotatedBBoxModelModule);
-    bool inferWithMask = includeMask || _forceInferMask || !boxType || !detail::ClsRescalePadSpec::CanOmitInferMask(safeInfo());
+    bool inferWithMask = includeMask || forceInferMask || !boxType || !detail::ClsRescalePadSpec::CanOmitInferMask(safeInfo());
     if (_cachedInferParamsBatch != effectiveBatch || _cachedInferParams.at("with_mask") != inferWithMask) {
         _cachedInferParams = _baseInferParams;
         _cachedInferParams["batch_size"] = effectiveBatch;
@@ -596,22 +596,26 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
                 chunkMats.push_back(rgbInputs[static_cast<size_t>(localIdx)]);
             }
 
+            auto addTiming = [&]() {
+                try {
+                    if (Context != nullptr) {
+                        double prev = Context->Get<double>("flow_dlcv_infer_ms_acc", 0.0), sdkMs = 0.0, totalMs = 0.0;
+                        dlcv_infer::Model::GetLastInferTiming(sdkMs, totalMs);
+                        if (sdkMs <= 0.0) sdkMs = totalMs;
+                        if (sdkMs > 0.0) Context->Set<double>("flow_dlcv_infer_ms_acc", prev + sdkMs);
+                    }
+                } catch (...) {}
+            };
             dlcv_infer::Result res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, paramsToPass);
+            addTiming();
             if (!inferWithMask && std::any_of(res.sampleResults.begin(), res.sampleResults.end(), [](const dlcv_infer::SampleResult& sr) {
                 return std::any_of(sr.results.begin(), sr.results.end(), [](const dlcv_infer::ObjectResult& o) { return o.area <= 0.0f || !o.withBbox || o.bbox.size() < 4 || o.bbox[2] <= 0 || o.bbox[3] <= 0; });
-            })) { _forceInferMask = true; inferWithMask = true; _cachedInferParams["with_mask"] = true; res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, _cachedInferParams); }
-            try {
-                if (Context != nullptr) {
-                    double prev = Context->Get<double>("flow_dlcv_infer_ms_acc", 0.0);
-                    double sdkMs = 0.0;
-                    double totalMs = 0.0;
-                    dlcv_infer::Model::GetLastInferTiming(sdkMs, totalMs);
-                    if (sdkMs <= 0.0) sdkMs = totalMs;
-                    if (sdkMs > 0.0) {
-                        Context->Set<double>("flow_dlcv_infer_ms_acc", prev + sdkMs);
-                    }
-                }
-            } catch (...) {}
+            })) {
+                res.sampleResults.clear();
+                forceInferMask = true; inferWithMask = true; _cachedInferParams["with_mask"] = true;
+                res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, _cachedInferParams);
+                addTiming();
+            }
             auto& batchSamples = res.sampleResults;
             for (int k = 0; k < static_cast<int>(chunkLocals.size()); k++) {
                 const int localIdx = chunkLocals[static_cast<size_t>(k)];
@@ -723,17 +727,26 @@ ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, cons
 
     if (resultList.is_array() && !resultList.empty()) {
         const bool hasSkipped = sourceIndices.size() < imageList.size();
-        std::vector<bool> validSlot(hasSkipped ? imageList.size() : 0, false);
-        if (hasSkipped) for (size_t k = 0; k < sourceIndices.size(); ++k) { validSlot[sourceIndices[k]] = true; if (k < baseIo.ResultList.size() && baseIo.ResultList[k].is_object()) baseIo.ResultList[k]["index"] = static_cast<int>(sourceIndices[k]); }
+        std::vector<int> origToOut(hasSkipped ? imageList.size() : 0, -1);
+        if (hasSkipped) for (size_t k = 0; k < sourceIndices.size(); ++k) {
+            origToOut[sourceIndices[k]] = static_cast<int>(k);
+            if (k < baseIo.ResultList.size() && baseIo.ResultList[k].is_object()) baseIo.ResultList[k]["index"] = static_cast<int>(sourceIndices[k]);
+        }
         FlowResultLookup clsLookup = LookupResults(baseIo.ResultList, hasSkipped ? imageList : baseIo.ImageList, false, true);
         Json overlaidResults = Json::array();
         int fallbackIdx = 0;
         for (const auto& token : resultList) {
             Json overlaid = token;
             if (overlaid.is_object() && overlaid.value("type", std::string()) == "local") {
-                const int slot = overlaid.contains("index") && overlaid["index"].is_number_integer() ? overlaid["index"].get<int>() : fallbackIdx;
-                const bool skipEmpty = hasSkipped && (!overlaid.contains("image_id") || ParsePositiveImageId(overlaid["image_id"]) <= 0) && (!overlaid.contains("unique_id") || !overlaid["unique_id"].is_string() || overlaid["unique_id"].get<std::string>().empty()) && (slot < 0 || slot >= static_cast<int>(validSlot.size()) || !validSlot[static_cast<size_t>(slot)]);
-                const std::string label = skipEmpty ? std::string() : clsLookup.Top1Label(overlaid, &imageList, fallbackIdx);
+                const int64_t eid = overlaid.contains("image_id") ? ParsePositiveImageId(overlaid["image_id"]) : 0;
+                const std::string uid = overlaid.contains("unique_id") && overlaid["unique_id"].is_string() ? overlaid["unique_id"].get<std::string>() : std::string();
+                const bool hasId = eid > 0 || !uid.empty();
+                const int slot = ParseEntryIndex(overlaid, fallbackIdx);
+                int mappedOut = -1;
+                if (hasSkipped && hasId) { for (size_t k = 0; k < baseIo.ImageList.size(); ++k) if ((eid > 0 && baseIo.ImageList[k].ImageId == eid) || (!uid.empty() && baseIo.ImageList[k].UniqueId == uid)) { mappedOut = static_cast<int>(k); break; } }
+                else if (hasSkipped && slot >= 0 && slot < static_cast<int>(origToOut.size())) mappedOut = origToOut[static_cast<size_t>(slot)];
+                const std::string label = !hasSkipped ? clsLookup.Top1Label(overlaid, &imageList, fallbackIdx) : (hasId ? clsLookup.Top1Label(overlaid, nullptr, -1) : (mappedOut >= 0 ? clsLookup.Top1Label(overlaid, &imageList, slot) : std::string()));
+                if (hasSkipped) overlaid["index"] = mappedOut;
                 if (!label.empty()
                     && overlaid.contains("sample_results")
                     && overlaid["sample_results"].is_array()) {

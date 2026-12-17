@@ -224,7 +224,7 @@ protected:
     bool _includeMask = true;
     Json _cachedInferParams = Json::object();
     int _cachedInferParamsBatch = -1;
-    bool _forceInferMask = false;
+    bool forceInferMask = false;
 
     virtual bool IsClsModel() const { return false; }
     void RefreshDetProperties(bool isClsModel);
