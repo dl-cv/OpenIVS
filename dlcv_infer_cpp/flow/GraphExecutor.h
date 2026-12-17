@@ -406,22 +406,22 @@ inline void RefreshSessionPropertiesAndMaskPolicy(
     }
 
     std::vector<Json> prevProps(plan.Nodes.size());
+    std::vector<size_t> updatedIndices;
+    updatedIndices.reserve(plan.Nodes.size());
     session.PropertiesDirty = true;
-    size_t updatedCount = 0;
     try {
         for (size_t i = 0; i < plan.Nodes.size(); i++) {
             BaseModule* mod = (i < session.Modules.size()) ? session.Modules[i].get() : nullptr;
             if (!mod) continue;
             prevProps[i] = std::move(mod->Properties);
             mod->Properties = std::move(newProps[i]);
-            ++updatedCount;
+            updatedIndices.push_back(i);
             mod->OnPropertiesUpdated();
         }
     } catch (...) {
-        for (size_t rev = updatedCount; rev > 0; --rev) {
-            const size_t j = rev - 1;
-            BaseModule* mod = (j < session.Modules.size()) ? session.Modules[j].get() : nullptr;
-            if (!mod) continue;
+        for (size_t rev = updatedIndices.size(); rev > 0; --rev) {
+            const size_t j = updatedIndices[rev - 1];
+            BaseModule* mod = session.Modules[j].get();
             mod->Properties = std::move(prevProps[j]);
             try { mod->OnPropertiesUpdated(); } catch (...) {}
         }

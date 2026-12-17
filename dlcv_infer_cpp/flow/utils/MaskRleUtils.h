@@ -537,8 +537,13 @@ inline double CalculateMaskArea(const Json& maskInfo) {
 
 namespace detail {
 
-template <typename Fn>
-inline void RunIndexedWorkers(size_t total, size_t parallelThreshold, Fn&& fn) {
+template <typename Fn, typename SpawnFn>
+inline void RunIndexedWorkersWithSpawner(
+    size_t total,
+    size_t parallelThreshold,
+    Fn&& fn,
+    SpawnFn&& spawnWorker,
+    bool forceParallelForTest = false) {
     if (total == 0) return;
     if (total < parallelThreshold) {
         for (size_t idx = 0; idx < total; ++idx) {
@@ -557,7 +562,9 @@ inline void RunIndexedWorkers(size_t total, size_t parallelThreshold, Fn&& fn) {
     };
 
     const unsigned int hw = std::thread::hardware_concurrency();
-    const size_t maxWorkers = std::min<size_t>(8, hw > 0 ? static_cast<size_t>(hw) : 4);
+    const size_t effectiveHw = forceParallelForTest ? std::max<size_t>(4, static_cast<size_t>(hw))
+                                                    : (hw > 0 ? static_cast<size_t>(hw) : 4);
+    const size_t maxWorkers = std::min<size_t>(8, effectiveHw);
     const size_t workerCount = std::min(maxWorkers, std::max<size_t>(1, total / 4));
     if (workerCount <= 1) {
         for (size_t idx = 0; idx < total; ++idx) {
@@ -577,7 +584,7 @@ inline void RunIndexedWorkers(size_t total, size_t parallelThreshold, Fn&& fn) {
         if (beginIdx >= total) break;
         const size_t endIdx = std::min(total, beginIdx + chunkSize);
         try {
-            workers.emplace_back([&, w, beginIdx, endIdx]() {
+            workers.push_back(spawnWorker(w, [&, w, beginIdx, endIdx]() {
                 try {
                     for (size_t m = beginIdx; m < endIdx; ++m) {
                         fn(m);
@@ -585,7 +592,7 @@ inline void RunIndexedWorkers(size_t total, size_t parallelThreshold, Fn&& fn) {
                 } catch (...) {
                     workerExceptions[w] = std::current_exception();
                 }
-            });
+            }));
             coveredEnd = endIdx;
         } catch (const std::system_error&) {
             // 线程派生受限时，由当前线程串行完成剩余分片。
@@ -601,6 +608,17 @@ inline void RunIndexedWorkers(size_t total, size_t parallelThreshold, Fn&& fn) {
     for (const auto& ex : workerExceptions) {
         if (ex) std::rethrow_exception(ex);
     }
+}
+
+template <typename Fn>
+inline void RunIndexedWorkers(size_t total, size_t parallelThreshold, Fn&& fn) {
+    RunIndexedWorkersWithSpawner(
+        total,
+        parallelThreshold,
+        std::forward<Fn>(fn),
+        [](size_t /*workerIndex*/, auto&& task) {
+            return std::thread(std::forward<decltype(task)>(task));
+        });
 }
 
 } // namespace detail

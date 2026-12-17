@@ -64,12 +64,7 @@ inline int ReadCapabilityIntLike(const Json& v, int dv) {
     return dv;
 }
 
-inline bool IsExcludedBatchSectionKey(const std::string& key) {
-    return key == "pipeline" || key == "nodes" || key == "subflows" ||
-           key == "training" || key == "train" || key == "train_config" || key == "dataset";
-}
-
-inline int ReadDirectBatchFields(const Json& obj) {
+inline int ReadExplicitBatchFields(const Json& obj) {
     if (!obj.is_object()) return 0;
     int best = 0;
     if (obj.contains("max_batch_size")) {
@@ -81,33 +76,39 @@ inline int ReadDirectBatchFields(const Json& obj) {
     if (obj.contains("batch_size")) {
         best = std::max(best, ReadCapabilityIntLike(obj.at("batch_size"), 0));
     }
-    if (obj.contains("max_shape")) {
-        const Json& ms = obj.at("max_shape");
-        if (ms.is_array() && !ms.empty()) {
-            best = std::max(best, ReadCapabilityIntLike(ms.at(0), 0));
-        }
-    }
     return best;
+}
+
+inline int Read4DMaxShapeBatch(const Json& obj) {
+    if (!obj.is_object() || !obj.contains("max_shape")) return 0;
+    const Json& ms = obj.at("max_shape");
+    // 仅从 4 维 NCHW 形状读取第 0 维，避免将 3 维 [H, W, C] 图像尺寸误判为批量上限
+    if (ms.is_array() && ms.size() == 4) {
+        return ReadCapabilityIntLike(ms.at(0), 0);
+    }
+    return 0;
 }
 
 inline int ReadBatchLimitFromFields(const Json& obj) {
     if (!obj.is_object()) return 0;
-    int best = ReadDirectBatchFields(obj);
+    const int explicitLimit = ReadExplicitBatchFields(obj);
+    if (explicitLimit > 0) return explicitLimit;
+
+    int best = Read4DMaxShapeBatch(obj);
     if (obj.contains("input_shapes")) {
         const Json& shapes = obj.at("input_shapes");
         if (shapes.is_object()) {
-            best = std::max(best, ReadDirectBatchFields(shapes));
+            best = std::max(best, Read4DMaxShapeBatch(shapes));
             for (auto it = shapes.begin(); it != shapes.end(); ++it) {
-                if (IsExcludedBatchSectionKey(it.key())) continue;
                 if (it.value().is_object()) {
-                    best = std::max(best, ReadDirectBatchFields(it.value()));
-                } else if (it.value().is_array() && !it.value().empty() && it.key() == "max_shape") {
+                    best = std::max(best, Read4DMaxShapeBatch(it.value()));
+                } else if (it.key() == "max_shape" && it.value().is_array() && it.value().size() == 4) {
                     best = std::max(best, ReadCapabilityIntLike(it.value().at(0), 0));
                 }
             }
         } else if (shapes.is_array()) {
             for (const auto& entry : shapes) {
-                best = std::max(best, ReadDirectBatchFields(entry));
+                best = std::max(best, Read4DMaxShapeBatch(entry));
             }
         }
     }
@@ -115,12 +116,17 @@ inline int ReadBatchLimitFromFields(const Json& obj) {
 }
 
 inline int FindModelBatchLimit(const Json& info) {
-    int best = ReadBatchLimitFromFields(info);
+    auto readContainer = [](const Json& obj) -> int {
+        return ReadBatchLimitFromFields(obj);
+    };
+    int best = readContainer(info);
     if (info.is_object() && info.contains("model_info") && info.at("model_info").is_object()) {
         const Json& mi = info.at("model_info");
-        best = std::max(best, ReadBatchLimitFromFields(mi));
+        const int miLimit = readContainer(mi);
+        if (miLimit > 0) best = (best > 0) ? std::max(best, miLimit) : miLimit;
         if (mi.contains("model_info") && mi.at("model_info").is_object()) {
-            best = std::max(best, ReadBatchLimitFromFields(mi.at("model_info")));
+            const int innerLimit = readContainer(mi.at("model_info"));
+            if (innerLimit > 0) best = (best > 0) ? std::max(best, innerLimit) : innerLimit;
         }
     }
     return std::max(1, best);

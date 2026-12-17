@@ -11,6 +11,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <unordered_set>
 #include <vector>
 
@@ -211,13 +212,15 @@ inline int RunFlowPerfRegressionSelfTest() {
                 check(!session.HasSessionMaskPolicy && !evalSessionPolicy(),
                       "H1 session restored default clears custom session policy");
 
-                // F4：模拟 OnPropertiesUpdated 抛出异常，验证回滚与 Dirty 恢复
+                // F4：模拟 OnPropertiesUpdated 抛出异常，验证空模块跳过下的准确回滚与 Dirty 恢复
                 class ThrowingPropsModule final : public BaseModule {
                 public:
                     bool ShouldThrow = true;
+                    bool UpdatedCacheEnabled = false;
                     using BaseModule::BaseModule;
                     void OnPropertiesUpdated() override {
-                        if (ShouldThrow && Properties.value("enable_mask_area", false)) {
+                        UpdatedCacheEnabled = Properties.value("enable_mask_area", false);
+                        if (ShouldThrow && UpdatedCacheEnabled) {
                             throw std::runtime_error("injected_props_error");
                         }
                     }
@@ -226,7 +229,7 @@ inline int RunFlowPerfRegressionSelfTest() {
                     }
                 };
                 auto throwingMod = std::make_unique<ThrowingPropsModule>(
-                    3, "", policyPlan.Nodes[2].BaseProperties, nullptr);
+                    3, "", Json::object({{"enable_mask_area", false}}), nullptr);
                 ThrowingPropsModule* throwingRaw = throwingMod.get();
                 session.Modules[2] = std::move(throwingMod);
 
@@ -240,8 +243,10 @@ inline int RunFlowPerfRegressionSelfTest() {
                 check(threwProps && session.PropertiesDirty &&
                       !session.HasSessionMaskPolicy &&
                       session.LastInferParams.empty() &&
-                      !session.Modules[1]->Properties.at("enable_mask_area").get<bool>(),
-                      "F4 OnPropertiesUpdated throw rolls back prior module properties and keeps PropertiesDirty");
+                      !session.Modules[1]->Properties.at("enable_mask_area").get<bool>() &&
+                      !throwingRaw->Properties.at("enable_mask_area").get<bool>() &&
+                      !throwingRaw->UpdatedCacheEnabled,
+                      "F4 OnPropertiesUpdated throw rolls back both prior and throwing module properties and cache");
 
                 throwingRaw->ShouldThrow = false;
                 dlcv_infer::flow::detail::RefreshSessionPropertiesAndMaskPolicy(
@@ -307,23 +312,50 @@ inline int RunFlowPerfRegressionSelfTest() {
 
             static std::atomic<std::uint64_t> s_tempSeq{0};
             const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
-            const std::uint64_t seq = ++s_tempSeq;
             std::string tempPath;
+            const std::string flowText = flow.dump(2);
 #ifdef _WIN32
             char tmpDirBuf[MAX_PATH] = {0};
-            GetTempPathA(MAX_PATH, tmpDirBuf);
-            tempPath = std::string(tmpDirBuf) + "openivs_perf_reg_" +
-                std::to_string(GetCurrentProcessId()) + "_" +
-                std::to_string(tick) + "_" + std::to_string(seq) + ".json";
+            const DWORD tmpDirLen = GetTempPathA(MAX_PATH, tmpDirBuf);
+            check(tmpDirLen > 0 && tmpDirLen < MAX_PATH, "GetTempPathA succeeded");
+            HANDLE hFile = INVALID_HANDLE_VALUE;
+            for (int attempt = 0; attempt < 16; ++attempt) {
+                const std::uint64_t seq = ++s_tempSeq;
+                tempPath = std::string(tmpDirBuf, tmpDirLen) + "openivs_perf_reg_" +
+                    std::to_string(GetCurrentProcessId()) + "_" +
+                    std::to_string(tick) + "_" + std::to_string(seq) + ".json";
+                hFile = CreateFileA(
+                    tempPath.c_str(),
+                    GENERIC_WRITE,
+                    0,
+                    nullptr,
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL,
+                    nullptr);
+                if (hFile != INVALID_HANDLE_VALUE) break;
+                check(GetLastError() == ERROR_FILE_EXISTS, "CreateFileA exclusive create failed");
+            }
+            check(hFile != INVALID_HANDLE_VALUE, "CreateFileA exclusive temp file acquired");
+            DWORD bytesWritten = 0;
+            const BOOL wroteOk = WriteFile(
+                hFile,
+                flowText.data(),
+                static_cast<DWORD>(flowText.size()),
+                &bytesWritten,
+                nullptr);
+            CloseHandle(hFile);
+            check(wroteOk && bytesWritten == static_cast<DWORD>(flowText.size()),
+                  "WriteFile wrote full temp flow json");
 #else
+            const std::uint64_t seq = ++s_tempSeq;
             tempPath = "/tmp/openivs_perf_reg_" +
                 std::to_string(tick) + "_" + std::to_string(seq) + ".json";
-#endif
             {
                 std::ofstream ofs(tempPath, std::ios::binary);
                 check(static_cast<bool>(ofs), "write unique temp flow json for RunCompiled test");
-                ofs << flow.dump(2);
+                ofs << flowText;
             }
+#endif
             struct TempCleanup {
                 std::string Path;
                 ~TempCleanup() { std::remove(Path.c_str()); }
@@ -690,25 +722,26 @@ inline int RunFlowPerfRegressionSelfTest() {
                           "F2-3 single-target min_area_rect preserves and maps polyline");
                 }
 
-                // 多窗口（2 窗口）：一个孤立单成员簇（保留并映射 polyline），一个跨窗重叠合并簇（清理局部几何）
-                cv::Mat win0Mat = img(cv::Rect(0, 0, 80, 80)).clone();
-                TransformationState st0(200, 200);
-                st0 = st0.DeriveChild({1.0, 0.0, 0.0, 0.0, 1.0, 0.0}, 80, 80);
-                st0.CropBox = {0, 0, 80, 80};
-                ModuleImage w0(win0Mat, img, st0, 0, "win-a");
+                // 多窗口（2 窗口，非零偏移）：w0 在 (100, 50)，w1 在 (140, 50)
+                // w0 中孤立单成员簇必须保留并按 (+100, +50) 映射 polyline；跨窗合并簇必须清理局部几何
+                cv::Mat img240(240, 240, CV_8UC3, cv::Scalar(0, 0, 0));
+                cv::Mat win0Mat = img240(cv::Rect(100, 50, 80, 80)).clone();
+                TransformationState st0 = TransformationState(240, 240).DeriveChild({1.0, 0.0, -100.0, 0.0, 1.0, -50.0}, 80, 80);
+                st0.CropBox = {100, 50, 80, 80};
+                ModuleImage w0(win0Mat, img240, st0, 0, "win-a");
                 w0.SlidingMeta.Valid = true;
                 w0.SlidingMeta.GridX = 0; w0.SlidingMeta.GridY = 0;
-                w0.SlidingMeta.X = 0; w0.SlidingMeta.Y = 0; w0.SlidingMeta.W = 80; w0.SlidingMeta.H = 80;
+                w0.SlidingMeta.X = 100; w0.SlidingMeta.Y = 50; w0.SlidingMeta.W = 80; w0.SlidingMeta.H = 80;
 
-                cv::Mat win1Mat = img(cv::Rect(40, 0, 80, 80)).clone();
-                TransformationState st1 = TransformationState(200, 200).DeriveChild({1.0, 0.0, -40.0, 0.0, 1.0, 0.0}, 80, 80);
-                st1.CropBox = {40, 0, 80, 80};
-                ModuleImage w1(win1Mat, img, st1, 0, "win-b");
+                cv::Mat win1Mat = img240(cv::Rect(140, 50, 80, 80)).clone();
+                TransformationState st1 = TransformationState(240, 240).DeriveChild({1.0, 0.0, -140.0, 0.0, 1.0, -50.0}, 80, 80);
+                st1.CropBox = {140, 50, 80, 80};
+                ModuleImage w1(win1Mat, img240, st1, 0, "win-b");
                 w1.SlidingMeta.Valid = true;
                 w1.SlidingMeta.GridX = 1; w1.SlidingMeta.GridY = 0;
-                w1.SlidingMeta.X = 40; w1.SlidingMeta.Y = 0; w1.SlidingMeta.W = 80; w1.SlidingMeta.H = 80;
+                w1.SlidingMeta.X = 140; w1.SlidingMeta.Y = 50; w1.SlidingMeta.W = 80; w1.SlidingMeta.H = 80;
 
-                // w0: 孤立框在 [5, 5, 10, 10]，重叠框在 [35, 20, 20, 20]（跨越 w0[0..80] 与 w1[40..120] 接缝）
+                // w0: 孤立框在局部 [5, 5, 10, 10] -> 全局 [105, 55, 10, 10]；重叠框跨越 w0/w1 接缝
                 cv::Mat mIso(10, 10, CV_8UC1, cv::Scalar(255));
                 cv::Mat mOv(20, 20, CV_8UC1, cv::Scalar(255));
                 const Json isoDet = Json::object({
@@ -724,7 +757,7 @@ inline int RunFlowPerfRegressionSelfTest() {
                     {"polygon", Json::array({Json::array({35.0, 20.0}), Json::array({55.0, 20.0}), Json::array({55.0, 40.0})})},
                     {"extra_info", Json::object({{"polyline", Json::array({Json::array({35.0, 20.0}), Json::array({55.0, 40.0})})}})}
                 });
-                // 在 w1 本地坐标 [0, 20, 15, 20] -> 全局 [40, 20, 55, 40]，与 w0 合并后成员数为 2
+                // 在 w1 本地坐标 [0, 20, 15, 20] -> 全局 [140, 70, 155, 90]，与 w0 全局 [135, 70, 155, 90] 合并成员数为 2
                 cv::Mat mOv1(20, 15, CV_8UC1, cv::Scalar(255));
                 const Json ovDet1 = Json::object({
                     {"category_id", 1}, {"category_name", "ov"}, {"score", 0.85},
@@ -748,8 +781,9 @@ inline int RunFlowPerfRegressionSelfTest() {
                     if (d.at("category_name") == "iso") {
                         checkedIso = true;
                         check(d.contains("extra_info") && d.at("extra_info").contains("polyline") &&
-                              d.at("extra_info").at("polyline")[0] == Json::array({5.0, 5.0}),
-                              "F2-3 single-member cluster in multi-window keeps polyline");
+                              d.at("extra_info").at("polyline")[0] == Json::array({105.0, 55.0}) &&
+                              d.at("extra_info").at("polyline")[1] == Json::array({115.0, 65.0}),
+                              "F2-3 single-member cluster in non-zero multi-window maps polyline accurately");
                     } else if (d.at("category_name") == "ov") {
                         checkedOv = true;
                         check(!d.contains("polygon") && !d.contains("poly") &&
@@ -1105,6 +1139,48 @@ inline int RunFlowPerfRegressionSelfTest() {
             check(dlcv_infer::flow::detail::FindModelBatchLimit(trainingBypass) == 1,
                   "F3 training.batch_size falls back conservatively to 1");
 
+            // F3 三维 HWC max_shape 与 input_shapes.validation.batch_size 均不得放大批量上限
+            const Json hwcShapeWithExplicit1 = Json::object({
+                {"model_info", Json::object({
+                    {"max_batch_size", 1},
+                    {"input_shapes", Json::object({
+                        {"input", Json::object({{"max_shape", Json::array({640, 640, 3})}})}
+                    })}
+                })}
+            });
+            check(dlcv_infer::flow::detail::FindModelBatchLimit(hwcShapeWithExplicit1) == 1,
+                  "F3 3D HWC [640,640,3] max_shape must not inflate max_batch_size=1");
+
+            const Json hwcShapeOnly = Json::object({
+                {"model_info", Json::object({
+                    {"input_shapes", Json::object({
+                        {"input", Json::object({{"max_shape", Json::array({640, 640, 3})}})}
+                    })}
+                })}
+            });
+            check(dlcv_infer::flow::detail::FindModelBatchLimit(hwcShapeOnly) == 1,
+                  "F3 3D HWC [640,640,3] without batch dim falls back to 1");
+
+            const Json validationBypass = Json::object({
+                {"model_info", Json::object({
+                    {"input_shapes", Json::object({
+                        {"validation", Json::object({{"batch_size", 32}})}
+                    })}
+                })}
+            });
+            check(dlcv_infer::flow::detail::FindModelBatchLimit(validationBypass) == 1,
+                  "F3 input_shapes.validation.batch_size=32 falls back conservatively to 1");
+
+            const Json nchwShape4D = Json::object({
+                {"model_info", Json::object({
+                    {"input_shapes", Json::object({
+                        {"input", Json::object({{"max_shape", Json::array({8, 3, 640, 640})}})}
+                    })}
+                })}
+            });
+            check(dlcv_infer::flow::detail::FindModelBatchLimit(nchwShape4D) == 8,
+                  "F3 valid 4D NCHW [8,3,640,640] max_shape extracts batch limit 8");
+
             // 像素深度隔离：8U 与 16U 单通道不得混批，同深度异尺寸开启异构批量时同桶
             cv::Mat m8(480, 640, CV_8UC1);
             cv::Mat m16(480, 640, CV_16UC1);
@@ -1403,7 +1479,7 @@ inline int RunFlowPerfRegressionSelfTest() {
                       "F7 MaskToRBox parallel angle double bits match serial exactly");
             }
 
-            // H5 / M4: 并行工作线程异常传播与线程全量回收
+            // H5 / M4: 并行工作线程异常传播、单核/并行均稳定无误报，以及线程创建失败串行回退
             {
                 std::atomic<int> nonThrowCompleted{0};
                 bool caughtWorkerErr = false;
@@ -1417,8 +1493,54 @@ inline int RunFlowPerfRegressionSelfTest() {
                 } catch (const std::runtime_error& e) {
                     caughtWorkerErr = (std::string(e.what()) == "injected_worker_error");
                 }
-                check(caughtWorkerErr && nonThrowCompleted.load() >= 15,
-                      "H5/M4 parallel worker exception propagates cleanly after joining workers");
+                check(caughtWorkerErr && nonThrowCompleted.load() >= 13 && nonThrowCompleted.load() <= 19,
+                      "H5/M4 worker exception propagates cleanly in both parallel and single-thread fallback");
+
+                // 注入线程创建失败（workerIndex == 1 抛出 system_error），验证全部 20 项串行兜底完成
+                std::vector<int> doneFlags(20, 0);
+                std::atomic<int> spawnedCount{0};
+                dlcv_infer::flow::detail::RunIndexedWorkersWithSpawner(
+                    20,
+                    16,
+                    [&](size_t idx) { doneFlags[idx] = 1; },
+                    [&](size_t workerIndex, auto&& task) -> std::thread {
+                        if (workerIndex >= 1) {
+                            throw std::system_error(
+                                std::make_error_code(std::errc::resource_unavailable_try_again));
+                        }
+                        ++spawnedCount;
+                        return std::thread(std::forward<decltype(task)>(task));
+                    },
+                    true);
+                int completedAll = 0;
+                for (int f : doneFlags) completedAll += f;
+                check(spawnedCount.load() == 1 && completedAll == 20,
+                      "H5/M4 std::system_error on worker spawn falls back to serial completion for all remaining items");
+
+                // 第 0 个已派生线程抛异常 + 第 1 个线程创建失败：仍回收已创建线程、串行跑完剩余分片并传播工作线程异常
+                std::atomic<int> fallbackRan{0};
+                bool caughtWithSpawnFail = false;
+                try {
+                    dlcv_infer::flow::detail::RunIndexedWorkersWithSpawner(
+                        20,
+                        16,
+                        [&](size_t idx) {
+                            if (idx == 2) throw std::runtime_error("worker0_boom");
+                            ++fallbackRan;
+                        },
+                        [&](size_t workerIndex, auto&& task) -> std::thread {
+                            if (workerIndex >= 1) {
+                                throw std::system_error(
+                                    std::make_error_code(std::errc::resource_unavailable_try_again));
+                            }
+                            return std::thread(std::forward<decltype(task)>(task));
+                        },
+                        true);
+                } catch (const std::runtime_error& e) {
+                    caughtWithSpawnFail = (std::string(e.what()) == "worker0_boom");
+                }
+                check(caughtWithSpawnFail && fallbackRan.load() >= 15,
+                      "H5/M4 worker0 exception still propagates cleanly after partial spawn failure");
             }
         }
 
