@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -22,7 +23,7 @@
 
 namespace dlcv_infer {
 namespace flow {
-namespace {
+namespace ring_width_std {
 
 constexpr double kTwoPi = 2.0 * 3.141592653589793238462643383279502884;
 
@@ -130,7 +131,7 @@ bool TryParseStdThreshold(const Json& props, double& outThreshold) {
     if (raw.is_string()) {
         const std::string s = TrimCopy(raw.get<std::string>());
         if (s.empty()) return false;
-        if (s.find(',') != std::string::npos) {
+        if (s.find_first_not_of("0123456789+-.eE") != std::string::npos) {
             throw std::invalid_argument("std_threshold 必须为非负有限数值或留空");
         }
         double dv = 0.0;
@@ -191,70 +192,33 @@ std::pair<std::string, std::string> FormatStdThresholdPair(double stdVal, double
     return {FormatScaled4(scaledStd), FormatScaled4(scaledThr)};
 }
 
-Json BuildStickyJudgmentMeta(const FlowItem& item, bool moduleOk, const std::string& newReason = std::string()) {
-    const bool hasExistingOk = item.Meta.is_object() && item.Meta.contains("ok") && item.Meta.at("ok").is_boolean();
-    const bool existingOk = hasExistingOk && item.Meta.at("ok").get<bool>();
-
+Json BuildStickyJudgmentMeta(const std::vector<FlowItem>& items, const std::vector<size_t>& group,
+    const std::string& newReason) {
+    bool ok = newReason.empty();
     std::vector<std::string> reasons;
-    auto toTrimmedText = [](const Json& tok) -> std::string {
-        if (tok.is_string()) return TrimCopy(tok.get<std::string>());
-        return TrimCopy(tok.dump());
+    auto append = [&](const Json& token) {
+        if (token.is_null()) return;
+        const auto text = TrimCopy(token.is_string() ? token.get<std::string>() : token.dump());
+        if (!text.empty() && std::find(reasons.begin(), reasons.end(), text) == reasons.end())
+            reasons.push_back(text);
     };
-    if (item.Meta.is_object() && item.Meta.contains("reason") && !item.Meta.at("reason").is_null()) {
-        const Json& rTok = item.Meta.at("reason");
-        if (rTok.is_array()) {
-            for (const auto& elem : rTok) {
-                if (elem.is_null()) continue;
-                const std::string text = toTrimmedText(elem);
-                if (!text.empty() && std::find(reasons.begin(), reasons.end(), text) == reasons.end()) {
-                    reasons.push_back(text);
-                }
-            }
-        } else {
-            const std::string text = toTrimmedText(rTok);
-            if (!text.empty()) {
-                reasons.push_back(text);
-            }
-        }
+    for (size_t i : group) {
+        const auto& meta = items[i].Meta;
+        if (meta.contains("ok") && meta.at("ok") == false) ok = false;
+        if (!meta.contains("reason")) continue;
+        const auto& reason = meta.at("reason");
+        if (reason.is_array()) {
+            for (const auto& token : reason) append(token);
+        } else append(reason);
     }
-
-    const bool entryOk = hasExistingOk ? (existingOk && moduleOk) : moduleOk;
-    if (!moduleOk && !newReason.empty() && std::find(reasons.begin(), reasons.end(), newReason) == reasons.end()) {
-        reasons.push_back(newReason);
-    }
-
-    Json meta = Json::object();
-    meta["ok"] = entryOk;
-    if (reasons.empty()) {
-        meta["reason"] = nullptr;
-    } else {
-        Json rArr = Json::array();
-        for (const auto& r : reasons) {
-            rArr.push_back(r);
-        }
-        meta["reason"] = std::move(rArr);
-    }
-    return meta;
+    append(newReason);
+    return Json{{"ok", ok}, {"reason", reasons.empty() ? Json(nullptr) : Json(reasons)}};
 }
 
-std::array<double, 9> BuildC2OFromAffine2x3(const std::vector<double>& a23) {
-    if (a23.size() < 6) {
-        return {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
-    }
-    for (size_t i = 0; i < 6; ++i) {
-        if (!std::isfinite(a23[i])) {
-            return {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
-        }
-    }
-    const double det = a23[0] * a23[4] - a23[1] * a23[3];
-    if (!std::isfinite(det) || std::abs(det) <= 1e-12) {
-        return {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
-    }
-    const std::vector<double> inv = TransformationState::Inverse2x3(a23);
-    if (inv.size() < 6) {
-        return {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
-    }
-    return {inv[0], inv[1], inv[2], inv[3], inv[4], inv[5], 0.0, 0.0, 1.0};
+bool TryInvert3x3(const std::array<double, 9>& m, std::array<double, 9>& inv);
+
+bool TryBuildC2O(const std::vector<double>& a, std::array<double, 9>& c2o) {
+    return a.size() == 6 && TryInvert3x3({a[0], a[1], a[2], a[3], a[4], a[5], 0, 0, 1}, c2o);
 }
 
 bool TryParseTransformObject(
@@ -301,18 +265,18 @@ bool TryParseTransformObject(
         localH = origH;
     }
 
-    if (tf.contains("affine_2x3") && tf.at("affine_2x3").is_array() && tf.at("affine_2x3").size() >= 6) {
+    if (tf.contains("affine_2x3") && tf.at("affine_2x3").is_array() && tf.at("affine_2x3").size() == 6) {
         std::vector<double> a23(6, 0.0);
         for (size_t i = 0; i < 6; ++i) {
             if (!TryParseStrictDouble(tf.at("affine_2x3").at(i), a23[i])) return false;
         }
-        c2o = BuildC2OFromAffine2x3(a23);
-        return true;
+        return TryBuildC2O(a23, c2o);
     }
 
-    if (tf.contains("affine_matrix") && tf.at("affine_matrix").is_array() && tf.at("affine_matrix").size() >= 2 &&
-        tf.at("affine_matrix").at(0).is_array() && tf.at("affine_matrix").at(0).size() >= 3 &&
-        tf.at("affine_matrix").at(1).is_array() && tf.at("affine_matrix").at(1).size() >= 3) {
+    if (tf.contains("affine_2x3")) return false;
+    if (tf.contains("affine_matrix") && tf.at("affine_matrix").is_array() && tf.at("affine_matrix").size() == 2 &&
+        tf.at("affine_matrix").at(0).is_array() && tf.at("affine_matrix").at(0).size() == 3 &&
+        tf.at("affine_matrix").at(1).is_array() && tf.at("affine_matrix").at(1).size() == 3) {
         double m00 = 0.0, m01 = 0.0, m02 = 0.0, m10 = 0.0, m11 = 0.0, m12 = 0.0;
         const auto& r0 = tf.at("affine_matrix").at(0);
         const auto& r1 = tf.at("affine_matrix").at(1);
@@ -324,10 +288,10 @@ bool TryParseTransformObject(
         const double cy0 = hasCrop ? static_cast<double>(cropY) : 0.0;
         const double o2c02 = m02 - m00 * cx0 - m01 * cy0;
         const double o2c12 = m12 - m10 * cx0 - m11 * cy0;
-        c2o = BuildC2OFromAffine2x3({m00, m01, o2c02, m10, m11, o2c12});
-        return true;
+        return TryBuildC2O({m00, m01, o2c02, m10, m11, o2c12}, c2o);
     }
 
+    if (tf.contains("affine_matrix")) return false;
     if (hasCrop) {
         c2o = {1.0, 0.0, static_cast<double>(cropX), 0.0, 1.0, static_cast<double>(cropY), 0.0, 0.0, 1.0};
         return true;
@@ -336,7 +300,7 @@ bool TryParseTransformObject(
     return hasOrigSize || hasLocalSize;
 }
 
-void ResolveGeometryContext(
+bool ResolveGeometryContext(
     const FlowItem& item,
     std::array<double, 9>& c2o,
     bool& hasLocalSize,
@@ -363,6 +327,7 @@ void ResolveGeometryContext(
     bool parsedTf = false;
     if (tfPtr != nullptr) {
         parsedTf = TryParseTransformObject(*tfPtr, c2o, hasLocalSize, localW, localH, hasOrigSize, origW, origH);
+        if (!parsedTf && (tfPtr->contains("affine_2x3") || tfPtr->contains("affine_matrix"))) return false;
     }
 
     if (!parsedTf && item.HasImage) {
@@ -381,7 +346,7 @@ void ResolveGeometryContext(
             localW = origW;
             localH = origH;
         }
-        c2o = BuildC2OFromAffine2x3(st.AffineMatrix2x3);
+        if (!st.AffineMatrix2x3.empty() && !TryBuildC2O(st.AffineMatrix2x3, c2o)) return false;
     }
 
     if (item.HasImage) {
@@ -396,6 +361,7 @@ void ResolveGeometryContext(
             origH = item.Image.OriginalImage.rows;
         }
     }
+    return true;
 }
 
 bool TryInvert3x3(const std::array<double, 9>& m, std::array<double, 9>& inv) {
@@ -424,6 +390,7 @@ bool TryInvert3x3(const std::array<double, 9>& m, std::array<double, 9>& inv) {
         B * invDet, E * invDet, H * invDet,
         C * invDet, F * invDet, K * invDet
     };
+    for (double v : inv) if (!std::isfinite(v)) return false;
     return true;
 }
 
@@ -682,6 +649,8 @@ bool TryExtractOriginalBinaryMask(
     outGx1 = 0;
     outGy1 = 0;
 
+    std::array<double, 9> o2c{};
+    if (!TryInvert3x3(c2o, o2c)) return false;
     std::vector<uint8_t> rawBin;
     int mw = 0, mh = 0;
     bool hasRawBin = false;
@@ -826,10 +795,10 @@ bool TryExtractOriginalBinaryMask(
                 oriMask = std::move(mBin);
             }
         } else {
-            const cv::Point2d c0 = TransformPoint2D(c2o, left, top);
-            const cv::Point2d c1 = TransformPoint2D(c2o, left + curW, top);
-            const cv::Point2d c2 = TransformPoint2D(c2o, left + curW, top + curH);
-            const cv::Point2d c3 = TransformPoint2D(c2o, left, top + curH);
+            const cv::Point2d c0 = TransformPoint2D(c2o, left - 0.5, top - 0.5);
+            const cv::Point2d c1 = TransformPoint2D(c2o, left + curW - 0.5, top - 0.5);
+            const cv::Point2d c2 = TransformPoint2D(c2o, left + curW - 0.5, top + curH - 0.5);
+            const cv::Point2d c3 = TransformPoint2D(c2o, left - 0.5, top + curH - 0.5);
             const double minCx = std::min(std::min(c0.x, c1.x), std::min(c2.x, c3.x));
             const double minCy = std::min(std::min(c0.y, c1.y), std::min(c2.y, c3.y));
             const double maxCx = std::max(std::max(c0.x, c1.x), std::max(c2.x, c3.x));
@@ -837,10 +806,10 @@ bool TryExtractOriginalBinaryMask(
             if (!std::isfinite(minCx) || !std::isfinite(minCy) || !std::isfinite(maxCx) || !std::isfinite(maxCy))
                 return false;
 
-            gx1 = static_cast<int>(std::floor(minCx));
-            gy1 = static_cast<int>(std::floor(minCy));
-            int gx2 = static_cast<int>(std::ceil(maxCx));
-            int gy2 = static_cast<int>(std::ceil(maxCy));
+            gx1 = static_cast<int>(std::floor(minCx + 0.5));
+            gy1 = static_cast<int>(std::floor(minCy + 0.5));
+            int gx2 = static_cast<int>(std::ceil(maxCx + 0.5));
+            int gy2 = static_cast<int>(std::ceil(maxCy + 0.5));
             if (effOrigW > 0 && effOrigH > 0) {
                 gx1 = std::max(0, gx1);
                 gy1 = std::max(0, gy1);
@@ -852,19 +821,17 @@ bool TryExtractOriginalBinaryMask(
             if (finalW <= 0 || finalH <= 0 || static_cast<long long>(finalW) * finalH > std::numeric_limits<int>::max())
                 return false;
 
-            std::array<double, 9> o2c{};
-            if (!TryInvert3x3(c2o, o2c)) return false;
 
             oriMask.assign(static_cast<size_t>(finalH) * static_cast<size_t>(finalW), 0);
             for (int oy = 0; oy < finalH; ++oy) {
-                const double py = static_cast<double>(gy1 + oy) + 0.5;
+                const double py = static_cast<double>(gy1 + oy);
                 const size_t rowOffset = static_cast<size_t>(oy) * static_cast<size_t>(finalW);
                 for (int ox = 0; ox < finalW; ++ox) {
-                    const double px = static_cast<double>(gx1 + ox) + 0.5;
+                    const double px = static_cast<double>(gx1 + ox);
                     const double lx = o2c[0] * px + o2c[1] * py + o2c[2];
                     const double ly = o2c[3] * px + o2c[4] * py + o2c[5];
-                    const int mx = static_cast<int>(std::floor(lx)) - left;
-                    const int my = static_cast<int>(std::floor(ly)) - top;
+                    const int mx = static_cast<int>(std::floor(lx + 0.5)) - left;
+                    const int my = static_cast<int>(std::floor(ly + 0.5)) - top;
                     if (mx >= 0 && mx < curW && my >= 0 && my < curH) {
                         oriMask[rowOffset + static_cast<size_t>(ox)] =
                             mBin[static_cast<size_t>(my) * static_cast<size_t>(curW) + static_cast<size_t>(mx)];
@@ -1123,6 +1090,10 @@ bool RobustCircleFit(const std::vector<cv::Point2d>& pts, int maxIters, double& 
     return true;
 }
 
+bool ValidCircle(double x, double y, double r) {
+    return r > 0 && std::isfinite(r) && std::isfinite(x) && std::isfinite(y);
+}
+
 void ExtractInnerOrBoundaryPoints(
     const std::vector<uint8_t>& binMask,
     int mw,
@@ -1172,122 +1143,46 @@ void ExtractInnerOrBoundaryPoints(
         }
     }
 
-    // 2) 检查内部未访问背景像素总数是否 >= 16，并按行优先取严格最大孔洞
-    int interiorZeros = 0;
-    for (int r = 1; r <= mh; ++r) {
-        const size_t rowBase = static_cast<size_t>(r) * static_cast<size_t>(pw);
-        for (int c = 1; c <= mw; ++c) {
-            if (grid[rowBase + static_cast<size_t>(c)] == 0) ++interiorZeros;
-        }
-    }
-
-    if (interiorZeros >= 16) {
-        std::vector<int> bestHole;
-        for (int r = 1; r <= mh; ++r) {
-            const int rowBase = r * pw;
-            for (int c = 1; c <= mw; ++c) {
-                const int start = rowBase + c;
-                if (grid[static_cast<size_t>(start)] != 0) continue;
-
-                std::vector<int> comp;
-                qHead = 0;
-                qTail = 0;
-                grid[static_cast<size_t>(start)] = 3;
-                comp.push_back(start);
-                queue[qTail++] = start;
-                while (qHead < qTail) {
-                    const int cur = queue[qHead++];
-                    const int cr = cur / pw;
-                    const int cc = cur - cr * pw;
-                    if (cr > 0 && grid[static_cast<size_t>(cur - pw)] == 0) {
-                        grid[static_cast<size_t>(cur - pw)] = 3;
-                        comp.push_back(cur - pw);
-                        queue[qTail++] = cur - pw;
-                    }
-                    if (cr + 1 < ph && grid[static_cast<size_t>(cur + pw)] == 0) {
-                        grid[static_cast<size_t>(cur + pw)] = 3;
-                        comp.push_back(cur + pw);
-                        queue[qTail++] = cur + pw;
-                    }
-                    if (cc > 0 && grid[static_cast<size_t>(cur - 1)] == 0) {
-                        grid[static_cast<size_t>(cur - 1)] = 3;
-                        comp.push_back(cur - 1);
-                        queue[qTail++] = cur - 1;
-                    }
-                    if (cc + 1 < pw && grid[static_cast<size_t>(cur + 1)] == 0) {
-                        grid[static_cast<size_t>(cur + 1)] = 3;
-                        comp.push_back(cur + 1);
-                        queue[qTail++] = cur + 1;
-                    }
-                }
-                if (comp.size() > bestHole.size()) {
-                    bestHole = std::move(comp);
-                }
-            }
-        }
-
-        if (bestHole.size() >= 16) {
-            std::vector<uint8_t> holeGrid(static_cast<size_t>(ph) * static_cast<size_t>(pw), 0);
-            for (int idx : bestHole) {
-                holeGrid[static_cast<size_t>(idx)] = 1;
-            }
-
-            std::vector<cv::Point2d> holePts;
-            for (int y = 0; y < mh; ++y) {
-                const size_t maskRow = static_cast<size_t>(y) * static_cast<size_t>(mw);
-                const size_t padRow = static_cast<size_t>(y + 1) * static_cast<size_t>(pw);
-                for (int x = 0; x < mw; ++x) {
-                    if (binMask[maskRow + static_cast<size_t>(x)] == 0) continue;
-                    const size_t pIdx = padRow + static_cast<size_t>(x + 1);
-                    if (holeGrid[pIdx - static_cast<size_t>(pw)] != 0 ||
-                        holeGrid[pIdx + static_cast<size_t>(pw)] != 0 ||
-                        holeGrid[pIdx - 1] != 0 ||
-                        holeGrid[pIdx + 1] != 0) {
-                        holePts.emplace_back(
-                            static_cast<double>(x) + static_cast<double>(gx1) + 0.5,
-                            static_cast<double>(y) + static_cast<double>(gy1) + 0.5);
-                    }
-                }
-            }
-            if (holePts.size() >= 8) {
-                isHoleMode = true;
-                outPts = std::move(holePts);
-                return;
-            }
-        }
-    }
-
-    // 3) 无拓扑内孔（非闭合 C 形圆弧）：按行优先提取全体 4-邻域前景边界像素中心
-    std::vector<uint8_t> fgPad(static_cast<size_t>(ph) * static_cast<size_t>(pw), 0);
+    // 参考圆心只可能落在一个封闭背景连通域中。保留完整边界供缺口圆弧拟合。
+    int interior = 0;
     for (int y = 0; y < mh; ++y) {
-        const size_t maskRow = static_cast<size_t>(y) * static_cast<size_t>(mw);
-        const size_t padRow = static_cast<size_t>(y + 1) * static_cast<size_t>(pw) + 1;
         for (int x = 0; x < mw; ++x) {
-            fgPad[padRow + static_cast<size_t>(x)] = binMask[maskRow + static_cast<size_t>(x)] > 0 ? 1 : 0;
+            const int p = (y + 1) * pw + x + 1;
+            if (grid[p] == 0) ++interior;
+            if (grid[p] == 1 && (grid[p - 1] != 1 || grid[p + 1] != 1 || grid[p - pw] != 1 || grid[p + pw] != 1))
+                outPts.emplace_back(x + static_cast<double>(gx1) + 0.5, y + static_cast<double>(gy1) + 0.5);
         }
     }
-
-    std::vector<cv::Point2d> arcPts;
-    for (int y = 0; y < mh; ++y) {
-        const size_t padRow = static_cast<size_t>(y + 1) * static_cast<size_t>(pw);
-        for (int x = 0; x < mw; ++x) {
-            const size_t pIdx = padRow + static_cast<size_t>(x + 1);
-            if (fgPad[pIdx] == 0) continue;
-            if (fgPad[pIdx - static_cast<size_t>(pw)] == 0 ||
-                fgPad[pIdx + static_cast<size_t>(pw)] == 0 ||
-                fgPad[pIdx - 1] == 0 ||
-                fgPad[pIdx + 1] == 0) {
-                arcPts.emplace_back(
-                    static_cast<double>(x) + static_cast<double>(gx1) + 0.5,
-                    static_cast<double>(y) + static_cast<double>(gy1) + 0.5);
-            }
+    if (interior < 16 || outPts.size() < 6) return;
+    double cx, cy, r;
+    if (!RobustCircleFit(outPts, 4, cx, cy, r) && !TaubinCircleFit(outPts, cx, cy, r)) return;
+    if (!ValidCircle(cx, cy, r) || cx < gx1 || cy < gy1 || cx - gx1 >= mw || cy - gy1 >= mh) return;
+    const int start = (static_cast<int>(std::floor(cy - gy1)) + 1) * pw + static_cast<int>(std::floor(cx - gx1)) + 1;
+    if (grid[start] != 0) return;
+    grid[start] = 3;
+    queue[0] = start;
+    qTail = 1;
+    for (qHead = 0; qHead < qTail; ++qHead) {
+        for (int offset : {-1, 1, -pw, pw}) {
+            const int p = queue[qHead] + offset;
+            if (grid[p] != 0) continue;
+            grid[p] = 3;
+            queue[qTail++] = p;
         }
     }
-    isHoleMode = false;
-    outPts = std::move(arcPts);
+    if (qTail < 16) return;
+    std::vector<cv::Point2d> holePts;
+    for (const auto& point : outPts) {
+        const int p = (static_cast<int>(std::floor(point.y - gy1)) + 1) * pw + static_cast<int>(std::floor(point.x - gx1)) + 1;
+        if (grid[p - 1] == 3 || grid[p + 1] == 3 || grid[p - pw] == 3 || grid[p + pw] == 3)
+            holePts.push_back(point);
+    }
+    if (holePts.size() < 8) return;
+    isHoleMode = true;
+    outPts = std::move(holePts);
 }
 
-void FitInnerCircle(
+bool FitInnerCircle(
     const std::vector<uint8_t>& binMask,
     int mw,
     int mh,
@@ -1300,42 +1195,11 @@ void FitInnerCircle(
     std::vector<cv::Point2d> bndPts;
     ExtractInnerOrBoundaryPoints(binMask, mw, mh, gx1, gy1, isHoleMode, bndPts);
 
-    if (bndPts.size() < 6) {
-        if (bndPts.empty()) {
-            cx = static_cast<double>(gx1) + static_cast<double>(mw) * 0.5;
-            cy = static_cast<double>(gy1) + static_cast<double>(mh) * 0.5;
-            rInner = 0.0;
-            return;
-        }
-        double sx = 0.0, sy = 0.0;
-        for (const auto& p : bndPts) {
-            sx += p.x;
-            sy += p.y;
-        }
-        cx = sx / static_cast<double>(bndPts.size());
-        cy = sy / static_cast<double>(bndPts.size());
-        rInner = 0.0;
-        return;
-    }
-
-    if (isHoleMode) {
-        if (RobustCircleFit(bndPts, 4, cx, cy, rInner)) {
-            return;
-        }
-    }
-
-    double rCur = 0.0;
-    if (!TaubinCircleFit(bndPts, cx, cy, rCur)) {
-        double sx = 0.0, sy = 0.0;
-        for (const auto& p : bndPts) {
-            sx += p.x;
-            sy += p.y;
-        }
-        cx = sx / static_cast<double>(bndPts.size());
-        cy = sy / static_cast<double>(bndPts.size());
-        rInner = 0.0;
-        return;
-    }
+    if (bndPts.size() < 6) return false;
+    if (isHoleMode)
+        return RobustCircleFit(bndPts, 4, cx, cy, rInner) && ValidCircle(cx, cy, rInner);
+    double rCur;
+    if (!TaubinCircleFit(bndPts, cx, cy, rCur) || !ValidCircle(cx, cy, rCur)) return false;
 
     constexpr int numBins = 360;
     const double scaleBin = static_cast<double>(numBins) / kTwoPi;
@@ -1406,17 +1270,9 @@ void FitInnerCircle(
         innerPts = std::move(candPts);
         cx = ncx;
         cy = ncy;
-        rCur = nr;
     }
 
-    double fcx = 0.0, fcy = 0.0, fr = 0.0;
-    if (RobustCircleFit(innerPts, 4, fcx, fcy, fr)) {
-        cx = fcx;
-        cy = fcy;
-        rInner = fr;
-        return;
-    }
-    rInner = rCur;
+    return RobustCircleFit(innerPts, 4, cx, cy, rInner) && ValidCircle(cx, cy, rInner);
 }
 
 bool TryRayBoxStepRange(
@@ -1465,7 +1321,7 @@ bool TryRayBoxStepRange(
     return sEnd > sStart;
 }
 
-void MeasureRayWidths(
+bool MeasureRayWidths(
     const std::vector<uint8_t>& binMask,
     int mw,
     int mh,
@@ -1514,10 +1370,9 @@ void MeasureRayWidths(
         }
     }
 
-    if (measured.empty()) {
-        stdVal = 0.0;
-        meanVal = 0.0;
-        return;
+    if (hitRays < 2 || measured.size() < 2) {
+        stdVal = meanVal = std::numeric_limits<double>::quiet_NaN();
+        return false;
     }
 
     double sum = 0.0;
@@ -1532,10 +1387,11 @@ void MeasureRayWidths(
         sumSq += diff * diff;
     }
     const double variance = sumSq / static_cast<double>(measured.size());
-    stdVal = std::sqrt(std::max(0.0, variance));
+    stdVal = std::sqrt(variance);
+    return std::isfinite(stdVal);
 }
 
-} // namespace
+} // namespace ring_width_std
 
 /// post_process/ring_width_std, features/ring_width_std
 class RingWidthStdModule final : public BaseModule {
@@ -1546,136 +1402,91 @@ public:
     bool PreserveInputImages() const override { return true; }
 
     std::vector<FlowItem> ProcessItems(const std::vector<FlowItem>& items) override {
+        using namespace ring_width_std;
         const int numRays = ParseNumRays(Properties, 36);
         const std::string targetCat = ParseCategoryName(Properties);
         const bool includeMissed = ParseBoolProp(Properties, "include_missed_rays", true);
         double stdThreshold = 0.0;
         const bool hasStdThreshold = TryParseStdThreshold(Properties, stdThreshold);
 
-        std::vector<FlowItem> outItems;
-        outItems.reserve(items.size());
+        std::vector<FlowItem> outItems(items.size());
+        std::map<int, std::vector<size_t>> groups;
+        for (size_t i = 0; i < items.size(); ++i) groups[items[i].OriginIndex()].push_back(i);
+        for (const auto& pair : groups) {
+            const auto& group = pair.second;
+            struct Candidate { size_t index; const Json* det; double score; };
+            std::vector<Candidate> candidates;
+            for (size_t i : group) {
+                if (!items[i].HasLocalEntry || !items[i].Results.is_array()) continue;
+                for (const auto& det : items[i].Results) {
+                    if (!det.is_object()) continue;
 
-        for (const auto& item : items) {
-            if (!item.HasLocalEntry) {
-                if (!hasStdThreshold) {
-                    outItems.push_back(item);
-                } else {
-                    const Json missMeta = Json::object({
-                        {"ok", false},
-                        {"reason", Json::array({"未检测到有效圆环目标"})}
-                    });
-                    outItems.push_back(item.WithResults(Json::array(), &missMeta));
-                }
-                continue;
-            }
-            if (!item.Results.is_array() || item.Results.empty()) {
-                if (!hasStdThreshold) {
-                    outItems.push_back(item.WithResults(Json::array()));
-                } else {
-                    const Json missMeta = BuildStickyJudgmentMeta(item, false, "未检测到有效圆环目标");
-                    outItems.push_back(item.WithResults(Json::array(), &missMeta));
-                }
-                continue;
-            }
-
-            std::array<double, 9> c2o{};
-            bool hasLocalSize = false;
-            int localW = 0, localH = 0;
-            bool hasOrigSize = false;
-            int origW = 0, origH = 0;
-            ResolveGeometryContext(item, c2o, hasLocalSize, localW, localH, hasOrigSize, origW, origH);
-
-            const Json* bestDet = nullptr;
-            double bestScore = -std::numeric_limits<double>::infinity();
-            std::vector<uint8_t> bestMask;
-            int bestMw = 0, bestMh = 0, bestGx1 = 0, bestGy1 = 0;
-
-            for (const auto& det : item.Results) {
-                if (!det.is_object()) continue;
-
-                if (!targetCat.empty()) {
-                    std::string cat;
-                    if (det.contains("category_name") && !det.at("category_name").is_null()) {
-                        cat = det.at("category_name").is_string()
-                            ? TrimCopy(det.at("category_name").get<std::string>())
-                            : TrimCopy(det.at("category_name").dump());
+                    if (!targetCat.empty()) {
+                        std::string cat;
+                        if (det.contains("category_name") && !det.at("category_name").is_null()) {
+                            cat = det.at("category_name").is_string()
+                                ? TrimCopy(det.at("category_name").get<std::string>())
+                                : TrimCopy(det.at("category_name").dump());
+                        }
+                        if (cat != targetCat) continue;
                     }
-                    if (cat != targetCat) continue;
-                }
 
-                double score = 0.0;
-                if (det.contains("score") && !det.at("score").is_null()) {
-                    if (det.at("score").is_boolean()) continue;
-                    if (!TryParseStrictDouble(det.at("score"), score)) continue;
-                }
+                    double score = 0.0;
+                    if (det.contains("score") && !det.at("score").is_null()) {
+                        if (det.at("score").is_boolean()) continue;
+                        if (!TryParseStrictDouble(det.at("score"), score)) continue;
+                    }
 
-                if (det.contains("extra_info") && !det.at("extra_info").is_null() && !det.at("extra_info").is_object()) {
-                    throw std::invalid_argument("extra_info 必须为对象");
+                    if (det.contains("extra_info") && !det.at("extra_info").is_null() && !det.at("extra_info").is_object()) {
+                        throw std::invalid_argument("extra_info 必须为对象");
+                    }
+                    candidates.push_back({i, &det, score});
                 }
+            }
+            std::stable_sort(candidates.begin(), candidates.end(),
+                [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
 
-                std::vector<uint8_t> oriMask;
-                int mw = 0, mh = 0, gx1 = 0, gy1 = 0;
-                if (!TryExtractOriginalBinaryMask(
-                        det, c2o,
-                        hasLocalSize, localW, localH,
-                        hasOrigSize, origW, origH,
-                        oriMask, mw, mh, gx1, gy1)) {
+            size_t winner = items.size();
+            Json result;
+            double stdVal = std::numeric_limits<double>::quiet_NaN();
+            for (const auto& candidate : candidates) {
+                std::array<double, 9> c2o{};
+                bool hasLocal, hasOrig;
+                int lw, lh, ow, oh, w, h, x, y, hits;
+                double cx, cy, r, mean;
+                std::vector<uint8_t> mask;
+                if (!ResolveGeometryContext(items[candidate.index], c2o, hasLocal, lw, lh, hasOrig, ow, oh) ||
+                    !TryExtractOriginalBinaryMask(*candidate.det, c2o, hasLocal, lw, lh, hasOrig, ow, oh,
+                        mask, w, h, x, y) ||
+                    !FitInnerCircle(mask, w, h, x, y, cx, cy, r) ||
+                    !MeasureRayWidths(mask, w, h, x, y, cx, cy, numRays, includeMissed, stdVal, mean, hits))
+                    continue;
+
+                winner = candidate.index;
+                result = *candidate.det;
+                result["extra_info"]["ring_width_std"] = stdVal;
+                break;
+            }
+
+            Json judgment;
+            if (hasStdThreshold) {
+                std::string reason;
+                if (winner == items.size()) reason = "未检测到有效圆环目标";
+                else if (stdVal > stdThreshold) {
+                    const auto fmt = FormatStdThresholdPair(stdVal, stdThreshold);
+                    reason = "标准差为 " + fmt.first + " > 阈值 " + fmt.second;
+                }
+                judgment = BuildStickyJudgmentMeta(items, group, reason);
+            }
+            for (size_t i : group) {
+                if (!items[i].HasLocalEntry && !hasStdThreshold) {
+                    outItems[i] = items[i];
                     continue;
                 }
-
-                if (bestDet == nullptr || score > bestScore) {
-                    bestDet = &det;
-                    bestScore = score;
-                    bestMask = std::move(oriMask);
-                    bestMw = mw;
-                    bestMh = mh;
-                    bestGx1 = gx1;
-                    bestGy1 = gy1;
-                }
-            }
-
-            if (bestDet == nullptr || bestMask.empty()) {
-                if (!hasStdThreshold) {
-                    outItems.push_back(item.WithResults(Json::array()));
-                } else {
-                    const Json missMeta = BuildStickyJudgmentMeta(item, false, "未检测到有效圆环目标");
-                    outItems.push_back(item.WithResults(Json::array(), &missMeta));
-                }
-                continue;
-            }
-
-            double cx = 0.0, cy = 0.0, rInner = 0.0;
-            FitInnerCircle(bestMask, bestMw, bestMh, bestGx1, bestGy1, cx, cy, rInner);
-
-            double stdVal = 0.0, meanVal = 0.0;
-            int hitRays = 0;
-            MeasureRayWidths(
-                bestMask, bestMw, bestMh, bestGx1, bestGy1,
-                cx, cy, numRays, includeMissed,
-                stdVal, meanVal, hitRays);
-
-            Json outDet = *bestDet;
-            Json extraInfo = (outDet.contains("extra_info") && outDet.at("extra_info").is_object())
-                ? outDet.at("extra_info")
-                : Json::object();
-            extraInfo["ring_width_std"] = stdVal;
-            outDet["extra_info"] = std::move(extraInfo);
-
-            if (!hasStdThreshold) {
-                outItems.push_back(item.WithResults(Json::array({std::move(outDet)})));
-            } else {
-                Json judgmentMeta;
-                if (stdVal <= stdThreshold) {
-                    judgmentMeta = BuildStickyJudgmentMeta(item, true);
-                } else {
-                    const auto fmtPair = FormatStdThresholdPair(stdVal, stdThreshold);
-                    const std::string ngReason = "标准差为 " + fmtPair.first + " > 阈值 " + fmtPair.second;
-                    judgmentMeta = BuildStickyJudgmentMeta(item, false, ngReason);
-                }
-                outItems.push_back(item.WithResults(Json::array({std::move(outDet)}), &judgmentMeta));
+                outItems[i] = items[i].WithResults(i == winner ? Json::array({result}) : Json::array(),
+                    hasStdThreshold ? &judgment : nullptr);
             }
         }
-
         return outItems;
     }
 };
