@@ -167,7 +167,7 @@ struct FixedStretchResizeSpec {
             bool mask = o.withMask && !o.mask.empty();
             double area = o.area * sx * sy;
             if (o.withAngle) {
-                if (!AllowRotated || angle <= -99 || mask) return false;
+                if (!AllowRotated || angle <= -99 || mask || (b.size() >= 5 && std::abs(b[4] - angle) > 1e-4)) return false;
                 double nw = std::abs(w) * sx, nh = std::abs(h) * sy;
                 if (int64_t(original.width) * Target.height != int64_t(original.height) * Target.width) {
                     // 两组平行边中，沿较长边投影得到较小的外接矩形。
@@ -196,7 +196,7 @@ struct FixedStretchResizeSpec {
                     int mw = int(std::ceil(x2) - std::floor(x1)), mh = int(std::ceil(y2) - std::floor(y1));
                     bool synthesized = x == std::floor(x) && y == std::floor(y) && w == std::floor(w) && h == std::floor(h) &&
                         x >= 0 && y >= 0 && x + w <= o.mask.cols && y + h <= o.mask.rows;
-                    if (o.mask.type() != CV_8UC1 || x < -eps || y < -eps || x + w > Target.width + eps ||
+                    if (w <= 0 || h <= 0 || x2 <= x1 || y2 <= y1 || o.mask.type() != CV_8UC1 || x < -eps || y < -eps || x + w > Target.width + eps ||
                         y + h > Target.height + eps || mw <= 0 || mh <= 0 ||
                         int64_t(mw) * mh > 16777216 || int64_t(o.mask.cols) * o.mask.rows > 16777216 || synthesized ||
                         (o.mask.size() == Target && (std::abs(x) > eps || std::abs(y) > eps ||

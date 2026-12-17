@@ -179,23 +179,21 @@ namespace DlcvCSharpTest
                 @"{'model_info':{'task_type':'语义分割','input_shapes':{'input':{'min_shape':[1,3,4,4],'max_shape':[3,3,4,4]}},'pipeline':[{'type':'Resize','size':[4,4],'keep_ratio':false}]}}" })
                 Check(!FixedStretchResizeSpec.Parse(JObject.Parse(raw)).IsValid, raw);
             var snapSpec = FixedStretchResizeSpec.Parse(JObject.Parse(@"{'input_shapes':{'min_shape':[1,3,640,640],'max_shape':[8,3,640,640]},'pipeline':[{'type':'Resize','size':[640,640],'keep_ratio':false}]}"));
-            using (var m50 = new Mat(1, 50, MatType.CV_8UC1, Scalar.All(255)))
-            using (var big = new Mat(4096, 4097, MatType.CV_8UC1, Scalar.All(0)))
-            using (var syn = new Mat(1, 2, MatType.CV_8UC1, Scalar.All(255)))
-            using (var fullSyn = new Mat(4, 4, MatType.CV_8UC1, Scalar.All(255)))
+            using (var m50 = new Mat(1, 50, MatType.CV_8UC1, Scalar.All(255))) using (var big = new Mat(4096, 4097, MatType.CV_8UC1, Scalar.All(0)))
+            using (var syn = new Mat(1, 2, MatType.CV_8UC1, Scalar.All(255))) using (var fullSyn = new Mat(4, 4, MatType.CV_8UC1, Scalar.All(255)))
             {
                 var s50 = Sample(new Utils.CSharpObjectResult(0, "", 1, 50, new List<double> { 0, 10, 50, 1 }, true, m50, true));
                 Check(snapSpec.TryRestoreSample(s50, new Size(704, 640)) && m50.Size() == new Size(55, 1) && s50.Results[0].Area == 55 && s50.Results[0].Bbox[2] == 55.0 && Math.Ceiling(s50.Results[0].Bbox[0] + s50.Results[0].Bbox[2]) == 55, "snap 55");
                 var oBig = box; oBig.Bbox = new List<double> { 1.25, 1, 2, 1 }; oBig.WithMask = true; oBig.Mask = big;
-                var oSyn = new Utils.CSharpObjectResult(0, "", 1, 2, new List<double> { 0, 0, 2, 1 }, true, syn, true);
-                var oFull = new Utils.CSharpObjectResult(0, "", 1, 16, new List<double> { 0, 0, 4, 4 }, true, fullSyn, true);
-                Check(!spec.TryRestoreSample(Sample(oBig), wide) && !spec.TryRestoreSample(Sample(oSyn), wide) && !spec.TryRestoreSample(Sample(oFull), wide), "src16m/syn");
+                Check(!spec.TryRestoreSample(Sample(oBig), wide) && !spec.TryRestoreSample(Sample(new Utils.CSharpObjectResult(0, "", 1, 1, new List<double> { 1.25, 1, 0, 1 }, true, syn, true)), wide) &&
+                      !spec.TryRestoreSample(Sample(new Utils.CSharpObjectResult(0, "", 1, 2, new List<double> { 0, 0, 2, 1 }, true, syn, true)), wide) && !spec.TryRestoreSample(Sample(new Utils.CSharpObjectResult(0, "", 1, 16, new List<double> { 0, 0, 4, 4 }, true, fullSyn, true)), wide), "src16m/syn");
             }
             var badNan = box; badNan.Bbox = new List<double> { double.NaN, 1, 2, 1 };
             var badAng = box; badAng.WithAngle = false; badAng.Angle = 0.5f;
+            var badRot5 = box; badRot5.WithAngle = true; badRot5.Angle = 0; badRot5.Bbox = new List<double> { 2, 2, 2, 1, 0.785398 };
             var deg = box; deg.WithAngle = true; deg.Angle = 0; deg.Bbox = new List<double> { 1, 1, 0, 0 }; var degS = Sample(deg);
             var n90 = box; n90.WithAngle = true; n90.Angle = (float)(Math.PI / 2); var m90 = n90; m90.Angle = (float)(-Math.PI / 2);
-            Check(!real.TryRestoreSample(Sample(n90), wide) && !spec.TryRestoreSample(Sample(badNan), wide) && !spec.TryRestoreSample(Sample(badAng), wide) && rotSpec.TryRestoreSample(degS, wide) && degS.Results[0].Bbox[2] == 0 && degS.Results[0].Bbox[3] == 0, "guards");
+            Check(!real.TryRestoreSample(Sample(n90), wide) && !rotSpec.TryRestoreSample(Sample(badRot5), wide) && !spec.TryRestoreSample(Sample(badNan), wide) && !spec.TryRestoreSample(Sample(badAng), wide) && rotSpec.TryRestoreSample(degS, wide) && degS.Results[0].Bbox[2] == 0 && degS.Results[0].Bbox[3] == 0, "guards");
             foreach (var sz in new[] { wide, new Size(8, 8) }) foreach (var obj in new[] { n90, m90 })
             { var sr = Sample(obj); Check(rotSpec.TryRestoreSample(sr, sz) && sr.Results[0].Angle >= -Math.PI / 2 && sr.Results[0].Angle < Math.PI / 2 && sr.Results[0].Bbox[4] == sr.Results[0].Angle, "f32 pi/2"); }
             foreach (string raw in new[] { "{'results':[{'bbox':[1,1,2,1],'with_angle':false,'angle':0.5}]}", "{'results':[{'bbox':[1,1,2,1],'with_bbox':false}]}", "{'polygon':[[0,0]],'results':[{'bbox':[1,1,2,1]}]}", "{'results':[{'bbox':[],'with_mask':true}]}", "{'extra_info':{'poly':[]},'results':[]}" })

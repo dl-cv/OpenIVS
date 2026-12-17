@@ -190,7 +190,7 @@ namespace DlcvModules
 				double area = o.Area * sx * sy;
 				if (o.WithAngle)
 				{
-					if (!AllowRotated || angle <= -99 || mask) return false;
+					if (!AllowRotated || angle <= -99 || mask || (b.Count >= 5 && Math.Abs(b[4] - angle) > 1e-4)) return false;
 					double nw = Math.Abs(w) * sx, nh = Math.Abs(h) * sy;
 					if ((long)original.Width * Target.Height != (long)original.Height * Target.Width)
 					{
@@ -221,7 +221,7 @@ namespace DlcvModules
 						int mw = (int)Math.Ceiling(x2) - (int)Math.Floor(x1), mh = (int)Math.Ceiling(y2) - (int)Math.Floor(y1);
 						bool synthesized = x == Math.Floor(x) && y == Math.Floor(y) && w == Math.Floor(w) && h == Math.Floor(h) &&
 							x >= 0 && y >= 0 && x + w <= o.Mask.Width && y + h <= o.Mask.Height;
-						if (o.Mask.Type() != MatType.CV_8UC1 || x < -eps || y < -eps || x + w > Target.Width + eps ||
+						if (w <= 0 || h <= 0 || x2 <= x1 || y2 <= y1 || o.Mask.Type() != MatType.CV_8UC1 || x < -eps || y < -eps || x + w > Target.Width + eps ||
 							y + h > Target.Height + eps || mw <= 0 || mh <= 0 ||
 							(long)mw * mh > 16777216 || (long)o.Mask.Width * o.Mask.Height > 16777216 || synthesized ||
 							o.Mask.Size() == Target && (Math.Abs(x) > eps || Math.Abs(y) > eps ||

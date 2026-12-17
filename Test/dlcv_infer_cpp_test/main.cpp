@@ -7216,14 +7216,15 @@ static int RunFixedStretchSelfTest() {
     SampleResult s50({ObjectResult(0, "", 1, 50, {0,10,50,1}, true, cv::Mat(1,50,CV_8U,cv::Scalar(255)), true)});
     check(snapSpec.TryRestoreSample(s50, {704,640}) && s50.results[0].mask.size() == cv::Size(55,1) && s50.results[0].area == 55 && s50.results[0].bbox[2] == 55.0 && std::ceil(s50.results[0].bbox[0] + s50.results[0].bbox[2]) == 55, "snap 55");
     auto oBig = box; oBig.bbox = {1.25,1,2,1}; oBig.withMask = true; oBig.mask = cv::Mat(4096, 4097, CV_8U, cv::Scalar(0));
-    auto oSyn = ObjectResult(0, "", 1, 2, {0,0,2,1}, true, cv::Mat(1,2,CV_8U,cv::Scalar(255)), true);
-    auto oFull = ObjectResult(0, "", 1, 16, {0,0,4,4}, true, cv::Mat(4,4,CV_8U,cv::Scalar(255)), true);
     auto badNan = box; badNan.bbox[0] = std::numeric_limits<double>::quiet_NaN();
     auto badAng = box; badAng.withAngle = false; badAng.angle = 0.5f;
-    SampleResult sPoly({box}, json{{"poly", json::array()}});
+    auto badRot5 = box; badRot5.withAngle = true; badRot5.angle = 0; badRot5.bbox = {2,2,2,1,0.785398}; SampleResult sRot5({badRot5}), sPoly({box}, json{{"poly", json::array()}});
     auto deg = box; deg.withAngle = true; deg.angle = 0; deg.bbox = {1,1,0,0}; SampleResult sDeg({deg});
     auto n90 = box; n90.withAngle = true; n90.angle = float(CV_PI / 2); auto m90 = n90; m90.angle = float(-CV_PI / 2); SampleResult rBlk({n90});
-    check(fallback(oBig) && fallback(oSyn) && fallback(oFull) && fallback(badNan) && fallback(badAng) && !spec.TryRestoreSample(sPoly, wide) && !real.TryRestoreSample(rBlk, wide) && rotSpec.TryRestoreSample(sDeg, wide) && sDeg.results[0].bbox[2] == 0 && sDeg.results[0].bbox[3] == 0, "guards");
+    check(fallback(oBig) && fallback(ObjectResult(0, "", 1, 1, {1.25,1,0,1}, true, cv::Mat(1,1,CV_8U,cv::Scalar(255)), true)) &&
+          fallback(ObjectResult(0, "", 1, 2, {0,0,2,1}, true, cv::Mat(1,2,CV_8U,cv::Scalar(255)), true)) &&
+          fallback(ObjectResult(0, "", 1, 16, {0,0,4,4}, true, cv::Mat(4,4,CV_8U,cv::Scalar(255)), true)) &&
+          fallback(badNan) && fallback(badAng) && !spec.TryRestoreSample(sPoly, wide) && !real.TryRestoreSample(rBlk, wide) && !rotSpec.TryRestoreSample(sRot5, wide) && rotSpec.TryRestoreSample(sDeg, wide) && sDeg.results[0].bbox[2] == 0 && sDeg.results[0].bbox[3] == 0, "guards");
     for (cv::Size sz : {wide, cv::Size(8,8)}) for (const auto& obj : {n90, m90}) { SampleResult sr({obj}); check(rotSpec.TryRestoreSample(sr, sz) && sr.results[0].angle >= -CV_PI/2 && sr.results[0].angle < CV_PI/2 && sr.results[0].bbox[4] == sr.results[0].angle, "f32 pi/2"); }
     std::cout << "fixed-stretch passed" << std::endl;
     return 0;
