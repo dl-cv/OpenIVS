@@ -26,23 +26,33 @@ namespace dlcv_infer {
 namespace flow {
 
 static std::string GenerateUuidString() {
-    static std::random_device rd;
-    static std::mt19937 gen(rd());
-    static std::uniform_int_distribution<> dis(0, 15);
-    static std::uniform_int_distribution<> dis2(8, 11);
-    std::stringstream ss;
-    ss << std::hex;
-    for (int i = 0; i < 8; i++) ss << dis(gen);
-    ss << "-";
-    for (int i = 0; i < 4; i++) ss << dis(gen);
-    ss << "-4";
-    for (int i = 0; i < 3; i++) ss << dis(gen);
-    ss << "-";
-    ss << dis2(gen);
-    for (int i = 0; i < 3; i++) ss << dis(gen);
-    ss << "-";
-    for (int i = 0; i < 12; i++) ss << dis(gen);
-    return ss.str();
+    static constexpr char kHex[] = "0123456789abcdef";
+    thread_local std::mt19937_64 t_gen([]() {
+        std::random_device rd;
+        return (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    }());
+    uint64_t r0 = t_gen();
+    uint64_t r1 = t_gen();
+    r0 = (r0 & 0xffffffffffff0fffULL) | 0x0000000000004000ULL; // version 4
+    r1 = (r1 & 0x3fffffffffffffffULL) | 0x8000000000000000ULL; // variant 10
+
+    char buf[36];
+    int pos = 0;
+    auto writeNibbles = [&](uint64_t val, int count) {
+        for (int i = count - 1; i >= 0; --i) {
+            buf[pos++] = kHex[(val >> (i * 4)) & 0xF];
+        }
+    };
+    writeNibbles(r0 >> 32, 8);
+    buf[pos++] = '-';
+    writeNibbles(r0 >> 16, 4);
+    buf[pos++] = '-';
+    writeNibbles(r0, 4);
+    buf[pos++] = '-';
+    writeNibbles(r1 >> 48, 4);
+    buf[pos++] = '-';
+    writeNibbles(r1, 12);
+    return std::string(buf, sizeof(buf));
 }
 
 /// features/image_generation
@@ -102,9 +112,18 @@ public:
 
         const PackedFlowChannel packed = PackItems(imagesIn, resultsIn, false);
 
+        size_t estimatedCrops = 0;
+        for (const auto& item : packed.Items) {
+            if (item.HasImage && item.HasLocalEntry && item.Results.is_array()) {
+                estimatedCrops += item.Results.size();
+            }
+        }
         std::vector<ModuleImage> imagesOut;
+        imagesOut.reserve(estimatedCrops);
         Json resultsOut = Json::array();
+        resultsOut.get_ref<Json::array_t&>().reserve(estimatedCrops);
         int outIndex = 0;
+        static const Json kOriginatingExtra = Json::object({{"originating_module", "pre_process/image_generation"}});
 
         for (const auto& item : packed.Items) {
             if (!item.HasImage || !item.HasLocalEntry) continue;
@@ -298,9 +317,8 @@ public:
                 outDet["with_angle"] = rebuiltWithAngle;
                 outDet["angle"] = rebuiltWithAngle ? rebuiltAngle : -100.0;
 
-                const Json extra = Json::object({{"originating_module", "pre_process/image_generation"}});
                 resultsOut.push_back(MakeLocalResult(
-                    outIndex, &imagesOut.back(), Json::array({ std::move(outDet) }), nullptr, parentWrap.OriginalIndex, &extra));
+                    outIndex, &imagesOut.back(), Json::array({ std::move(outDet) }), nullptr, parentWrap.OriginalIndex, &kOriginatingExtra));
                 outIndex += 1;
             }
         }

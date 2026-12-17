@@ -54,10 +54,98 @@ private:
 public:
 
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
-        const std::vector<ModuleImage>& images = imageList;
-        const Json results = resultList.is_array() ? resultList : Json::array();
+        const Json emptyResults = Json::array();
+        const Json& inResults = resultList.is_array() ? resultList : emptyResults;
+        return ProcessCore(imageList, inResults, nullptr);
+    }
 
-        std::string metric = NormalizeMetric(ReadString("metric", "iou"));
+    ModuleIO ProcessOwned(const std::vector<ModuleImage>& imageList, Json&& resultList) override {
+        const Json emptyResults = Json::array();
+        const bool hasOwned = resultList.is_array();
+        const Json& inResults = hasOwned ? resultList : emptyResults;
+        return ProcessCore(imageList, inResults, hasOwned ? &resultList : nullptr);
+    }
+
+private:
+    struct CachedEntryTransform {
+        bool Active = false;
+        bool HasRotOrShear = false;
+        std::array<double, 6> CurrentToOriginal = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
+    };
+
+    static std::string FastCategoryPart(const Json& det, const char* key) {
+        if (!det.is_object()) return "null";
+        const auto it = det.find(key);
+        if (it == det.end() || it->is_null()) return "null";
+        if (it->is_number_integer()) return std::to_string(it->get<std::int64_t>());
+        if (it->is_string()) {
+            const std::string& s = it->get_ref<const std::string&>();
+            return std::to_string(s.size()) + ":" + s;
+        }
+        return SerializeTokenCompact(*it);
+    }
+
+    static CachedEntryTransform BuildEntryTransform(const Json* transform) {
+        CachedEntryTransform cache;
+        if (transform == nullptr || transform->is_null() || IsIdentityTransform(*transform)) {
+            return cache;
+        }
+        if (!TryBuildCurrentToOriginal(*transform, cache.CurrentToOriginal)) {
+            return cache;
+        }
+        cache.Active = true;
+        cache.HasRotOrShear = std::abs(cache.CurrentToOriginal[1]) > 1e-6 ||
+                              std::abs(cache.CurrentToOriginal[3]) > 1e-6;
+        return cache;
+    }
+
+    static BoxGeometry TransformGeometryWithCache(const BoxGeometry& geom, const CachedEntryTransform& tf) {
+        if (!tf.Active) return geom;
+        const auto& t = tf.CurrentToOriginal;
+        if (geom.IsRotated || tf.HasRotOrShear) {
+            const std::vector<cv::Point2f> srcPoly = !geom.Polygon.empty() ? geom.Polygon : XyxyToPolygon(geom.Xyxy);
+            std::vector<cv::Point2f> dstPoly(4);
+            for (size_t i = 0; i < 4; ++i) {
+                const double gx = t[0] * srcPoly[i].x + t[1] * srcPoly[i].y + t[2];
+                const double gy = t[3] * srcPoly[i].x + t[4] * srcPoly[i].y + t[5];
+                dstPoly[i] = cv::Point2f(static_cast<float>(gx), static_cast<float>(gy));
+            }
+            EnsureClockwise(dstPoly);
+            const double area = cv::contourArea(dstPoly);
+            if (area <= 0.0 || !std::isfinite(area)) return geom;
+            BoxGeometry out;
+            out.IsRotated = true;
+            out.Polygon = std::move(dstPoly);
+            out.Aabb = PolygonAabb(out.Polygon);
+            out.Area = area;
+            return out;
+        }
+
+        const double gx0 = t[0] * geom.Xyxy[0] + t[1] * geom.Xyxy[1] + t[2];
+        const double gy0 = t[3] * geom.Xyxy[0] + t[4] * geom.Xyxy[1] + t[5];
+        const double gx1 = t[0] * geom.Xyxy[2] + t[1] * geom.Xyxy[1] + t[2];
+        const double gy1 = t[3] * geom.Xyxy[2] + t[4] * geom.Xyxy[1] + t[5];
+        const double gx2 = t[0] * geom.Xyxy[2] + t[1] * geom.Xyxy[3] + t[2];
+        const double gy2 = t[3] * geom.Xyxy[2] + t[4] * geom.Xyxy[3] + t[5];
+        const double gx3 = t[0] * geom.Xyxy[0] + t[1] * geom.Xyxy[3] + t[2];
+        const double gy3 = t[3] * geom.Xyxy[0] + t[4] * geom.Xyxy[3] + t[5];
+        BoxGeometry out;
+        out.IsRotated = false;
+        out.Xyxy = {
+            std::min(std::min(gx0, gx1), std::min(gx2, gx3)),
+            std::min(std::min(gy0, gy1), std::min(gy2, gy3)),
+            std::max(std::max(gx0, gx1), std::max(gx2, gx3)),
+            std::max(std::max(gy0, gy1), std::max(gy2, gy3))
+        };
+        out.Aabb = out.Xyxy;
+        out.Area = BBoxArea(out.Xyxy);
+        return out;
+    }
+
+    ModuleIO ProcessCore(const std::vector<ModuleImage>& imageList, const Json& results, Json* ownedResults) {
+        const std::vector<ModuleImage>& images = imageList;
+
+        const std::string metric = NormalizeMetric(ReadString("metric", "iou"));
         const double threshold = Clamp01(ReadDouble("iou_threshold", 0.2));
         const std::string keepStrategy = NormalizeKeepStrategy(ReadString("keep_strategy", "large_area"));
         const bool perCategory = ReadBool("per_category", true);
@@ -74,7 +162,7 @@ public:
             if (uniqueGroups.size() == 1) singleImageGroup = uniqueGroups.front();
         }
 
-        std::unordered_map<int, std::vector<bool>> keepFlags;
+        std::vector<std::vector<uint8_t>> keepFlags(results.size());
         std::unordered_map<std::string, std::vector<Candidate>> grouped;
 
         for (int entryIdx = 0; entryIdx < static_cast<int>(results.size()); entryIdx++) {
@@ -84,14 +172,15 @@ public:
             if (!entry.contains("sample_results") || !entry.at("sample_results").is_array()) continue;
 
             const Json& dets = entry.at("sample_results");
-            keepFlags[entryIdx] = std::vector<bool>(dets.size(), true);
+            keepFlags[static_cast<size_t>(entryIdx)].assign(dets.size(), 1);
 
             const int idx = entry.contains("index") ? SafeIntFromJson(entry.at("index"), -1) : -1;
             const int originIdx = entry.contains("origin_index") ? SafeIntFromJson(entry.at("origin_index"), idx) : idx;
-            const std::string transformSig = TransformGroupKey(entry.contains("transform") ? &entry.at("transform") : nullptr);
+            const Json* transformPtr = entry.contains("transform") ? &entry.at("transform") : nullptr;
             const std::string entryGroupKey = crossModel
                 ? BuildCrossModelGroupKey(entry, imageGroups, singleImageGroup)
-                : BuildStrictGroupKey(idx, originIdx, transformSig);
+                : BuildStrictGroupKey(idx, originIdx, TransformGroupKey(transformPtr));
+            const CachedEntryTransform entryTf = crossModel ? BuildEntryTransform(transformPtr) : CachedEntryTransform();
 
             for (int detIdx = 0; detIdx < static_cast<int>(dets.size()); detIdx++) {
                 const Json& det = dets.at(static_cast<size_t>(detIdx));
@@ -99,8 +188,8 @@ public:
 
                 BoxGeometry geom;
                 if (!TryExtractBoxGeometry(det, geom)) continue;
-                if (crossModel) {
-                    geom = TransformGeometryToGlobal(geom, entry.contains("transform") ? &entry.at("transform") : nullptr);
+                if (crossModel && entryTf.Active) {
+                    geom = TransformGeometryWithCache(geom, entryTf);
                 }
 
                 const double area = geom.Area;
@@ -108,9 +197,7 @@ public:
 
                 std::string groupKey;
                 if (perCategory) {
-                    const std::string catId = det.contains("category_id") ? SerializeTokenCompact(det.at("category_id")) : "null";
-                    const std::string catName = det.contains("category_name") ? SerializeTokenCompact(det.at("category_name")) : "null";
-                    groupKey = entryGroupKey + "|" + catId + "|" + catName;
+                    groupKey = entryGroupKey + "|" + FastCategoryPart(det, "category_id") + "|" + FastCategoryPart(det, "category_name");
                 } else {
                     groupKey = entryGroupKey + "|__all__";
                 }
@@ -122,6 +209,21 @@ public:
                 });
             }
         }
+
+        struct GridCellKey {
+            std::int64_t X = 0;
+            std::int64_t Y = 0;
+            bool operator==(const GridCellKey& other) const noexcept {
+                return X == other.X && Y == other.Y;
+            }
+        };
+        struct GridCellKeyHash {
+            size_t operator()(const GridCellKey& k) const noexcept {
+                std::uint64_t h = static_cast<std::uint64_t>(k.X) * 0x9e3779b97f4a7c15ULL;
+                h ^= static_cast<std::uint64_t>(k.Y) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                return static_cast<size_t>(h);
+            }
+        };
 
         int removedCount = 0;
         for (auto& kv : grouped) {
@@ -140,75 +242,185 @@ public:
             });
 
             std::vector<Candidate> keptItems;
-            for (const auto& item : items) {
+            keptItems.reserve(items.size());
+
+            const bool useGrid = items.size() >= 64;
+            double cellW = 64.0;
+            double cellH = 64.0;
+            if (useGrid) {
+                double sumW = 0.0;
+                double sumH = 0.0;
+                for (const auto& item : items) {
+                    sumW += std::max(1.0, item.Aabb[2] - item.Aabb[0]);
+                    sumH += std::max(1.0, item.Aabb[3] - item.Aabb[1]);
+                }
+                cellW = std::max(16.0, std::min(4096.0, sumW / static_cast<double>(items.size())));
+                cellH = std::max(16.0, std::min(4096.0, sumH / static_cast<double>(items.size())));
+            }
+
+            std::unordered_map<GridCellKey, std::vector<size_t>, GridCellKeyHash> grid;
+            std::vector<size_t> overflowKept;
+            std::vector<int> visitStamp(useGrid ? items.size() : 0, 0);
+            int curStamp = 0;
+
+            auto tryComputeCellBounds = [&](const std::array<double, 4>& aabb,
+                                            std::int64_t& gx0, std::int64_t& gy0,
+                                            std::int64_t& gx1, std::int64_t& gy1) -> bool {
+                constexpr double kMaxCoord = 1e12;
+                if (!std::isfinite(aabb[0]) || !std::isfinite(aabb[1]) ||
+                    !std::isfinite(aabb[2]) || !std::isfinite(aabb[3]) ||
+                    std::abs(aabb[0]) > kMaxCoord || std::abs(aabb[1]) > kMaxCoord ||
+                    std::abs(aabb[2]) > kMaxCoord || std::abs(aabb[3]) > kMaxCoord) {
+                    return false;
+                }
+                gx0 = static_cast<std::int64_t>(std::floor(aabb[0] / cellW));
+                gy0 = static_cast<std::int64_t>(std::floor(aabb[1] / cellH));
+                gx1 = static_cast<std::int64_t>(std::floor(aabb[2] / cellW));
+                gy1 = static_cast<std::int64_t>(std::floor(aabb[3] / cellH));
+                if (gx1 < gx0 || gy1 < gy0) return false;
+                const std::int64_t spanX = gx1 - gx0 + 1;
+                const std::int64_t spanY = gy1 - gy0 + 1;
+                return spanX <= 64 && spanY <= 64 && (spanX * spanY) <= 64;
+            };
+
+            for (auto& item : items) {
                 bool shouldDrop = false;
-                for (const auto& kept : keptItems) {
-                    if (IsCandidateOverlapExceeded(item, kept, threshold, metric)) {
-                        shouldDrop = true;
-                        break;
+                if (!useGrid) {
+                    for (const auto& kept : keptItems) {
+                        if (IsCandidateOverlapExceeded(item, kept, threshold, metric)) {
+                            shouldDrop = true;
+                            break;
+                        }
+                    }
+                } else {
+                    std::int64_t gx0 = 0, gy0 = 0, gx1 = 0, gy1 = 0;
+                    if (!tryComputeCellBounds(item.Aabb, gx0, gy0, gx1, gy1)) {
+                        for (const auto& kept : keptItems) {
+                            if (IsCandidateOverlapExceeded(item, kept, threshold, metric)) {
+                                shouldDrop = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        for (size_t keptIdx : overflowKept) {
+                            if (IsCandidateOverlapExceeded(item, keptItems[keptIdx], threshold, metric)) {
+                                shouldDrop = true;
+                                break;
+                            }
+                        }
+                        if (!shouldDrop) {
+                            ++curStamp;
+                            for (std::int64_t gy = gy0; gy <= gy1 && !shouldDrop; ++gy) {
+                                for (std::int64_t gx = gx0; gx <= gx1 && !shouldDrop; ++gx) {
+                                    const auto itCell = grid.find(GridCellKey{ gx, gy });
+                                    if (itCell == grid.end()) continue;
+                                    for (size_t keptIdx : itCell->second) {
+                                        if (visitStamp[keptIdx] == curStamp) continue;
+                                        visitStamp[keptIdx] = curStamp;
+                                        if (IsCandidateOverlapExceeded(item, keptItems[keptIdx], threshold, metric)) {
+                                            shouldDrop = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
                 if (shouldDrop) {
-                    auto it = keepFlags.find(item.EntryIndex);
-                    if (it != keepFlags.end()) {
-                        std::vector<bool>& flags = it->second;
-                        if (item.DetIndex >= 0 && item.DetIndex < static_cast<int>(flags.size())) {
-                            flags[static_cast<size_t>(item.DetIndex)] = false;
+                    if (item.EntryIndex >= 0 && static_cast<size_t>(item.EntryIndex) < keepFlags.size()) {
+                        auto& flags = keepFlags[static_cast<size_t>(item.EntryIndex)];
+                        if (item.DetIndex >= 0 && static_cast<size_t>(item.DetIndex) < flags.size()) {
+                            flags[static_cast<size_t>(item.DetIndex)] = 0;
                         }
                     }
                     removedCount++;
                     continue;
                 }
 
-                keptItems.push_back(item);
+                const size_t newKeptIdx = keptItems.size();
+                keptItems.push_back(std::move(item));
+                if (useGrid) {
+                    std::int64_t gx0 = 0, gy0 = 0, gx1 = 0, gy1 = 0;
+                    if (!tryComputeCellBounds(keptItems[newKeptIdx].Aabb, gx0, gy0, gx1, gy1)) {
+                        overflowKept.push_back(newKeptIdx);
+                    } else {
+                        for (std::int64_t gy = gy0; gy <= gy1; ++gy) {
+                            for (std::int64_t gx = gx0; gx <= gx1; ++gx) {
+                                grid[GridCellKey{ gx, gy }].push_back(newKeptIdx);
+                            }
+                        }
+                    }
+                }
             }
         }
 
         int keptCount = 0;
         Json outResults = Json::array();
+        auto& outArr = outResults.get_ref<Json::array_t&>();
+        outArr.reserve(results.size());
+        Json::array_t* mutableEntries = (ownedResults != nullptr && ownedResults->is_array())
+            ? &ownedResults->get_ref<Json::array_t&>() : nullptr;
+
         for (int entryIdx = 0; entryIdx < static_cast<int>(results.size()); entryIdx++) {
-            const Json& token = results.at(static_cast<size_t>(entryIdx));
+            const size_t eIdx = static_cast<size_t>(entryIdx);
+            const Json& token = results.at(eIdx);
             if (!token.is_object() || token.value("type", "") != "local") {
-                outResults.push_back(token);
+                outArr.push_back(mutableEntries ? std::move((*mutableEntries)[eIdx]) : token);
                 continue;
             }
 
             if (!token.contains("sample_results") || !token.at("sample_results").is_array()) {
-                outResults.push_back(token);
+                outArr.push_back(mutableEntries ? std::move((*mutableEntries)[eIdx]) : token);
                 continue;
             }
 
             const Json& dets = token.at("sample_results");
-            auto it = keepFlags.find(entryIdx);
-            if (it == keepFlags.end()) {
+            const std::vector<uint8_t>& flags = keepFlags[eIdx];
+            if (flags.empty() && !dets.empty()) {
                 keptCount += static_cast<int>(dets.size());
-                outResults.push_back(token);
+                outArr.push_back(mutableEntries ? std::move((*mutableEntries)[eIdx]) : token);
                 continue;
             }
 
-            const std::vector<bool>& flags = it->second;
             Json newDets = Json::array();
-            for (int detIdx = 0; detIdx < static_cast<int>(dets.size()); detIdx++) {
-                if (detIdx < static_cast<int>(flags.size()) && flags[static_cast<size_t>(detIdx)]) {
-                    newDets.push_back(dets.at(static_cast<size_t>(detIdx)));
+            auto& newDetArr = newDets.get_ref<Json::array_t&>();
+            newDetArr.reserve(dets.size());
+            if (mutableEntries != nullptr) {
+                auto& mutableDets = (*mutableEntries)[eIdx]["sample_results"].get_ref<Json::array_t&>();
+                for (size_t detIdx = 0; detIdx < mutableDets.size(); detIdx++) {
+                    if (detIdx < flags.size() && flags[detIdx] != 0) {
+                        newDetArr.push_back(std::move(mutableDets[detIdx]));
+                    }
+                }
+            } else {
+                for (size_t detIdx = 0; detIdx < dets.size(); detIdx++) {
+                    if (detIdx < flags.size() && flags[detIdx] != 0) {
+                        newDetArr.push_back(dets.at(detIdx));
+                    }
                 }
             }
-            keptCount += static_cast<int>(newDets.size());
+            keptCount += static_cast<int>(newDetArr.size());
 
-            if (newDets.size() == dets.size()) {
-                outResults.push_back(token);
+            if (newDetArr.size() == dets.size() && mutableEntries != nullptr) {
+                (*mutableEntries)[eIdx]["sample_results"] = std::move(newDets);
+                outArr.push_back(std::move((*mutableEntries)[eIdx]));
+                continue;
+            }
+            if (newDetArr.size() == dets.size()) {
+                outArr.push_back(token);
                 continue;
             }
 
-            Json newEntry = token;
-            newEntry["sample_results"] = newDets;
-            outResults.push_back(newEntry);
+            Json newEntry = mutableEntries ? std::move((*mutableEntries)[eIdx]) : token;
+            newEntry["sample_results"] = std::move(newDets);
+            outArr.push_back(std::move(newEntry));
         }
 
         this->ScalarOutputsByName["kept_count"] = keptCount;
         this->ScalarOutputsByName["removed_count"] = removedCount;
-        return ModuleIO(images, outResults, Json::array());
+        return ModuleIO(images, std::move(outResults), Json::array());
     }
 
 private:

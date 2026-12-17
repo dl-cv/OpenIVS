@@ -13,6 +13,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -46,7 +47,6 @@ private:
         const std::vector<ModuleImage>& images = imageList;
         if (!outResults.is_array()) outResults = Json::array();
         auto& outEntries = outResults.get_ref<Json::array_t&>();
-        std::unordered_map<const Json*, cv::RotatedRect> rectCache;
 
         auto NormalizeAngleLe90Rad = [](double aRad) -> double {
             double x = aRad;
@@ -56,22 +56,35 @@ private:
             return x;
         };
 
-        for (auto& entryToken : outEntries) {
-            if (!entryToken.is_object() || entryToken.value("type", "") != "local") {
+        struct WorkItem final {
+            size_t EntrySlot = 0;
+            Json* DetPtr = nullptr;
+            float OffsetX = 0.0f;
+            float OffsetY = 0.0f;
+            const Json* MaskInfoPtr = nullptr;
+            bool Valid = false;
+            cv::RotatedRect Rect;
+        };
+
+        std::vector<WorkItem> workItems;
+        std::vector<size_t> maskComputeIndices;
+        std::vector<bool> entryHasSamples(outEntries.size(), false);
+        workItems.reserve(outEntries.size() * 2);
+
+        for (size_t entryIdx = 0; entryIdx < outEntries.size(); ++entryIdx) {
+            Json& entry = outEntries[entryIdx];
+            if (!entry.is_object() || entry.value("type", "") != "local") {
                 continue;
             }
-            Json& entry = entryToken;
             if (!entry.contains("sample_results") || !entry.at("sample_results").is_array()) {
                 continue;
             }
-            Json newDets = Json::array();
-            auto& newDetArr = newDets.get_ref<Json::array_t&>();
+            entryHasSamples[entryIdx] = true;
             auto& srcDetArr = entry["sample_results"].get_ref<Json::array_t&>();
-            newDetArr.reserve(srcDetArr.size());
             for (auto& dToken : srcDetArr) {
                 if (!dToken.is_object()) continue;
-
                 Json& d = dToken;
+
                 const bool hasPrecomputedRect = d.contains("mask_min_area_rect")
                     && d.at("mask_min_area_rect").is_array()
                     && d.at("mask_min_area_rect").size() >= 5;
@@ -80,14 +93,21 @@ private:
                 }
                 if (!d.contains("bbox") || !d.at("bbox").is_array() || d.at("bbox").size() < 4) continue;
                 const Json& bbox = d.at("bbox");
-                const float offsetX = static_cast<float>(bbox.at(0).get<double>());
-                const float offsetY = static_cast<float>(bbox.at(1).get<double>());
 
-                cv::RotatedRect rr;
+                WorkItem item;
+                item.EntrySlot = entryIdx;
+                item.DetPtr = &d;
+                try {
+                    item.OffsetX = static_cast<float>(bbox.at(0).get<double>());
+                    item.OffsetY = static_cast<float>(bbox.at(1).get<double>());
+                } catch (...) {
+                    continue;
+                }
+
                 if (hasPrecomputedRect) {
                     try {
                         const Json& maskRect = d.at("mask_min_area_rect");
-                        rr = cv::RotatedRect(
+                        item.Rect = cv::RotatedRect(
                             cv::Point2f(
                                 static_cast<float>(maskRect.at(0).get<double>()),
                                 static_cast<float>(maskRect.at(1).get<double>())),
@@ -95,41 +115,106 @@ private:
                                 static_cast<float>(std::abs(maskRect.at(2).get<double>())),
                                 static_cast<float>(std::abs(maskRect.at(3).get<double>()))),
                             static_cast<float>(maskRect.at(4).get<double>()));
+                        item.Valid = true;
                     } catch (...) {
                         continue;
                     }
                 } else {
-                    const Json& maskInfo = d.at("mask_rle");
-                    const Json* maskKey = &maskInfo;
-                    auto it = rectCache.find(maskKey);
-                    if (it != rectCache.end()) {
-                        rr = it->second;
-                    } else {
-                        if (!TryComputeMinAreaRectFromMaskInfo(maskInfo, rr)) continue;
-                        rectCache.emplace(maskKey, rr);
+                    item.MaskInfoPtr = &d.at("mask_rle");
+                    maskComputeIndices.push_back(workItems.size());
+                }
+                workItems.push_back(item);
+            }
+        }
+
+        if (maskComputeIndices.size() >= 16) {
+            const unsigned int hw = std::thread::hardware_concurrency();
+            const size_t maxWorkers = std::min<size_t>(8, hw > 0 ? static_cast<size_t>(hw) : 4);
+            const size_t workerCount = std::min(maxWorkers, std::max<size_t>(1, maskComputeIndices.size() / 4));
+            if (workerCount > 1) {
+                std::vector<std::thread> workers;
+                workers.reserve(workerCount);
+                const size_t total = maskComputeIndices.size();
+                const size_t chunkSize = (total + workerCount - 1) / workerCount;
+                for (size_t w = 0; w < workerCount; ++w) {
+                    const size_t beginIdx = w * chunkSize;
+                    if (beginIdx >= total) break;
+                    const size_t endIdx = std::min(total, beginIdx + chunkSize);
+                    workers.emplace_back([&, beginIdx, endIdx]() {
+                        for (size_t m = beginIdx; m < endIdx; ++m) {
+                            WorkItem& item = workItems[maskComputeIndices[m]];
+                            try {
+                                item.Valid = item.MaskInfoPtr != nullptr &&
+                                    TryComputeMinAreaRectFromMaskInfo(*item.MaskInfoPtr, item.Rect);
+                            } catch (...) {
+                                item.Valid = false;
+                            }
+                        }
+                    });
+                }
+                for (auto& th : workers) {
+                    if (th.joinable()) th.join();
+                }
+            } else {
+                for (size_t idx : maskComputeIndices) {
+                    WorkItem& item = workItems[idx];
+                    try {
+                        item.Valid = item.MaskInfoPtr != nullptr &&
+                            TryComputeMinAreaRectFromMaskInfo(*item.MaskInfoPtr, item.Rect);
+                    } catch (...) {
+                        item.Valid = false;
                     }
                 }
-                rr.center += cv::Point2f(offsetX, offsetY);
-
-                float rw = rr.size.width;
-                float rh = rr.size.height;
-                float angDeg = rr.angle;
-                if (rw < rh) {
-                    std::swap(rw, rh);
-                    angDeg += 90.0f;
-                }
-                double angRad = NormalizeAngleLe90Rad(static_cast<double>(angDeg) * kPi / 180.0);
-
-                d.erase("mask_rle");
-                d.erase("mask");
-                d.erase("mask_min_area_rect");
-                d.erase("mask_area");
-                d["bbox"] = Json::array({ rr.center.x, rr.center.y, rw, rh, angRad });
-                d["with_angle"] = true;
-                d["angle"] = angRad;
-                newDetArr.push_back(std::move(d));
             }
-            entry["sample_results"] = std::move(newDets);
+        } else {
+            for (size_t idx : maskComputeIndices) {
+                WorkItem& item = workItems[idx];
+                try {
+                    item.Valid = item.MaskInfoPtr != nullptr &&
+                        TryComputeMinAreaRectFromMaskInfo(*item.MaskInfoPtr, item.Rect);
+                } catch (...) {
+                    item.Valid = false;
+                }
+            }
+        }
+
+        std::vector<Json> newDetsBySlot(outEntries.size());
+        for (size_t i = 0; i < outEntries.size(); ++i) {
+            if (entryHasSamples[i]) {
+                newDetsBySlot[i] = Json::array();
+            }
+        }
+
+        for (auto& item : workItems) {
+            if (!item.Valid || item.DetPtr == nullptr) continue;
+
+            cv::RotatedRect rr = item.Rect;
+            rr.center += cv::Point2f(item.OffsetX, item.OffsetY);
+
+            float rw = rr.size.width;
+            float rh = rr.size.height;
+            float angDeg = rr.angle;
+            if (rw < rh) {
+                std::swap(rw, rh);
+                angDeg += 90.0f;
+            }
+            const double angRad = NormalizeAngleLe90Rad(static_cast<double>(angDeg) * kPi / 180.0);
+
+            Json& d = *item.DetPtr;
+            d.erase("mask_rle");
+            d.erase("mask");
+            d.erase("mask_min_area_rect");
+            d.erase("mask_area");
+            d["bbox"] = Json::array({ rr.center.x, rr.center.y, rw, rh, angRad });
+            d["with_angle"] = true;
+            d["angle"] = angRad;
+            newDetsBySlot[item.EntrySlot].get_ref<Json::array_t&>().push_back(std::move(d));
+        }
+
+        for (size_t i = 0; i < outEntries.size(); ++i) {
+            if (entryHasSamples[i]) {
+                outEntries[i]["sample_results"] = std::move(newDetsBySlot[i]);
+            }
         }
 
         return ModuleIO(images, std::move(outResults), Json::array());

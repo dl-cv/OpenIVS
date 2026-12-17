@@ -326,87 +326,15 @@ static Json ModelInferParams(const Json& properties) {
     return params;
 }
 
-static Json ConvertToLocalSamples(
-    const dlcv_infer::Result& res,
-    bool includeMask,
-    bool emitMaskRle,
-    bool emitMaskDerivedMeta) {
-    Json list = Json::array();
-    if (res.sampleResults.empty()) return list;
-    const auto& sr = res.sampleResults[0];
-    std::unordered_map<std::string, std::string> categoryNameCache;
-    categoryNameCache.reserve(16);
-    for (const auto& obj : sr.results) {
-        Json o = Json::object();
-        o["category_id"] = obj.categoryId;
-        // dlcv_infer::Model 侧把 categoryName 从 UTF-8 转为 GBK 了；FlowGraph 内统一使用 UTF-8
-        auto itCachedName = categoryNameCache.find(obj.categoryName);
-        if (itCachedName == categoryNameCache.end()) {
-            const std::string utf8Name = dlcv_infer::convertGbkToUtf8(obj.categoryName);
-            itCachedName = categoryNameCache.emplace(obj.categoryName, utf8Name).first;
-        }
-        o["category_name"] = itCachedName->second;
-        o["score"] = obj.score;
-        o["area"] = obj.area;
-        o["bbox"] = obj.bbox;
-        o["with_bbox"] = obj.withBbox;
-        const bool withMask = includeMask && obj.withMask;
-        o["with_mask"] = withMask;
-        o["with_angle"] = obj.withAngle;
-        o["angle"] = obj.withAngle ? obj.angle : -100.0;
-        if (obj.extraInfo.is_object() && !obj.extraInfo.empty()) {
-            o["extra_info"] = obj.extraInfo;
-        }
-
-        if (withMask && !obj.mask.empty()) {
-            if (emitMaskDerivedMeta) {
-                double maskArea = static_cast<double>(obj.area);
-                if (maskArea <= 0.0) {
-                    try {
-                        if (obj.mask.channels() == 1) {
-                            maskArea = static_cast<double>(cv::countNonZero(obj.mask));
-                        } else {
-                            cv::Mat gray;
-                            cv::cvtColor(obj.mask, gray, cv::COLOR_BGR2GRAY);
-                            maskArea = static_cast<double>(cv::countNonZero(gray));
-                        }
-                    } catch (...) {
-                        maskArea = 0.0;
-                    }
-                }
-                o["mask_area"] = maskArea;
-                cv::RotatedRect rr;
-                if (TryComputeMinAreaRect(obj.mask, rr)) {
-                    o["mask_min_area_rect"] = Json::array({
-                        rr.center.x,
-                        rr.center.y,
-                        rr.size.width,
-                        rr.size.height,
-                        rr.angle
-                    });
-                }
-            }
-            if (emitMaskRle) {
-                try {
-                    o["mask_rle"] = MatToMaskInfo(obj.mask);
-                } catch (...) {
-                    // ignore
-                }
-            }
-        }
-        list.push_back(o);
-    }
-    return list;
-}
-
 static Json ConvertSampleResultToLocalSamples(
     const dlcv_infer::SampleResult& sr,
     bool includeMask,
     bool emitMaskRle,
-    bool emitMaskDerivedMeta) {
+    bool emitMaskDerivedMeta,
+    std::unordered_map<std::string, std::string>& categoryNameCache) {
     Json list = Json::array();
-    std::unordered_map<std::string, std::string> categoryNameCache;
-    categoryNameCache.reserve(16);
+    auto& listArr = list.get_ref<Json::array_t&>();
+    listArr.reserve(sr.results.size());
     for (const auto& obj : sr.results) {
         Json o = Json::object();
         o["category_id"] = obj.categoryId;
@@ -465,7 +393,7 @@ static Json ConvertSampleResultToLocalSamples(
                 }
             }
         }
-        list.push_back(o);
+        listArr.push_back(std::move(o));
     }
     return list;
 }
@@ -510,44 +438,93 @@ static int FindMaxBatchSizeRecursively(const Json& token, int current) {
     return std::max(1, best);
 }
 
-static int GetCachedModelBatchLimit(const std::shared_ptr<dlcv_infer::Model>& model) {
-    if (!model) return 1;
-    static std::mutex s_mu;
-    static std::unordered_map<int, int> s_modelLimit;
+static bool FindSupportsVariableSizeBatchRecursively(const Json& token) {
+    try {
+        if (token.is_object()) {
+            const auto it = token.find("supports_variable_size_batch");
+            if (it != token.end() && !it->is_null()) {
+                if (it->is_boolean()) return it->get<bool>();
+                if (it->is_number_integer()) return it->get<int>() != 0;
+                if (it->is_string()) {
+                    const std::string& s = it->get_ref<const std::string&>();
+                    if (s == "true" || s == "True" || s == "TRUE" || s == "1") return true;
+                    if (s == "false" || s == "False" || s == "FALSE" || s == "0") return false;
+                }
+            }
+            for (auto child = token.begin(); child != token.end(); ++child) {
+                if (FindSupportsVariableSizeBatchRecursively(child.value())) {
+                    return true;
+                }
+            }
+        } else if (token.is_array()) {
+            for (const auto& one : token) {
+                if (FindSupportsVariableSizeBatchRecursively(one)) {
+                    return true;
+                }
+            }
+        }
+    } catch (...) {}
+    return false;
+}
 
-    const int modelIndex = model->modelIndex;
-    {
-        std::lock_guard<std::mutex> lk(s_mu);
-        auto it = s_modelLimit.find(modelIndex);
-        if (it != s_modelLimit.end()) return std::max(1, it->second);
-    }
+void BaseModelModule::EnsureModelCapabilitiesLoaded() const {
+    if (_cachedCapabilitiesLoaded) return;
+    const auto model = LoadedModel();
+    if (!model) return;
 
     int limit = 1;
+    bool supportsVarBatch = false;
     try {
         const Json info = model->GetModelInfo();
         limit = FindMaxBatchSizeRecursively(info, 1);
+        supportsVarBatch = FindSupportsVariableSizeBatchRecursively(info);
     } catch (...) {
         limit = 1;
+        supportsVarBatch = false;
     }
-    limit = std::max(1, limit);
-
-    {
-        std::lock_guard<std::mutex> lk(s_mu);
-        s_modelLimit[modelIndex] = limit;
-    }
-    return limit;
+    _cachedModelBatchLimit = std::max(1, limit);
+    _cachedSupportsVariableSizeBatch = supportsVarBatch;
+    _cachedCapabilitiesLoaded = true;
 }
 
 int BaseModelModule::ResolveEffectiveBatchLimit() const {
-    if (_cachedModelBatchLimit <= 0) {
-        const auto model = LoadedModel();
-        if (model) {
-            _cachedModelBatchLimit = GetCachedModelBatchLimit(model);
-        }
-    }
+    EnsureModelCapabilitiesLoaded();
     const int modelLimit = std::max(1, _cachedModelBatchLimit);
     if (_configuredBatchSize <= 0) return modelLimit;
     return std::max(1, std::min(modelLimit, _configuredBatchSize));
+}
+
+bool BaseModelModule::SupportsVariableSizeBatch() const {
+    EnsureModelCapabilitiesLoaded();
+    return _cachedSupportsVariableSizeBatch;
+}
+
+bool BaseModelModule::ShouldPreserveMaskInFlow() const {
+    if (!_hasDownstreamMaskPolicy || _downstreamNeedsMaskAlways) {
+        return true;
+    }
+    if (!_downstreamReachesOutput) {
+        return false;
+    }
+    if (Context != nullptr) {
+        if (const Json* inferParams = Context->GetPtr<Json>("infer_params")) {
+            if (inferParams->is_object()) {
+                const auto it = inferParams->find("with_mask");
+                if (it != inferParams->end() && !it->is_null()) {
+                    try {
+                        if (it->is_boolean()) return it->get<bool>();
+                        if (it->is_number_integer()) return it->get<int>() != 0;
+                        if (it->is_string()) {
+                            const std::string& s = it->get_ref<const std::string&>();
+                            if (s == "false" || s == "False" || s == "FALSE" || s == "0") return false;
+                            if (s == "true" || s == "True" || s == "TRUE" || s == "1") return true;
+                        }
+                    } catch (...) {}
+                }
+            }
+        }
+    }
+    return true;
 }
 
 void DetModelModule::RefreshDetProperties(bool isClsModel) {
@@ -607,11 +584,11 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
 
     LoadModel();
 
-    const bool includeMask = _includeMask;
-    // 入口 infer_params.with_mask 只控制最终返回格式，不能关闭流程内部 mask_rle。
-    // 否则 mask_to_rbox 等后处理节点会拿不到分割 mask 并丢失结果。
+    const bool preserveMask = ShouldPreserveMaskInFlow();
+    const bool includeMask = _includeMask && preserveMask;
     const bool emitMaskRle = includeMask;
     const bool emitMaskDerivedMeta = false;
+    const bool supportsVarBatch = SupportsVariableSizeBatch();
 
     const int effectiveBatch = ResolveEffectiveBatchLimit();
     if (_cachedInferParamsBatch != effectiveBatch) {
@@ -623,33 +600,40 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     std::vector<cv::Mat> rgbInputs;
     std::vector<ModuleImage> wraps;
     std::vector<int> sourceIndices;
+    rgbInputs.reserve(images.size());
+    wraps.reserve(images.size());
+    sourceIndices.reserve(images.size());
     std::unordered_map<std::string, std::vector<int>> buckets;
-    std::unordered_map<std::string, int> bucketAreas;
+    std::unordered_map<std::string, long long> bucketAreas;
 
-    // 1) 收集可用输入并按 shape 分桶
+    // 1) 收集可用输入并按 shape 分桶（支持异构批量的模型按通道合并同批）
     for (size_t i = 0; i < images.size(); i++) {
         const ModuleImage& wrap = images[i];
         const cv::Mat& mat = wrap.ImageObject;
         if (mat.empty()) continue;
 
         // 调用方负责准备通道顺序；流程模型节点直接透传输入 Mat。
-        cv::Mat rgbMat = mat;
-
         const int localIdx = static_cast<int>(rgbInputs.size());
-        rgbInputs.push_back(rgbMat);
+        rgbInputs.push_back(mat);
         wraps.push_back(wrap);
         sourceIndices.push_back(static_cast<int>(i));
 
-        const int h = std::max(0, rgbMat.rows);
-        const int w = std::max(0, rgbMat.cols);
-        const int c = std::max(1, rgbMat.channels());
-        const std::string key = std::to_string(h) + "x" + std::to_string(w) + "x" + std::to_string(c);
+        const int h = std::max(0, mat.rows);
+        const int w = std::max(0, mat.cols);
+        const int c = std::max(1, mat.channels());
+        const std::string key = supportsVarBatch
+            ? ("var_" + std::to_string(c))
+            : (std::to_string(h) + "x" + std::to_string(w) + "x" + std::to_string(c));
+        const long long area = static_cast<long long>(h) * static_cast<long long>(w);
         auto it = buckets.find(key);
         if (it == buckets.end()) {
-            buckets[key] = std::vector<int>();
-            bucketAreas[key] = h * w;
+            buckets.emplace(key, std::vector<int>{ localIdx });
+            bucketAreas.emplace(key, area);
+        } else {
+            it->second.push_back(localIdx);
+            long long& bestArea = bucketAreas[key];
+            if (area > bestArea) bestArea = area;
         }
-        buckets[key].push_back(localIdx);
     }
 
     std::vector<Json> sampleByLocal(rgbInputs.size(), Json::array());
@@ -660,18 +644,23 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     bucketKeys.reserve(buckets.size());
     for (const auto& kv : buckets) bucketKeys.push_back(kv.first);
     std::sort(bucketKeys.begin(), bucketKeys.end(), [&bucketAreas](const std::string& a, const std::string& b) {
-        const int aa = bucketAreas.count(a) ? bucketAreas.at(a) : 0;
-        const int bb = bucketAreas.count(b) ? bucketAreas.at(b) : 0;
+        const long long aa = bucketAreas.count(a) ? bucketAreas.at(a) : 0;
+        const long long bb = bucketAreas.count(b) ? bucketAreas.at(b) : 0;
         if (aa != bb) return aa > bb;
         return a < b;
     });
+
+    std::unordered_map<std::string, std::string> categoryNameCache;
+    categoryNameCache.reserve(16);
+    std::vector<int> chunkLocals;
+    std::vector<cv::Mat> chunkMats;
 
     for (const auto& key : bucketKeys) {
         const auto& localIndices = buckets[key];
         for (int start = 0; start < static_cast<int>(localIndices.size()); start += effectiveBatch) {
             const int take = std::min(effectiveBatch, static_cast<int>(localIndices.size()) - start);
-            std::vector<int> chunkLocals;
-            std::vector<cv::Mat> chunkMats;
+            chunkLocals.clear();
+            chunkMats.clear();
             chunkLocals.reserve(static_cast<size_t>(take));
             chunkMats.reserve(static_cast<size_t>(take));
             for (int k = 0; k < take; k++) {
@@ -702,7 +691,8 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
                             batchSamples[static_cast<size_t>(k)],
                             includeMask,
                             emitMaskRle,
-                            emitMaskDerivedMeta);
+                            emitMaskDerivedMeta,
+                            categoryNameCache);
                 } else {
                     sampleByLocal[static_cast<size_t>(localIdx)] = Json::array();
                 }
@@ -711,6 +701,8 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     }
 
     // 3) 按原输入顺序回填结果
+    outImages.reserve(rgbInputs.size());
+    outResults.get_ref<Json::array_t&>().reserve(rgbInputs.size());
     int outIndex = 0;
     for (int localIdx = 0; localIdx < static_cast<int>(rgbInputs.size()); localIdx++) {
         const int srcIdx = sourceIndices[static_cast<size_t>(localIdx)];

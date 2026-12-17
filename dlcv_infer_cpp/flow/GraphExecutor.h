@@ -139,6 +139,8 @@ struct CompiledNodePlan final {
     std::vector<CompiledScalarInBinding> ScalarInputs;
     std::vector<CompiledScalarOutMeta> ScalarOutputs;
     std::uint64_t OutputMask = 0;
+    bool DownstreamNeedsMaskAlways = true;
+    bool DownstreamReachesOutput = true;
 };
 
 struct CompiledGraphPlan final {

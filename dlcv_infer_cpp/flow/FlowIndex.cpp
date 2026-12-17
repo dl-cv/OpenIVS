@@ -729,6 +729,7 @@ PackedFlowChannel PackFlowItems(const std::vector<ModuleImage>& images,
     const bool hasAnyId = matcher.HasAnyIdMatch(results);
 
     std::vector<bool> matchedImageFlags(images.size(), false);
+    packed.Items.reserve((results.is_array() ? results.size() : 0) + (includeUnmatchedImages ? images.size() : 0));
     if (results.is_array()) {
         for (const auto& entry : results) {
             if (!entry.is_object()) continue;
@@ -834,9 +835,11 @@ ModuleIO UnpackFlowItems(const std::vector<FlowItem>& items,
     }
 
     Json outResults = Json::array();
+    auto& outResArr = outResults.get_ref<Json::array_t&>();
+    outResArr.reserve(items.size() + (packed ? packed->NonLocalResults.size() : 0));
     if (packed != nullptr && packed->NonLocalResults.is_array()) {
         for (const auto& nonLocal : packed->NonLocalResults) {
-            outResults.push_back(nonLocal);
+            outResArr.push_back(nonLocal);
         }
     }
 
@@ -850,7 +853,7 @@ ModuleIO UnpackFlowItems(const std::vector<FlowItem>& items,
         }
         if (item.HasLocalEntry) {
             const int entryPos = outPos >= 0 ? outPos : (item.EntryIndex >= 0 ? item.EntryIndex : 0);
-            outResults.push_back(item.ToEntry(entryPos));
+            outResArr.push_back(item.ToEntry(entryPos));
         }
     }
 
@@ -891,6 +894,7 @@ void FlowResultLookup::InitFromSources(const Json& sourceResults, const std::vec
     }
 
     if (!sourceResults.is_array()) return;
+    OrderedEntries.reserve(sourceResults.size());
     for (const auto& entry : sourceResults) {
         if (!entry.is_object() || entry.value("type", std::string()) != "local") continue;
         const size_t entryIdx = OrderedEntries.size();

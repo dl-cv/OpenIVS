@@ -177,7 +177,12 @@ protected:
     int _deviceId = 0;
     int _resolvedDeviceId = 0;
     int _configuredBatchSize = 0;
+    mutable bool _cachedCapabilitiesLoaded = false;
     mutable int _cachedModelBatchLimit = 0;
+    mutable bool _cachedSupportsVariableSizeBatch = false;
+    bool _hasDownstreamMaskPolicy = false;
+    bool _downstreamNeedsMaskAlways = true;
+    bool _downstreamReachesOutput = true;
     std::shared_ptr<dlcv_infer::Model> _model;
     ModelPoolLease _modelLease;
 
@@ -185,7 +190,10 @@ protected:
         _configuredBatchSize = ReadInt("batch_size", 0);
     }
 
+    void EnsureModelCapabilitiesLoaded() const;
     int ResolveEffectiveBatchLimit() const;
+    bool SupportsVariableSizeBatch() const;
+    bool ShouldPreserveMaskInFlow() const;
 
 public:
     BaseModelModule(int nodeId,
@@ -204,6 +212,11 @@ public:
     ~BaseModelModule() = default;
 
     void LoadModel() override;
+    void SetDownstreamMaskPolicy(bool needsMaskAlways, bool reachesOutput) {
+        _hasDownstreamMaskPolicy = true;
+        _downstreamNeedsMaskAlways = needsMaskAlways;
+        _downstreamReachesOutput = reachesOutput;
+    }
     void OnPropertiesUpdated() override {
         RefreshBaseProperties();
     }

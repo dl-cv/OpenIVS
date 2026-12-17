@@ -26,45 +26,76 @@ inline Json MatToMaskInfo(const cv::Mat& mask) {
         height = std::max(0, mask.rows);
         width = std::max(0, mask.cols);
         if (width > 0 && height > 0) {
-            cv::Mat src = mask;
             cv::Mat single;
-            if (src.channels() == 1) {
-                single = src;
-            } else if (src.channels() == 3) {
-                cv::cvtColor(src, single, cv::COLOR_BGR2GRAY);
-            } else if (src.channels() == 4) {
-                cv::cvtColor(src, single, cv::COLOR_BGRA2GRAY);
+            if (mask.channels() == 1) {
+                single = mask;
+            } else if (mask.channels() == 3) {
+                cv::cvtColor(mask, single, cv::COLOR_BGR2GRAY);
+            } else if (mask.channels() == 4) {
+                cv::cvtColor(mask, single, cv::COLOR_BGRA2GRAY);
             } else {
-                cv::extractChannel(src, single, 0);
+                cv::extractChannel(mask, single, 0);
             }
 
-            double minValue = 0.0;
-            double maxValue = 0.0;
-            cv::minMaxLoc(single, &minValue, &maxValue);
-            cv::Mat u8;
-            if (minValue >= 0.0 && maxValue <= 1.0) {
-                cv::compare(single, cv::Scalar(0.5), u8, cv::CMP_GE);
-            } else {
-                cv::compare(single, cv::Scalar(127.0), u8, cv::CMP_GT);
-            }
-            if (!u8.isContinuous()) u8 = u8.clone();
-
-            const int total = width * height;
-            const uint8_t* buf = reinterpret_cast<const uint8_t*>(u8.data);
-
-            int currentValue = 0; // 首段固定为 0
-            int count = 0;
-            for (int i = 0; i < total; i++) {
-                const int bit = buf[i] != 0 ? 1 : 0;
-                if (bit == currentValue) {
-                    count += 1;
-                } else {
-                    runs.push_back(count);
-                    currentValue = bit;
-                    count = 1;
+            runs.reserve(64);
+            if (single.type() == CV_8UC1) {
+                bool hasGtOne = false;
+                for (int r = 0; r < height && !hasGtOne; ++r) {
+                    const uint8_t* row = single.ptr<uint8_t>(r);
+                    for (int c = 0; c < width; ++c) {
+                        if (row[c] > 1) {
+                            hasGtOne = true;
+                            break;
+                        }
+                    }
                 }
+                const uint8_t thresholdExclusive = hasGtOne ? 127 : 0;
+                int currentValue = 0; // 首段固定为 0
+                int count = 0;
+                for (int r = 0; r < height; ++r) {
+                    const uint8_t* row = single.ptr<uint8_t>(r);
+                    for (int c = 0; c < width; ++c) {
+                        const int bit = row[c] > thresholdExclusive ? 1 : 0;
+                        if (bit == currentValue) {
+                            count += 1;
+                        } else {
+                            runs.push_back(count);
+                            currentValue = bit;
+                            count = 1;
+                        }
+                    }
+                }
+                runs.push_back(count);
+            } else {
+                double minValue = 0.0;
+                double maxValue = 0.0;
+                cv::minMaxLoc(single, &minValue, &maxValue);
+                cv::Mat u8;
+                if (minValue >= 0.0 && maxValue <= 1.0) {
+                    cv::compare(single, cv::Scalar(0.5), u8, cv::CMP_GE);
+                } else {
+                    cv::compare(single, cv::Scalar(127.0), u8, cv::CMP_GT);
+                }
+
+                const long long total = static_cast<long long>(width) * static_cast<long long>(height);
+                int currentValue = 0; // 首段固定为 0
+                int count = 0;
+                long long processed = 0;
+                for (int r = 0; r < height && processed < total; ++r) {
+                    const uint8_t* row = u8.ptr<uint8_t>(r);
+                    for (int c = 0; c < width && processed < total; ++c, ++processed) {
+                        const int bit = row[c] != 0 ? 1 : 0;
+                        if (bit == currentValue) {
+                            count += 1;
+                        } else {
+                            runs.push_back(count);
+                            currentValue = bit;
+                            count = 1;
+                        }
+                    }
+                }
+                runs.push_back(count);
             }
-            runs.push_back(count);
         }
     }
 
@@ -162,19 +193,24 @@ inline cv::Mat MaskInfoToMat(const Json& maskInfo) {
 
     cv::Mat dst(height, width, CV_8UC1, cv::Scalar(0));
     if (!dst.isContinuous()) dst = dst.clone();
-    const int total = width * height;
+    const long long total = static_cast<long long>(width) * static_cast<long long>(height);
     uint8_t* basePtr = reinterpret_cast<uint8_t*>(dst.data);
 
-    int idx = 0;
+    long long idx = 0;
     int value = 0; // 首段为 0
     for (size_t i = 0; i < runsArr->size() && idx < total; i++) {
         int count = 0;
-        if (!TryReadIntLike((*runsArr)[i], count)) count = 0;
+        const Json& tok = (*runsArr)[i];
+        if (tok.is_number_integer()) {
+            count = tok.get<int>();
+        } else if (!TryReadIntLike(tok, count)) {
+            count = 0;
+        }
         if (count <= 0) {
             value ^= 1;
             continue;
         }
-        const int writeCount = std::min(count, total - idx);
+        const long long writeCount = std::min<long long>(static_cast<long long>(count), total - idx);
         if (value == 1 && writeCount > 0) {
             std::memset(basePtr + idx, 0xFF, static_cast<size_t>(writeCount));
         }
@@ -260,45 +296,51 @@ inline bool TryComputeMinAreaRectFromMaskInfo(const Json& maskInfo, cv::RotatedR
         return false;
     }
 
-    const int total = width * height;
+    const long long total = static_cast<long long>(width) * static_cast<long long>(height);
     if (total <= 0) {
         rotatedRect = cv::RotatedRect();
         return false;
     }
 
-    // 快速路径：直接基于 RLE 统计每行前景范围，避免完整解码与 findContours。
+    // 快速路径：直接基于 RLE 统计每行前景范围，增量推进 (x, y)，避免逐像素解码与整数除法。
     std::vector<int> rowMin(static_cast<size_t>(height), std::numeric_limits<int>::max());
     std::vector<int> rowMax(static_cast<size_t>(height), -1);
-    int idx = 0;
+    long long idx = 0;
+    int curY = 0;
+    int curX = 0;
     int value = 0;
 
     for (size_t i = 0; i < runsArr->size() && idx < total; i++) {
         int count = 0;
-        if (!TryReadIntLike((*runsArr)[i], count)) count = 0;
+        const Json& tok = (*runsArr)[i];
+        if (tok.is_number_integer()) {
+            count = tok.get<int>();
+        } else if (!TryReadIntLike(tok, count)) {
+            count = 0;
+        }
         if (count <= 0) {
             value ^= 1;
             continue;
         }
 
-        const int writeCount = std::min(count, total - idx);
-        if (value == 1 && writeCount > 0) {
-            int remain = writeCount;
-            int pos = idx;
-            while (remain > 0) {
-                const int y = pos / width;
-                const int x = pos - y * width;
-                const int seg = std::min(remain, width - x);
-                const int x0 = x;
-                const int x1 = x + seg - 1;
-                if (y >= 0 && y < height && x1 >= x0) {
-                    int& minRef = rowMin[static_cast<size_t>(y)];
-                    int& maxRef = rowMax[static_cast<size_t>(y)];
-                    if (x0 < minRef) minRef = x0;
-                    if (x1 > maxRef) maxRef = x1;
-                }
-                pos += seg;
-                remain -= seg;
+        const long long writeCount = std::min<long long>(static_cast<long long>(count), total - idx);
+        long long remain = writeCount;
+        while (remain > 0 && curY < height) {
+            const int seg = static_cast<int>(std::min<long long>(remain, static_cast<long long>(width - curX)));
+            if (value == 1 && seg > 0) {
+                const int x0 = curX;
+                const int x1 = curX + seg - 1;
+                int& minRef = rowMin[static_cast<size_t>(curY)];
+                int& maxRef = rowMax[static_cast<size_t>(curY)];
+                if (x0 < minRef) minRef = x0;
+                if (x1 > maxRef) maxRef = x1;
             }
+            curX += seg;
+            if (curX >= width) {
+                curX = 0;
+                ++curY;
+            }
+            remain -= seg;
         }
 
         idx += writeCount;

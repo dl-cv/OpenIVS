@@ -83,6 +83,34 @@ public:
         if (!pv) return defaultValue;
         return pv->V;
     }
+
+    template <typename T>
+    const T* GetPtr(const std::string& key) const {
+        auto it = _map.find(key);
+        if (it == _map.end() || !it->second) return nullptr;
+        auto pv = std::dynamic_pointer_cast<Value<T>>(it->second);
+        return pv ? &pv->V : nullptr;
+    }
+
+    template <typename T>
+    T* GetMutablePtr(const std::string& key) {
+        auto it = _map.find(key);
+        if (it == _map.end() || !it->second) return nullptr;
+        auto pv = std::dynamic_pointer_cast<Value<T>>(it->second);
+        return pv ? &pv->V : nullptr;
+    }
+
+    template <typename T>
+    T& GetOrCreate(const std::string& key) {
+        auto it = _map.find(key);
+        if (it != _map.end() && it->second) {
+            auto pv = std::dynamic_pointer_cast<Value<T>>(it->second);
+            if (pv) return pv->V;
+        }
+        auto pv = std::make_shared<Value<T>>(T());
+        _map[key] = pv;
+        return pv->V;
+    }
 };
 
 } // namespace flow

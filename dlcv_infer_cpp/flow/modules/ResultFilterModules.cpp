@@ -88,24 +88,45 @@ public:
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
         const Json emptyResults = Json::array();
         const Json& inResults = resultList.is_array() ? resultList : emptyResults;
+        return ProcessCore(imageList, inResults, nullptr);
+    }
+
+    ModuleIO ProcessOwned(const std::vector<ModuleImage>& imageList, Json&& resultList) override {
+        const Json emptyResults = Json::array();
+        const bool hasOwned = resultList.is_array();
+        const Json& inResults = hasOwned ? resultList : emptyResults;
+        return ProcessCore(imageList, inResults, hasOwned ? &resultList : nullptr);
+    }
+
+private:
+    ModuleIO ProcessCore(const std::vector<ModuleImage>& imageList, const Json& inResults, Json* ownedResults) {
         const auto& keepSet = _keepSet;
 
-        const PackedFlowChannel packed = PackItems(imageList, inResults, false);
+        PackedFlowChannel packed = PackItems(imageList, inResults, false);
         std::vector<FlowItem> passItems;
         std::vector<FlowItem> failItems;
+        passItems.reserve(packed.Items.size());
+        failItems.reserve(packed.Items.size());
+        (void)ownedResults;
 
-        for (const auto& item : packed.Items) {
+        for (auto& item : packed.Items) {
             if (!item.HasImage || item.Image.ImageObject.empty() || !item.HasLocalEntry) continue;
             Json sKeep = Json::array();
             Json sAlt = Json::array();
-            for (const auto& s : item.Results) {
-                if (!s.is_object()) continue;
-                const std::string cat = s.value("category_name", "");
-                if (keepSet.empty() || keepSet.count(cat)) sKeep.push_back(s);
-                else sAlt.push_back(s);
+            auto& keepArr = sKeep.get_ref<Json::array_t&>();
+            auto& altArr = sAlt.get_ref<Json::array_t&>();
+            if (item.Results.is_array()) {
+                auto& srcArr = item.Results.get_ref<Json::array_t&>();
+                keepArr.reserve(srcArr.size());
+                for (auto& s : srcArr) {
+                    if (!s.is_object()) continue;
+                    const std::string cat = s.value("category_name", "");
+                    if (keepSet.empty() || keepSet.count(cat)) keepArr.push_back(std::move(s));
+                    else altArr.push_back(std::move(s));
+                }
             }
-            if (!sKeep.empty()) passItems.push_back(item.WithResults(std::move(sKeep)));
-            if (!sAlt.empty()) failItems.push_back(item.WithResults(std::move(sAlt)));
+            if (!keepArr.empty()) passItems.push_back(item.WithResults(std::move(sKeep)));
+            if (!altArr.empty()) failItems.push_back(item.WithResults(std::move(sAlt)));
         }
 
         SetExtraItems(0, failItems, nullptr);
@@ -121,7 +142,6 @@ public:
         return mainIo;
     }
 
-private:
     std::unordered_set<std::string> _keepSet;
 
     void RefreshCachedProperties() {
@@ -653,33 +673,39 @@ public:
             return ModuleIO(images, results, Json::array());
         }
 
-        Json outResults = Json::array();
-        for (const auto& token : results) {
-            if (!token.is_object()) { outResults.push_back(token); continue; }
-            Json entry = token;
-            if (entry.value("type", "") != "local") { outResults.push_back(entry); continue; }
-            if (!entry.contains("sample_results") || !entry.at("sample_results").is_array()) { outResults.push_back(entry); continue; }
-            Json newDets = Json::array();
-            for (const auto& dToken : entry.at("sample_results")) {
-                if (!dToken.is_object()) { newDets.push_back(dToken); continue; }
-                Json d = dToken;
-                if (d.contains("category_name") && d.at("category_name").is_string()) {
-                    std::string cat = d.at("category_name").get<std::string>();
-                    std::string newCat = cat;
-                    for (const auto& kv : _mapping) {
-                        newCat = ReplaceAll(newCat, kv.first, kv.second);
-                    }
-                    d["category_name"] = newCat;
-                }
-                newDets.push_back(d);
-            }
-            entry["sample_results"] = newDets;
-            outResults.push_back(entry);
+        Json outResults = results;
+        ApplyMappingInPlace(outResults);
+        return ModuleIO(images, std::move(outResults), Json::array());
+    }
+
+    ModuleIO ProcessOwned(const std::vector<ModuleImage>& imageList, Json&& resultList) override {
+        Json outResults = resultList.is_array() ? std::move(resultList) : Json::array();
+        if (!_mapping.empty()) {
+            ApplyMappingInPlace(outResults);
         }
-        return ModuleIO(images, outResults, Json::array());
+        return ModuleIO(imageList, std::move(outResults), Json::array());
     }
 
 private:
+    void ApplyMappingInPlace(Json& outResults) const {
+        if (!outResults.is_array()) return;
+        for (auto& entry : outResults) {
+            if (!entry.is_object()) continue;
+            if (entry.value("type", "") != "local") continue;
+            if (!entry.contains("sample_results") || !entry.at("sample_results").is_array()) continue;
+            for (auto& d : entry["sample_results"]) {
+                if (!d.is_object()) continue;
+                auto itCat = d.find("category_name");
+                if (itCat != d.end() && itCat->is_string()) {
+                    std::string newCat = itCat->get<std::string>();
+                    for (const auto& kv : _mapping) {
+                        newCat = ReplaceAll(std::move(newCat), kv.first, kv.second);
+                    }
+                    *itCat = std::move(newCat);
+                }
+            }
+        }
+    }
     std::unordered_map<std::string, std::string> _mapping;
 
     void RefreshCachedProperties() {

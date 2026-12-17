@@ -100,15 +100,7 @@ static Json AABBFromPoly(const std::vector<cv::Point2f>& poly) {
     return Json::array({ x1, y1, x2, y2 });
 }
 
-static Json RBoxLocalToGlobal(const Json& rbox, const std::vector<double>& T) {
-    // rbox: [cx, cy, w, h, angle(rad)]
-    if (!rbox.is_array() || rbox.size() < 5) return Json();
-    const double cx = rbox[0].get<double>();
-    const double cy = rbox[1].get<double>();
-    const double w = rbox[2].get<double>();
-    const double h = rbox[3].get<double>();
-    const double ang = rbox[4].get<double>();
-
+static Json RBoxValuesLocalToGlobal(double cx, double cy, double w, double h, double ang, const std::vector<double>& T) {
     const double l00 = (T.size() >= 6) ? T[0] : 1.0;
     const double l01 = (T.size() >= 6) ? T[1] : 0.0;
     const double l10 = (T.size() >= 6) ? T[3] : 0.0;
@@ -139,6 +131,18 @@ static Json RBoxLocalToGlobal(const Json& rbox, const std::vector<double>& T) {
     const double nang = std::atan2(tux_y, tux_x);
 
     return Json::array({ ncx, ncy, nw, nh, nang });
+}
+
+static Json RBoxLocalToGlobal(const Json& rbox, const std::vector<double>& T) {
+    // rbox: [cx, cy, w, h, angle(rad)]
+    if (!rbox.is_array() || rbox.size() < 5) return Json();
+    return RBoxValuesLocalToGlobal(
+        rbox[0].get<double>(),
+        rbox[1].get<double>(),
+        rbox[2].get<double>(),
+        rbox[3].get<double>(),
+        rbox[4].get<double>(),
+        T);
 }
 
 static std::uint64_t GetCurrentOutputMask(const ExecutionContext* ctx) {
@@ -401,6 +405,7 @@ static void AppendOutResultItemTyped(
     const Json& d,
     const std::vector<double>& T_c2o,
     bool isAxisAlignedTransform,
+    bool includeMask,
     bool includePolygon,
     const Json* polygonEntry,
     std::vector<FlowResultItem>& outResults) {
@@ -414,7 +419,7 @@ static void AppendOutResultItemTyped(
         item.Metadata = d.at("metadata");
     }
 
-    const bool polygonOnly = HasResultPolygon(d) && !HasResultMask(d);
+    const bool polygonOnly = (includeMask || includePolygon) && HasResultPolygon(d) && !HasResultMask(d);
     std::vector<double> polygonTransform;
     if (polygonOnly && polygonEntry && polygonEntry->contains("transform")) {
         polygonTransform = PolygonToOriginalTransform(polygonEntry->at("transform"));
@@ -423,23 +428,31 @@ static void AppendOutResultItemTyped(
     const auto& geometryTransform = polygonTransform.empty() ? T_c2o : polygonTransform;
 
     if (d.contains("bbox") && d.at("bbox").is_array()) {
-        Json bboxLocal = d.at("bbox");
-        if (bboxLocal.size() == 4 && d.value("with_angle", false)) {
-            double angle = -100.0;
+        const Json& bboxLocal = d.at("bbox");
+        double rotAngle = -100.0;
+        bool isRot = (bboxLocal.size() == 5);
+        if (isRot) {
+            rotAngle = bboxLocal.at(4).get<double>();
+        } else if (bboxLocal.size() == 4 && d.value("with_angle", false)) {
             try {
                 if (d.contains("angle") && d.at("angle").is_number()) {
-                    angle = d.at("angle").get<double>();
+                    rotAngle = d.at("angle").get<double>();
                 }
             } catch (...) {
-                angle = -100.0;
+                rotAngle = -100.0;
             }
-            if (angle != -100.0) {
-                bboxLocal = Json::array({ bboxLocal.at(0), bboxLocal.at(1), bboxLocal.at(2), bboxLocal.at(3), angle });
+            if (rotAngle != -100.0) {
+                isRot = true;
             }
         }
-        const bool isRot = (bboxLocal.size() == 5);
-        if (isRot) {
-            Json rboxG = RBoxLocalToGlobal(bboxLocal, geometryTransform);
+        if (isRot && bboxLocal.size() >= 4) {
+            Json rboxG = RBoxValuesLocalToGlobal(
+                bboxLocal.at(0).get<double>(),
+                bboxLocal.at(1).get<double>(),
+                bboxLocal.at(2).get<double>(),
+                bboxLocal.at(3).get<double>(),
+                rotAngle,
+                geometryTransform);
             if (!rboxG.is_null()) {
                 item.Bbox = std::move(rboxG);
                 item.Metadata["is_rotated"] = true;
@@ -453,9 +466,9 @@ static void AppendOutResultItemTyped(
         }
     }
 
-    if (d.contains("mask_rle") && d.at("mask_rle").is_object()) {
+    if (includeMask && d.contains("mask_rle") && d.at("mask_rle").is_object()) {
         item.MaskRle = d.at("mask_rle");
-    } else if (d.contains("mask_array") && !d.at("mask_array").is_null()) {
+    } else if (includeMask && d.contains("mask_array") && !d.at("mask_array").is_null()) {
         const Json maskInfo = MaskArrayToMaskInfo(d.at("mask_array"));
         if (maskInfo.is_object() && !maskInfo.empty()) item.MaskRle = maskInfo;
     } else if (includePolygon && polygonOnly) {
@@ -474,7 +487,7 @@ static void AppendOutResultItemTyped(
     outResults.push_back(std::move(item));
 }
 
-static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& wrap, const Json& entry, bool includePolygon) {
+static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& wrap, const Json& entry, bool includeMask, bool includePolygon) {
     const auto& dets = entry.at("sample_results");
     std::vector<FlowResultItem> outResults;
     if (!dets.is_array() || dets.empty()) return outResults;
@@ -483,13 +496,13 @@ static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& w
     const bool isAxisAlignedTransform = IsAxisAlignedTransform(T_c2o);
     outResults.reserve(dets.size());
     for (const auto& d : dets) {
-        AppendOutResultItemTyped(d, T_c2o, isAxisAlignedTransform, includePolygon, &entry, outResults);
+        AppendOutResultItemTyped(d, T_c2o, isAxisAlignedTransform, includeMask, includePolygon, &entry, outResults);
     }
     return outResults;
 }
 
 static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& wrap, const std::vector<const Json*>& dets,
-    bool includePolygon, const std::unordered_map<const Json*, const Json*>& polygonEntries) {
+    bool includeMask, bool includePolygon, const std::unordered_map<const Json*, const Json*>& polygonEntries) {
     std::vector<FlowResultItem> outResults;
     if (dets.empty()) return outResults;
 
@@ -499,7 +512,7 @@ static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& w
     for (const Json* d : dets) {
         if (d == nullptr) continue;
         const auto entry = polygonEntries.find(d);
-        AppendOutResultItemTyped(*d, T_c2o, isAxisAlignedTransform, includePolygon,
+        AppendOutResultItemTyped(*d, T_c2o, isAxisAlignedTransform, includeMask, includePolygon,
             entry == polygonEntries.end() ? nullptr : entry->second, outResults);
     }
     return outResults;
@@ -575,8 +588,20 @@ private:
         const std::vector<ModuleImage>& images = imageList;
         FlowFrontendPayload payload;
         payload.ByImage.reserve(images.size());
-        const Json inferParams = Context ? Context->Get<Json>("infer_params", Json::object()) : Json::object();
-        const bool includePolygon = !inferParams.contains("with_mask") || inferParams.at("with_mask") != false;
+        const Json* inferParamsPtr = Context ? Context->GetPtr<Json>("infer_params") : nullptr;
+        bool includeMask = true;
+        if (inferParamsPtr != nullptr && inferParamsPtr->is_object()) {
+            const auto itWm = inferParamsPtr->find("with_mask");
+            if (itWm != inferParamsPtr->end() && !itWm->is_null()) {
+                if (itWm->is_boolean()) includeMask = itWm->get<bool>();
+                else if (itWm->is_number_integer()) includeMask = (itWm->get<int>() != 0);
+                else if (itWm->is_string()) {
+                    const std::string& s = itWm->get_ref<const std::string&>();
+                    if (s == "false" || s == "False" || s == "FALSE" || s == "0") includeMask = false;
+                }
+            }
+        }
+        const bool includePolygon = includeMask;
 
         if (CanUseAlignedFastPath(images, results)) {
             for (size_t i = 0; i < images.size(); i++) {
@@ -588,7 +613,7 @@ private:
                     if (entry.is_object()) {
                         ApplyInspectionStatus(ReadInspectionStatus(entry), byImageEntry);
                         if (entry.contains("sample_results") && entry.at("sample_results").is_array()) {
-                            byImageEntry.Results = BuildOutResultItemsTyped(wrap, entry, includePolygon);
+                            byImageEntry.Results = BuildOutResultItemsTyped(wrap, entry, includeMask, includePolygon);
                         }
                     }
                 } catch (...) {}
@@ -622,7 +647,9 @@ private:
                     for (const auto& d : entry.at("sample_results")) {
                         if (!d.is_object()) continue;
                         detList.push_back(&d);
-                        if (HasResultPolygon(d) && !HasResultMask(d)) polygonEntries.emplace(&d, &entry);
+                        if ((includeMask || includePolygon) && HasResultPolygon(d) && !HasResultMask(d)) {
+                            polygonEntries.emplace(&d, &entry);
+                        }
                     }
                 }
 
@@ -644,7 +671,7 @@ private:
                 FlowByImageEntry byImageEntry;
                 InitializeByImageEntry(wrap, byImageEntry);
                 if (!detsByImage[i].empty()) {
-                    byImageEntry.Results = BuildOutResultItemsTyped(wrap, detsByImage[i], includePolygon, polygonEntries);
+                    byImageEntry.Results = BuildOutResultItemsTyped(wrap, detsByImage[i], includeMask, includePolygon, polygonEntries);
                 }
                 if (hasStatusByImage[i]) {
                     ApplyInspectionStatus(statusByImage[i], byImageEntry);
@@ -653,18 +680,15 @@ private:
             }
         }
 
-        // 写入 Context
+        // 写入 Context（就地追加，避免多输出节点场景下 O(P^2) 复制）
         if (Context != nullptr) {
             try {
-                std::vector<FlowFrontendByNodePayload> typedByNode = Context->Get<std::vector<FlowFrontendByNodePayload>>(
-                    "frontend_payloads_by_node",
-                    std::vector<FlowFrontendByNodePayload>());
+                auto& typedByNode = Context->GetOrCreate<std::vector<FlowFrontendByNodePayload>>("frontend_payloads_by_node");
                 FlowFrontendByNodePayload current;
                 current.NodeOrder = NodeId;
                 current.FallbackOrder = static_cast<int>(typedByNode.size());
                 current.Payload = std::move(payload);
                 typedByNode.push_back(std::move(current));
-                Context->Set<std::vector<FlowFrontendByNodePayload>>("frontend_payloads_by_node", std::move(typedByNode));
             } catch (...) {}
         }
         if (!HasCurrentNodeOutputConsumer(Context)) {

@@ -134,25 +134,38 @@ static std::array<double, 4> AabbFromPoints(const std::vector<cv::Point2f>& pts)
     return { minx, miny, maxx, maxy };
 }
 
+static std::array<double, 4> AabbFromPoints4(const std::array<cv::Point2f, 4>& pts) {
+    double minx = pts[0].x;
+    double miny = pts[0].y;
+    double maxx = pts[0].x;
+    double maxy = pts[0].y;
+    for (const auto& p : pts) {
+        minx = std::min(minx, static_cast<double>(p.x));
+        miny = std::min(miny, static_cast<double>(p.y));
+        maxx = std::max(maxx, static_cast<double>(p.x));
+        maxy = std::max(maxy, static_cast<double>(p.y));
+    }
+    return { minx, miny, maxx, maxy };
+}
+
 static std::array<double, 4> RBoxAabb(double cx, double cy, double w, double h, double angleRad) {
     const double hw = std::max(0.0, w) / 2.0;
     const double hh = std::max(0.0, h) / 2.0;
     const double c = std::cos(angleRad);
     const double s = std::sin(angleRad);
-    std::vector<cv::Point2f> pts;
-    pts.reserve(4);
-    const std::array<std::array<double, 2>, 4> offs = {{
-        {{ -hw, -hh }},
-        {{ hw, -hh }},
-        {{ hw, hh }},
-        {{ -hw, hh }}
-    }};
-    for (const auto& off : offs) {
-        const double x = cx + c * off[0] - s * off[1];
-        const double y = cy + s * off[0] + c * off[1];
-        pts.emplace_back(static_cast<float>(x), static_cast<float>(y));
+    std::array<cv::Point2f, 4> pts;
+    const double offs[4][2] = {
+        { -hw, -hh },
+        { hw, -hh },
+        { hw, hh },
+        { -hw, hh }
+    };
+    for (size_t i = 0; i < 4; ++i) {
+        const double x = cx + c * offs[i][0] - s * offs[i][1];
+        const double y = cy + s * offs[i][0] + c * offs[i][1];
+        pts[i] = cv::Point2f(static_cast<float>(x), static_cast<float>(y));
     }
-    return AabbFromPoints(pts);
+    return AabbFromPoints4(pts);
 }
 
 struct SlidingMappedDet {
@@ -494,16 +507,15 @@ static Json MappedAabbDetForMerge(const Json& seedDet, const std::array<double, 
     return d2;
 }
 
-static bool TryMapDetToGlobal(const Json& det, const ModuleImage& wrap, SlidingMappedDet& mapped) {
+static bool TryMapDetToGlobalWithTransform(
+    const Json& det,
+    const std::vector<double>& T_c2o,
+    SlidingMappedDet& mapped,
+    bool buildDetJson = true) {
     if (!det.is_object()) return false;
     if (!det.contains("bbox") || !det.at("bbox").is_array()) return false;
     const Json& bbox = det.at("bbox");
     if (bbox.size() < 4) return false;
-
-    const std::vector<double> T_c2o = BuildTC2O(wrap.TransformState);
-    Json detOut = det;
-    // 保留 mask_rle（用于 UI 可视化）；但删除原始 mask 指针结构，避免悬空指针透传。
-    detOut.erase("mask");
 
     double score = 0.0;
     (void)TryReadDoubleToken(det.contains("score") ? det.at("score") : Json(), score);
@@ -537,12 +549,19 @@ static bool TryMapDetToGlobal(const Json& det, const ModuleImage& wrap, SlidingM
         const double nh = std::abs(h) * std::sqrt(tvxX * tvxX + tvxY * tvxY);
         const double nang = std::atan2(tuxY, tuxX);
 
-        detOut["bbox"] = Json::array({ center.x, center.y, nw, nh, nang });
-        detOut["with_bbox"] = true;
-        detOut["with_angle"] = true;
-        detOut["angle"] = nang;
-
-        mapped.Det = std::move(detOut);
+        if (buildDetJson) {
+            Json detOut = det;
+            // 保留 mask_rle（用于 UI 可视化）；但删除原始 mask 指针结构，避免悬空指针透传。
+            detOut.erase("mask");
+            detOut["bbox"] = Json::array({ center.x, center.y, nw, nh, nang });
+            detOut["with_bbox"] = true;
+            detOut["with_angle"] = true;
+            detOut["angle"] = nang;
+            mapped.Det = std::move(detOut);
+        } else {
+            mapped.Det = Json::object();
+            mapped.Det["bbox"] = Json::array({ center.x, center.y, nw, nh, nang });
+        }
         mapped.Aabb = RBoxAabb(center.x, center.y, nw, nh, nang);
         mapped.Score = score;
         return true;
@@ -557,31 +576,38 @@ static bool TryMapDetToGlobal(const Json& det, const ModuleImage& wrap, SlidingM
         w <= 0.0 || h <= 0.0) {
         return false;
     }
-    const std::vector<cv::Point2f> pts = {
+    const std::array<cv::Point2f, 4> pts = {
         TransformPoint2x3(T_c2o, cv::Point2f(static_cast<float>(x), static_cast<float>(y))),
         TransformPoint2x3(T_c2o, cv::Point2f(static_cast<float>(x + w), static_cast<float>(y))),
         TransformPoint2x3(T_c2o, cv::Point2f(static_cast<float>(x + w), static_cast<float>(y + h))),
         TransformPoint2x3(T_c2o, cv::Point2f(static_cast<float>(x), static_cast<float>(y + h)))
     };
-    const auto aabb = AabbFromPoints(pts);
-    const int x1 = RoundMidpointToEvenInt(aabb[0]);
-    const int y1 = RoundMidpointToEvenInt(aabb[1]);
-    const int x2 = RoundMidpointToEvenInt(aabb[2]);
-    const int y2 = RoundMidpointToEvenInt(aabb[3]);
-    detOut["bbox"] = Json::array({
-        x1,
-        y1,
-        std::max(1, x2 - x1),
-        std::max(1, y2 - y1)
-    });
-    detOut["with_bbox"] = true;
-    detOut["with_angle"] = false;
-    detOut["angle"] = -100.0;
-
-    mapped.Det = std::move(detOut);
+    const auto aabb = AabbFromPoints4(pts);
+    if (buildDetJson) {
+        const int x1 = RoundMidpointToEvenInt(aabb[0]);
+        const int y1 = RoundMidpointToEvenInt(aabb[1]);
+        const int x2 = RoundMidpointToEvenInt(aabb[2]);
+        const int y2 = RoundMidpointToEvenInt(aabb[3]);
+        Json detOut = det;
+        detOut.erase("mask");
+        detOut["bbox"] = Json::array({
+            x1,
+            y1,
+            std::max(1, x2 - x1),
+            std::max(1, y2 - y1)
+        });
+        detOut["with_bbox"] = true;
+        detOut["with_angle"] = false;
+        detOut["angle"] = -100.0;
+        mapped.Det = std::move(detOut);
+    }
     mapped.Aabb = aabb;
     mapped.Score = score;
     return true;
+}
+
+static bool TryMapDetToGlobal(const Json& det, const ModuleImage& wrap, SlidingMappedDet& mapped) {
+    return TryMapDetToGlobalWithTransform(det, BuildTC2O(wrap.TransformState), mapped, true);
 }
 
 static double NormalizeAngleLe90RadSliding(double aRad) {
@@ -1051,11 +1077,14 @@ static std::array<double, 4> GetSlidingWindowGlobalRect(const ModuleImage& wrap)
     return aabb;
 }
 
-static bool ExtractWindowGeometrySliding(const Json& det, const ModuleImage& wrap, WindowGeometrySliding& outGeom) {
+static bool ExtractWindowGeometrySlidingWithTransform(
+    const Json& det,
+    const std::vector<double>& T_c2o,
+    WindowGeometrySliding& outGeom) {
     outGeom = WindowGeometrySliding();
     if (!det.is_object()) return false;
     SlidingMappedDet mapped;
-    if (!TryMapDetToGlobal(det, wrap, mapped)) return false;
+    if (!TryMapDetToGlobalWithTransform(det, T_c2o, mapped, false)) return false;
     const bool isRot = IsRotatedDetJson(det);
     std::vector<cv::Point2f> poly;
     if (isRot && mapped.Det.contains("bbox") && mapped.Det.at("bbox").is_array() && mapped.Det.at("bbox").size() >= 5) {
@@ -1267,9 +1296,25 @@ public:
     using BaseModule::BaseModule;
 
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
+        const Json emptyResults = Json::array();
+        const Json& inResults = resultList.is_array() ? resultList : emptyResults;
+        return ProcessCore(imageList, inResults, nullptr);
+    }
+
+    ModuleIO ProcessOwned(const std::vector<ModuleImage>& imageList, Json&& resultList) override {
+        const Json emptyResults = Json::array();
+        const bool hasOwned = resultList.is_array();
+        const Json& inResults = hasOwned ? resultList : emptyResults;
+        return ProcessCore(imageList, inResults, hasOwned ? &resultList : nullptr);
+    }
+
+private:
+    ModuleIO ProcessCore(const std::vector<ModuleImage>& imageList, const Json& inResults, Json* ownedResults) {
         const std::vector<ModuleImage>& wrappers = imageList;
-        const Json inResults = resultList.is_array() ? resultList : Json::array();
         if (wrappers.empty()) {
+            if (ownedResults != nullptr) {
+                return ModuleIO(std::vector<ModuleImage>(), std::move(*ownedResults), Json::array());
+            }
             return ModuleIO(std::vector<ModuleImage>(), inResults, Json::array());
         }
 
@@ -1289,14 +1334,18 @@ public:
         std::unordered_map<int, ModuleImage::SlidingMetaInfo> indexToSlidingMeta;
         Json otherResults = Json::array();
 
-        for (const auto& token : inResults) {
+        Json::array_t* mutableInArr = (ownedResults != nullptr && ownedResults->is_array())
+            ? &ownedResults->get_ref<Json::array_t&>() : nullptr;
+
+        for (size_t entryIdx = 0; entryIdx < inResults.size(); ++entryIdx) {
+            const Json& token = inResults.at(entryIdx);
             if (!token.is_object()) {
-                otherResults.push_back(token);
+                otherResults.push_back(mutableInArr ? std::move((*mutableInArr)[entryIdx]) : token);
                 continue;
             }
             const Json& entry = token;
             if (entry.value("type", "") != "local") {
-                otherResults.push_back(token);
+                otherResults.push_back(mutableInArr ? std::move((*mutableInArr)[entryIdx]) : token);
                 continue;
             }
             if (!entry.contains("sample_results") || !entry.at("sample_results").is_array()) continue;
@@ -1313,11 +1362,24 @@ public:
 
             const std::vector<int> positions = matcher.MatchPositions(entry, opts);
             if (!positions.empty()) {
-                for (int pos : positions) {
-                    if (pos < 0 || pos >= nWin) continue;
-                    auto& list = windowDets[static_cast<size_t>(pos)];
-                    for (const auto& s : dets) {
-                        if (s.is_object()) list.push_back(s);
+                if (mutableInArr != nullptr && positions.size() == 1) {
+                    const int pos = positions[0];
+                    if (pos >= 0 && pos < nWin) {
+                        auto& list = windowDets[static_cast<size_t>(pos)];
+                        auto& mutableDets = (*mutableInArr)[entryIdx]["sample_results"].get_ref<Json::array_t&>();
+                        list.reserve(list.size() + mutableDets.size());
+                        for (auto& s : mutableDets) {
+                            if (s.is_object()) list.push_back(std::move(s));
+                        }
+                    }
+                } else {
+                    for (int pos : positions) {
+                        if (pos < 0 || pos >= nWin) continue;
+                        auto& list = windowDets[static_cast<size_t>(pos)];
+                        list.reserve(list.size() + dets.size());
+                        for (const auto& s : dets) {
+                            if (s.is_object()) list.push_back(s);
+                        }
                     }
                 }
                 continue;
@@ -1328,7 +1390,7 @@ public:
                 ParseEntryIndex(entry, -1) >= 0 ||
                 ParseEntryOriginIndex(entry, -1) >= 0;
             if (!hasAnyKey) {
-                otherResults.push_back(token);
+                otherResults.push_back(mutableInArr ? std::move((*mutableInArr)[entryIdx]) : token);
             }
         }
 
@@ -1361,23 +1423,29 @@ public:
         auto appendGlobalForWindow = [&](int winIdx, std::vector<Json>& outItems) {
             const ModuleImage& wrap = wrappers[static_cast<size_t>(winIdx)];
             const auto& dets = windowDets[static_cast<size_t>(winIdx)];
+            if (dets.empty()) return;
+            const std::vector<double> tC2O = BuildTC2O(wrap.TransformState);
+            const bool isPureTrans = minRect && IsPureTranslation2x3Sliding(tC2O);
+            outItems.reserve(outItems.size() + dets.size());
             for (const auto& det : dets) {
                 if (minRect) {
-                    std::array<double, 5> rbox{};
-                    if (ExtractGlobalMinAreaRBoxSliding(det, wrap, rbox)) {
-                        outItems.push_back(BuildMinAreaRectOutputDetSliding(det, rbox));
+                    MinAreaGeomSliding geom;
+                    if (ExtractGlobalMinAreaGeometrySliding(det, tC2O, isPureTrans, geom)) {
+                        outItems.push_back(BuildMinAreaRectOutputDetSliding(det, geom.Rbox));
                     }
                     continue;
                 }
                 SlidingMappedDet mapped;
-                if (!TryMapDetToGlobal(det, wrap, mapped)) continue;
+                if (!TryMapDetToGlobalWithTransform(det, tC2O, mapped, true)) continue;
                 outItems.push_back(std::move(mapped.Det));
             }
         };
 
-        auto buildOutput = [&](const std::unordered_map<int, std::vector<Json>>& originIdxToItems) {
+        auto buildOutput = [&](std::unordered_map<int, std::vector<Json>>& originIdxToItems) {
             std::vector<ModuleImage> outImages;
+            outImages.reserve(originIdxToImgwrap.size());
             Json outRes = Json::array();
+            outRes.get_ref<Json::array_t&>().reserve(originIdxToImgwrap.size() + otherResults.size());
             const Json nullTransform = Json();
             int outIdx = 0;
             for (const auto& kv : originIdxToImgwrap) {
@@ -1385,14 +1453,18 @@ public:
                 Json samples = Json::array();
                 auto it = originIdxToItems.find(kv.first);
                 if (it != originIdxToItems.end()) {
-                    for (const auto& item : it->second) samples.push_back(item);
+                    auto& sampleArr = samples.get_ref<Json::array_t&>();
+                    sampleArr.reserve(it->second.size());
+                    for (auto& item : it->second) {
+                        sampleArr.push_back(std::move(item));
+                    }
                 }
                 outRes.push_back(MakeLocalResult(
                     outIdx, &outImages.back(), std::move(samples), &nullTransform, kv.first));
                 outIdx += 1;
             }
             relations->RegisterImages(outImages);
-            for (const auto& t : otherResults) outRes.push_back(t);
+            for (auto& t : otherResults) outRes.push_back(std::move(t));
             return ModuleIO(std::move(outImages), std::move(outRes), Json::array());
         };
 
@@ -1433,16 +1505,18 @@ public:
             UnionFindPairs uf;
             std::unordered_map<int, std::array<double, 4>> winRects;
             std::unordered_map<int, std::vector<WindowGeometrySliding>> winGeoms;
+            winRects.reserve(idxList.size());
+            winGeoms.reserve(idxList.size());
             for (int idx : idxList) {
                 const ModuleImage& wrap = wrappers[static_cast<size_t>(idx)];
                 winRects[idx] = GetSlidingWindowGlobalRect(wrap);
                 const auto& detsW = windowDets[static_cast<size_t>(idx)];
-                const auto transform = minRect ? BuildTC2O(wrap.TransformState) : std::vector<double>();
+                const std::vector<double> transform = BuildTC2O(wrap.TransformState);
                 const bool translation = minRect && IsPureTranslation2x3Sliding(transform);
                 std::vector<WindowGeometrySliding> geomsW(detsW.size());
                 for (size_t j = 0; j < detsW.size(); j++) {
                     auto& geom = geomsW[j];
-                    if (!ExtractWindowGeometrySliding(detsW[j], wrap, geom)) continue;
+                    if (!ExtractWindowGeometrySlidingWithTransform(detsW[j], transform, geom)) continue;
                     if (minRect) {
                         geom.Valid = ExtractGlobalMinAreaGeometrySliding(detsW[j], transform, translation, geom.Rect);
                     }
@@ -1459,6 +1533,8 @@ public:
             };
             std::vector<IouEdgeSliding> iouEdges;
             std::unordered_map<int64_t, AlignedBinMaskSliding> iouMaskCache;
+            std::vector<int> activeA;
+            std::vector<int> activeB;
 
             for (const auto& kv : gridToIdx) {
                 const int gx = kv.first.first;
@@ -1488,6 +1564,28 @@ public:
                         continue;
                     }
 
+                    activeA.clear();
+                    for (int ia = 0; ia < static_cast<int>(detsA.size()); ++ia) {
+                        const auto& ga = geomsA[static_cast<size_t>(ia)];
+                        if (!ga.Valid) continue;
+                        if (std::min(ga.Aabb[2], rx2) > std::max(ga.Aabb[0], rx1) &&
+                            std::min(ga.Aabb[3], ry2) > std::max(ga.Aabb[1], ry1)) {
+                            activeA.push_back(ia);
+                        }
+                    }
+                    if (activeA.empty()) continue;
+
+                    activeB.clear();
+                    for (int ib = 0; ib < static_cast<int>(detsB.size()); ++ib) {
+                        const auto& gb = geomsB[static_cast<size_t>(ib)];
+                        if (!gb.Valid) continue;
+                        if (std::min(gb.Aabb[2], rx2) > std::max(gb.Aabb[0], rx1) &&
+                            std::min(gb.Aabb[3], ry2) > std::max(gb.Aabb[1], ry1)) {
+                            activeB.push_back(ib);
+                        }
+                    }
+                    if (activeB.empty()) continue;
+
                     const int irx1 = RoundMidpointToEvenInt(rx1);
                     const int iry1 = RoundMidpointToEvenInt(ry1);
                     const int irx2 = RoundMidpointToEvenInt(rx2);
@@ -1501,10 +1599,8 @@ public:
                         cv::Point2f(0.0f, rhF)
                     };
 
-                    for (int ia = 0; ia < static_cast<int>(detsA.size()); ia++) {
-                        if (!geomsA[static_cast<size_t>(ia)].Valid) continue;
-                        for (int ib = 0; ib < static_cast<int>(detsB.size()); ib++) {
-                            if (!geomsB[static_cast<size_t>(ib)].Valid) continue;
+                    for (int ia : activeA) {
+                        for (int ib : activeB) {
                             if (mergeByCategory && !SameCategoryJson(detsA[static_cast<size_t>(ia)], detsB[static_cast<size_t>(ib)])) {
                                 continue;
                             }
@@ -1547,6 +1643,7 @@ public:
             }
 
             std::vector<Json>& outItems = originIdxToItems[g.first];
+            outItems.reserve(outItems.size() + rootsInOrder.size());
             for (const int64_t root : rootsInOrder) {
                 const auto& members = rootToMembers.at(root);
                 if (minRect) {
@@ -1612,8 +1709,8 @@ public:
                 bool hasUnion = false;
                 bool hasBestScore = false;
                 double mergedScore = 0.0;
-                Json seedDet;
-                Json bestScoreDet;
+                const Json* seedDet = nullptr;
+                const Json* bestScoreDet = nullptr;
                 std::vector<MaskPlacementSliding> maskPlacements;
                 std::unordered_set<std::string> sliceSeen;
                 Json sliceArr = Json::array();
@@ -1621,7 +1718,7 @@ public:
                 for (const auto& uid : members) {
                     const Json& det = windowDets[static_cast<size_t>(uid.first)][static_cast<size_t>(uid.second)];
                     const auto& aabb = winGeoms.at(uid.first)[static_cast<size_t>(uid.second)].Aabb;
-                    if (!seedDet.is_object()) seedDet = det;
+                    if (seedDet == nullptr) seedDet = &det;
                     unionAabb = hasUnion ? CombineAabbPair(unionAabb, aabb) : aabb;
                     hasUnion = true;
                     double sc = 0.0;
@@ -1629,16 +1726,16 @@ public:
                     if (!hasBestScore || sc > mergedScore) {
                         hasBestScore = true;
                         mergedScore = sc;
-                        bestScoreDet = det;
+                        bestScoreDet = &det;
                     }
                     if (HasValidMaskPayloadSliding(det)) maskPlacements.push_back(MaskPlacementSliding{ det, aabb });
                     CollectSliceIndexTokenSliding(det, sliceSeen, sliceArr);
                 }
-                if (!hasUnion || !seedDet.is_object()) continue;
-                const Json& catDet = bestScoreDet.is_object() ? bestScoreDet : seedDet;
+                if (!hasUnion || seedDet == nullptr || !seedDet->is_object()) continue;
+                const Json& catDet = (bestScoreDet != nullptr && bestScoreDet->is_object()) ? *bestScoreDet : *seedDet;
                 Json mergedMaskRle = BuildMergedMaskRlePlacements(maskPlacements, unionAabb);
                 const bool hasMergedRle = mergedMaskRle.is_object();
-                Json merged = MappedAabbDetForMerge(seedDet, unionAabb, true);
+                Json merged = MappedAabbDetForMerge(*seedDet, unionAabb, true);
                 merged.erase("mask_min_area_rect");
                 merged["score"] = mergedScore;
                 try { if (catDet.contains("category_id")) merged["category_id"] = catDet.at("category_id"); } catch (...) {}
