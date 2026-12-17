@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using OpenCvSharp;
@@ -307,6 +308,86 @@ namespace DlcvModules
 
 	}
 
+	internal struct ClsRescalePadSpec
+	{
+		private int[] lo, hi, min, max;
+		private int divisor;
+		private double pad;
+		private float factor;
+
+		internal static ClsRescalePadSpec Parse(JObject info)
+		{
+			JToken Field(string key)
+			{
+				for (var layer = info; layer != null; layer = layer["model_info"] as JObject)
+					if (layer[key] != null) return layer[key];
+				return null;
+			}
+			int Int(JToken x) => x?.Type == JTokenType.Integer && (double)x >= 0 && (double)x <= int.MaxValue ? (int)x : -1;
+			int[] Sizes(JToken x, int n) => x is JArray arr && arr.Count == n ? arr.Select(Int).ToArray() : null;
+			bool Valid(int[] a, int[] b) => a != null && b != null && !a.Where((n, k) => n <= 0 || n > b[k]).Any();
+			string task = ((Field("task_type") as JValue)?.Value as string)?.Trim();
+			if ((task != "分类" && !string.Equals(task, "cls", StringComparison.OrdinalIgnoreCase)) ||
+				!(Field("input_shapes") is JObject shapes) || shapes.Count != 1 ||
+				!(shapes.Properties().First().Value is JObject shape) || !(Field("pipeline") is JArray steps)) return default;
+			var lo = Sizes(shape["min_shape"], 4);
+			var hi = Sizes(shape["max_shape"], 4);
+			if (!Valid(lo, hi) || lo[0] != 1 || hi[0] <= 1 || lo[1] != hi[1] || (lo[1] != 1 && lo[1] != 3)) return default;
+			string Op(int index) => ((steps[index] as JObject)?["type"] as JValue)?.Value as string;
+			int i = steps.Count > 0 && Op(0) == "LoadImageFromFile" ? 1 : 0;
+			if (steps.Count < i + 2 || Op(i) != "Rescale" || Op(i+1) != "Padding") return default;
+			var r = (JObject)steps[i];
+			var p = (JObject)steps[i+1];
+			for (i += 2; i < steps.Count; i++)
+				switch (Op(i))
+				{
+					case "Normalize": case "NormalizeMean": case "ToNHWCHalf": case "ImageToTensor":
+					case "DefaultFormatBundle": case "Collect": case "PackInputs": break;
+					default: return default;
+				}
+			var min = Sizes(r["min_size"], 2);
+			var max = Sizes(r["max_size"], 2);
+			var scale = r["scale_factor"] ?? new JValue(1);
+			var interp = r["interpolation"] ?? new JValue("linear");
+			int div = Int(p["size_divisor"]);
+			var pad = p["pad_value"] ?? new JValue(0);
+			if (!Valid(min, max) || r["keep_ratio"]?.Type != JTokenType.Boolean || !(bool)r["keep_ratio"] ||
+				(scale.Type != JTokenType.Float && scale.Type != JTokenType.Integer) || !(Math.Abs((double)scale - 1) <= 1e-6) ||
+				!((interp as JValue)?.Value is string mode && (mode == "linear" || mode == "bilinear")) ||
+				(pad.Type != JTokenType.Float && pad.Type != JTokenType.Integer) || !((double)pad >= 0 && (double)pad <= 255) ||
+				div < 1 || p.Count != (p["pad_value"] == null ? 2 : 3)) return default;
+			return new ClsRescalePadSpec { lo = lo, hi = hi, min = min, max = max, divisor = div, pad = (double)pad, factor = (float)scale };
+		}
+
+		internal Mat Apply(Mat src, List<Mat> owned)
+		{
+			if (lo == null || src.Depth() != MatType.CV_8U || (src.Channels() != lo[1] && src.Channels() != 1)) return src;
+			long Round(float x) => (long)Math.Round(x, MidpointRounding.AwayFromZero);
+			int w = src.Width, h = src.Height;
+			long nw = Math.Max(min[0], Math.Min(max[0], Round(w * factor)));
+			long nh = Math.Max(min[1], Math.Min(max[1], Round(h * factor)));
+			float scale = Math.Min((float)nw / w, (float)nh / h);
+			nw = Round(w * scale); nh = Round(h * scale);
+			if (nw < min[0]) { nw = min[0]; nh = Round(h * nw / (float)w); }
+			if (nh < min[1]) { nh = min[1]; nw = Round(w * nh / (float)h); }
+			if (nw > max[0]) { nw = max[0]; nh = Round(h * nw / (float)w); }
+			if (nh > max[1]) { nh = max[1]; nw = Round(w * nh / (float)h); }
+			long pw = (nw + divisor - 1) / divisor * divisor, ph = (nh + divisor - 1) / divisor * divisor;
+			if (nw < 1 || nh < 1 || pw < lo[3] || ph < lo[2] || pw > hi[3] || ph > hi[2]) return src;
+			Mat Allocate() { var mat = new Mat(); owned.Add(mat); return mat; }
+			var resized = src;
+			if (nw != w || nh != h)
+			{
+				resized = Allocate();
+				Cv2.Resize(src, resized, new Size((int)nw, (int)nh), 0, 0, InterpolationFlags.Linear);
+			}
+			if (nw == pw && nh == ph) return resized;
+			var dst = Allocate();
+			Cv2.CopyMakeBorder(resized, dst, 0, (int)(ph-nh), 0, (int)(pw-nw), BorderTypes.Constant | BorderTypes.Isolated, Scalar.All(pad));
+			return dst;
+		}
+	}
+
 	/// <summary>
 	/// model/det：检测/旋转框检测/实例分割等均可通过参数配置；此处最小实现做直通调用。
 	/// </summary>
@@ -347,16 +428,19 @@ namespace DlcvModules
 			JObject p;
 			lock (_inferParamsCacheLock)
 			{
-				if (_cachedInferParams == null || _cachedInferParamsBatch != effectiveBatch)
+				if (_cachedInferParams == null || _cachedInferParamsBatch != effectiveBatch || (bool)_cachedInferParams["with_mask"] != preserveMask)
 				{
 					var built = _baseInferParams != null ? (JObject)_baseInferParams.DeepClone() : new JObject();
 					built["batch_size"] = effectiveBatch;
+					built["with_mask"] = preserveMask;
 					_cachedInferParams = built;
 					_cachedInferParamsBatch = effectiveBatch;
 				}
 				p = _cachedInferParams;
 			}
 
+			var spec = this is ClsModel && effectiveBatch > 1 && images.Count >= 2
+				? ClsRescalePadSpec.Parse(_modelInfo ?? (_modelInfo = _model.GetCachedModelInfo())) : default;
 			var rgbInputs = new List<Mat>();
 			var convertedRgbToDispose = new List<Mat>();
 			var wraps = new List<ModuleImage>();
@@ -377,8 +461,7 @@ namespace DlcvModules
 					var mat = tup.Item2;
 					if (mat == null || mat.Empty()) continue;
 
-					// 调用方负责准备通道顺序；流程模型节点直接透传输入 Mat。
-					Mat rgbMat = mat;
+					Mat rgbMat = spec.Apply(mat, convertedRgbToDispose);
 
 					int localIdx = rgbInputs.Count;
 					rgbInputs.Add(rgbMat);
@@ -457,6 +540,9 @@ namespace DlcvModules
 						ConvertToLocalSamplesInternal(sampleByLocal[localIdx], preserveMask, Context?.Masks),
 						index: outIndex,
 						originIndex: wrap != null ? wrap.OriginalIndex : srcIdx);
+					// 分类节点在恢复原图后补整图框，不能沿用预处理图的尺寸。
+					if (!ReferenceEquals(rgbInputs[localIdx], wrap.ImageObject))
+						foreach (var sample in entry["sample_results"]) sample["with_bbox"] = false;
 					outResults.Add(entry);
 					outIndex += 1;
 				}
@@ -586,7 +672,7 @@ namespace DlcvModules
 			}
 		}
 
-		// 节点的资源、图像和批次由流程管理。with_mask 只控制最终输出。
+		// 节点资源、图像和批次由流程管理，with_mask 结合下游需求单独设置。
 		private static readonly HashSet<string> FlowProperties = new HashSet<string>(StringComparer.Ordinal)
 		{
 			"model_path", "model_path_original", "model_index", "model_name", "model_buffer_key",

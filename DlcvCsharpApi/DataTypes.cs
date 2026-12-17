@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Text;
 using Newtonsoft.Json.Linq;
+using Newtonsoft.Json;
 using OpenCvSharp;
 
 namespace dlcv_infer_csharp
@@ -191,7 +192,25 @@ namespace dlcv_infer_csharp
             /// <summary>
             /// 推理返回的 JSON 原始文本，便于解析和打印。
             /// </summary>
-            public string JsonText { get; set; }
+            public string JsonText
+            {
+                get
+                {
+                    var lazy = _lazyJson;
+                    if (lazy != null)
+                    {
+                        _jsonText = lazy.ToString(Formatting.None);
+                        _lazyJson = null;
+                    }
+                    return _jsonText;
+                }
+                set { _lazyJson = null; _jsonText = value; }
+            }
+            private string _jsonText;
+            private JToken _lazyJson;
+
+            internal static CSharpResult FromOwnedJson(List<CSharpSampleResult> samples, JToken json)
+                => new CSharpResult(samples) { _lazyJson = json };
 
             public CSharpResult(List<CSharpSampleResult> sampleResults)
                 : this(sampleResults, null)
@@ -201,7 +220,8 @@ namespace dlcv_infer_csharp
             public CSharpResult(List<CSharpSampleResult> sampleResults, string jsonText)
             {
                 SampleResults = sampleResults;
-                JsonText = jsonText;
+                _lazyJson = null;
+                _jsonText = jsonText;
             }
         }
     }

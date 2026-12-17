@@ -8,6 +8,40 @@ using OpenCvSharp;
 
 namespace DlcvModules
 {
+    internal sealed class OpenCvSingleThreadScope : IDisposable
+    {
+        private static readonly object Gate = new object();
+        private static int _depth, _savedThreads;
+        private bool _disposed;
+        internal static int Parallelism
+        {
+            get
+            {
+                int limit = Math.Min(8, Environment.ProcessorCount), count = 0;
+                using (var process = System.Diagnostics.Process.GetCurrentProcess())
+                    for (ulong bits = (ulong)process.ProcessorAffinity.ToInt64(); bits != 0 && count < limit; bits &= bits - 1) count++;
+                return count == 0 ? limit : count;
+            }
+        }
+        internal OpenCvSingleThreadScope()
+        {
+            lock (Gate)
+            {
+                if (_depth == 0) { _savedThreads = Cv2.GetNumThreads(); Cv2.SetNumThreads(1); }
+                _depth++;
+            }
+        }
+        public void Dispose()
+        {
+            lock (Gate)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                if (--_depth == 0) Cv2.SetNumThreads(_savedThreads);
+            }
+        }
+    }
+
     // 每次执行独占。只借出只读矩阵，所有并行消费者汇合后统一释放。
     internal sealed class FlowMaskStore : IDisposable
     {
@@ -74,6 +108,7 @@ namespace DlcvModules
         private readonly Dictionary<string, object> _map = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
 
         internal FlowMaskStore Masks { get; set; }
+        internal bool[] OwnedInputs { get; set; }
         internal bool OwnsResults { get; set; }
         internal bool DetachPublishedMasks { get; set; }
 

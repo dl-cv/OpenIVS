@@ -805,7 +805,8 @@ namespace DlcvModules
             {
                 single.Add(new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>()));
             }
-            return new Utils.CSharpResult(single, batch.JsonText);
+            batch.SampleResults = single;
+            return batch;
         }
 
         public Utils.CSharpResult InferBatch(List<Mat> imageList, JObject paramsJson = null)
@@ -1116,9 +1117,9 @@ namespace DlcvModules
                     // 扩展模块可能保留原数组。清理内部字段和最终阈值过滤只修改本次聚合的副本。
                     if (!isOwned) source = (JArray)source.DeepClone();
                     FlowMaskStore.Normalize(source);
-                    if (direct && HasDistinctScores(source))
+                    if (direct)
                     {
-                        perImageResults[targetIndex] = source;
+                        perImageResults[targetIndex] = DistinctResults(source);
                     }
                     else
                     {
@@ -1424,15 +1425,49 @@ namespace DlcvModules
             return new JArray();
         }
 
-        // 内置输出的分数为 double。分数各异时完整文本必定不同，否则仍按原有文本规则去重。
-        private static bool HasDistinctScores(JArray source)
+        // 仅对键相同的候选项比较紧凑文本，保留第一次出现的顺序。
+        internal static JArray DistinctResults(JArray source)
         {
-            if (source.Count < 2) return true;
-            var scores = new HashSet<double>();
+            if (source.Count < 2) return source;
+            // 混合精度、非有限值与日期可能写成相同文本，键只用于筛选候选项。
+            bool singleScore = false, singleX = false, singleY = false, names = true;
             foreach (var token in source)
-                if (!(((token as JObject)?["score"] as JValue)?.Value is double score) || !scores.Add(score))
-                    return false;
-            return true;
+            {
+                if (!(token is JObject obj)) continue;
+                singleScore |= (obj["score"] as JValue)?.Value is float;
+                if (obj["bbox"] is JArray bbox && bbox.Count >= 2)
+                {
+                    singleX |= (bbox[0] as JValue)?.Value is float;
+                    singleY |= (bbox[1] as JValue)?.Value is float;
+                }
+                if (obj["category_name"] is JValue v && v.Value != null && !(v.Value is string)) names = false;
+            }
+            double Number(JToken t, bool single)
+            {
+                if (t?.Type != JTokenType.Integer && t?.Type != JTokenType.Float) return 0;
+                double n = (double)t;
+                if (single) n = (float)n;
+                return double.IsNaN(n) || double.IsInfinity(n) ? 0 : n;
+            }
+            var first = new Dictionary<(double, double, double, string), int>(source.Count);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var duplicates = new List<int>();
+            for (int i = 0; i < source.Count; i++)
+            {
+                var item = source[i] as JObject;
+                var box = item?["bbox"] as JArray;
+                var key = (Number(item?["score"], singleScore), Number(box?.Count >= 2 ? box[0] : null, singleX),
+                    Number(box?.Count >= 2 ? box[1] : null, singleY), names ? (item?["category_name"] as JValue)?.Value as string : null);
+                if (!first.TryGetValue(key, out int index)) { first.Add(key, i); continue; }
+                if (index >= 0)
+                {
+                    seen.Add(source[index].ToString(Formatting.None));
+                    first[key] = -1;
+                }
+                if (!seen.Add(source[i].ToString(Formatting.None))) duplicates.Add(i);
+            }
+            for (int i = duplicates.Count - 1; i >= 0; i--) source.RemoveAt(duplicates[i]);
+            return source;
         }
 
         internal static void ApplyFinalThresholdFilter(List<JArray> perImageResults, JObject paramsJson)
@@ -1528,7 +1563,7 @@ namespace DlcvModules
                     ReadStatusOk(rootStatus != null ? rootStatus["ok"] : null),
                     ReadStatusReason(rootStatus != null ? rootStatus["reason"] : null),
                     rootStatus?["extra_info"] is JObject extraInfo ? (JObject)extraInfo.DeepClone() : null));
-                return new Utils.CSharpResult(samples, rootStatus?.ToString(Formatting.None));
+                return Utils.CSharpResult.FromOwnedJson(samples, rootStatus);
             }
 
             // 判断是否是 Batch 容器格式
@@ -1554,7 +1589,7 @@ namespace DlcvModules
                 samples.Add(ParseSingleImageResults(resultList, includeMask, rootStatus));
             }
 
-            return new Utils.CSharpResult(samples, ((JToken)rootStatus ?? resultList).ToString(Formatting.None));
+            return Utils.CSharpResult.FromOwnedJson(samples, (JToken)rootStatus ?? resultList);
         }
 
         private Utils.CSharpSampleResult ParseSingleImageResults(

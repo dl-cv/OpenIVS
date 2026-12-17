@@ -14,6 +14,16 @@ def read_source(path):
 
 
 class MaskSemanticsSourceTest(unittest.TestCase):
+    def test_flow_mask_policy_is_part_of_batch_cache_and_forwarded(self):
+        cpp = read_source(MODEL_SOURCE.parent / "flow/modules/ModelModules.cpp")
+        cs = read_source(REPOSITORY_ROOT / "DlcvCsharpApi/flow/modules/Models.cs")
+        self.assertIn('_cachedInferParams.at("with_mask") != includeMask', cpp)
+        self.assertIn('_cachedInferParams["with_mask"] = includeMask;', cpp)
+        self.assertIn('paramsToPass = _cachedInferParams;', cpp)
+        self.assertIn('_cachedInferParams["with_mask"] != preserveMask', cs)
+        self.assertIn('built["with_mask"] = preserveMask;', cs)
+        self.assertIn('p = _cachedInferParams;', cs)
+
     def test_existing_infer_batch_signature_is_unchanged(self):
         header = read_source(MODEL_HEADER)
         self.assertRegex(

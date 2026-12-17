@@ -98,8 +98,9 @@ namespace DlcvModules
             {
                 var parallelOptions = new ParallelOptions
                 {
-                    MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8)
+                    MaxDegreeOfParallelism = OpenCvSingleThreadScope.Parallelism
                 };
+                using (new OpenCvSingleThreadScope())
                 Parallel.For<Mat>(
                     0,
                     workItems.Count,
@@ -199,19 +200,15 @@ namespace DlcvModules
         {
             rotatedRect = default(RotatedRect);
             if (mask == null || mask.Empty()) return false;
-            Cv2.FindContours(mask, out Point[][] outer, out _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
-            if (outer.Length == 0) return false;
-            if (outer.Length == 1)
+            Cv2.FindContours(mask, out Point[][] contours, out HierarchyIndex[] hierarchy,
+                RetrievalModes.CComp, ContourApproximationModes.ApproxSimple);
+            if (contours.Length == 0) return false;
+            if (contours.Length == 1 && hierarchy[0].Child < 0)
             {
-                // 外轮廓可能包围孔洞中的独立岛。确认没有内轮廓才用全图非零像素数。
-                Cv2.FindContours(mask, out Point[][] all, out _, RetrievalModes.List, ContourApproximationModes.ApproxSimple);
-                if (all.Length == 1)
-                {
-                    if (Math.Min(mask.Rows, mask.Cols) >= 60 && Cv2.CountNonZero(mask) > 100)
-                        return ErodedRect(mask, kernel2x2, out rotatedRect);
-                    rotatedRect = Cv2.MinAreaRect(outer[0]);
-                    return true;
-                }
+                if (Math.Min(mask.Rows, mask.Cols) >= 60 && Cv2.CountNonZero(mask) > 100)
+                    return ErodedRect(mask, kernel2x2, out rotatedRect);
+                rotatedRect = Cv2.MinAreaRect(contours[0]);
+                return true;
             }
             return LargestByStats(mask, kernel2x2, out rotatedRect);
         }

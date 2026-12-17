@@ -47,7 +47,14 @@ namespace DlcvModules
                 // OpenCV 线性插值按行将平移量量化到 1/1024。临界舍入或坐标饱和时保留整图路径。
                 bool safe = left >= 0 && top >= 0 && right > left && bottom > top &&
                     src.Cols < 32767 && src.Rows < 32767 && w < 32767 && h < 32767;
-                for (int i = 0; safe && i < size.Height; i++)
+                // 横向偏移在同一量化区间，纵向为整格步长。临界值无法证明一致时走整图。
+                if (safe && Math.Abs(b) < 1e-12)
+                {
+                    bool Stable(double start, double step) => Math.Abs(start * 1024 - Math.Round(start * 1024))
+                        + Math.Abs(step * h * 1024) < 0.5 - 1e-7;
+                    safe = Stable(x, b) && d * 1024 == Math.Round(d * 1024) && Stable(y, 0);
+                }
+                else for (int i = 0; safe && i < size.Height; i++)
                     safe = Math.Round((b*i + x) * 1024) - left * 1024 == Math.Round((b*i + (x-left)) * 1024)
                         && Math.Round((d*i + y) * 1024) - top * 1024 == Math.Round((d*i + (y-top)) * 1024);
                 if (!safe)
@@ -382,8 +389,9 @@ namespace DlcvModules
                 else
                 {
                     var errors = new System.Runtime.ExceptionServices.ExceptionDispatchInfo[sampleResults.Count];
+                    using (new OpenCvSingleThreadScope())
                     Parallel.For(0, sampleResults.Count,
-                        new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8) },
+                        new ParallelOptions { MaxDegreeOfParallelism = OpenCvSingleThreadScope.Parallelism },
                         (i, state) =>
                         {
                             try { Generate(i); }

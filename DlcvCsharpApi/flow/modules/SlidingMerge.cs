@@ -457,7 +457,8 @@ namespace DlcvModules
 
 			void ComputeParallel(int count, Action<int, Mat> compute)
 			{
-				Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, Environment.ProcessorCount) },
+				using (new OpenCvSingleThreadScope())
+				Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = OpenCvSingleThreadScope.Parallelism },
 					() => Cv2.GetStructuringElement(MorphShapes.Ellipse, new Size(2, 2)),
 					(i, state, kernel) => { compute(i, kernel); return kernel; },
 					kernel => kernel.Dispose());
@@ -2318,7 +2319,7 @@ namespace DlcvModules
 				int bh = Math.Max(1, (int)Math.Round(bhVal));
 
 				using (var resized = new Mat())
-				using (var bin = new Mat())
+				using (var thresholded = new Mat())
 				{
 					Mat working = srcMask;
 					if (masks.Resized.TryGetValue(det, out var cached) && cached.Rows == bh && cached.Cols == bw)
@@ -2329,7 +2330,13 @@ namespace DlcvModules
 						working = resized;
 					}
 
-					Cv2.Threshold(working, bin, 153.0, 255.0, ThresholdTypes.Binary);
+					// 无 mask_array 回退时，来源仅为二值化存储或游程解码。
+					var bin = working;
+					if (!ReferenceEquals(working, srcMask) || det["mask_array"] != null)
+					{
+						Cv2.Threshold(working, thresholded, 153.0, 255.0, ThresholdTypes.Binary);
+						bin = thresholded;
+					}
 					int kernelSize = Math.Min(2, Math.Min(bw, bh) / 30);
 					Mat kernel2x2 = sharedKernel2x2;
 					if (kernelSize > 1 && kernel2x2 == null)

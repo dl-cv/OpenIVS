@@ -77,8 +77,8 @@ namespace DlcvModules
             double threshold = Clamp01(GetPropertyDouble("iou_threshold", 0.2));
             string keepStrategy = NormalizeKeepStrategy(GetPropertyString("keep_strategy", "large_area"));
             bool perCategory = GetPropertyBool("per_category", true);
-            bool crossModel = GetPropertyBool("cross_model", true);
-            var imageGroups = crossModel ? BuildImageGroupsByIndex(images) : new Dictionary<int, string>();
+            bool mapToOriginal = GetPropertyBool("cross_model", true);
+            var imageGroups = mapToOriginal ? BuildImageGroupsByIndex(images) : new Dictionary<int, string>();
             string singleImageGroup = null;
             if (imageGroups.Count > 0)
             {
@@ -108,10 +108,16 @@ namespace DlcvModules
 
                 int idx = SafeInt(entry["index"], -1);
                 int originIdx = SafeInt(entry["origin_index"], idx);
-                string transformSig = TransformGroupKey(entry["transform"]);
+                double[] t = null;
+                if (mapToOriginal && entry["transform"] is JObject transform && !IsIdentityTransform(transform))
+                    TryBuildCurrentToOriginal(transform, out t);
+                // 无法匹配原图时仍按原来的严格分组，避免误删不同裁图的检测。
+                if (!imageGroups.TryGetValue(originIdx, out string group) && !imageGroups.TryGetValue(idx, out group))
+                    group = singleImageGroup;
+                bool crossModel = mapToOriginal && group != null;
                 string entryGroupKey = crossModel
-                    ? BuildCrossModelGroupKey(entry, imageGroups, singleImageGroup)
-                    : BuildStrictGroupKey(idx, originIdx, transformSig);
+                    ? "image|" + group
+                    : BuildStrictGroupKey(idx, originIdx, TransformGroupKey(entry["transform"]));
 
                 for (int detIdx = 0; detIdx < dets.Count; detIdx++)
                 {
@@ -119,11 +125,7 @@ namespace DlcvModules
                     if (det == null) continue;
 
                     if (!TryExtractBoxGeometry(det, out BoxGeometry geom)) continue;
-                    if (crossModel)
-                    {
-                        geom = TransformGeometryToGlobal(geom, entry["transform"]);
-                    }
-
+                    if (t != null) geom = TransformGeometryToGlobal(geom, t);
                     double area = geom.Area;
                     if (area <= 0.0 || double.IsNaN(area) || double.IsInfinity(area)) continue;
 
@@ -333,23 +335,6 @@ namespace DlcvModules
                 }
             }
             return groups;
-        }
-
-        private static string BuildCrossModelGroupKey(JObject entry, Dictionary<int, string> imageGroups, string singleImageGroup)
-        {
-            int idx = SafeInt(entry["index"], -1);
-            int originIdx = SafeInt(entry["origin_index"], idx);
-
-            string group;
-            if (imageGroups != null)
-            {
-                if (imageGroups.TryGetValue(originIdx, out group)) return "image|" + group;
-                if (imageGroups.TryGetValue(idx, out group)) return "image|" + group;
-            }
-
-            if (!string.IsNullOrEmpty(singleImageGroup)) return "image|" + singleImageGroup;
-            string transformSig = TransformGroupKey(entry["transform"]);
-            return BuildStrictGroupKey(idx, originIdx, transformSig);
         }
 
         private static string BuildStrictGroupKey(int idx, int originIdx, string transformSig)
@@ -614,8 +599,9 @@ namespace DlcvModules
             }
         }
 
-        private static Point2f[] EnsureClockwise(Point2f[] pts)
+        private static Point2f[] EnsureClockwise(Point2f[] pts, out double area)
         {
+            area = 0;
             if (pts == null || pts.Length != 4) return pts;
             double signedArea2 = 0.0;
             for (int i = 0; i < 4; i++)
@@ -623,6 +609,7 @@ namespace DlcvModules
                 int j = (i + 1) % 4;
                 signedArea2 += (double)pts[i].X * pts[j].Y - (double)pts[j].X * pts[i].Y;
             }
+            area = Math.Abs(signedArea2) * 0.5;
             if (signedArea2 < 0.0)
             {
                 return new[] { pts[3], pts[2], pts[1], pts[0] };
@@ -643,7 +630,7 @@ namespace DlcvModules
                 new Point2f((float)(cx + hw * cosA - hh * sinA), (float)(cy + hw * sinA + hh * cosA)),
                 new Point2f((float)(cx - hw * cosA - hh * sinA), (float)(cy - hw * sinA + hh * cosA))
             };
-            return EnsureClockwise(pts);
+            return EnsureClockwise(pts, out _);
         }
 
         private static Point2f[] XyxyToPolygon(double[] xyxy)
@@ -807,13 +794,8 @@ namespace DlcvModules
             return true;
         }
 
-        private static BoxGeometry TransformGeometryToGlobal(BoxGeometry geom, JToken transformToken)
+        private static BoxGeometry TransformGeometryToGlobal(BoxGeometry geom, double[] t)
         {
-            if (geom == null) return null;
-            var transform = transformToken as JObject;
-            if (transform == null || IsIdentityTransform(transform)) return geom;
-            if (!TryBuildCurrentToOriginal(transform, out double[] t)) return geom;
-
             bool hasRotOrShear = Math.Abs(t[1]) > 1e-6 || Math.Abs(t[3]) > 1e-6;
             if (geom.IsRotated || hasRotOrShear)
             {
@@ -824,8 +806,7 @@ namespace DlcvModules
                     var p = TransformPoint(t, srcPoly[i].X, srcPoly[i].Y);
                     dstPoly[i] = new Point2f((float)p.Item1, (float)p.Item2);
                 }
-                dstPoly = EnsureClockwise(dstPoly);
-                double area = Cv2.ContourArea(dstPoly);
+                dstPoly = EnsureClockwise(dstPoly, out double area);
                 if (area <= 0.0 || !IsFinite(area)) return geom;
                 return new BoxGeometry
                 {

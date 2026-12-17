@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SlidingMergeSelfTest.h"
+#include "flow/modules/ClsRescalePadSpec.h"
 #include <opencv2/imgproc.hpp>
 #include <random>
 #include <future>
@@ -11,6 +12,48 @@ static int RunFlowOverheadSelfTest() {
     auto require = [](bool ok, const char* message) {
         if (!ok) throw std::runtime_error(message);
     };
+    using dlcv_infer::flow::detail::ClsRescalePadSpec;
+    auto info = Json::parse(R"({"task_type":" ClS ","model_info":{
+        "input_shapes":{"input":{"min_shape":[1,3,32,32],"max_shape":[8,3,320,320]}},
+        "pipeline":[{"type":"LoadImageFromFile"},{"type":"Rescale","keep_ratio":true,
+            "min_size":[32,32],"max_size":[320,320],"interpolation":"bilinear"},
+            {"type":"Padding","size_divisor":64,"pad_value":0},{"type":"Normalize"}]}})");
+    auto spec = ClsRescalePadSpec::Parse(info);
+    cv::Mat half(65, 640, CV_8UC1, cv::Scalar::all(11));
+    auto rounded = spec.Apply(half);
+    require(rounded.size() == cv::Size(320,64) && rounded.at<uchar>(32,0) == 11 &&
+        rounded.at<uchar>(33,0) == 0, "round half away");
+    std::set<int> bins;
+    for (int w : {12,32,64,65,100,129,160,193,234,257,312,404}) {
+        cv::Mat raw(40, w, CV_8UC3, cv::Scalar::all(19));
+        auto out = spec.Apply(raw);
+        require(out.cols % 64 == 0 && out.rows % 64 == 0 && out.cols <= 320 &&
+            spec.Apply(out).data == out.data && out.at<cv::Vec3b>(0,0)[0] == 19, "cls idempotence");
+        if (w < 32) {
+            require(out.size() == cv::Size(64,128) && out.at<cv::Vec3b>(106,31)[1] == 19 &&
+                out.at<cv::Vec3b>(107,31)[1] == 0, "minimum correction");
+        } else {
+            require(out.rows == 64 && out.at<cv::Vec3b>(63,0)[2] == 0, "bottom padding");
+            bins.insert(out.cols);
+        }
+    }
+    require(bins.size() == 5, "cls buckets");
+    cv::Mat raw(60, 70, CV_8UC1), wide(60, 70, CV_16UC1), bgra(60, 70, CV_8UC4);
+    require(spec.Apply(wide).data == wide.data && spec.Apply(bgra).data == bgra.data &&
+        spec.Apply(raw).size() == cv::Size(128,64), "cls type");
+    for (int k = 0; k < 8; k++) {
+        auto bad = info;
+        auto& pipe = bad["model_info"]["pipeline"];
+        if (k == 0) pipe[3]["type"] = "CenterCrop";
+        if (k == 1) pipe[1]["scale_factor"] = 0.9;
+        if (k == 2) std::swap(pipe[2],pipe[3]);
+        if (k == 3) pipe[2]["pad_val"] = 0;
+        if (k == 4) bad["model_info"]["input_shapes"]["input"]["max_shape"][3] = 100;
+        if (k == 5) bad["task_type"] = "det";
+        if (k == 6) pipe[1]["keep_ratio"] = false;
+        if (k == 7) bad["model_info"]["input_shapes"]["other"] = nullptr;
+        require(ClsRescalePadSpec::Parse(bad).Apply(raw).data == raw.data, "cls fallback");
+    }
     cv::Mat src(317, 509, CV_8UC3);
     cv::RNG rng(127);
     rng.fill(src, cv::RNG::UNIFORM, 0, 256);

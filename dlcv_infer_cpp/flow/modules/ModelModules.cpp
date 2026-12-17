@@ -1,5 +1,6 @@
 #include "flow/modules/ModelModules.h"
 #include "flow/GraphExecutor.h"
+#include "ClsRescalePadSpec.h"
 
 #include <algorithm>
 #include <cmath>
@@ -519,12 +520,16 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     FlowMaskPolicy* deferred = need == FlowMaskPolicy::DedupOnly ? policy.get() : nullptr;
 
     const int effectiveBatch = ResolveEffectiveBatchLimit();
-    if (_cachedInferParamsBatch != effectiveBatch) {
+    if (_cachedInferParamsBatch != effectiveBatch || _cachedInferParams.at("with_mask") != includeMask) {
         _cachedInferParams = _baseInferParams;
         _cachedInferParams["batch_size"] = effectiveBatch;
+        _cachedInferParams["with_mask"] = includeMask;
         _cachedInferParamsBatch = effectiveBatch;
     }
 
+    detail::ClsRescalePadSpec spec{};
+    if (IsClsModel() && effectiveBatch > 1 && images.size() >= 2)
+        spec = detail::ClsRescalePadSpec::Parse(LoadedModel()->GetModelInfo());
     std::vector<cv::Mat> rgbInputs;
     std::vector<ModuleImage> wraps;
     std::vector<int> sourceIndices;
@@ -537,8 +542,7 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
         const cv::Mat& mat = wrap.ImageObject;
         if (mat.empty()) continue;
 
-        // 调用方负责准备通道顺序；流程模型节点直接透传输入 Mat。
-        cv::Mat rgbMat = mat;
+        cv::Mat rgbMat = spec.Apply(mat);
 
         const int localIdx = static_cast<int>(rgbInputs.size());
         rgbInputs.push_back(rgbMat);
@@ -619,6 +623,8 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
         const int srcIdx = sourceIndices[static_cast<size_t>(localIdx)];
         const ModuleImage& wrap = wraps[static_cast<size_t>(localIdx)];
         outImages.push_back(images[static_cast<size_t>(srcIdx)]);
+        if (rgbInputs[localIdx].data != wrap.ImageObject.data)
+            for (auto& sample : sampleByLocal[localIdx]) sample["with_bbox"] = false;
         outResults.push_back(MakeLocalResult(
             outIndex, &wrap, std::move(sampleByLocal[static_cast<size_t>(localIdx)])));
         outIndex += 1;
