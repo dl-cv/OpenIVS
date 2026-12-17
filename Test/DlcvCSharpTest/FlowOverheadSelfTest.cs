@@ -725,17 +725,17 @@ namespace DlcvCSharpTest
                 root["extra_info"] = JObject.Parse("{items:[{_mask_id:13}]}");
                 root["result_list"][0]["_mask_id"] = 42;
                 var converted = graph.ConvertFlowResultsToCSharp((JArray)root["result_list"], false, root);
-                const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Public;
-                var lazy = typeof(Utils.CSharpResult).GetField("_lazyJson", flags);
-                Check(ReferenceEquals(lazy.GetValue(converted), root), "deferred root");
+                var field = typeof(Utils.CSharpResult).GetField("_json", BindingFlags.NonPublic | BindingFlags.Instance);
+                Check(field.GetValue(converted) is Lazy<string>, "deferred root");
                 var copy = converted;
+                var set = new HashSet<Utils.CSharpResult> { converted };
                 var expected = root.ToString(Formatting.None);
-                Check(root["result_list"][0]["_mask_id"] == null && (int)root["extra_info"]["items"][0]["_mask_id"] == 13,
-                    "conversion boundary");
-                Check(converted.Equals(copy) && converted.GetHashCode() == copy.GetHashCode(), "value");
+                Check(root["result_list"][0]["_mask_id"] == null && (int)root["extra_info"]["items"][0]["_mask_id"] == 13, "conversion boundary");
+                Check(converted.Equals(copy) && converted.GetHashCode() == copy.GetHashCode(), "value before");
+                var parallel = System.Threading.Tasks.Task.WhenAll(Enumerable.Range(0, 8).Select(_ => System.Threading.Tasks.Task.Run(() => converted.JsonText))).GetAwaiter().GetResult();
+                Check(parallel.All(t => t == expected) && converted.Equals(copy) && set.Contains(converted) && converted.Equals(new Utils.CSharpResult(converted.SampleResults, expected)), "value after");
                 copy.JsonText = "override";
                 Check(converted.JsonText == expected && copy.JsonText == "override", "setter isolation");
-                Check(lazy.GetValue(converted) == null && lazy.GetValue(copy) == null, "lazy cleared");
                 copy.JsonText = null;
                 Check(converted.JsonText == expected && copy.JsonText == null, "clear isolation");
                 converted.SampleResults[0].Results[0].Mask?.Dispose();
@@ -785,12 +785,12 @@ namespace DlcvCSharpTest
                     Check(ReferenceEquals(spec.Apply(wide, owned), wide) && ReferenceEquals(spec.Apply(bgra, owned), bgra)
                         && spec.Apply(raw, owned).Size() == new Size(128,64)
                         && ClsRescalePadSpec.Parse(directInfo).Apply(raw, owned).Size() == new Size(128,64), "cls type");
-                    for (int k = 0; k < 10; k++)
+                    for (int k = 0; k < 12; k++)
                     {
                         var bad = info.DeepClone();
                         var pipe = (JArray)bad["model_info"]["pipeline"];
                         if (k == 0) pipe[3]["type"] = "CenterCrop";
-                        if (k == 1) pipe[1]["scale_factor"] = 0.9;
+                        if (k == 1) pipe[1]["scale_factor"] = 0.9999991;
                         if (k == 2) pipe.Insert(2, new JObject { ["type"] = "Normalize" });
                         if (k == 3) pipe[2]["pad_to_square"] = false;
                         if (k == 4) bad["model_info"]["input_shapes"]["input"]["max_shape"][3] = 100;
@@ -799,6 +799,8 @@ namespace DlcvCSharpTest
                         if (k == 7) bad["model_info"]["input_shapes"]["other"] = null;
                         if (k == 8) pipe[1]["max_size"][0] = 100;
                         if (k == 9) pipe[1]["align_corners"] = true;
+                        if (k == 10) bad["model_info"]["input_shapes"]["input"]["opt_shape"] = new JArray(-1);
+                        if (k == 11) bad["model_info"]["input_shapes"]["input"]["extra"] = 1;
                         Check(ReferenceEquals(ClsRescalePadSpec.Parse((JObject)bad).Apply(raw, owned), raw), "cls fallback " + k);
                     }
                 }
@@ -835,41 +837,32 @@ namespace DlcvCSharpTest
                 var ctx = new ExecutionContext();
                 ctx.Set("flow_loaded_models_by_node", new Dictionary<int, Model> { [1] = model });
                 var module = new DetModel(1, context: ctx);
+                var sem = new SemanticSegModel(1, context: ctx);
                 var cache = typeof(DetModel).GetField("_cachedInferParams", BindingFlags.Instance | BindingFlags.NonPublic);
-                JObject Params(bool requested, bool downstream)
+                var infoField = typeof(BaseModelModule).GetField("_modelInfo", BindingFlags.Instance | BindingFlags.NonPublic);
+                infoField.SetValue(module, JObject.Parse("{model_info:{task_type:'实例分割'}}"));
+                JObject Params(DetModel target, bool requested, bool downstream)
                 {
                     ctx.Set("infer_params", new JObject { ["with_mask"] = requested });
-                    module.SetDownstreamMaskPolicy(downstream, true);
-                    module.Process(new List<ModuleImage> { null });
-                    return (JObject)cache.GetValue(module);
+                    target.SetDownstreamMaskPolicy(downstream, true);
+                    target.Process(new List<ModuleImage> { null });
+                    return (JObject)cache.GetValue(target);
                 }
-                var off = Params(false, false);
-                Check(!(bool)off["with_mask"] && ReferenceEquals(off, Params(false, false)), "mask cache");
-                var on = Params(false, true);
-                Check((bool)on["with_mask"] && ReferenceEquals(on, Params(true, false)) &&
-                    !(bool)Params(false, false)["with_mask"], "mask demand");
+                var off = Params(module, false, false);
+                Check(!(bool)off["with_mask"] && ReferenceEquals(off, Params(module, false, false)), "mask cache");
+                var on = Params(module, false, true);
+                Check((bool)on["with_mask"] && ReferenceEquals(on, Params(module, true, false)) && !(bool)Params(module, false, false)["with_mask"], "mask demand");
+                Check((bool)Params(sem, false, false)["with_mask"], "semantic seg keeps mask");
+                var parseCh = typeof(Model).GetMethod("ParseInputChFromModelInfo", BindingFlags.Static | BindingFlags.NonPublic);
+                Check((int)parseCh.Invoke(null, new object[] { JObject.Parse("{input_shapes:{max_shape:[4,1,32,32]}}") }) == 1, "direct ch");
             }
-            int saved = Cv2.GetNumThreads();
-            try
-            {
-                using (new OpenCvSingleThreadScope())
-                {
-                    System.Threading.Tasks.Task.Run(() => {
-                        using (new OpenCvSingleThreadScope()) Check(Cv2.GetNumThreads() == 1, "nested");
-                    }).GetAwaiter().GetResult();
-                    Check(Cv2.GetNumThreads() == 1 && OpenCvSingleThreadScope.Parallelism <= 8, "scope");
-                    throw new ApplicationException();
-                }
-            }
-            catch (ApplicationException) { Check(Cv2.GetNumThreads() == saved, "restore"); }
-            foreach (double b in new[] {0, 1e-13, -1e-13})
+            Check(FlowParallel.Degree >= 1 && FlowParallel.Degree <= 8, "parallel degree");
+            foreach (var p in new[] { (0.0, 1.0, -72.5 - .5 / 1024, -33.125), (1e-13, 1.0, -72.5 - .5 / 1024, -33.125), (0.0, 1048570.0, -10.0, -10.000488281357423) })
             using (var transform = Cv2.GetRotationMatrix2D(new Point2f(100, 100), 0, 1))
             using (var actual = new Mat())
             using (var expected = new Mat())
             {
-                transform.Set(0,1,b);
-                transform.Set(0,2,-72.5 - .5 / 1024);
-                transform.Set(1,2,-33.125);
+                transform.Set(0,1,p.Item1); transform.Set(1,1,p.Item2); transform.Set(0,2,p.Item3); transform.Set(1,2,p.Item4);
                 ImageGeneration.WarpCrop(mat, actual, transform, new Size(90,180));
                 Cv2.WarpAffine(mat, expected, transform, actual.Size());
                 Check(Cv2.Norm(actual, expected, NormTypes.INF) == 0, "warp interval");
@@ -880,18 +873,16 @@ namespace DlcvCSharpTest
             items.Add(Det(0, 3, 6, 5));
             var distinct = items.Select(o => o.ToString(Formatting.None)).Distinct().ToArray();
             Check(FlowGraphModel.DistinctResults(items).Select(o => o.ToString(Formatting.None)).SequenceEqual(distinct), "collision");
+            var rawEq = new JArray(new JObject { ["score"] = new JRaw("1") }, new JObject { ["score"] = new JValue(1) });
+            Check(FlowGraphModel.DistinctResults(rawEq).Count == 1, "raw json distinct");
             var method = typeof(BBoxIoUDedup).GetMethod("EnsureClockwise", BindingFlags.Static | BindingFlags.NonPublic);
             var quad = new RotatedRect(new Point2f(41,53), new Size2f(45,18), 31).Points();
-            object[] args = {quad, null};
-            method.Invoke(null, args);
-            Check(Math.Abs((double)args[1] - Cv2.ContourArea(quad)) < 1e-8, "shoelace");
+            foreach (var q in new[] { quad, quad.Reverse().ToArray() }) { object[] args = { q, null }; var ordered = (Point2f[])method.Invoke(null, args); Check(BitConverter.DoubleToInt64Bits((double)args[1]) == BitConverter.DoubleToInt64Bits(Cv2.ContourArea(ordered)), "shoelace exact"); }
             var first = Entry(new JArray(Det(1,2,5,6), Det(21,2,5,6)));
             var second = Entry(new JArray(Det(11,2,5,6), Det(31,2,5,6)));
             second["transform"] = new JObject { ["affine_2x3"] = new JArray(1,0,10,0,1,0) };
-            var result = new BBoxIoUDedup(1).Process(Images(mat), new JArray(first,second));
-            Check(result.ResultList.Sum(o => o["sample_results"].Count()) == 2, "shared inverse");
-            var unmatched = new BBoxIoUDedup(1).Process(null, new JArray(first,second));
-            Check(unmatched.ResultList.Sum(o => o["sample_results"].Count()) == 4, "strict fallback");
+            Check(new BBoxIoUDedup(1).Process(Images(mat), new JArray(first,second)).ResultList.Sum(o => o["sample_results"].Count()) == 2, "shared inverse");
+            Check(new BBoxIoUDedup(1).Process(null, new JArray(first,second)).ResultList.Sum(o => o["sample_results"].Count()) == 4, "strict fallback");
         }
 
         internal static int Run()

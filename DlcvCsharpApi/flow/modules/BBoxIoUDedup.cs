@@ -609,11 +609,15 @@ namespace DlcvModules
                 int j = (i + 1) % 4;
                 signedArea2 += (double)pts[i].X * pts[j].Y - (double)pts[j].X * pts[i].Y;
             }
-            area = Math.Abs(signedArea2) * 0.5;
-            if (signedArea2 < 0.0)
+            if (signedArea2 < 0.0) pts = new[] { pts[3], pts[2], pts[1], pts[0] };
+            double a00 = 0.0;
+            Point2f prev = pts[3];
+            for (int i = 0; i < 4; i++)
             {
-                return new[] { pts[3], pts[2], pts[1], pts[0] };
+                a00 += (double)prev.X * pts[i].Y - (double)prev.Y * pts[i].X;
+                prev = pts[i];
             }
+            area = Math.Abs(a00 * 0.5);
             return pts;
         }
 

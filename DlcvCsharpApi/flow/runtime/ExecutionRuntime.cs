@@ -8,40 +8,16 @@ using OpenCvSharp;
 
 namespace DlcvModules
 {
-    internal sealed class OpenCvSingleThreadScope : IDisposable
+    internal static class FlowParallel
     {
-        private static readonly object Gate = new object();
-        private static int _depth, _savedThreads;
-        private bool _disposed;
-        internal static int Parallelism
+        internal static int Degree
         {
             get
             {
                 int limit = Math.Min(8, Environment.ProcessorCount), count = 0;
-                try
-                {
-                    using (var process = System.Diagnostics.Process.GetCurrentProcess())
-                        for (ulong bits = (ulong)process.ProcessorAffinity.ToInt64(); bits != 0 && count < limit; bits &= bits - 1) count++;
-                }
+                try { using (var p = System.Diagnostics.Process.GetCurrentProcess()) for (ulong b = (ulong)p.ProcessorAffinity.ToInt64(); b != 0 && count < limit; b &= b - 1) count++; }
                 catch { return limit; }
                 return count == 0 ? limit : count;
-            }
-        }
-        internal OpenCvSingleThreadScope()
-        {
-            lock (Gate)
-            {
-                if (_depth == 0) { _savedThreads = Cv2.GetNumThreads(); Cv2.SetNumThreads(1); }
-                _depth++;
-            }
-        }
-        public void Dispose()
-        {
-            lock (Gate)
-            {
-                if (_disposed) return;
-                _disposed = true;
-                if (--_depth == 0) Cv2.SetNumThreads(_savedThreads);
             }
         }
     }

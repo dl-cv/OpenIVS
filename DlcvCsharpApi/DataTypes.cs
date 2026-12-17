@@ -194,34 +194,26 @@ namespace dlcv_infer_csharp
             /// </summary>
             public string JsonText
             {
-                get
-                {
-                    var lazy = _lazyJson;
-                    if (lazy == null) return _jsonText;
-                    string text = lazy.ToString(Formatting.None);
-                    _jsonText = text;
-                    System.Threading.Thread.MemoryBarrier();
-                    _lazyJson = null;
-                    return text;
-                }
-                set { _lazyJson = null; _jsonText = value; }
+                get => _json is Lazy<string> lazy ? lazy.Value : (string)_json;
+                set => _json = value;
             }
-            private string _jsonText;
-            private JToken _lazyJson;
+            private object _json;
 
             internal static CSharpResult FromOwnedJson(List<CSharpSampleResult> samples, JToken json)
-                => new CSharpResult(samples) { _lazyJson = json };
+                => new CSharpResult(samples) { _json = json == null ? null : new Lazy<string>(() => json.ToString(Formatting.None), System.Threading.LazyThreadSafetyMode.ExecutionAndPublication) };
 
-            public CSharpResult(List<CSharpSampleResult> sampleResults)
-                : this(sampleResults, null)
-            {
-            }
+            public override bool Equals(object obj) => obj is CSharpResult o &&
+                ReferenceEquals(SampleResults, o.SampleResults) && string.Equals(JsonText, o.JsonText, StringComparison.Ordinal);
+
+            public override int GetHashCode() => unchecked(
+                ((SampleResults?.GetHashCode() ?? 0) * 397) ^ (JsonText is string t ? StringComparer.Ordinal.GetHashCode(t) : 0));
+
+            public CSharpResult(List<CSharpSampleResult> sampleResults) : this(sampleResults, null) { }
 
             public CSharpResult(List<CSharpSampleResult> sampleResults, string jsonText)
             {
                 SampleResults = sampleResults;
-                _lazyJson = null;
-                _jsonText = jsonText;
+                _json = jsonText;
             }
         }
     }

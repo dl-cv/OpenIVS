@@ -520,10 +520,14 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     FlowMaskPolicy* deferred = need == FlowMaskPolicy::DedupOnly ? policy.get() : nullptr;
 
     const int effectiveBatch = ResolveEffectiveBatchLimit();
-    if (_cachedInferParamsBatch != effectiveBatch || _cachedInferParams.at("with_mask") != includeMask) {
+    const bool inferWithMask = includeMask || IsClsModel() ||
+        dynamic_cast<const SemanticSegModelModule*>(this) != nullptr ||
+        dynamic_cast<const OcrModelModule*>(this) != nullptr ||
+        !detail::ClsRescalePadSpec::CanOmitInferMask(LoadedModel()->GetModelInfo());
+    if (_cachedInferParamsBatch != effectiveBatch || _cachedInferParams.at("with_mask") != inferWithMask) {
         _cachedInferParams = _baseInferParams;
         _cachedInferParams["batch_size"] = effectiveBatch;
-        _cachedInferParams["with_mask"] = includeMask;
+        _cachedInferParams["with_mask"] = inferWithMask;
         _cachedInferParamsBatch = effectiveBatch;
     }
 
@@ -686,11 +690,12 @@ ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, cons
         return ModuleIO{ {}, (resultList.is_array() && !resultList.empty()) ? resultList : Json::array() };
     }
     const bool useAffineImage = _useAffineImage;
-    std::vector<ModuleImage> inferImages = imageList;
-    if (useAffineImage) {
-        for (auto& image : inferImages) {
-            if (!image.AffineImage.empty()) image.ImageObject = image.AffineImage;
-        }
+    std::vector<ModuleImage> inferImages;
+    std::vector<size_t> sourceIndices;
+    for (size_t i = 0; i < imageList.size(); ++i) {
+        ModuleImage image = imageList[i];
+        if (useAffineImage && !image.AffineImage.empty()) image.ImageObject = image.AffineImage;
+        if (!image.ImageObject.empty()) { inferImages.push_back(std::move(image)); sourceIndices.push_back(i); }
     }
 
     ModuleIO baseIo = DetModelModule::Process(inferImages, resultList);
@@ -705,8 +710,8 @@ ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     }
 
     if (useAffineImage) {
-        const size_t count = std::min(baseIo.ImageList.size(), imageList.size());
-        for (size_t i = 0; i < count; i++) baseIo.ImageList[i] = imageList[i];
+        const size_t count = std::min(baseIo.ImageList.size(), sourceIndices.size());
+        for (size_t i = 0; i < count; i++) baseIo.ImageList[i] = imageList[sourceIndices[i]];
     }
     EnsureBboxForAllSamples(baseIo.ImageList, baseIo.ResultList);
 

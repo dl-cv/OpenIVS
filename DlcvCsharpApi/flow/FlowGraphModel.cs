@@ -1429,41 +1429,27 @@ namespace DlcvModules
         internal static JArray DistinctResults(JArray source)
         {
             if (source.Count < 2) return source;
-            // 混合精度、非有限值与日期可能写成相同文本，键只用于筛选候选项。
-            bool singleScore = false, singleX = false, singleY = false, names = true;
+            bool useScore = true, useX = true, useY = true, useName = true, singleScore = false, singleX = false, singleY = false;
+            bool NumOrNull(JToken t) => t == null || t.Type == JTokenType.Null || t.Type == JTokenType.Integer || t.Type == JTokenType.Float;
             foreach (var token in source)
             {
-                if (!(token is JObject obj)) continue;
-                singleScore |= (obj["score"] as JValue)?.Value is float;
-                if (obj["bbox"] is JArray bbox && bbox.Count >= 2)
-                {
-                    singleX |= (bbox[0] as JValue)?.Value is float;
-                    singleY |= (bbox[1] as JValue)?.Value is float;
-                }
-                if (obj["category_name"] is JValue v && v.Value != null && !(v.Value is string)) names = false;
+                if (!(token is JObject o)) { useScore = useX = useY = useName = false; break; }
+                var s = o["score"]; var b = o["bbox"]; var c = o["category_name"];
+                if (!NumOrNull(s)) useScore = false; else singleScore |= (s as JValue)?.Value is float;
+                if (b is JArray a && a.Count >= 2) { if (!NumOrNull(a[0])) useX = false; else singleX |= (a[0] as JValue)?.Value is float; if (!NumOrNull(a[1])) useY = false; else singleY |= (a[1] as JValue)?.Value is float; }
+                else if (b != null && b.Type != JTokenType.Null && !(b is JArray)) useX = useY = false;
+                if (c != null && c.Type != JTokenType.Null && c.Type != JTokenType.String) useName = false;
             }
-            double Number(JToken t, bool single)
-            {
-                if (t?.Type != JTokenType.Integer && t?.Type != JTokenType.Float) return 0;
-                double n = (double)t;
-                if (single) n = (float)n;
-                return double.IsNaN(n) || double.IsInfinity(n) ? 0 : n;
-            }
+            double Num(JToken t, bool on, bool flt) { if (!on || (t?.Type != JTokenType.Integer && t?.Type != JTokenType.Float)) return 0; double n = flt ? (float)(double)t : (double)t; return double.IsNaN(n) || double.IsInfinity(n) ? 0 : n; }
             var first = new Dictionary<(double, double, double, string), int>(source.Count);
             var seen = new HashSet<string>(StringComparer.Ordinal);
             var duplicates = new List<int>();
             for (int i = 0; i < source.Count; i++)
             {
-                var item = source[i] as JObject;
-                var box = item?["bbox"] as JArray;
-                var key = (Number(item?["score"], singleScore), Number(box?.Count >= 2 ? box[0] : null, singleX),
-                    Number(box?.Count >= 2 ? box[1] : null, singleY), names ? (item?["category_name"] as JValue)?.Value as string : null);
-                if (!first.TryGetValue(key, out int index)) { first.Add(key, i); continue; }
-                if (index >= 0)
-                {
-                    seen.Add(source[index].ToString(Formatting.None));
-                    first[key] = -1;
-                }
+                var o = source[i] as JObject; var b = o?["bbox"] as JArray;
+                var key = (Num(o?["score"], useScore, singleScore), Num(b?.Count >= 2 ? b[0] : null, useX, singleX), Num(b?.Count >= 2 ? b[1] : null, useY, singleY), useName ? (o?["category_name"] as JValue)?.Value as string : null);
+                if (!first.TryGetValue(key, out int idx)) { first.Add(key, i); continue; }
+                if (idx >= 0) { seen.Add(source[idx].ToString(Formatting.None)); first[key] = -1; }
                 if (!seen.Add(source[i].ToString(Formatting.None))) duplicates.Add(i);
             }
             for (int i = duplicates.Count - 1; i >= 0; i--) source.RemoveAt(duplicates[i]);

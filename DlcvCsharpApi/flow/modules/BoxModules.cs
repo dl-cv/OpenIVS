@@ -98,9 +98,8 @@ namespace DlcvModules
             {
                 var parallelOptions = new ParallelOptions
                 {
-                    MaxDegreeOfParallelism = OpenCvSingleThreadScope.Parallelism
+                    MaxDegreeOfParallelism = FlowParallel.Degree
                 };
-                using (new OpenCvSingleThreadScope())
                 Parallel.For<Mat>(
                     0,
                     workItems.Count,

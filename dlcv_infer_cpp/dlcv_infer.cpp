@@ -1068,6 +1068,8 @@ int ParseInputChFromModelInfo(const MIJson& modelInfoRoot) {
         return InferChannelCountFromMaxShape(inputDesc.at("max_shape"));
     };
 
+    const int directCh = tryInputDesc(shapes);
+    if (directCh == 1 || directCh == 3) return directCh;
     if (shapes.contains("input")) {
         const int ch = tryInputDesc(shapes.at("input"));
         if (ch == 1 || ch == 3) {

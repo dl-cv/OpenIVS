@@ -457,8 +457,7 @@ namespace DlcvModules
 
 			void ComputeParallel(int count, Action<int, Mat> compute)
 			{
-				using (new OpenCvSingleThreadScope())
-				Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = OpenCvSingleThreadScope.Parallelism },
+				Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = FlowParallel.Degree },
 					() => Cv2.GetStructuringElement(MorphShapes.Ellipse, new Size(2, 2)),
 					(i, state, kernel) => { compute(i, kernel); return kernel; },
 					kernel => kernel.Dispose());

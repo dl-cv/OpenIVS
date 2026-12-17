@@ -41,12 +41,14 @@ static int RunFlowOverheadSelfTest() {
     cv::Mat raw(60, 70, CV_8UC1), wide(60, 70, CV_16UC1), bgra(60, 70, CV_8UC4);
     auto directInfo = Json::parse(R"({"backend":"tensorrt","input_shapes":{"min_shape":[1,3,32,32],"opt_shape":[128,3,128,128],"max_shape":[128,3,320,320]},"model_info":{"task_type":"分类"},"pipeline":[{"type":"LoadImageFromFile"},{"type":"Rescale","keep_ratio":true,"min_size":[32,32],"max_size":[320,320],"scale_factor":1},{"type":"Padding","pad_value":0,"size_divisor":64},{"type":"Normalize"},{"type":"ImageToTensor"},{"type":"Collect"}]})");
     require(spec.Apply(wide).data == wide.data && spec.Apply(bgra).data == bgra.data &&
-        spec.Apply(raw).size() == cv::Size(128,64) && ClsRescalePadSpec::Parse(directInfo).Apply(raw).size() == cv::Size(128,64), "cls type");
-    for (int k = 0; k < 10; k++) {
+        spec.Apply(raw).size() == cv::Size(128,64) && ClsRescalePadSpec::Parse(directInfo).Apply(raw).size() == cv::Size(128,64) &&
+        ClsRescalePadSpec::CanOmitInferMask(Json{{"model_info",{{"task_type","实例分割"}}}}) &&
+        !ClsRescalePadSpec::CanOmitInferMask(Json{{"model_info",{{"task_type","语义分割"}}}}), "cls type");
+    for (int k = 0; k < 12; k++) {
         auto bad = info;
         auto& pipe = bad["model_info"]["pipeline"];
         if (k == 0) pipe[3]["type"] = "CenterCrop";
-        if (k == 1) pipe[1]["scale_factor"] = 0.9;
+        if (k == 1) pipe[1]["scale_factor"] = 0.9999991;
         if (k == 2) std::swap(pipe[2],pipe[3]);
         if (k == 3) pipe[2]["pad_val"] = 0;
         if (k == 4) bad["model_info"]["input_shapes"]["input"]["max_shape"][3] = 100;
@@ -55,6 +57,8 @@ static int RunFlowOverheadSelfTest() {
         if (k == 7) bad["model_info"]["input_shapes"]["other"] = nullptr;
         if (k == 8) pipe[1]["max_size"][0] = 100;
         if (k == 9) pipe[1]["align_corners"] = true;
+        if (k == 10) bad["model_info"]["input_shapes"]["input"]["opt_shape"] = Json::array({-1});
+        if (k == 11) bad["model_info"]["input_shapes"]["input"]["extra"] = 1;
         require(ClsRescalePadSpec::Parse(bad).Apply(raw).data == raw.data, "cls fallback");
     }
     cv::Mat src(317, 509, CV_8UC3);

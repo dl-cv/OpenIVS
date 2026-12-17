@@ -1517,6 +1517,8 @@ namespace dlcv_infer_csharp
                 return (ch == 1 || ch == 3) ? ch : 0;
             }
 
+            int directCh = TryInputDesc(shapes);
+            if (directCh != 0) return directCh;
             if (shapes["input"] != null)
             {
                 int ch = TryInputDesc(shapes["input"]);
