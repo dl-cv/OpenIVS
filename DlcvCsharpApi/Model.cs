@@ -3087,8 +3087,6 @@ namespace dlcv_infer_csharp
         /// </summary>
         public bool IsDvpMode => _isDvpMode;
 
-        internal bool UsesNativeInfer => !_isDvpMode && !_isDvsMode && !_isRpcMode;
-
         /// <summary>
         /// 清空模型缓存
         /// </summary>

@@ -356,7 +356,6 @@ namespace DlcvModules
 				}
 				p = _cachedInferParams;
 			}
-			p = ApplyMaskPolicy(p, preserveMask, _model.UsesNativeInfer);
 
 			var rgbInputs = new List<Mat>();
 			var convertedRgbToDispose = new List<Mat>();
@@ -485,25 +484,7 @@ namespace DlcvModules
 			}
 		}
 
-		internal JObject ApplyMaskPolicy(JObject parameters, bool preserve, bool nativeInfer)
-		{
-			if (preserve || !nativeInfer || parameters["with_mask"] != null) return parameters;
-			try
-			{
-				if (Context?.Get<JObject>("infer_params")?["with_mask"]?.Value<bool>() == true) return parameters;
-				if (Properties.TryGetValue("with_mask", out var requested) && Convert.ToBoolean(requested)) return parameters;
-			}
-			catch (Exception ex) when (ex is FormatException || ex is InvalidCastException)
-			{
-				return parameters;
-			}
-			// 缓存可跨请求复用，不能把本次请求的策略写回缓存。
-			var request = (JObject)parameters.DeepClone();
-			request["with_mask"] = false;
-			return request;
-		}
-
-		private static void DisposeSampleMasks(Utils.CSharpSampleResult sr)
+		internal static void DisposeSampleMasks(Utils.CSharpSampleResult sr)
 		{
 			if (sr.Results == null) return;
 			for (int i = 0; i < sr.Results.Count; i++)

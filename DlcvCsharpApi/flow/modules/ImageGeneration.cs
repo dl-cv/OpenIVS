@@ -64,6 +64,27 @@ namespace DlcvModules
 
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
         {
+            return ProcessCrops(imageList, resultList, new List<Mat[]>());
+        }
+
+        internal ModuleIO ProcessCrops(List<ModuleImage> imageList, JArray resultList, List<Mat[]> pending)
+        {
+            try
+            {
+                var result = GenerateCrops(imageList, resultList, pending);
+                pending.Clear();
+                return result;
+            }
+            catch
+            {
+                foreach (var batch in pending)
+                    foreach (var crop in batch) crop?.Dispose();
+                throw;
+            }
+        }
+
+        private ModuleIO GenerateCrops(List<ModuleImage> imageList, JArray resultList, List<Mat[]> pending)
+        {
             var imagesIn = imageList ?? new List<ModuleImage>();
             var resultsIn = resultList ?? new JArray();
 
@@ -152,6 +173,7 @@ namespace DlcvModules
                 if (sampleResults == null || sampleResults.Count == 0) continue;
 
                 var crops = new Mat[sampleResults.Count];
+                pending.Add(crops);
                 var transforms = new double[sampleResults.Count][];
                 var detections = new JObject[sampleResults.Count];
                 void Generate(int slot)
@@ -351,17 +373,9 @@ namespace DlcvModules
                     detections[slot] = outDet;
                 }
 
-                try
-                {
-                    if (sampleResults.Count == 1) Generate(0);
-                    else Parallel.For(0, sampleResults.Count,
-                        new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8) }, Generate);
-                }
-                catch
-                {
-                    foreach (var crop in crops) crop?.Dispose();
-                    throw;
-                }
+                if (sampleResults.Count == 1) Generate(0);
+                else Parallel.For(0, sampleResults.Count,
+                    new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8) }, Generate);
                 var parentState = parentWrap.TransformState ?? new TransformationState(baseMat.Width, baseMat.Height);
                 for (int i = 0; i < crops.Length; i++)
                 {

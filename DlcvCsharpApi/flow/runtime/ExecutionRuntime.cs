@@ -30,26 +30,24 @@ namespace DlcvModules
         internal Mat Read(JObject det)
         {
             if (det?["_mask_id"]?.Type != JTokenType.Integer) return null;
-            int id = (int)det["_mask_id"];
+            int id;
+            try { id = (int)det["_mask_id"]; }
+            catch (OverflowException) { return null; }
             lock (masks) return id >= 0 && id < masks.Count ? masks[id] : null;
         }
 
-        internal void Materialize(JObject det, bool include)
+        // 扩展模块接收标准掩膜。最终对外边界只清除内部标识，包括嵌套的附加信息。
+        internal static void Normalize(JToken token, FlowMaskStore store = null)
         {
-            if (det?["_mask_id"] == null) return;
-            var mask = include ? Read(det) : null;
-            det.Remove("_mask_id");
-            if (mask != null) det["mask_rle"] = MaskRleUtils.MatToMaskInfo(mask);
-        }
-
-        internal void Materialize(JArray entries, bool include = true)
-        {
-            if (entries == null) return;
-            foreach (var entry in entries)
+            if (token is JObject obj && obj.Property("_mask_id") != null)
             {
-                if (!((entry as JObject)?["sample_results"] is JArray samples)) continue;
-                foreach (var sample in samples) Materialize(sample as JObject, include);
+                var mask = store?.Read(obj);
+                obj.Remove("_mask_id");
+                if (mask != null) obj["mask_rle"] = MaskRleUtils.MatToMaskInfo(mask);
             }
+            if (!(token is JContainer)) return;
+            for (var child = token.First; child != null; child = child.Next)
+                if (child is JContainer) Normalize(child, store);
         }
 
         public void Dispose()

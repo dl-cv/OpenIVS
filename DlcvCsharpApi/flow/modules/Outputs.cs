@@ -511,7 +511,8 @@ namespace DlcvModules
             bool includeMask,
             List<Dictionary<string, object>> outResults)
         {
-            Context?.Masks?.Materialize(detObj, includeMask);
+            // 输出节点仍会透传原始检测，隐藏掩膜不能影响后续节点。
+            var nativeMask = Context?.Masks?.Read(detObj);
             var item = new Dictionary<string, object>(9)
             {
                 ["category_id"] = detObj["category_id"]?.Value<int>() ?? 0,
@@ -524,7 +525,7 @@ namespace DlcvModules
                 item["area"] = detObj["area"];
             }
 
-            var polygon = ResultFilterRegion.HasPolygon(detObj) && !ResultFilterRegion.HasMask(detObj)
+            var polygon = nativeMask == null && ResultFilterRegion.HasPolygon(detObj) && !ResultFilterRegion.HasMask(detObj)
                 ? ResultFilterRegion.ReadPolygon(detObj["polygon"]) : null;
             var geometryTransform = tC2O;
             if (polygon != null && detObj.Parent?.Parent?.Parent is JObject entry && entry.Property("transform") != null)
@@ -564,7 +565,7 @@ namespace DlcvModules
                 }
             }
 
-            var maskInfo = detObj["mask_rle"];
+            var maskInfo = includeMask && nativeMask != null ? MaskRleUtils.MatToMaskInfo(nativeMask) : detObj["mask_rle"];
             if (includeMask && (maskInfo == null || maskInfo.Type == JTokenType.Null))
             {
                 maskInfo = MaskArrayToMaskInfo(detObj["mask_array"]);

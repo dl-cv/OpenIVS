@@ -3,6 +3,8 @@
 #include "SlidingMergeSelfTest.h"
 #include <opencv2/imgproc.hpp>
 #include <random>
+#include <future>
+#include <set>
 
 static int RunFlowOverheadSelfTest() {
     using namespace dlcv_infer::flow;
@@ -21,51 +23,60 @@ static int RunFlowOverheadSelfTest() {
     };
 
     // Confidence decreases in input order. Exhaustively compare every surviving predecessor.
-    Json dets = Json::array(), expected = Json::array();
-    std::vector<cv::Rect2d> kept;
-    for (int i = 0; i < 900; ++i) {
-        cv::Rect2d box(rng.uniform(-750, 750), rng.uniform(-650, 650),
-                       rng.uniform(5, 320), rng.uniform(5, 320));
-        if (i < 2) box = cv::Rect2d(-50000, -50000, 100000, 100000);
-        if (i == 2) box.width = 0;
-        auto det = SlidingMergeSelfTestDet(1, "a", 1.0 - i / 1000., box.x, box.y, box.width, box.height);
-        dets.push_back(det);
-        bool drop = false;
-        for (const auto& prior : kept) {
-            const auto area = (prior & box).area();
-            if (area / (box.area() + prior.area() - area) > 0.2) { drop = true; break; }
+    auto grid = [&](int count, double threshold) {
+        Json dets = Json::array(), expected = Json::array();
+        std::vector<cv::Rect2d> kept;
+        for (int i = 0; i < count; ++i) {
+            cv::Rect2d box(rng.uniform(-750, 750), rng.uniform(-650, 650),
+                           rng.uniform(5, 320), rng.uniform(5, 320));
+            if (i < 2) box = cv::Rect2d(-50000, -50000, 100000, 100000);
+            if (i == 2) box.width = 0;
+            if (threshold > .9 && i > 2) box = cv::Rect2d(i % 100, i % 73, 2100, 2100);
+            auto det = SlidingMergeSelfTestDet(1, "a", 1.0 - i / 1000., box.x, box.y, box.width, box.height);
+            dets.push_back(det);
+            bool drop = false;
+            for (const auto& prior : kept) {
+                const auto area = (prior & box).area();
+                if (area / (box.area() + prior.area() - area) > threshold) { drop = true; break; }
+            }
+            if (!drop) { expected.push_back(det); kept.push_back(box); }
         }
-        if (!drop) { expected.push_back(det); kept.push_back(box); }
-    }
-    auto dedup = module("post_process/bbox_iou_dedup", {{"keep_strategy", "high_confidence"}});
-    Json input = Json::array({entry(dets)});
-    auto out = dedup->Process({image, image}, input);
-    require(out.ResultList.at(0).at("sample_results") == expected && input.at(0) == entry(dets), "grid mismatch");
+        auto dedup = module("post_process/bbox_iou_dedup", {{"keep_strategy", "high_confidence"}, {"iou_threshold", threshold}});
+        Json input = Json::array({entry(dets)});
+        auto out = dedup->Process({image, image}, input);
+        require(out.ResultList.at(0).at("sample_results") == expected && input.at(0) == entry(dets), "grid mismatch");
+    };
+    grid(32, .2);
+    grid(900, .2);
+    grid(300, .9999);
+    auto dedup = module("post_process/bbox_iou_dedup", Json::object());
     auto other = image;
     other.OriginalImage = cv::Mat(src.size(), src.type(), cv::Scalar::all(0));
-    auto repeated = entry(Json::array({dets.at(3)}));
+    auto repeated = entry(Json::array({SlidingMergeSelfTestDet(1, "a", 1, 4, 6, 24, 36)}));
     auto second = repeated;
     second["origin_index"] = 1;
-    input = Json::array({repeated, second});
+    Json input = Json::array({repeated, second});
     require(dedup->Process({image, image}, input).ResultList.at(1).at("sample_results").empty(), "shared image");
     require(dedup->Process({image, other}, input).ResultList == input, "distinct images");
 
     Json crops = Json::array();
     std::vector<cv::Mat> reference;
-    for (int i = 0; i < 140; ++i) {
-        double x = rng.uniform(-35., 545.), y = rng.uniform(-40., 355.);
-        double angle = i == 0 ? 0.0 : rng.uniform(-3.14, 3.14);
-        auto det = SlidingMergeSelfTestDet(1, "a", 1, x, y, 57.25, 43.75);
+    auto addCrop = [&](double x, double y, double w, double h, double angle) {
+        auto det = SlidingMergeSelfTestDet(1, "a", 1, x, y, w, h);
         det["with_angle"] = true;
         det["angle"] = angle;
         crops.push_back(det);
         auto matrix = cv::getRotationMatrix2D(cv::Point2f(float(x), float(y)), angle * 180. / CV_PI, 1.);
-        matrix.at<double>(0, 2) += 57.25 / 2 - x;
-        matrix.at<double>(1, 2) += 43.75 / 2 - y;
+        matrix.at<double>(0, 2) += w / 2 - x;
+        matrix.at<double>(1, 2) += h / 2 - y;
         cv::Mat full;
-        cv::warpAffine(src, full, matrix, cv::Size(57, 43));
+        cv::warpAffine(src, full, matrix, cv::Size(int(w), int(h)));
         reference.push_back(full);
-    }
+    };
+    for (int i = 0; i < 140; ++i)
+        addCrop(rng.uniform(-35., 545.), rng.uniform(-40., 355.), 57.25, 43.75, rng.uniform(-3.14, 3.14));
+    for (double x : {-3000., 2000., .5, 211.5 + .5 / 1024., 211.5 - .5 / 1024.})
+        for (int size : {1, 63, 650}) addCrop(x, 120.5, size, size, 0.);
     auto crop = module("pre_process/image_generation", Json::object());
     auto generated = crop->Process({image}, Json::array({entry(crops)}));
     require(generated.ImageList.size() == reference.size(), "crop count");
@@ -100,6 +111,50 @@ static int RunFlowOverheadSelfTest() {
         require(original.ResultList == moved.ResultList && shared.at(0).at("sample_results").at(0) == body,
                 "branch isolation");
     }
+    Json batch = Json::array();
+    for (int i = 0; i < 8; ++i) {
+        auto distinct = body;
+        distinct["category_id"] = i;
+        batch.push_back(SlidingMergeSelfTestEntry(i, image, Json::array({distinct})));
+    }
+    const Json baseline = batch;
+    const Json cropInput = Json::array({entry(Json::array({crops[0]}))});
+    std::vector<std::future<std::vector<std::string>>> workers;
+    for (int i = 0; i < 4; ++i) workers.push_back(std::async(std::launch::async, [&] {
+        auto generator = module("pre_process/image_generation", Json::object());
+        auto text = module("post_process/text_replacement", {{"mapping", {{"noumenon", "new"}}}});
+        auto pad = module("post_process/pad_post_process", Json::object());
+        std::vector<std::string> ids;
+        // Interrupt after a valid item and reuse the same module on the next request.
+        auto broken = cropInput;
+        auto invalid = crops[0];
+        invalid["bbox"][0] = "invalid";
+        broken.at(0).at("sample_results").push_back(invalid);
+        try {
+            generator->Process({image}, broken);
+            throw std::runtime_error("expected invalid crop");
+        } catch (const Json::type_error&) {}
+        for (int n = 0; n < 24; ++n) {
+            auto view = generator->Process({image}, cropInput);
+            auto& child = view.ImageList.at(0);
+            require(cv::norm(child.ImageObject, reference[0], cv::NORM_INF) == 0, "concurrent warp");
+            ids.push_back(child.UniqueId);
+            auto moved = pad->ProcessOwned({image}, Json(baseline));
+            auto renamed = text->ProcessOwned({image}, std::move(moved.ResultList));
+            require(renamed.ResultList.size() == baseline.size(), "owned count");
+            for (size_t k = 0; k < baseline.size(); ++k) {
+                const auto& items = renamed.ResultList.at(k).at("sample_results");
+                require(items.size() == 3 && items.at(0).at("category_id") == int(k) &&
+                    items.at(0).at("category_name") == "new" && items.at(1).at("category_name") == "pad" &&
+                    items.at(2).at("category_name") == "pad", "owned order");
+            }
+        }
+        return ids;
+    }));
+    std::set<std::string> ids;
+    for (auto& worker : workers)
+        for (const auto& id : worker.get()) require(!id.empty() && ids.insert(id).second, "duplicate crop ID");
+    require(batch == baseline, "shared batch");
     std::cout << "flow-overhead-selftest passed" << std::endl;
     return 0;
 }

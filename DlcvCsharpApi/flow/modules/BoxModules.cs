@@ -84,8 +84,6 @@ namespace DlcvModules
                     {
                         EntrySlot = i,
                         Det = d,
-                        Bx = bbox[0].Value<float>(),
-                        By = bbox[1].Value<float>(),
                         Native = native,
                         MaskInfo = maskRleToken
                     };
@@ -182,7 +180,13 @@ namespace DlcvModules
             try
             {
                 using (var decoded = item.Native == null ? MaskRleUtils.MaskInfoToMat(item.MaskInfo) : null)
-                    item.Valid = TryComputeLargestComponentRect(item.Native ?? decoded, kernel2x2, out item.Rect);
+                {
+                    if (!TryComputeLargestComponentRect(item.Native ?? decoded, kernel2x2, out item.Rect)) return;
+                    var bbox = (JArray)item.Det["bbox"];
+                    item.Bx = bbox[0].Value<float>();
+                    item.By = bbox[1].Value<float>();
+                    item.Valid = true;
+                }
             }
             catch
             {

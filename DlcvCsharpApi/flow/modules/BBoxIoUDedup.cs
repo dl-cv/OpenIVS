@@ -190,26 +190,60 @@ namespace DlcvModules
                 });
 
                 var keptItems = new List<Candidate>();
-                var grid = new Dictionary<long, List<int>>();
-                var large = new List<int>();
-                var cells = new List<long>();
-                var nearby = new List<int>();
+                bool useGrid = items.Count > 64;
+                var grid = useGrid ? new Dictionary<long, List<int>>() : null;
+                var large = useGrid ? new List<int>() : null;
+                var cells = useGrid ? new List<long>() : null;
+                // 每 64 项共用一个访问代号和位图，按原下标遍历，无需收集或排序重复候选。
+                int blocks = useGrid ? (items.Count + 63) / 64 : 0;
+                var visitedStamp = new int[blocks];
+                var bits = new ulong[blocks];
+                int stamp = 0, first = 0, last = 0;
+                void Mark(List<int> bucket)
+                {
+                    foreach (int index in bucket)
+                    {
+                        int block = index >> 6;
+                        if (visitedStamp[block] != stamp)
+                        {
+                            visitedStamp[block] = stamp;
+                            bits[block] = 0;
+                            first = Math.Min(first, block);
+                            last = Math.Max(last, block);
+                        }
+                        bits[block] |= 1UL << (index & 63);
+                    }
+                }
                 foreach (var item in items)
                 {
                     bool shouldDrop = false;
-                    bool indexed = GetCells(item.Aabb, cells);
-                    nearby.Clear();
-                    if (indexed)
+                    bool indexed = useGrid && GetCells(item.Aabb, cells);
+                    bool scan = !indexed || keptItems.Count <= 64;
+                    if (!scan)
                     {
-                        nearby.AddRange(large);
+                        stamp++;
+                        first = blocks;
+                        last = -1;
+                        Mark(large);
+                        int visits = large.Count;
                         foreach (long cell in cells)
-                            if (grid.TryGetValue(cell, out var indices)) nearby.AddRange(indices);
-                        nearby.Sort();
+                        {
+                            if (!grid.TryGetValue(cell, out var bucket)) continue;
+                            visits += bucket.Count;
+                            if (visits >= keptItems.Count) { scan = true; break; }
+                            Mark(bucket);
+                        }
                     }
-                    for (int i = 0; i < (indexed ? nearby.Count : keptItems.Count); i++)
+                    int end = scan ? keptItems.Count : (last + 1) * 64;
+                    for (int i = scan ? 0 : first * 64; i < end; i++)
                     {
-                        if (indexed && i > 0 && nearby[i] == nearby[i - 1]) continue;
-                        if (IsCandidateOverlapExceeded(item, keptItems[indexed ? nearby[i] : i], threshold, metric))
+                        if (!scan)
+                        {
+                            int block = i >> 6;
+                            if (visitedStamp[block] != stamp) { i |= 63; continue; }
+                            if ((bits[block] & (1UL << (i & 63))) == 0) continue;
+                        }
+                        if (IsCandidateOverlapExceeded(item, keptItems[i], threshold, metric))
                         {
                             shouldDrop = true;
                             break;
@@ -228,7 +262,7 @@ namespace DlcvModules
                         continue;
                     }
 
-                    if (!indexed) large.Add(keptItems.Count);
+                    if (!indexed) large?.Add(keptItems.Count);
                     else foreach (long cell in cells)
                     {
                         if (!grid.TryGetValue(cell, out var bucket)) grid[cell] = bucket = new List<int>();

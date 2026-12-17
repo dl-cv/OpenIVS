@@ -159,22 +159,49 @@ public:
             std::vector<const Candidate*> keptItems;
             std::unordered_map<uint64_t, std::vector<size_t>> grid;
             std::vector<uint64_t> cells;
-            std::vector<size_t> large, nearby;
+            const bool useGrid = items.size() > 64;
+            const size_t blocks = useGrid ? (items.size() + 63) / 64 : 0;
+            std::vector<size_t> large, visitedStamp(blocks);
+            std::vector<uint64_t> bits(blocks);
+            size_t stamp = 0;
             for (const auto& item : items) {
                 bool shouldDrop = false;
-                const bool indexed = GetCells(item.Aabb, cells);
-                if (indexed) {
-                    nearby = large;
+                const bool indexed = useGrid && GetCells(item.Aabb, cells);
+                bool scan = !indexed || keptItems.size() <= 64;
+                size_t first = blocks, end = 0;
+                if (!scan) {
+                    ++stamp;
+                    // 每次查询仅重置命中的位图块，保持原候选顺序。
+                    auto mark = [&](const std::vector<size_t>& bucket) {
+                        for (size_t index : bucket) {
+                            const size_t block = index >> 6;
+                            if (visitedStamp[block] != stamp) {
+                                visitedStamp[block] = stamp;
+                                bits[block] = 0;
+                                first = std::min(first, block);
+                                end = std::max(end, block + 1);
+                            }
+                            bits[block] |= uint64_t(1) << (index & 63);
+                        }
+                    };
+                    mark(large);
+                    size_t visits = large.size();
                     for (auto cell : cells) {
                         auto it = grid.find(cell);
-                        if (it != grid.end()) nearby.insert(nearby.end(), it->second.begin(), it->second.end());
+                        if (it == grid.end()) continue;
+                        visits += it->second.size();
+                        if (visits >= keptItems.size()) { scan = true; break; }
+                        mark(it->second);
                     }
-                    std::sort(nearby.begin(), nearby.end());
-                    nearby.erase(std::unique(nearby.begin(), nearby.end()), nearby.end());
                 }
-                const size_t count = indexed ? nearby.size() : keptItems.size();
-                for (size_t i = 0; i < count; ++i) {
-                    const auto& kept = *keptItems[indexed ? nearby[i] : i];
+                const size_t count = scan ? keptItems.size() : end * 64;
+                for (size_t i = scan ? 0 : first * 64; i < count; ++i) {
+                    if (!scan) {
+                        const size_t block = i >> 6;
+                        if (visitedStamp[block] != stamp) { i |= 63; continue; }
+                        if (!(bits[block] & (uint64_t(1) << (i & 63)))) continue;
+                    }
+                    const auto& kept = *keptItems[i];
                     if (IsCandidateOverlapExceeded(item, kept, threshold, metric)) {
                         shouldDrop = true;
                         break;
@@ -195,7 +222,7 @@ public:
 
                 if (indexed) {
                     for (auto cell : cells) grid[cell].push_back(keptItems.size());
-                } else large.push_back(keptItems.size());
+                } else if (useGrid) large.push_back(keptItems.size());
                 keptItems.push_back(&item);
             }
         }

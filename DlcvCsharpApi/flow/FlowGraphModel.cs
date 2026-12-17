@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Globalization;
 using System.Linq;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -796,16 +797,10 @@ namespace DlcvModules
         public Utils.CSharpResult Infer(Mat image, JObject paramsJson = null)
         {
             var batch = InferBatch(new List<Mat> { image }, paramsJson);
-            var single = new List<Utils.CSharpSampleResult>();
-            if (batch.SampleResults != null && batch.SampleResults.Count > 0)
-            {
-                single.Add(batch.SampleResults[0]);
-            }
-            else
-            {
-                single.Add(new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>()));
-            }
-            batch.SampleResults = single;
+            // 保留延迟文本使用的列表键。
+            var samples = batch.SampleResults;
+            if (samples.Count == 0) samples.Add(new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>()));
+            else if (samples.Count > 1) samples.RemoveRange(1, samples.Count - 1);
             return batch;
         }
 
@@ -1073,6 +1068,7 @@ namespace DlcvModules
 
             var payloads = CollectFrontendPayloads(ctx);
             var perImageSeen = new HashSet<JToken>[perImageResults.Count];
+            var comparer = new DetectionComparer();
             foreach (var payload in payloads)
             {
                 if (payload == null || !payload.ContainsKey("by_image"))
@@ -1114,10 +1110,11 @@ namespace DlcvModules
                     }
 
                     var source = ExtractResultsArray(item);
+                    FlowMaskStore.Normalize(source);
                     if (direct)
                     {
                         // 同一输出内也可能有完全相同的目标。仅在键碰撞时核对紧凑文本。
-                        var unique = new HashSet<JToken>(DetectionComparer.Instance);
+                        var unique = new HashSet<JToken>(comparer);
                         JArray filtered = null;
                         for (int j = 0; j < source.Count; j++)
                         {
@@ -1138,13 +1135,14 @@ namespace DlcvModules
                     {
                         var target = perImageResults[targetIndex];
                         var seen = perImageSeen[targetIndex] ??
-                            (perImageSeen[targetIndex] = new HashSet<JToken>(target, DetectionComparer.Instance));
+                            (perImageSeen[targetIndex] = new HashSet<JToken>(target, comparer));
                         foreach (var token in source)
                             if (seen.Add(token)) target.Add(token);
                     }
                     if (perImageStatus != null && targetIndex < perImageStatus.Count)
                     {
                         MergeStatusFields(perImageStatus[targetIndex], item);
+                        FlowMaskStore.Normalize(perImageStatus[targetIndex]);
                     }
                 }
             }
@@ -1429,23 +1427,43 @@ namespace DlcvModules
 
         private sealed class DetectionComparer : IEqualityComparer<JToken>
         {
-            internal static readonly DetectionComparer Instance = new DetectionComparer();
+            private Dictionary<JToken, string> text;
+
+            private string Compact(JToken token)
+            {
+                if (token == null) return null;
+                if (text == null) text = new Dictionary<JToken, string>(ReferenceEqualityComparer<JToken>.Instance);
+                if (!text.TryGetValue(token, out var value))
+                    text[token] = value = token.ToString(Formatting.None);
+                return value;
+            }
+
+            private static int FieldHash(JToken token)
+            {
+                if (!(token is JValue scalar)) return 0;
+                if (scalar.Value is string s) return s.GetHashCode();
+                if (scalar.Type != JTokenType.Integer && scalar.Type != JTokenType.Float) return 0;
+                // 单精度数按其 JSON 往返表示归一，保证与相同文本的 double 落在同一个桶。
+                if (scalar.Value is float f)
+                    return double.Parse(f.ToString("R", CultureInfo.InvariantCulture), CultureInfo.InvariantCulture).GetHashCode();
+                return ((double)scalar).GetHashCode();
+            }
 
             public int GetHashCode(JToken token)
             {
-                var det = token as JObject;
-                int hash = (det?["category_name"] as JValue)?.Value is string name ? name.GetHashCode() : 0;
-                if (det?["bbox"] is JArray box)
-                    foreach (var coord in box)
-                        if (coord.Type == JTokenType.Integer || coord.Type == JTokenType.Float)
-                            hash = unchecked(hash * 31 + (int)coord.Value<double>());
-                return hash;
+                if (!(token is JObject det)) return 0;
+                unchecked
+                {
+                    int hash = FieldHash(det["category_name"]);
+                    hash = hash * 31 + FieldHash(det["category_id"]);
+                    hash = hash * 31 + FieldHash(det["score"]);
+                    if (det["bbox"] is JArray box)
+                        foreach (var coord in box) hash = hash * 31 + FieldHash(coord);
+                    return hash;
+                }
             }
 
-            public bool Equals(JToken a, JToken b)
-            {
-                return ReferenceEquals(a, b) || a?.ToString(Formatting.None) == b?.ToString(Formatting.None);
-            }
+            public bool Equals(JToken a, JToken b) => ReferenceEquals(a, b) || Compact(a) == Compact(b);
         }
 
         private static void ApplyFinalThresholdFilter(List<JArray> perImageResults, JObject paramsJson)
@@ -1533,6 +1551,8 @@ namespace DlcvModules
             bool includeMask = true,
             JObject rootStatus = null)
         {
+            FlowMaskStore.Normalize(rootStatus);
+            if (resultList != rootStatus?["result_list"]) FlowMaskStore.Normalize(resultList);
             var samples = new List<Utils.CSharpSampleResult>();
             if (resultList == null || resultList.Count == 0)
             {
