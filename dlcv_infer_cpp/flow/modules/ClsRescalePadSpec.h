@@ -130,11 +130,13 @@ struct ClsRescalePadSpec {
     cv::Mat Apply(const cv::Mat& src) const {
         int nw = 0, nh = 0, pw = 0, ph = 0; int64_t bytes = 0;
         if (!TryPlan(src, nw, nh, pw, ph, bytes) || (nw == src.cols && nh == src.rows && nw == pw && nh == ph)) return src;
-        cv::Mat resized = (nw == src.cols && nh == src.rows) ? src : cv::Mat(), padded;
-        if (resized.empty()) cv::resize(src, resized, cv::Size(nw, nh), 0, 0, cv::INTER_LINEAR);
-        if (nw == pw && nh == ph) return resized;
-        cv::copyMakeBorder(resized, padded, 0, ph - nh, 0, pw - nw, cv::BORDER_CONSTANT | cv::BORDER_ISOLATED, cv::Scalar::all(pad));
-        return padded;
+        cv::Mat dst(ph, pw, src.type());
+        cv::Mat body = dst(cv::Rect(0, 0, nw, nh));
+        if (nw != src.cols || nh != src.rows) cv::resize(src, body, cv::Size(nw, nh), 0, 0, cv::INTER_LINEAR);
+        else src.copyTo(body);
+        if (pw > nw) dst(cv::Rect(nw, 0, pw - nw, nh)).setTo(cv::Scalar::all(pad));
+        if (ph > nh) dst(cv::Rect(0, nh, pw, ph - nh)).setTo(cv::Scalar::all(pad));
+        return dst;
     }
 };
 }}}

@@ -562,8 +562,9 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
         if (it == buckets.end()) {
             buckets[key] = std::vector<int>();
             bucketAreas[key] = static_cast<int64_t>(h) * w;
-            bucketBytes[key] = bytes;
+            bucketBytes[key] = 0;
         }
+        if (bytes > bucketBytes[key]) bucketBytes[key] = bytes;
         buckets[key].push_back(localIdx);
     }
 

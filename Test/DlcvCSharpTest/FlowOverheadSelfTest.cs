@@ -859,8 +859,8 @@ namespace DlcvCSharpTest
             using (var transform = Cv2.GetRotationMatrix2D(new Point2f(100, 100), 0, 1)) using (var actual = new Mat()) using (var expected = new Mat())
             {
                 transform.Set(0,1,p.Item1); transform.Set(1,1,p.Item2); transform.Set(0,2,p.Item3); transform.Set(1,2,p.Item4);
-                ImageGeneration.WarpCrop(mat, actual, transform, new Size(90,180)); Cv2.WarpAffine(mat, expected, transform, actual.Size());
-                Check(Cv2.Norm(actual, expected, NormTypes.INF) == 0, "warp interval");
+                ImageGeneration.WarpCrop(mat, actual, transform, new Size(90, 180)); Cv2.WarpAffine(mat, expected, transform, new Size(90, 180));
+                Check(actual.Size() == expected.Size() && Cv2.Norm(actual, expected, NormTypes.INF) == 0, "warp interval");
             }
             var items = new JArray(Enumerable.Range(0, 200).Select(x => Det(x, 3, 4, 5)));
             Check(ReferenceEquals(FlowGraphModel.DistinctResults(items), items) && items.Count == 200, "same score");
