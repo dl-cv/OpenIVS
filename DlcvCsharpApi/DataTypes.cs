@@ -197,12 +197,12 @@ namespace dlcv_infer_csharp
                 get
                 {
                     var lazy = _lazyJson;
-                    if (lazy != null)
-                    {
-                        _jsonText = lazy.ToString(Formatting.None);
-                        _lazyJson = null;
-                    }
-                    return _jsonText;
+                    if (lazy == null) return _jsonText;
+                    string text = lazy.ToString(Formatting.None);
+                    _jsonText = text;
+                    System.Threading.Thread.MemoryBarrier();
+                    _lazyJson = null;
+                    return text;
                 }
                 set { _lazyJson = null; _jsonText = value; }
             }

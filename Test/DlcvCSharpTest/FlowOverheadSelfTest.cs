@@ -781,9 +781,11 @@ namespace DlcvCSharpTest
                 using (var wide = new Mat(60, 70, MatType.CV_16UC1))
                 using (var bgra = new Mat(60, 70, MatType.CV_8UC4))
                 {
+                    var directInfo = JObject.Parse(@"{backend:'tensorrt',input_shapes:{min_shape:[1,3,32,32],opt_shape:[128,3,128,128],max_shape:[128,3,320,320]},model_info:{task_type:'分类'},pipeline:[{type:'LoadImageFromFile'},{type:'Rescale',keep_ratio:true,min_size:[32,32],max_size:[320,320],scale_factor:1},{type:'Padding',pad_value:0,size_divisor:64},{type:'Normalize'},{type:'ImageToTensor'},{type:'Collect'}]}");
                     Check(ReferenceEquals(spec.Apply(wide, owned), wide) && ReferenceEquals(spec.Apply(bgra, owned), bgra)
-                        && spec.Apply(raw, owned).Size() == new Size(128,64), "cls type");
-                    for (int k = 0; k < 8; k++)
+                        && spec.Apply(raw, owned).Size() == new Size(128,64)
+                        && ClsRescalePadSpec.Parse(directInfo).Apply(raw, owned).Size() == new Size(128,64), "cls type");
+                    for (int k = 0; k < 10; k++)
                     {
                         var bad = info.DeepClone();
                         var pipe = (JArray)bad["model_info"]["pipeline"];
@@ -795,6 +797,8 @@ namespace DlcvCSharpTest
                         if (k == 5) bad["task_type"] = "det";
                         if (k == 6) pipe[1]["keep_ratio"] = false;
                         if (k == 7) bad["model_info"]["input_shapes"]["other"] = null;
+                        if (k == 8) pipe[1]["max_size"][0] = 100;
+                        if (k == 9) pipe[1]["align_corners"] = true;
                         Check(ReferenceEquals(ClsRescalePadSpec.Parse((JObject)bad).Apply(raw, owned), raw), "cls fallback " + k);
                     }
                 }

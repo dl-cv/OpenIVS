@@ -375,7 +375,7 @@ namespace DlcvModules
 						var node = compiledNodes[i];
 						resultConsumers.TryGetValue(key, out var prior);
 						bool retained = prior.Retained || GetMaskAccess(node.ModuleType, node.BaseProperties) == MaskAccess.Standard;
-						resultConsumers[key] = (prior.Count + 1, i, retained, prior.Last == i);
+						resultConsumers[key] = (prior.Count + 1, i, retained, prior.Count > 0 && prior.Last == i);
 					}
 					if (!string.Equals(dtype, "image_chan", StringComparison.OrdinalIgnoreCase)) continue;
 					outPairConsumerCounts.TryGetValue(key, out int c);

@@ -319,17 +319,22 @@ namespace DlcvModules
 		{
 			JToken Field(string key)
 			{
-				for (var layer = info; layer != null; layer = layer["model_info"] as JObject)
-					if (layer[key] != null) return layer[key];
+				var layer = info;
+				for (int depth = 0; layer != null && depth < 16; depth++, layer = layer["model_info"] as JObject)
+					if (layer[key] != null && layer[key].Type != JTokenType.Null) return layer[key];
 				return null;
 			}
 			int Int(JToken x) => x?.Type == JTokenType.Integer && (double)x >= 0 && (double)x <= int.MaxValue ? (int)x : -1;
 			int[] Sizes(JToken x, int n) => x is JArray arr && arr.Count == n ? arr.Select(Int).ToArray() : null;
 			bool Valid(int[] a, int[] b) => a != null && b != null && !a.Where((n, k) => n <= 0 || n > b[k]).Any();
+			bool KnownKeys(JObject obj, params string[] allowed) => obj.Properties().All(pr => Array.IndexOf(allowed, pr.Name) >= 0);
 			string task = ((Field("task_type") as JValue)?.Value as string)?.Trim();
 			if ((task != "分类" && !string.Equals(task, "cls", StringComparison.OrdinalIgnoreCase)) ||
-				!(Field("input_shapes") is JObject shapes) || shapes.Count != 1 ||
-				!(shapes.Properties().First().Value is JObject shape) || !(Field("pipeline") is JArray steps)) return default;
+				!(Field("input_shapes") is JObject shapes) || !(Field("pipeline") is JArray steps)) return default;
+			JObject shape = shapes["min_shape"] != null || shapes["max_shape"] != null
+				? (KnownKeys(shapes, "min_shape", "max_shape", "opt_shape") ? shapes : null)
+				: (shapes.Count == 1 ? shapes.Properties().First().Value as JObject : null);
+			if (shape == null) return default;
 			var lo = Sizes(shape["min_shape"], 4);
 			var hi = Sizes(shape["max_shape"], 4);
 			if (!Valid(lo, hi) || lo[0] != 1 || hi[0] <= 1 || lo[1] != hi[1] || (lo[1] != 1 && lo[1] != 3)) return default;
@@ -348,14 +353,15 @@ namespace DlcvModules
 			var min = Sizes(r["min_size"], 2);
 			var max = Sizes(r["max_size"], 2);
 			var scale = r["scale_factor"] ?? new JValue(1);
-			var interp = r["interpolation"] ?? new JValue("linear");
+			var interp = r["interpolation"] ?? new JValue("bilinear");
 			int div = Int(p["size_divisor"]);
 			var pad = p["pad_value"] ?? new JValue(0);
 			if (!Valid(min, max) || r["keep_ratio"]?.Type != JTokenType.Boolean || !(bool)r["keep_ratio"] ||
+				!KnownKeys(r, "type", "min_size", "max_size", "keep_ratio", "scale_factor", "interpolation") ||
 				(scale.Type != JTokenType.Float && scale.Type != JTokenType.Integer) || !(Math.Abs((double)scale - 1) <= 1e-6) ||
 				!((interp as JValue)?.Value is string mode && (mode == "linear" || mode == "bilinear")) ||
 				(pad.Type != JTokenType.Float && pad.Type != JTokenType.Integer) || !((double)pad >= 0 && (double)pad <= 255) ||
-				div < 1 || p.Count != (p["pad_value"] == null ? 2 : 3)) return default;
+				div < 1 || !KnownKeys(p, "type", "size_divisor", "pad_value")) return default;
 			return new ClsRescalePadSpec { lo = lo, hi = hi, min = min, max = max, divisor = div, pad = (double)pad, factor = (float)scale };
 		}
 
@@ -373,7 +379,8 @@ namespace DlcvModules
 			if (nw > max[0]) { nw = max[0]; nh = Round(h * nw / (float)w); }
 			if (nh > max[1]) { nh = max[1]; nw = Round(w * nh / (float)h); }
 			long pw = (nw + divisor - 1) / divisor * divisor, ph = (nh + divisor - 1) / divisor * divisor;
-			if (nw < 1 || nh < 1 || pw < lo[3] || ph < lo[2] || pw > hi[3] || ph > hi[2]) return src;
+			if (nw < 1 || nh < 1 || pw < Math.Max(lo[3], min[0]) || ph < Math.Max(lo[2], min[1]) ||
+				pw > Math.Min(hi[3], max[0]) || ph > Math.Min(hi[2], max[1])) return src;
 			Mat Allocate() { var mat = new Mat(); owned.Add(mat); return mat; }
 			var resized = src;
 			if (nw != w || nh != h)

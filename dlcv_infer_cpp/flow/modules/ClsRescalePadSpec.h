@@ -15,8 +15,18 @@ struct ClsRescalePadSpec {
     static ClsRescalePadSpec Parse(const Json& info) try {
         auto field = [&](const char* key) -> const Json& {
             const Json* p = &info;
-            while (!p->contains(key)) p = &p->at("model_info");
+            for (int depth = 0; depth < 16; ++depth) {
+                if (!p->is_object()) break;
+                auto it = p->find(key);
+                if (it != p->end() && !it->is_null()) return *it;
+                p = &p->at("model_info");
+            }
             return p->at(key);
+        };
+        auto known = [](const Json& obj, const std::set<std::string>& allowed) {
+            for (auto it = obj.begin(); it != obj.end(); ++it)
+                if (!allowed.count(it.key())) return false;
+            return true;
         };
         auto task = field("task_type").get<std::string>();
         task.erase(task.find_last_not_of(" \t\r\n\v\f") + 1);
@@ -25,8 +35,14 @@ struct ClsRescalePadSpec {
         if (task != "分类" && task != "cls") return {};
         const auto& shapes = field("input_shapes");
         const auto& steps = field("pipeline");
-        if (!shapes.is_object() || shapes.size() != 1 || !steps.is_array()) return {};
-        const auto& lo = shapes.begin()->at("min_shape"), &hi = shapes.begin()->at("max_shape");
+        if (!shapes.is_object() || !steps.is_array()) return {};
+        static const std::set<std::string> shapeKeys = {"min_shape","max_shape","opt_shape"};
+        static const std::set<std::string> rescaleKeys = {"type","min_size","max_size","keep_ratio","scale_factor","interpolation"};
+        static const std::set<std::string> padKeys = {"type","size_divisor","pad_value"};
+        const bool direct = shapes.contains("min_shape") || shapes.contains("max_shape");
+        if (direct ? !known(shapes, shapeKeys) : (shapes.size() != 1 || !shapes.begin()->is_object())) return {};
+        const auto& shape = direct ? shapes : *shapes.begin();
+        const auto& lo = shape.at("min_shape"), &hi = shape.at("max_shape");
         size_t i = steps.at(0).at("type") == "LoadImageFromFile" ? 1 : 0;
         const auto& r = steps.at(i), &p = steps.at(i + 1);
         static const std::set<std::string> tail = {"Normalize","NormalizeMean","ToNHWCHalf","ImageToTensor","DefaultFormatBundle","Collect","PackInputs"};
@@ -35,10 +51,10 @@ struct ClsRescalePadSpec {
         const auto& mn = r.at("min_size"), &mx = r.at("max_size");
         if (r.contains("scale_factor") && !r.at("scale_factor").is_number()) return {};
         double scale = r.value("scale_factor", 1.0);
-        auto interp = r.value("interpolation", std::string("linear"));
-        if (r.at("type") != "Rescale" || r.at("keep_ratio") != true || !(std::abs(scale - 1) <= 1e-6) ||
-            (interp != "linear" && interp != "bilinear") || p.at("type") != "Padding" ||
-            p.size() != 2 + p.count("pad_value")) return {};
+        auto interp = r.value("interpolation", std::string("bilinear"));
+        if (r.at("type") != "Rescale" || r.at("keep_ratio") != true || !known(r, rescaleKeys) ||
+            !(std::abs(scale - 1) <= 1e-6) || (interp != "linear" && interp != "bilinear") ||
+            p.at("type") != "Padding" || !known(p, padKeys)) return {};
         auto valid = [](const Json& v, size_t n) {
             return v.is_array() && v.size() == n && std::all_of(v.begin(), v.end(), [](const Json& x) {
                 return x.is_number_integer() && x > 0 && x <= INT_MAX;
@@ -66,7 +82,8 @@ struct ClsRescalePadSpec {
         if (nw > maxW) { nw = maxW; nh = round(h * nw / float(w)); }
         if (nh > maxH) { nh = maxH; nw = round(w * nh / float(h)); }
         const auto pw = (nw + divisor - 1) / divisor * divisor, ph = (nh + divisor - 1) / divisor * divisor;
-        if (nw < 1 || nh < 1 || pw < loW || ph < loH || pw > hiW || ph > hiH) return src;
+        if (nw < 1 || nh < 1 || pw < std::max(loW, minW) || ph < std::max(loH, minH) ||
+            pw > std::min(hiW, maxW) || ph > std::min(hiH, maxH)) return src;
         cv::Mat resized, padded;
         if (nw == w && nh == h) resized = src;
         else cv::resize(src, resized, cv::Size(int(nw), int(nh)), 0, 0, cv::INTER_LINEAR);
