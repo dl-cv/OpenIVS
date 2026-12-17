@@ -747,11 +747,7 @@ namespace DlcvCSharpTest
 
         private static void Classification()
         {
-            var info = JObject.Parse(@"{task_type:' 分类 ',model_info:{
-                input_shapes:{input:{min_shape:[1,3,32,32],max_shape:[8,3,320,320]}},
-                pipeline:[{type:'LoadImageFromFile'},{type:'Rescale',keep_ratio:true,
-                    min_size:[32,32],max_size:[320,320],interpolation:'bilinear'},
-                    {type:'Padding',size_divisor:64,pad_value:0},{type:'Normalize'}]}}");
+            var info = JObject.Parse(@"{task_type:' 分类 ',model_info:{input_shapes:{input:{min_shape:[1,3,32,32],max_shape:[8,3,320,320]}},pipeline:[{type:'LoadImageFromFile'},{type:'Rescale',keep_ratio:true,min_size:[32,32],max_size:[320,320],interpolation:'bilinear'},{type:'Padding',size_divisor:64,pad_value:0},{type:'Normalize'}]}}");
             var spec = ClsRescalePadSpec.Parse(info);
             var owned = new List<Mat>();
             try
@@ -759,24 +755,16 @@ namespace DlcvCSharpTest
                 using (var half = new Mat(65, 640, MatType.CV_8UC1, Scalar.All(11)))
                 {
                     var output = spec.Apply(half, owned);
-                    Check(output.Size() == new Size(320,64) && output.At<byte>(32,0) == 11 &&
-                        output.At<byte>(33,0) == 0, "round half away");
+                    Check(output.Size() == new Size(320, 64) && output.At<byte>(32, 0) == 11 && output.At<byte>(33, 0) == 0, "round half away");
                 }
                 var bins = new HashSet<Size>();
                 foreach (int w in new[] {12,32,64,65,100,129,160,193,234,257,312,404})
                 using (var raw = new Mat(40, w, MatType.CV_8UC3, Scalar.All(19)))
                 {
                     var output = spec.Apply(raw, owned);
-                    Check(ReferenceEquals(spec.Apply(output, owned), output) &&
-                        output.At<Vec3b>(0,0).Item0 == 19, "cls idempotence");
-                    if (w < 32)
-                    {
-                        Check(output.Size() == new Size(64,128) && output.At<Vec3b>(106,31).Item1 == 19 &&
-                            output.At<Vec3b>(107,31).Item1 == 0, "minimum correction");
-                        continue;
-                    }
-                    Check(output.Height == 64 && output.Width % 64 == 0 && output.Width <= 320 &&
-                        output.At<Vec3b>(63,0).Item2 == 0, "padding");
+                    Check(ReferenceEquals(spec.Apply(output, owned), output) && output.At<Vec3b>(0, 0).Item0 == 19, "cls idempotence");
+                    if (w < 32) { Check(output.Size() == new Size(64, 128) && output.At<Vec3b>(106, 31).Item1 == 19 && output.At<Vec3b>(107, 31).Item1 == 0, "minimum correction"); continue; }
+                    Check(output.Height == 64 && output.Width % 64 == 0 && output.Width <= 320 && output.At<Vec3b>(63, 0).Item2 == 0, "padding");
                     bins.Add(output.Size());
                 }
                 Check(bins.Count == 5, "cls buckets");
@@ -798,8 +786,10 @@ namespace DlcvCSharpTest
                         b => b["input_shapes"] = JObject.Parse("{min_shape:[1,1,32,32],max_shape:[8,1,320,320]}"),
                         b => b["pipeline"] = "invalid", b => b["model_info"]["model_info"] = JObject.Parse("{pipeline:'bad'}"),
                         b => b["model_info"]["task_type"] = "det", b => { b["task_type"] = "   "; b["model_info"]["task_type"] = "cls"; },
-                        b => b["model_info"]["pipeline"][1]["min_size"][0] = 32.0 };
+                        b => { b["pipeline"] = b["model_info"]["pipeline"].DeepClone(); b["model_info"]["pipeline"][1]["min_size"][0] = 32.0; } };
                     for (int k = 0; k < bads.Length; k++) { var bad = (JObject)info.DeepClone(); bads[k](bad); Check(ReferenceEquals(ClsRescalePadSpec.Parse(bad).Apply(raw, owned), raw), "cls fallback " + k); }
+                    var numEq = (JObject)info.DeepClone(); numEq["pipeline"] = numEq["model_info"]["pipeline"].DeepClone(); numEq["model_info"]["pipeline"][2]["pad_value"] = 0.0;
+                    Check(ClsRescalePadSpec.Parse(numEq).Apply(raw, owned).Size() == new Size(128, 64), "cls pad num eq");
                     var deep = (JObject)info.DeepClone(); var tail = deep; for (int d = 0; d < 3; d++) { if (tail["model_info"] == null) tail["model_info"] = new JObject(); tail = (JObject)tail["model_info"]; }
                     Check(ReferenceEquals(ClsRescalePadSpec.Parse(deep).Apply(raw, owned), raw), "cls depth");
                 }
@@ -844,14 +834,18 @@ namespace DlcvCSharpTest
                 var off = Params(module, false, false); Check(!(bool)off["with_mask"] && ReferenceEquals(off, Params(module, false, false)), "mask cache");
                 var on = Params(module, false, true); Check((bool)on["with_mask"] && ReferenceEquals(on, Params(module, true, false)) && !(bool)Params(module, false, false)["with_mask"] && (bool)Params(sem, false, false)["with_mask"], "mask demand");
                 Check((int)typeof(Model).GetMethod("ParseInputChFromModelInfo", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { JObject.Parse("{input_shapes:{max_shape:[4,1,32,32]}}") }) == 1, "direct ch");
-                var badMasks = JObject.Parse("{sample_results:[{results:[{category_name:'a',score:0.5,area:0,bbox:[1,2],with_mask:null},{category_name:'a',score:0.5,area:1,bbox:[1,2,3,4],with_mask:true,mask:null},{category_name:'a',score:0.5,area:1,bbox:[1,2,3,4],with_mask:true,mask:{width:4,height:4,mask_ptr:-1}},{category_name:'a',score:0.5,area:1,bbox:[1,2,3,4],with_mask:true,mask:{mmf_token:'x',width:100000,height:100000}}]}]}");
-                var bm = model.ParseToStructResultInternal(badMasks, true, false).SampleResults[0].Results;
-                Check(bm.All(r => !r.WithMask && r.Mask.Empty()) && !bm[0].WithBbox && bm[0].Area == 0f, "invalid masks and null flags");
+                string mmfTok = "ovf_" + Guid.NewGuid().ToString("N");
+                using (var mmf = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew("DlcvModelMask_" + mmfTok, 200000))
+                {
+                    var badMasks = JObject.Parse("{sample_results:[{results:[{category_name:'a',score:0.5,area:0,bbox:[1,2],with_mask:null},{category_name:'a',score:0.5,area:1,bbox:[1,2,3,4],with_bbox:null,with_mask:true,mask:null},{category_name:'a',score:0.5,area:1,bbox:[1,2,3,4],with_mask:true,mask:{width:4,height:4,mask_ptr:-1}},{category_name:'a',score:0.5,area:1,bbox:[1,2,3,4],with_mask:true,mask:{width:1,height:1,mask_ptr:9223372036854775808}},{category_name:'a',score:0.5,area:1,bbox:[1,2,3,4],with_mask:true,mask:{mmf_token:'" + mmfTok + "',width:65537,height:65537}}]}]}");
+                    var bm = model.ParseToStructResultInternal(badMasks, true, false).SampleResults[0].Results;
+                    Check(bm.All(r => !r.WithMask && r.Mask.Empty()) && !bm[0].WithBbox && !bm[1].WithBbox && bm[0].Area == 0f, "invalid masks and null flags");
+                }
                 bool Need(float a, bool wb, List<double> b) => DetModel.NeedsMaskFallback(new List<Utils.CSharpSampleResult> { new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, a, b, false, null, wb) }) });
                 var clsPure = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, -1, new List<double> { -1, -1, -1, -1 }, false, null, false) });
-                var clsBox = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, 100, new List<double> { 0, 0, 64, 64 }, false, null, true) });
-                Check(!Need(9, true, new List<double> { 1, 2, 3, 3 }) && Need(0, true, new List<double> { 1, 2, 3, 3 }) && Need(9, false, null) && !DetModel.HasSpatialOutput(clsPure) && DetModel.HasSpatialOutput(clsBox), "fallbacks");
-                Check(ClsRescalePadSpec.ReadTaskType(JObject.Parse("{task_type:'实例分割',model_info:{task_type:'语义分割'}}")) == null, "task conflict");
+                var clsRot = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, 0, null, false, null, false, true, 0.5f) });
+                var clsArea = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, 10, null, false, null, false) });
+                Check(!Need(9, true, new List<double> { 1, 2, 3, 3 }) && Need(0, true, new List<double> { 1, 2, 3, 3 }) && Need(9, false, null) && !DetModel.HasSpatialOutput(clsPure) && DetModel.HasSpatialOutput(clsRot) && DetModel.HasSpatialOutput(clsArea) && ClsRescalePadSpec.ReadTaskType(JObject.Parse("{task_type:'实例分割',model_info:{task_type:'语义分割'}}")) == null, "fallbacks");
             }
             Check(FlowParallel.Degree >= 1 && FlowParallel.Degree <= 8, "parallel degree");
             foreach (var p in new[] { (0.0, 1.0, -72.5 - .5 / 1024, -33.125), (1e-13, 1.0, -72.5 - .5 / 1024, -33.125), (0.0, 1048570.0, -10.0, -10.000488281357423) })

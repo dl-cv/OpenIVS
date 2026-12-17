@@ -89,7 +89,7 @@ struct ClsRescalePadSpec {
         if (nw < minW) { nw = minW; nh = rd(h * nw / float(w)); } if (nh < minH) { nh = minH; nw = rd(w * nh / float(h)); }
         if (nw > maxW) { nw = maxW; nh = rd(h * nw / float(w)); } if (nh > maxH) { nh = maxH; nw = rd(w * nh / float(h)); }
         const auto pw = (nw + divisor - 1) / divisor * divisor, ph = (nh + divisor - 1) / divisor * divisor;
-        if (nw < 1 || nh < 1 || pw > 16777216 || ph > 16777216 || pw * ph > 268435456LL / ch || pw < std::max(loW, minW) || ph < std::max(loH, minH) || pw > std::min(hiW, maxW) || ph > std::min(hiH, maxH)) return src;
+        if (nw < 1 || nh < 1 || pw > 16777216 || ph > 16777216 || pw * ph > 268435456LL / std::max(ch, channels) || pw < std::max(loW, minW) || ph < std::max(loH, minH) || pw > std::min(hiW, maxW) || ph > std::min(hiH, maxH)) return src;
         cv::Mat resized = (nw == w && nh == h) ? src : cv::Mat(), padded;
         if (resized.empty()) cv::resize(src, resized, cv::Size(int(nw), int(nh)), 0, 0, cv::INTER_LINEAR);
         if (nw == pw && nh == ph) return resized;

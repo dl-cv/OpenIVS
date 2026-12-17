@@ -352,6 +352,14 @@ namespace DlcvModules
 					(pv.Type != JTokenType.Float && pv.Type != JTokenType.Integer) || !((double)pv >= 0 && (double)pv <= 255) || dv < 1 || !Known(p, "type", "size_divisor", "pad_value")) return false;
 				pd = (double)pv; return true;
 			}
+			bool SameJson(JToken a, JToken b)
+			{
+				if ((a.Type == JTokenType.Integer || a.Type == JTokenType.Float) && (b.Type == JTokenType.Integer || b.Type == JTokenType.Float)) return (double)a == (double)b;
+				if (a.Type != b.Type) return false;
+				if (a is JArray aa && b is JArray ba) return aa.Count == ba.Count && Enumerable.Range(0, aa.Count).All(k => SameJson(aa[k], ba[k]));
+				if (a is JObject ao && b is JObject bo) return ao.Count == bo.Count && ao.Properties().All(pr => bo[pr.Name] != null && SameJson(pr.Value, bo[pr.Name]));
+				return JToken.DeepEquals(a, b);
+			}
 			string task = ReadTaskType(info);
 			if (task != "分类" && !string.Equals(task, "cls", StringComparison.OrdinalIgnoreCase)) return default;
 			JArray steps = null; JObject shape = null; int[] lo = null, hi = null, min = null, max = null; int div = 0; double pad = 0;
@@ -359,7 +367,7 @@ namespace DlcvModules
 			{
 				if (d >= 3) return default;
 				var pt = info["pipeline"]; var sh = info["input_shapes"];
-				if (pt != null && pt.Type != JTokenType.Null) { if (!(pt is JArray st) || !CheckPipe(st, out min, out max, out div, out pad) || (steps != null && !JToken.DeepEquals(steps, st))) return default; steps = st; }
+				if (pt != null && pt.Type != JTokenType.Null) { if (!(pt is JArray st) || !CheckPipe(st, out min, out max, out div, out pad) || (steps != null && !SameJson(steps, st))) return default; steps = st; }
 				if (sh != null && sh.Type != JTokenType.Null)
 				{
 					var cand = !(sh is JObject o) ? null : (o["min_shape"] != null || o["max_shape"] != null ? o : (o.Count == 1 ? o.Properties().First().Value as JObject : null));
@@ -384,7 +392,7 @@ namespace DlcvModules
 			if (nw < min[0]) { nw = min[0]; nh = Rd(h * nw / (float)w); } if (nh < min[1]) { nh = min[1]; nw = Rd(w * nh / (float)h); }
 			if (nw > max[0]) { nw = max[0]; nh = Rd(h * nw / (float)w); } if (nh > max[1]) { nh = max[1]; nw = Rd(w * nh / (float)h); }
 			long pw = (nw + divisor - 1) / divisor * divisor, ph = (nh + divisor - 1) / divisor * divisor;
-			if (nw < 1 || nh < 1 || pw > 16777216 || ph > 16777216 || pw * ph > 268435456L / ch || pw < Math.Max(lo[3], min[0]) || ph < Math.Max(lo[2], min[1]) || pw > Math.Min(hi[3], max[0]) || ph > Math.Min(hi[2], max[1])) return src;
+			if (nw < 1 || nh < 1 || pw > 16777216 || ph > 16777216 || pw * ph > 268435456L / Math.Max(ch, lo[1]) || pw < Math.Max(lo[3], min[0]) || ph < Math.Max(lo[2], min[1]) || pw > Math.Min(hi[3], max[0]) || ph > Math.Min(hi[2], max[1])) return src;
 			Mat Alloc() { var m = new Mat(); owned.Add(m); return m; }
 			var resized = src;
 			if (nw != w || nh != h) { resized = Alloc(); Cv2.Resize(src, resized, new Size((int)nw, (int)nh), 0, 0, InterpolationFlags.Linear); }

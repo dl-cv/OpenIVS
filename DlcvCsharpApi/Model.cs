@@ -2109,40 +2109,8 @@ namespace dlcv_infer_csharp
                     }
                     var resultObj = (JObject)resp["result"];
 
-                    // 如果包含mask的mmf引用，在本地转回Mat以保持一致
+                    // 统一交由 ParseToStructResultInternal 校验掩膜尺寸并按 MMF/指针读取。
                     var firstSample = resultObj["sample_results"][0]["results"] as JArray;
-                    if (firstSample != null)
-                    {
-                        foreach (JObject o in firstSample)
-                        {
-                            if ((o["with_mask"]?.Value<bool>() ?? false) && o["mask"] is JObject mj)
-                            {
-                                string mtoken = mj.Value<string>("mmf_token");
-                                int mw = mj.Value<int>("width");
-                                int mh = mj.Value<int>("height");
-                                if (!string.IsNullOrEmpty(mtoken) && mw > 0 && mh > 0)
-                                {
-                                    string mmfName2 = "DlcvModelMask_" + mtoken;
-                                    try
-                                    {
-                                        using (var mmf2 = MemoryMappedFile.OpenExisting(mmfName2, MemoryMappedFileRights.Read))
-                                        using (var acc2 = mmf2.CreateViewAccessor(0, mw * mh, MemoryMappedFileAccess.Read))
-                                        {
-                                            byte[] mBuf = new byte[mw * mh];
-                                            acc2.ReadArray(0, mBuf, 0, mBuf.Length);
-                                            using (var view = Mat.FromPixelData(mh, mw, MatType.CV_8UC1, mBuf))
-                                            {
-                                                // 为了统一，mask不在json里返回，后续 ParseToStructResult 会按DVP/DVT分支处理
-                                                // 这里先替换成占位，客户端最终不使用此字段
-                                            }
-                                        }
-                                    }
-                                    catch { }
-                                }
-                            }
-                        }
-                    }
-
                     allResults.Add(new JObject { ["results"] = firstSample ?? new JArray() });
                 }
                 if (!ReferenceEquals(mat, image)) mat.Dispose();
