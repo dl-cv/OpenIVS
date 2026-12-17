@@ -518,6 +518,12 @@ namespace DlcvCSharpTest
                     Check(lists[0][0]["_mask_id"] == null &&
                         JToken.DeepEquals(lists[0][0]["extra_info"], expected) &&
                         JToken.DeepEquals(status[0]["extra_info"], expected), "extension output");
+                    var pubCtx = new ExecutionContext();
+                    var pubOut = GraphExecutor.RunCompiled(plan, session, pubCtx, true);
+                    var pubDet = ((JArray)pubOut[custom]["result_list"])[0]["sample_results"][0];
+                    Check(pubDet["_mask_id"] == null && (int)customMod.RetainedMain["_mask_id"] == 0, "public output stripped and detached");
+                    pubDet["mutated"] = true;
+                    Check(customMod.RetainedMain["mutated"] == null, "public output mutation isolated");
                     ((CustomOutput)session.Modules[custom]).Fail = true;
                     try { GraphExecutor.RunCompiled(plan, session, ctx, false); throw new Exception("missing exception"); }
                     catch (ApplicationException) { Check(ctx.Masks == null && !ctx.OwnsResults && !ctx.DetachPublishedMasks, "exception cleanup"); }

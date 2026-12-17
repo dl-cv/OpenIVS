@@ -925,9 +925,9 @@ namespace DlcvModules
 				{
 					var pub = new Dictionary<string, object>
 					{
-						{ "image_list", io.ImageList ?? new List<ModuleImage>() },
-						{ "result_list", io.ResultList ?? new JArray() },
-						{ "template_list", io.TemplateList ?? new List<SimpleTemplate>() }
+						{ "image_list", nodeOut.Main.ImageList ?? new List<ModuleImage>() },
+						{ "result_list", nodeOut.Main.ResultList ?? new JArray() },
+						{ "template_list", nodeOut.Main.TemplateList ?? new List<SimpleTemplate>() }
 					};
 					if (scalarsByIdx != null && scalarsByIdx.Count > 0)
 					{
