@@ -67,7 +67,9 @@ namespace DlcvModules
 					if (shapesTok is JObject shapes && shapes["max_shape"] != null)
 					{
 						tensor = shapes; RecordShape(shapes["max_shape"]);
-						foreach (var p in shapes.Properties()) if (p.Value is JObject sub) { tensors.Add(sub); if (sub["max_shape"] != null) RecordShape(sub["max_shape"]); bad = true; spec.MaxN = 1; }
+						foreach (var p in shapes.Properties())
+							if (p.Name != "min_shape" && p.Name != "max_shape" && p.Name != "opt_shape" && p.Name != "in_channels" &&
+								p.Name != "input_layout" && p.Name != "max_batch_size" && p.Name != "max_batch" && p.Name != "batch_size") { bad = true; spec.MaxN = 1; }
 					}
 					else if (shapesTok is JObject map)
 					{
@@ -226,12 +228,10 @@ namespace DlcvModules
 							Math.Abs(w - Target.Width) > eps || Math.Abs(h - Target.Height) > eps)) return false;
 						using (var tmp = new Mat())
 						{
-							Cv2.InRange(o.Mask, Scalar.All(2), Scalar.All(254), tmp);
-							bool binary = Cv2.CountNonZero(tmp) == 0;
-							Cv2.Resize(o.Mask, tmp, new Size(mw, mh), 0, 0, binary ? InterpolationFlags.Nearest : InterpolationFlags.Linear);
-							Cv2.Threshold(tmp, tmp, binary ? 0 : 127, 255, ThresholdTypes.Binary);
-							area = Cv2.CountNonZero(tmp);
-							if (preserveMask) tmp.CopyTo(o.Mask);
+							Cv2.MinMaxLoc(o.Mask, out _, out double max); Cv2.InRange(o.Mask, Scalar.All(1), Scalar.All(254), tmp);
+							Cv2.Resize(o.Mask, tmp, new Size(mw, mh), 0, 0, max <= 1 || Cv2.CountNonZero(tmp) == 0 ? InterpolationFlags.Nearest : InterpolationFlags.Linear);
+							Cv2.Threshold(tmp, tmp, max <= 1 ? 0 : 127, 255, ThresholdTypes.Binary);
+							area = Cv2.CountNonZero(tmp); if (preserveMask) tmp.CopyTo(o.Mask);
 						}
 					}
 				}
@@ -471,7 +471,7 @@ namespace DlcvModules
 					_modelInfo = _model.GetCachedModelInfo() ?? _model.GetModelInfo();
 					Stretch = FixedStretchResizeSpec.Parse(_modelInfo);
 					bool isPlain = false;
-					try { _model.GetDvsModelInfo(); } catch (InvalidOperationException ex) when (ex.Message.Contains("仅支持")) { isPlain = true; } catch { }
+					try { _model.GetDvsModelInfo(); } catch (InvalidOperationException ex) when (ex.Message == "GetDvsModelInfo 仅支持 DVST 或 DVSO 模型") { isPlain = true; } catch { }
 					if (!isPlain) Stretch.Channels = 0;
 					_maxBatchSize = Stretch.ResolveBatch(_model.GetMaxBatchSize());
 				}

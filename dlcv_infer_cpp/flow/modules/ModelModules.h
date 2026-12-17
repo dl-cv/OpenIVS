@@ -58,7 +58,11 @@ struct FixedStretchResizeSpec {
                 const auto& sh = node->at("input_shapes"); const Json* tensor = nullptr;
                 if (sh.is_object() && sh.contains("max_shape")) {
                     tensor = &sh; recordShape(sh.at("max_shape"));
-                    for (auto it = sh.begin(); it != sh.end(); ++it) if (it.value().is_object()) { tensors.push_back(&it.value()); if (it.value().contains("max_shape")) recordShape(it.value().at("max_shape")); bad = true; spec.MaxN = 1; }
+                    for (auto it = sh.begin(); it != sh.end(); ++it) {
+                        const auto& k = it.key();
+                        if (k != "min_shape" && k != "max_shape" && k != "opt_shape" && k != "in_channels" &&
+                            k != "input_layout" && k != "max_batch_size" && k != "max_batch" && k != "batch_size") { bad = true; spec.MaxN = 1; }
+                    }
                 } else if (sh.is_object()) {
                     for (auto it = sh.begin(); it != sh.end(); ++it) if (it.value().is_object()) { tensors.push_back(&it.value()); if (it.value().contains("max_shape")) recordShape(it.value().at("max_shape")); }
                     if (sh.size() == 1 && sh.begin()->is_object() && sh.begin()->contains("max_shape")) tensor = &(*sh.begin()); else { bad = true; spec.MaxN = 1; }
@@ -197,14 +201,12 @@ struct FixedStretchResizeSpec {
                         int64_t(mw) * mh > 16777216 || int64_t(o.mask.cols) * o.mask.rows > 16777216 || synthesized ||
                         (o.mask.size() == Target && (std::abs(x) > eps || std::abs(y) > eps ||
                          std::abs(w - Target.width) > eps || std::abs(h - Target.height) > eps))) return false;
-                    cv::Mat tmp;
-                    cv::inRange(o.mask, cv::Scalar(2), cv::Scalar(254), tmp);
-                    bool binary = cv::countNonZero(tmp) == 0;
-                    cv::resize(o.mask, tmp, {mw, mh}, 0, 0, binary ? cv::INTER_NEAREST : cv::INTER_LINEAR);
-                    cv::threshold(tmp, tmp, binary ? 0 : 127, 255, cv::THRESH_BINARY);
+                    cv::Mat tmp; double maxVal = 0;
+                    cv::minMaxLoc(o.mask, nullptr, &maxVal); cv::inRange(o.mask, cv::Scalar(1), cv::Scalar(254), tmp);
+                    cv::resize(o.mask, tmp, {mw, mh}, 0, 0, maxVal <= 1 || cv::countNonZero(tmp) == 0 ? cv::INTER_NEAREST : cv::INTER_LINEAR);
+                    cv::threshold(tmp, tmp, maxVal <= 1 ? 0 : 127, 255, cv::THRESH_BINARY);
                     area = cv::countNonZero(tmp);
-                    if (preserveMask) o.mask = std::move(tmp);
-                    else o.mask.release();
+                    if (preserveMask) o.mask = std::move(tmp); else o.mask.release();
                 }
             }
             o.area = static_cast<float>(area);

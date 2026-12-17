@@ -420,7 +420,7 @@ int BaseModelModule::ResolveEffectiveBatchLimit() const {
                 const Json info = model->GetModelInfo();
                 _stretch = detail::FixedStretchResizeSpec::Parse(info);
                 bool isPlain = false;
-                try { (void)model->GetDvsModelInfo(); } catch (const std::runtime_error& ex) { isPlain = std::string(ex.what()).find("仅支持") != std::string::npos; } catch (...) {}
+                try { (void)model->GetDvsModelInfo(); } catch (const std::runtime_error& ex) { isPlain = std::string(ex.what()) == "GetDvsModelInfo 仅支持流程模型"; } catch (...) {}
                 if (!isPlain) _stretch.Channels = 0;
                 _cachedModelBatchLimit = _stretch.ResolveBatch(FindMaxBatchSizeRecursively(info, 1));
             } catch (...) { _cachedModelBatchLimit = 1; }
