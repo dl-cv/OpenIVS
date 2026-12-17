@@ -55,15 +55,6 @@ static int ResolvePerImageTargetIndex(const FlowByImageEntry& item, int position
     return position >= 0 ? (position % imageCount) : -1;
 }
 
-static std::string BuildResultSignature(const FlowResultItem& item) {
-    Json j = item.ToJson();
-    try {
-        return j.dump();
-    } catch (...) {
-        return std::string();
-    }
-}
-
 static std::string GetFileNameOnlyLocal(const std::string& path) {
     if (path.empty()) return std::string();
     const size_t pos = path.find_last_of("/\\");
@@ -283,25 +274,136 @@ static Json BuildCompatibleModelInfo(
     return result;
 }
 
-static void AppendResultsDedup(std::vector<FlowResultItem>& target, const std::vector<FlowResultItem>& source) {
-    if (source.empty()) return;
-    std::unordered_set<std::string> seen;
-    seen.reserve(target.size() + source.size());
+// 哈希仅用于缩小候选集。JSON 整数不区分有无符号，浮点保留负零，非有限数输出为 null。
+static void Mix(size_t& seed, size_t value) {
+    seed ^= value + 0x9e3779b9u + (seed << 6) + (seed >> 2);
+}
 
-    for (const auto& item : target) {
-        const std::string sig = BuildResultSignature(item);
-        if (!sig.empty()) seen.insert(sig);
-    }
+static bool NullLike(const Json& v) {
+    return v.is_null() || (v.is_number_float() && !std::isfinite(v.get<double>()));
+}
 
-    for (const auto& item : source) {
-        const std::string sig = BuildResultSignature(item);
-        if (!sig.empty()) {
-            if (seen.find(sig) != seen.end()) {
-                continue;
-            }
-            seen.insert(sig);
+static void IndexValue(size_t& key, const Json& v) {
+    if (v.is_structured()) {
+        Mix(key, v.size());
+        for (auto it = v.begin(); it != v.end(); ++it) {
+            if (v.is_object()) Mix(key, std::hash<std::string>{}(it.key()));
+            IndexValue(key, it.value());
         }
-        target.push_back(item);
+    } else if (v.is_number_integer()) {
+        Mix(key, v.get<uint64_t>());
+    } else {
+        Mix(key, NullLike(v) ? 0 : std::hash<Json>{}(v));
+    }
+}
+
+static bool SameValue(const Json& a, const Json& b) {
+    if (NullLike(a) || NullLike(b)) return NullLike(a) && NullLike(b);
+    if (a.is_number_integer() && b.is_number_integer()) {
+        if (a.is_number_unsigned() != b.is_number_unsigned() &&
+            (a.is_number_unsigned() ? b : a).get<int64_t>() < 0) return false;
+        return a == b;
+    }
+    if (a.type() != b.type()) return false;
+    if (a.is_number_float()) return a == b && std::signbit(a.get<double>()) == std::signbit(b.get<double>());
+    if (!a.is_structured()) return a == b;
+    if (a.size() != b.size()) return false;
+    auto j = b.begin();
+    for (auto i = a.begin(); i != a.end(); ++i, ++j) {
+        if (a.is_object() && i.key() != j.key()) return false;
+        if (!SameValue(i.value(), j.value())) return false;
+    }
+    return true;
+}
+
+static size_t ResultKey(const FlowResultItem& item) {
+    size_t key = std::hash<std::string>{}(item.CategoryName);
+    Mix(key, item.CategoryId);
+    Mix(key, std::isfinite(item.Score) ? std::hash<double>{}(item.Score) : 0);
+    IndexValue(key, item.Bbox);
+    IndexValue(key, item.Metadata);
+    IndexValue(key, item.Poly);
+    IndexValue(key, item.Extra);
+    return key;
+}
+
+static bool SameResult(const FlowResultItem& a, const FlowResultItem& b) {
+    return a.CategoryId == b.CategoryId && a.CategoryName == b.CategoryName &&
+        SameValue(a.Score, b.Score) && SameValue(a.Bbox, b.Bbox) && SameValue(a.Metadata, b.Metadata) &&
+        SameValue(a.Poly, b.Poly) && SameValue(a.Extra, b.Extra) && SameValue(a.MaskRle, b.MaskRle);
+}
+
+static void Deduplicate(std::vector<FlowResultItem>& items, const std::vector<cv::Mat>& masks, bool stripMask) {
+    for (auto& item : items) {
+        if (!item.Extra.is_object()) continue;
+        item.Extra.erase("_flow_mask_index");
+        const auto itArr = item.Extra.find("mask_array");
+        if (itArr != item.Extra.end()) {
+            if ((!stripMask || items.size() >= 2) && (!item.MaskRle.is_object() || item.MaskRle.empty())) {
+                Json maskInfo = MaskArrayToMaskInfo(*itArr);
+                if (maskInfo.is_object() && !maskInfo.empty()) item.MaskRle = std::move(maskInfo);
+            }
+            item.Extra.erase(itArr);
+        }
+    }
+    if (items.size() >= 2) {
+        // 仅当非掩膜字段可能重复，且来自不同掩膜时才需要编码。多路输出引用同一掩膜可直接比较索引。
+        struct Group {
+            size_t Count = 0;
+            size_t MaskIndex = 0;
+            bool SameIndex = true;
+        };
+        std::vector<size_t> keys;
+        std::unordered_map<size_t, Group> groups;
+        if (!masks.empty()) {
+            keys.reserve(items.size());
+            groups.reserve(items.size());
+            for (const auto& item : items) {
+                keys.push_back(ResultKey(item));
+                auto& group = groups[keys.back()];
+                if (!item.MaskRle.is_number_unsigned()) group.SameIndex = false;
+                else if (!group.Count) group.MaskIndex = item.MaskRle.get<size_t>();
+                else if (group.MaskIndex != item.MaskRle.get<size_t>()) group.SameIndex = false;
+                ++group.Count;
+            }
+        }
+        std::unordered_multimap<size_t, size_t> seen;
+        seen.reserve(items.size());
+        size_t kept = 0;
+        for (size_t i = 0; i < items.size(); ++i) {
+            auto& item = items[i];
+            size_t key = keys.empty() ? ResultKey(item) : keys[i];
+            const Group* group = keys.empty() ? nullptr : &groups.at(key);
+            if (!group || group->Count > 1) {
+                const bool deferred = group && !group->SameIndex && item.MaskRle.is_number_unsigned();
+                if (deferred) {
+                    item.MaskRle = MatToMaskInfo(masks.at(item.MaskRle.get<size_t>()));
+                }
+                IndexValue(key, item.MaskRle);
+                const auto range = seen.equal_range(key);
+                if (std::any_of(range.first, range.second, [&](const auto& pair) {
+                        return SameResult(items[pair.second], item);
+                    })) continue;
+                seen.emplace(key, kept);
+            }
+            if (kept != i) items[kept] = std::move(item);
+            ++kept;
+        }
+        items.resize(kept);
+    }
+    for (auto& item : items) {
+        if (stripMask) {
+            item.MaskRle = Json::object();
+            item.Poly = Json::array();
+            if (item.Extra.is_object()) {
+                for (const char* key : {"mask_rle", "mask_array", "mask", "poly", "polygon", "_flow_mask_index"}) {
+                    item.Extra.erase(key);
+                }
+                if (item.Extra.contains("with_mask")) item.Extra["with_mask"] = false;
+            }
+        } else if (item.MaskRle.is_number_unsigned()) {
+            item.MaskRle = Json::object();
+        }
     }
 }
 
@@ -310,8 +412,11 @@ static std::vector<FlowFrontendByNodePayload> CollectFrontendPayloads(ExecutionC
 
     // 优先原生 payload（由 output/return_json 直接写入）
     try {
-        std::vector<FlowFrontendByNodePayload> typed = ctx.Get<std::vector<FlowFrontendByNodePayload>>(
-            "frontend_payloads_by_node", std::vector<FlowFrontendByNodePayload>());
+        using Payloads = std::vector<FlowFrontendByNodePayload>;
+        auto shared = ctx.Get<std::shared_ptr<Payloads>>("flow_output_payloads");
+        auto legacy = ctx.Get<Payloads>("frontend_payloads_by_node");
+        Payloads typed = shared ? std::move(*shared) : Payloads();
+        for (auto& item : legacy) typed.push_back(std::move(item));
         if (!typed.empty()) {
             std::sort(typed.begin(), typed.end(), [](const FlowFrontendByNodePayload& a, const FlowFrontendByNodePayload& b) {
                 if (a.NodeOrder != b.NodeOrder) return a.NodeOrder < b.NodeOrder;
@@ -386,14 +491,16 @@ static FlowBatchResult AggregateFrontendResults(ExecutionContext& ctx, int image
     batch.PerImageResults.assign(static_cast<size_t>(imageCount), std::vector<FlowResultItem>());
     batch.PerImageStatuses.assign(static_cast<size_t>(imageCount), FlowInspectionStatus());
 
-    const std::vector<FlowFrontendByNodePayload> payloads = CollectFrontendPayloads(ctx);
-    for (const auto& payload : payloads) {
-        const auto& byImage = payload.Payload.ByImage;
+    auto payloads = CollectFrontendPayloads(ctx);
+    for (auto& payload : payloads) {
+        auto& byImage = payload.Payload.ByImage;
         for (int i = 0; i < static_cast<int>(byImage.size()); i++) {
-            const FlowByImageEntry& item = byImage[static_cast<size_t>(i)];
+            FlowByImageEntry& item = byImage[static_cast<size_t>(i)];
             const int targetIndex = ResolvePerImageTargetIndex(item, i, imageCount);
             if (targetIndex < 0 || targetIndex >= imageCount) continue;
-            AppendResultsDedup(batch.PerImageResults[static_cast<size_t>(targetIndex)], item.Results);
+            auto& target = batch.PerImageResults[static_cast<size_t>(targetIndex)];
+            if (target.empty()) target = std::move(item.Results);
+            else for (auto& result : item.Results) target.push_back(std::move(result));
             batch.PerImageStatuses[static_cast<size_t>(targetIndex)].ExtraInfo.update(item.ExtraInfo);
             if (item.HasOk) {
                 FlowInspectionStatus& status = batch.PerImageStatuses[static_cast<size_t>(targetIndex)];
@@ -422,6 +529,14 @@ static FlowBatchResult AggregateFrontendResults(ExecutionContext& ctx, int image
         }
     }
 
+    const auto policy = ctx.Get<std::shared_ptr<FlowMaskPolicy>>("flow_mask_policy");
+    const std::vector<cv::Mat> empty;
+    const bool stripMask = policy && !policy->EmitMask;
+    for (auto& items : batch.PerImageResults) Deduplicate(items, policy ? policy->Deferred : empty, stripMask);
+    if (policy) {
+        policy->Deferred.clear();
+        policy->DeferredBytes = 0;
+    }
     return batch;
 }
 
@@ -451,13 +566,10 @@ static bool ShouldKeepFinalResult(const Json& result, double threshold) {
 
 static void FilterFinalResultArray(Json& results, double threshold) {
     if (!results.is_array()) return;
-    for (auto it = results.begin(); it != results.end();) {
-        if (ShouldKeepFinalResult(*it, threshold)) {
-            ++it;
-        } else {
-            it = results.erase(it);
-        }
-    }
+    auto& arr = results.get_ref<Json::array_t&>();
+    arr.erase(std::remove_if(arr.begin(), arr.end(), [threshold](const Json& result) {
+        return !ShouldKeepFinalResult(result, threshold);
+    }), arr.end());
 }
 
 static void ApplyFinalThresholdFilter(Json& flowRoot, const Json& paramsJson) {
@@ -891,12 +1003,14 @@ Json FlowGraphModel::InferInternal(const std::vector<cv::Mat>& images, const Jso
     }
 
     const auto runStart = std::chrono::steady_clock::now();
+    ctx.Set("flow_output_payloads", std::make_shared<std::vector<FlowFrontendByNodePayload>>());
+    ctx.Set("flow_mask_policy", std::make_shared<FlowMaskPolicy>(*plan, paramsJson));
     (void)GraphExecutor::RunCompiled(*plan, *sessionGuard.Session, &ctx);
-    const auto runEnd = std::chrono::steady_clock::now();
 
     const FlowBatchResult batch = AggregateFrontendResults(ctx, static_cast<int>(images.size()));
     Json root = batch.ToFlowRootJson();
     ApplyFinalThresholdFilter(root, paramsJson);
+    const auto runEnd = std::chrono::steady_clock::now();
 
     const std::vector<GraphExecutor::UnregisteredNodeInfo>& unregistered = sessionGuard.Session->LastUnregisteredNodes;
     if (!unregistered.empty()) {
@@ -958,13 +1072,13 @@ Json FlowGraphModel::InferOneOutJson(const cv::Mat& image, const Json& paramsJso
             if ((root.contains("ok") && root.at("ok").is_boolean()) ||
                 (root.contains("extra_info") && root.at("extra_info").is_object())) {
                 Json out = Json::object();
-                out["result_list"] = root.at("result_list");
+                out["result_list"] = std::move(root.at("result_list"));
                 if (root.contains("ok")) out["ok"] = root.at("ok");
                 if (root.contains("reason")) out["reason"] = root.at("reason");
                 if (root.contains("extra_info")) out["extra_info"] = root.at("extra_info");
                 return out;
             }
-            return root.at("result_list");
+            return std::move(root.at("result_list"));
         }
     } catch (...) {}
     return Json::array();

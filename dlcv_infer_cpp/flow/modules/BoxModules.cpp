@@ -4,6 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <exception>
+#include <system_error>
+#include <thread>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -46,7 +50,16 @@ private:
         const std::vector<ModuleImage>& images = imageList;
         if (!outResults.is_array()) outResults = Json::array();
         auto& outEntries = outResults.get_ref<Json::array_t&>();
-        std::unordered_map<const Json*, cv::RotatedRect> rectCache;
+        struct Fit {
+            Json* Det;
+            cv::Point2f Offset;
+            cv::RotatedRect Rect;
+            std::exception_ptr Error;
+            bool Valid = false;
+        };
+        std::vector<Fit> jobs;
+        std::vector<Json*> outputs;
+        std::vector<size_t> ends;
 
         auto NormalizeAngleLe90Rad = [](double aRad) -> double {
             double x = aRad;
@@ -64,14 +77,10 @@ private:
             if (!entry.contains("sample_results") || !entry.at("sample_results").is_array()) {
                 continue;
             }
-            Json newDets = Json::array();
-            auto& newDetArr = newDets.get_ref<Json::array_t&>();
-            auto& srcDetArr = entry["sample_results"].get_ref<Json::array_t&>();
-            newDetArr.reserve(srcDetArr.size());
-            for (auto& dToken : srcDetArr) {
-                if (!dToken.is_object()) continue;
-
-                Json& d = dToken;
+            auto& samples = entry.at("sample_results");
+            outputs.push_back(&samples);
+            for (auto& d : samples) {
+                if (!d.is_object()) continue;
                 const bool hasPrecomputedRect = d.contains("mask_min_area_rect")
                     && d.at("mask_min_area_rect").is_array()
                     && d.at("mask_min_area_rect").size() >= 5;
@@ -83,33 +92,71 @@ private:
                 const float offsetX = static_cast<float>(bbox.at(0).get<double>());
                 const float offsetY = static_cast<float>(bbox.at(1).get<double>());
 
-                cv::RotatedRect rr;
-                if (hasPrecomputedRect) {
+                jobs.push_back({ &d, {offsetX, offsetY} });
+            }
+            ends.push_back(jobs.size());
+        }
+
+        // 只读输入，按槽位保存拟合结果。RLE 行边界直接拟合，无需复制连通域矩阵。
+        std::atomic<size_t> next{0};
+        auto fit = [&]() {
+            for (;;) {
+                const auto i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= jobs.size()) return;
+                auto& job = jobs[i];
+                const Json& d = *job.Det;
+                const auto r = d.find("mask_min_area_rect");
+                if (r != d.end() && r->is_array() && r->size() >= 5) {
                     try {
-                        const Json& maskRect = d.at("mask_min_area_rect");
-                        rr = cv::RotatedRect(
-                            cv::Point2f(
-                                static_cast<float>(maskRect.at(0).get<double>()),
-                                static_cast<float>(maskRect.at(1).get<double>())),
-                            cv::Size2f(
-                                static_cast<float>(std::abs(maskRect.at(2).get<double>())),
-                                static_cast<float>(std::abs(maskRect.at(3).get<double>()))),
-                            static_cast<float>(maskRect.at(4).get<double>()));
+                        job.Rect = cv::RotatedRect(
+                            {static_cast<float>(r->at(0).get<double>()), static_cast<float>(r->at(1).get<double>())},
+                            {static_cast<float>(std::abs(r->at(2).get<double>())), static_cast<float>(std::abs(r->at(3).get<double>()))},
+                            static_cast<float>(r->at(4).get<double>()));
+                        job.Valid = true;
                     } catch (...) {
-                        continue;
+                        job.Valid = false;
                     }
                 } else {
-                    const Json& maskInfo = d.at("mask_rle");
-                    const Json* maskKey = &maskInfo;
-                    auto it = rectCache.find(maskKey);
-                    if (it != rectCache.end()) {
-                        rr = it->second;
-                    } else {
-                        if (!TryComputeMinAreaRectFromMaskInfo(maskInfo, rr)) continue;
-                        rectCache.emplace(maskKey, rr);
+                    try {
+                        job.Valid = TryComputeMinAreaRectFromMaskInfo(d.at("mask_rle"), job.Rect);
+                    } catch (...) {
+                        job.Error = std::current_exception();
                     }
                 }
-                rr.center += cv::Point2f(offsetX, offsetY);
+            }
+        };
+        if (jobs.size() >= 64) {
+            struct Workers {
+                std::vector<std::thread> Threads;
+                ~Workers() { for (auto& t : Threads) if (t.joinable()) t.join(); }
+            };
+            const unsigned count = (std::min)(4u, std::thread::hardware_concurrency());
+            try {
+                Workers workers;
+                workers.Threads.reserve(count);
+                for (unsigned i = 1; i < count; ++i) workers.Threads.emplace_back(fit);
+                fit();
+            } catch (const std::system_error&) {
+                fit(); // 已启动的线程均已回收，串行处理剩余任务
+            }
+        } else {
+            fit();
+        }
+        for (const auto& job : jobs) {
+            if (job.Error) std::rethrow_exception(job.Error);
+        }
+
+        size_t pos = 0;
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            Json newDets = Json::array();
+            auto& newDetArr = newDets.get_ref<Json::array_t&>();
+            newDetArr.reserve(ends[i] - pos);
+            for (; pos < ends[i]; ++pos) {
+                auto& job = jobs[pos];
+                if (!job.Valid) continue;
+                auto& d = *job.Det;
+                auto rr = job.Rect;
+                rr.center += job.Offset;
 
                 float rw = rr.size.width;
                 float rh = rr.size.height;
@@ -129,7 +176,7 @@ private:
                 d["angle"] = angRad;
                 newDetArr.push_back(std::move(d));
             }
-            entry["sample_results"] = std::move(newDets);
+            *outputs[i] = std::move(newDets);
         }
 
         return ModuleIO(images, std::move(outResults), Json::array());

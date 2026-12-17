@@ -6879,10 +6879,263 @@ int RunExportResult(int argc, wchar_t* argv[]) {
 
 #include "DpmSelfTest.h"
 
+static int RunLeanFlowSelfTest() {
+    using namespace dlcv_infer::flow;
+    auto check = [](bool ok, const char* message) {
+        if (!ok) throw std::runtime_error(message);
+    };
+    cv::Mat padded(3, 9, CV_8UC1, cv::Scalar(255));
+    cv::Mat roi = padded(cv::Rect(2, 0, 5, 3));
+    roi.setTo(0);
+    roi.row(0).colRange(2, 5).setTo(1);
+    roi.row(1).colRange(0, 2).setTo(1);
+    check(MatToMaskInfo(roi).at("runs") == Json::array({2, 5, 8}), "ROI 0/1 runs");
+    roi.at<uchar>(2, 3) = 127;
+    roi.at<uchar>(2, 4) = 128;
+    const auto encoded = MatToMaskInfo(roi);
+    check(encoded.at("runs") == Json::array({14, 1}) && encoded == MatToMaskInfo(roi.clone()), "gray threshold");
+    check(cv::countNonZero(MaskInfoToMat(encoded)) == 1, "RLE round trip");
+    check(MatToMaskInfo(padded.row(0).colRange(0, 2)).at("runs") == Json::array({0, 2}), "first foreground");
+    check(MatToMaskInfo(cv::Mat()).at("runs").empty(), "empty mask");
+    check(MaskInfoToMat({{"width", INT_MAX}, {"height", 2}, {"runs", {1}}}).empty(), "oversize mask");
+    check(MaskInfoToMat({{"width", "4294967296"}, {"height", "1"}, {"runs", {1}}}).empty(), "oversize string dim");
+    check(MaskInfoToMat({{"width", "2xyz"}, {"height", "2"}, {"runs", {1}}}).empty(), "dirty string dim");
+    check(CalculateMaskArea({{"width", "2xyz"}, {"height", "2"}, {"runs", {0, 1}}}) == 0.0, "dirty string area");
+    check(CalculateMaskArea({{"width", "4294967296"}, {"height", "1"}, {"runs", {0, 1}}}) == 0.0, "oversize string area");
+    const Json oversizeRun{{"width", 2}, {"height", 2}, {"runs", {0, 4294967296LL}}};
+    check(cv::countNonZero(MaskInfoToMat(oversizeRun)) == 4 && CalculateMaskArea(oversizeRun) == 4.0,
+        "oversize run decode and area");
+    check(CalculateMaskArea({{"width", 2}, {"height", 2}, {"runs", {10, 5}}}) == 0.0, "past-end run area");
+    cv::Mat f32(2, 2, CV_32FC1, cv::Scalar(0.0f));
+    f32.at<float>(0, 1) = 0.5f;
+    check(MatToMaskInfo(f32).at("runs") == Json::array({1, 1, 2}), "float 0..1 mask");
+    cv::Mat bgr(2, 2, CV_8UC3, cv::Scalar(0, 0, 0));
+    bgr.at<cv::Vec3b>(1, 0) = cv::Vec3b(255, 255, 255);
+    check(MatToMaskInfo(bgr).at("runs") == Json::array({2, 1, 1}), "bgr mask");
+
+    CompiledGraphPlan plan;
+    plan.Nodes.resize(4);
+    auto& nodes = plan.Nodes;
+    nodes[0].IsModelNode = true;
+    nodes[0].NodeId = 17;
+    nodes[0].Type = "model/instance_seg";
+    nodes[1].Type = "features/result_filter_advanced";
+    nodes[2].Type = "output/return_json";
+    nodes[3].Type = "post_process/mask_to_rbox";
+    auto connect = [&](int from, int to, int kind) {
+        CompiledChannelBinding edge;
+        edge.SrcNodeIdx = from;
+        edge.ChannelKind = kind;
+        nodes[to].ChannelInputs = {edge};
+    };
+    auto need = [&](Json params) { return FlowMaskPolicy(plan, params).Models.at(17); };
+    const Json off{{"with_mask", false}};
+    connect(0, 1, 1);
+    connect(1, 2, 1);
+    connect(0, 3, 0);
+    check(need(off) == FlowMaskPolicy::DedupOnly, "image-only consumer");
+    check(need(Json::object()) == FlowMaskPolicy::Preserve, "default output");
+    check(need({{"with_mask", "false"}}) == FlowMaskPolicy::DedupOnly, "string output flag");
+    check(need({{"with_mask", "FALSE"}}) == FlowMaskPolicy::DedupOnly, "upper string output flag");
+    check(need({{"with_mask", "unknown"}}) == FlowMaskPolicy::Preserve, "invalid output flag");
+    check(need({{"with_mask", false}, {"enable_mask_area", "?"}}) == FlowMaskPolicy::Preserve, "invalid area flag");
+    check(need({{"with_mask", false}, {"enable_mask_area", true}}) == FlowMaskPolicy::Preserve, "area override");
+    nodes[1].BaseProperties["enable_mask_area"] = true;
+    check(need(off) == FlowMaskPolicy::Preserve, "area property");
+    check(need({{"with_mask", false}, {"enable_mask_area", false}}) == FlowMaskPolicy::DedupOnly, "area disabled");
+    nodes[1].BaseProperties.clear();
+    connect(1, 3, 1);
+    for (auto type : {"post_process/mask_to_rbox", "features/contour_smooth", "features/poly_filter",
+                      "post_process/mask_area", "unknown"}) {
+        nodes[3].Type = type;
+        check(need(off) == FlowMaskPolicy::Preserve, type);
+    }
+    connect(0, 1, 0);
+    check(need(Json::object()) == FlowMaskPolicy::Skip, "unused model results");
+    {
+        FlowMaskPolicy budgetPolicy(plan, off);
+        budgetPolicy.DeferredBytes = FlowMaskPolicy::MaxDeferredBytes - 4;
+        cv::Mat smallMask(2, 2, CV_8UC1, cv::Scalar(1));
+        size_t idx = 99;
+        check(budgetPolicy.TryDefer(smallMask, idx) && idx == 0 &&
+            budgetPolicy.DeferredBytes == FlowMaskPolicy::MaxDeferredBytes, "defer fits budget");
+        cv::Mat extraMask(1, 1, CV_8UC1, cv::Scalar(1));
+        check(!budgetPolicy.TryDefer(extraMask, idx) && budgetPolicy.Deferred.size() == 1, "defer rejects over budget");
+        FlowMaskPolicy roiPolicy(plan, off);
+        cv::Mat subRoi = roi;
+        check(subRoi.isSubmatrix() && roiPolicy.TryDefer(subRoi, idx) && !roiPolicy.Deferred[0].isSubmatrix(),
+            "defer detaches ROI submatrix");
+    }
+
+    ExecutionContext ctx;
+    using Payloads = std::vector<FlowFrontendByNodePayload>;
+    auto shared = std::make_shared<Payloads>();
+    ctx.Set("flow_output_payloads", shared);
+    auto output = ModuleRegistry::Get("output/return_json")(11, "", Json::object(), &ctx);
+    ModuleImage image(roi, roi, TransformationState(roi.cols, roi.rows), 0);
+    Json sample{{"bbox", {0, 0, 5, 3}}, {"mask_rle", encoded}};
+    auto emit = [&](const Json& det, uint64_t consumers) {
+        ctx.Set("__graph_current_output_mask", consumers);
+        Json local{{"type", "local"}, {"index", 0}, {"sample_results", Json::array({det})}};
+        return output->ProcessOwned({image}, Json::array({local}));
+    };
+    const auto forwarded = emit(sample, 1);
+    check(forwarded.ResultList[0]["sample_results"][0] == sample, "connected output moved mask");
+    check(emit(sample, 0).ResultList.empty(), "terminal output retained input");
+    check(shared->size() == 2 && shared->at(1).Payload.ByImage[0].Results.at(0).MaskRle == encoded,
+        "shared mask payload");
+    sample.erase("mask_rle");
+    sample["_flow_mask_index"] = 7u;
+    emit(sample, 0);
+    const auto& delayed = shared->back().Payload.ByImage[0].Results.at(0);
+    check(delayed.MaskRle == 7u && !delayed.ToJson().contains("mask_rle") &&
+        !delayed.ToJson().contains("_flow_mask_index"), "deferred mask leaked");
+    {
+        ExecutionContext noMaskCtx;
+        noMaskCtx.Set<Json>("infer_params", off);
+        auto standalone = ModuleRegistry::Get("output/return_json")(12, "", Json::object(), &noMaskCtx);
+        Json local{{"type", "local"}, {"index", 0},
+            {"sample_results", Json::array({Json{{"bbox", {0, 0, 5, 3}}, {"mask_rle", encoded}}})}};
+        standalone->Process({image}, Json::array({local}));
+        const auto payloads = noMaskCtx.Get<Payloads>("frontend_payloads_by_node");
+        check(payloads.size() == 1 && payloads[0].Payload.ByImage[0].Results[0].MaskRle.empty(),
+            "standalone return_json respects with_mask=false");
+    }
+
+    auto factory = ModuleRegistry::Get("post_process/mask_to_rbox");
+    check(bool(factory), "mask_to_rbox registration");
+    auto module = factory(1, "", Json::object(), nullptr);
+    Json input = Json::array(), expected = Json::array();
+    for (int i = 0; i < 96; ++i) {
+        cv::Mat m(64, 80, CV_8UC1, cv::Scalar(0));
+        if (i % 7) m(cv::Rect(3, 4, 30 + i % 20, 12)).setTo(255);
+        if (i % 3 == 1) m.at<uchar>(62, 79) = 255;
+        Json d{{"bbox", {i, i + 1, 80, 64}}, {"mask_rle", MatToMaskInfo(m)}, {"id", i}};
+        if (i % 11 == 0) d["mask_min_area_rect"] = {4, 5, 6, 3, 10};
+        if (i == 13) d["mask_min_area_rect"] = {"bad", 5, 6, 3, 10};
+        Json entry{{"type", "local"}, {"sample_results", Json::array({d})}};
+        input.push_back(entry);
+        expected.push_back(module->Process({}, Json::array({entry})).ResultList.at(0));
+    }
+    check(expected[0]["sample_results"][0]["bbox"][0] == 4 && expected[14]["sample_results"].empty() &&
+        expected[13]["sample_results"].empty(), "precomputed invalid and empty rectangles");
+    check(expected[2]["sample_results"][0]["bbox"][2] == 32, "pixel edge width");
+    for (int i = 0; i < 3; ++i)
+        check(module->Process({}, input).ResultList == expected, "parallel rectangle order or geometry");
+
+    // 真实内置掩膜模块（blob_analysis）端到端验证：with_mask=false 统一隐藏掩膜，不受额外分支或输出顺序影响。
+    cv::Mat blobImg(32, 32, CV_8UC3, cv::Scalar(0, 0, 0));
+    blobImg(cv::Rect(6, 8, 10, 12)).setTo(cv::Scalar(255, 255, 255));
+    auto runGraph = [&](const Json& gNodes, const Json& params) {
+        const auto p = JoinPathA(BuildTempRectCorrectionDir(), "lean-flow-case.json");
+        { std::ofstream f(p); f << Json{{"nodes", gNodes}}; }
+        FlowGraphModel g;
+        const auto rep = g.Load(p, -1);
+        std::remove(p.c_str());
+        check(rep.value("code", 1) == 0, "load lean test graph");
+        return g.InferOneOutJson(blobImg, params);
+    };
+    const Json singleBlob = Json::array({
+        {{"id", 1}, {"type", "input/frontend_image"},
+            {"outputs", {{{"type", "image_chan"}, {"links", {10}}}}}},
+        {{"id", 2}, {"type", "pre_process/blob_analysis"},
+            {"properties", {{"threshold", 128}, {"min_area", 1}, {"max_area", 10000}}},
+            {"inputs", {{{"type", "image_chan"}, {"link", 10}}}},
+            {"outputs", {{{"type", "image_chan"}, {"links", {20}}}, {{"type", "result_chan"}, {"links", {21}}}}}},
+        {{"id", 3}, {"type", "output/return_json"},
+            {"inputs", {{{"type", "image_chan"}, {"link", 20}}, {{"type", "result_chan"}, {"link", 21}}}}}
+    });
+    const auto blobOff = runGraph(singleBlob, off);
+    const auto blobOn = runGraph(singleBlob, {{"with_mask", true}});
+    check(blobOff.size() == 1 && !blobOff[0].contains("mask_rle"), "blob with_mask=false hides mask");
+    check(blobOn.size() == 1 && blobOn[0].contains("mask_rle"), "blob with_mask=true keeps mask");
+    Json blobWithRboxBranch = singleBlob;
+    blobWithRboxBranch[1]["outputs"][0]["links"] = {20, 30};
+    blobWithRboxBranch[1]["outputs"][1]["links"] = {21, 31};
+    blobWithRboxBranch.push_back({{"id", 4}, {"type", "post_process/mask_to_rbox"},
+        {"inputs", {{{"type", "image_chan"}, {"link", 30}}, {{"type", "result_chan"}, {"link", 31}}}}});
+    const auto blobBranchOff = runGraph(blobWithRboxBranch, off);
+    check(blobBranchOff == blobOff, "extra mask_to_rbox branch keeps with_mask=false output identical");
+    auto makeDualBlob = [](int outId1, int outId2) {
+        return Json::array({
+            {{"id", 1}, {"type", "input/frontend_image"},
+                {"outputs", {{{"type", "image_chan"}, {"links", {10, 12}}}}}},
+            {{"id", 2}, {"type", "pre_process/blob_analysis"},
+                {"properties", {{"threshold", 128}, {"min_area", 1}, {"max_area", 10000}}},
+                {"inputs", {{{"type", "image_chan"}, {"link", 10}}}},
+                {"outputs", {{{"type", "image_chan"}, {"links", {20}}}, {{"type", "result_chan"}, {"links", {21}}}}}},
+            {{"id", 3}, {"type", "pre_process/blob_analysis"},
+                {"properties", {{"threshold", 128}, {"min_area", 1}, {"max_area", 10000}}},
+                {"inputs", {{{"type", "image_chan"}, {"link", 12}}}},
+                {"outputs", {{{"type", "image_chan"}, {"links", {30, 40}}}, {{"type", "result_chan"}, {"links", {31, 41}}}}}},
+            {{"id", 4}, {"type", "post_process/mask_to_rbox"},
+                {"inputs", {{{"type", "image_chan"}, {"link", 40}}, {{"type", "result_chan"}, {"link", 41}}}}},
+            {{"id", outId1}, {"type", "output/return_json"},
+                {"inputs", {{{"type", "image_chan"}, {"link", 20}}, {{"type", "result_chan"}, {"link", 21}}}}},
+            {{"id", outId2}, {"type", "output/return_json"},
+                {"inputs", {{{"type", "image_chan"}, {"link", 30}}, {{"type", "result_chan"}, {"link", 31}}}}}
+        });
+    };
+    const auto dualOffA = runGraph(makeDualBlob(10, 20), off);
+    const auto dualOffB = runGraph(makeDualBlob(20, 10), off);
+    check(dualOffA == blobOff && dualOffB == blobOff, "dual branch with_mask=false order independent");
+    const auto dualOnA = runGraph(makeDualBlob(10, 20), {{"with_mask", true}});
+    const auto dualOnB = runGraph(makeDualBlob(20, 10), {{"with_mask", true}});
+    check(dualOnA == blobOn && dualOnB == blobOn, "dual branch with_mask=true order independent");
+    // 圆形轮廓模块（polygon + with_mask）端到端验证：with_mask=false 隐藏轮廓，with_mask=true 保留 poly。
+    const Json circleGraph = Json::array({
+        {{"id", 1}, {"type", "input/frontend_image"},
+            {"outputs", {{{"type", "image_chan"}, {"links", {10}}}}}},
+        {{"id", 2}, {"type", "pre_process/circular_region"},
+            {"properties", {{"radius", 6}}},
+            {"inputs", {{{"type", "image_chan"}, {"link", 10}}}},
+            {"outputs", {{{"type", "image_chan"}, {"links", {20}}}, {{"type", "result_chan"}, {"links", {21}}}}}},
+        {{"id", 3}, {"type", "output/return_json"},
+            {"inputs", {{{"type", "image_chan"}, {"link", 20}}, {{"type", "result_chan"}, {"link", 21}}}}}
+    });
+    const auto circleOff = runGraph(circleGraph, off);
+    const auto circleOn = runGraph(circleGraph, {{"with_mask", true}});
+    check(circleOff.size() == 1 && !circleOff[0].contains("poly") && !circleOff[0].contains("polygon") &&
+        !circleOff[0].contains("mask_rle"), "circular_region with_mask=false hides polygon");
+    check(circleOn.size() == 1 && circleOn[0].contains("poly") && !circleOn[0].at("poly").empty(),
+        "circular_region with_mask=true keeps poly");
+    check(MaskArrayToMaskInfo(Json::array({Json::array({0, 255}), Json::array({255, 0})})).at("runs") ==
+        Json::array({1, 2, 1}), "MaskArrayToMaskInfo conversion");
+
+    // 无模型图，多次输出同一个目标，并保留同框不同分数的目标。
+    Json graphNodes = Json::array();
+    for (int id = 1; id <= 10; ++id) {
+        graphNodes.push_back({{"id", id}, {"type", "input/build_results"},
+            {"properties", {{"score", id == 5 ? 0.4 : 0.8}, {"default_width", 32}, {"default_height", 32},
+                            {"bbox_x", 1}, {"bbox_y", 2}, {"bbox_w", 8}, {"bbox_h", 5}}},
+            {"outputs", {{{"type", "image_chan"}, {"links", {2 * id}}},
+                         {{"type", "result_chan"}, {"links", {2 * id + 1}}}}}});
+        graphNodes.push_back({{"id", id + 10}, {"type", "output/return_json"},
+            {"inputs", {{{"type", "image_chan"}, {"link", 2 * id}},
+                        {{"type", "result_chan"}, {"link", 2 * id + 1}}}}});
+    }
+    const auto path = JoinPathA(BuildTempRectCorrectionDir(), "lean-flow.json");
+    { std::ofstream file(path); file << Json{{"nodes", graphNodes}}; }
+    FlowGraphModel graph;
+    const auto report = graph.Load(path, -1);
+    std::remove(path.c_str());
+    check(report.value("code", 1) == 0, "load synthetic graph");
+    const auto out = graph.InferOneOutJson(roi, off);
+    check(out.size() == 2 && out[0].at("score") == 0.8 && out[1].at("score") == 0.4, "output dedup order");
+    const auto filtered = graph.InferOneOutJson(roi, {{"threshold", 0.5}});
+    check(filtered.size() == 1 && filtered[0] == out[0], "threshold result order");
+    std::cout << "Lean flow CPU selftest passed" << std::endl;
+    return 0;
+}
+
 int wmain(int argc, wchar_t* argv[]) {
     if (argc == 2 && std::wstring(argv[1]) == L"flow-overhead-selftest") {
         try { return RunFlowOverheadSelfTest(); }
         catch (const std::exception& ex) { std::cerr << ex.what() << std::endl; return 1; }
+    }
+    if (argc == 2 && std::wstring(argv[1]) == L"lean-flow-selftest") {
+        try { return RunLeanFlowSelfTest(); }
+        catch (const std::exception& e) { std::cerr << e.what() << std::endl; return 1; }
     }
     if (argc >= 2 && std::wstring(argv[1]) == L"export-result") return RunExportResult(argc, argv);
     if (argc >= 2 && std::wstring(argv[1]) == L"dpm-selftest") {
