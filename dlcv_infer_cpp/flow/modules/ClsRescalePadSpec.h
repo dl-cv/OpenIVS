@@ -69,7 +69,7 @@ struct ClsRescalePadSpec {
                 const Json* cand = direct ? &(*si) : &(*si->begin());
                 if (!known(*cand, sKeys) || !valid(cand->at("min_shape"), 4) || !valid(cand->at("max_shape"), 4)) return {};
                 const auto &clo = cand->at("min_shape"), &chi = cand->at("max_shape");
-                if (clo[0] != 1 || chi[0] <= 1 || clo[1] != chi[1] || (clo[1] != 1 && clo[1] != 3) || clo[2] > chi[2] || clo[3] > chi[3]) return {};
+                if (clo[0] != 1 || chi[0] <= 1 || clo[1] != chi[1] || (clo[1] != 1 && clo[1] != 3) || clo[2] > chi[2] || clo[3] > chi[3] || chi[2] < 8 || chi[2] > 65536 || chi[3] < 8 || chi[3] > 65536) return {};
                 if (cand->contains("opt_shape")) { const auto& copt = cand->at("opt_shape"); if (!valid(copt, 4)) return {}; for (size_t k = 0; k < 4; ++k) if (copt[k] < clo[k] || copt[k] > chi[k]) return {}; }
                 if (shapePtr && *shapePtr != *cand) return {}; shapePtr = cand;
             }

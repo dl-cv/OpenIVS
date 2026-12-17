@@ -354,6 +354,7 @@ namespace DlcvModules
 			}
 			bool SameJson(JToken a, JToken b)
 			{
+				if (a.Type == JTokenType.Integer && b.Type == JTokenType.Integer) return JToken.DeepEquals(a, b);
 				if ((a.Type == JTokenType.Integer || a.Type == JTokenType.Float) && (b.Type == JTokenType.Integer || b.Type == JTokenType.Float)) return (double)a == (double)b;
 				if (a.Type != b.Type) return false;
 				if (a is JArray aa && b is JArray ba) return aa.Count == ba.Count && Enumerable.Range(0, aa.Count).All(k => SameJson(aa[k], ba[k]));
@@ -373,7 +374,7 @@ namespace DlcvModules
 					var cand = !(sh is JObject o) ? null : (o["min_shape"] != null || o["max_shape"] != null ? o : (o.Count == 1 ? o.Properties().First().Value as JObject : null));
 					if (cand == null || !Known(cand, "min_shape", "max_shape", "opt_shape")) return default;
 					var clo = Sizes(cand["min_shape"], 4); var chi = Sizes(cand["max_shape"], 4); var copt = cand["opt_shape"] != null ? Sizes(cand["opt_shape"], 4) : null;
-					if (!Valid(clo, chi) || clo[0] != 1 || chi[0] <= 1 || clo[1] != chi[1] || (clo[1] != 1 && clo[1] != 3) || (cand["opt_shape"] != null && (!Valid(clo, copt) || !Valid(copt, chi)))) return default;
+					if (!Valid(clo, chi) || clo[0] != 1 || chi[0] <= 1 || clo[1] != chi[1] || (clo[1] != 1 && clo[1] != 3) || chi[2] < 8 || chi[2] > 65536 || chi[3] < 8 || chi[3] > 65536 || (cand["opt_shape"] != null && (!Valid(clo, copt) || !Valid(copt, chi)))) return default;
 					if (shape != null && !JToken.DeepEquals(shape, cand)) return default;
 					shape = cand; lo = clo; hi = chi;
 				}
