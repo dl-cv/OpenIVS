@@ -2443,21 +2443,7 @@ namespace dlcv_infer_csharp
                         area = Cv2.CountNonZero(mask_img);
                     }
 
-                    // 补充逻辑：如果bbox无效但有mask，尝试从mask计算bbox
-                    if ((bbox == null || bbox.Count < 4) && !mask_img.Empty())
-                    {
-                        // 寻找非零像素
-                        using (Mat points = new Mat())
-                        {
-                            Cv2.FindNonZero(mask_img, points);
-                            if (points.Rows > 0 || points.Cols > 0)
-                            {
-                                Rect rect = Cv2.BoundingRect(points);
-                                bbox = new List<double> { rect.X, rect.Y, rect.Width, rect.Height };
-                                withBbox = true;
-                            }
-                        }
-                    }
+                    if (FillMaskBbox(mask_img, ref bbox)) withBbox = true;
 
                     bool withAngle = result["with_angle"]?.Type == JTokenType.Boolean && result["with_angle"].Value<bool>();
                     float angle = (result["angle"]?.Type == JTokenType.Float || result["angle"]?.Type == JTokenType.Integer) ? result["angle"].Value<float>() : -100f;
@@ -2756,6 +2742,19 @@ namespace dlcv_infer_csharp
             }
         }
 
+        private static bool FillMaskBbox(Mat mask, ref List<double> bbox)
+        {
+            if ((bbox != null && bbox.Count >= 4) || mask == null || mask.Empty()) return false;
+            using (var points = new Mat())
+            {
+                Cv2.FindNonZero(mask, points);
+                if (points.Rows == 0 && points.Cols == 0) return false;
+                var rect = Cv2.BoundingRect(points);
+                bbox = new List<double> { rect.X, rect.Y, rect.Width, rect.Height };
+                return true;
+            }
+        }
+
         private static void FillDvpPolygonBbox(JObject item, bool isDvpMode, ref List<double> bbox)
         {
             if (!isDvpMode || (bbox != null && bbox.Count >= 4) || !(item["polygon"] is JArray poly) || poly.Count == 0) return;
@@ -2939,6 +2938,7 @@ namespace dlcv_infer_csharp
                                     withMask = true;
                                 }
 
+                                if (FillMaskBbox(maskImg, ref bbox)) { result["bbox"] = JArray.FromObject(bbox); result["with_bbox"] = true; }
                                 if (needDispose) procImg.Dispose();
                             }
                         }
