@@ -190,7 +190,7 @@ namespace dlcv_infer_csharp
             public List<CSharpSampleResult> SampleResults { get; set; }
 
             /// <summary>
-            /// 推理返回的 JSON 原始文本，便于解析和打印。
+            /// 推理返回的 JSON 原始文本，便于解析和打印（托管结构体，按需延迟序列化并保持公开成员与值相等语义兼容）。
             /// </summary>
             public string JsonText
             {

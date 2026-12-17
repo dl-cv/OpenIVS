@@ -3075,7 +3075,8 @@ namespace dlcv_infer {
                 std::string categoryName = result["category_name"].get<std::string>();
                 categoryName = convertUtf8ToGbk(categoryName);
                 float score = static_cast<float>(result["score"].get<double>());
-                float area = result.contains("area") && result["area"].is_number() ? static_cast<float>(result["area"].get<double>()) : 0.0f;
+                const bool hasArea = result.contains("area") && result["area"].is_number();
+                float area = hasArea ? static_cast<float>(result["area"].get<double>()) : 0.0f;
                 std::vector<double> bbox = result.contains("bbox") && result["bbox"].is_array() ? result["bbox"].get<std::vector<double>>() : std::vector<double>();
                 bool withMask = result.contains("with_mask") && result["with_mask"].is_boolean() ? result["with_mask"].get<bool>() : false;
                 bool withBbox = false;
@@ -3135,13 +3136,23 @@ namespace dlcv_infer {
                 }
 
                 cv::Mat mask_img;
-                if (withMask && result.contains("mask") && result["mask"].is_object())
+                if (withMask)
                 {
-                    const auto& mask = result["mask"];
-                    const int mask_width = mask["width"].get<int>();
-                    const int mask_height = mask["height"].get<int>();
-                    void* mask_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(mask["mask_ptr"].get<uint64_t>()));
-                    mask_img = cv::Mat(mask_height, mask_width, CV_8UC1, mask_ptr).clone();
+                    if (result.contains("mask") && result["mask"].is_object())
+                    {
+                        const auto& mask = result["mask"];
+                        const bool validDims = mask.contains("width") && mask["width"].is_number_integer()
+                            && mask.contains("height") && mask["height"].is_number_integer()
+                            && mask.contains("mask_ptr") && mask["mask_ptr"].is_number_integer();
+                        const int mask_width = validDims ? mask["width"].get<int>() : 0;
+                        const int mask_height = validDims ? mask["height"].get<int>() : 0;
+                        const uint64_t rawPtr = validDims && mask["mask_ptr"].is_number_unsigned() ? mask["mask_ptr"].get<uint64_t>()
+                            : (validDims && mask["mask_ptr"].get<int64_t>() > 0 ? static_cast<uint64_t>(mask["mask_ptr"].get<int64_t>()) : 0);
+                        if (mask_width > 0 && mask_height > 0 && rawPtr != 0)
+                            mask_img = cv::Mat(mask_height, mask_width, CV_8UC1, reinterpret_cast<void*>(static_cast<uintptr_t>(rawPtr))).clone();
+                        else withMask = false;
+                    }
+                    else withMask = false;
                 }
 
                 // 普通 C++ 模型路径使用 bbox 尺寸和最近邻插值生成有效 mask。
@@ -3150,7 +3161,7 @@ namespace dlcv_infer {
                     mask_img = mask_utils::ResizeMaskToBboxGrid(mask_img, bbox);
                 }
 
-                if (area <= 0.0f && !mask_img.empty()) area = static_cast<float>(cv::countNonZero(mask_img));
+                if (!hasArea && !mask_img.empty()) area = static_cast<float>(cv::countNonZero(mask_img));
 
                 if ((bbox.size() < 4) && !mask_img.empty())
                 {

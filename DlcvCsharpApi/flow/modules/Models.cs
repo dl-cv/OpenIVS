@@ -329,27 +329,21 @@ namespace DlcvModules
 			int[] Sizes(JToken x, int n) => x is JArray arr && arr.Count == n ? arr.Select(Int).ToArray() : null;
 			bool Valid(int[] a, int[] b) => a != null && b != null && !a.Where((n, k) => n <= 0 || n > b[k]).Any();
 			bool Known(JObject o, params string[] ok) => o.Properties().All(pr => Array.IndexOf(ok, pr.Name) >= 0);
-			string task = ReadTaskType(info);
-			if (task != "分类" && !string.Equals(task, "cls", StringComparison.OrdinalIgnoreCase)) return default;
-			JArray steps = null; JObject shape = null;
+			string task = null; JArray steps = null; JObject shape = null;
 			for (int d = 0; info != null; d++)
 			{
 				if (d >= 16) return default;
-				var pt = info["pipeline"];
-				if (steps == null && pt != null && pt.Type != JTokenType.Null) { if (!(pt is JArray st)) return default; steps = st; }
-				var sh = info["input_shapes"];
-				if (sh != null && sh.Type != JTokenType.Null)
-				{
-					var cand = !(sh is JObject o) ? null : (o["min_shape"] != null || o["max_shape"] != null ? o : (o.Count == 1 ? o.Properties().First().Value as JObject : null));
-					if (cand == null || (shape != null && !JToken.DeepEquals(shape, cand))) return default;
-					shape = cand;
-				}
+				var tt = info["task_type"]; var pt = info["pipeline"]; var sh = info["input_shapes"];
+				if (tt != null && tt.Type != JTokenType.Null) { if (!(tt is JValue tv && tv.Value is string ts)) return default; ts = ts.Trim(); if (task != null && !string.Equals(task, ts, StringComparison.OrdinalIgnoreCase)) return default; task = ts; }
+				if (pt != null && pt.Type != JTokenType.Null) { if (!(pt is JArray st) || (steps != null && !JToken.DeepEquals(steps, st))) return default; steps = st; }
+				if (sh != null && sh.Type != JTokenType.Null) { var cand = !(sh is JObject o) ? null : (o["min_shape"] != null || o["max_shape"] != null ? o : (o.Count == 1 ? o.Properties().First().Value as JObject : null)); if (cand == null || (shape != null && !JToken.DeepEquals(shape, cand))) return default; shape = cand; }
 				var next = info["model_info"];
 				if (next == null || next.Type == JTokenType.Null) break;
 				if (!(next is JObject nextObj)) return default;
 				info = nextObj;
 			}
-			if (steps == null || shape == null || !Known(shape, "min_shape", "max_shape", "opt_shape")) return default;
+			if ((task != "分类" && !string.Equals(task, "cls", StringComparison.OrdinalIgnoreCase)) ||
+				steps == null || shape == null || !Known(shape, "min_shape", "max_shape", "opt_shape")) return default;
 			var lo = Sizes(shape["min_shape"], 4); var hi = Sizes(shape["max_shape"], 4);
 			var opt = shape["opt_shape"] != null ? Sizes(shape["opt_shape"], 4) : null;
 			if (!Valid(lo, hi) || lo[0] != 1 || hi[0] <= 1 || lo[1] != hi[1] || (lo[1] != 1 && lo[1] != 3) || (shape["opt_shape"] != null && (!Valid(lo, opt) || !Valid(opt, hi)))) return default;
@@ -431,9 +425,9 @@ namespace DlcvModules
 			bool preserveMask = ShouldPreserveMaskInFlow();
 			bool inferWithMask = preserveMask || forceInferMask || !CanOmitInferMask();
 			JObject p = GetInferParams(effectiveBatch, inferWithMask);
-			int validCount = 0;
-			for (int i = 0; i < images.Count && validCount < 2; i++) if (Unwrap(images[i]).Item2 is Mat vm && !vm.Empty()) validCount++;
-			var spec = this is ClsModel && effectiveBatch > 1 && validCount >= 2 ? ClsRescalePadSpec.Parse(SafeModelInfo()) : default;
+			bool allValid = images.Count >= 2;
+			for (int i = 0; allValid && i < images.Count; i++) allValid = Unwrap(images[i]).Item2 is Mat vm && !vm.Empty();
+			var spec = this is ClsModel && effectiveBatch > 1 && allValid ? ClsRescalePadSpec.Parse(SafeModelInfo()) : default;
 			var rgbInputs = new List<Mat>();
 			var convertedRgbToDispose = new List<Mat>();
 			var wraps = new List<ModuleImage>();
@@ -836,46 +830,33 @@ namespace DlcvModules
 
 			if (resultList != null && resultList.Count > 0)
 			{
-				var validIdx = new List<int>(imagesOut.Count);
-				for (int i = 0; i < inferImages.Count; i++) if (Unwrap(inferImages[i]).Item2 is Mat vm && !vm.Empty()) validIdx.Add(i);
-				return new ModuleIO(imagesOut, OverlayClsResults(resultList, resultsOut, sourceImages, imagesOut, validIdx));
+				var clsLookup = LookupResults(resultsOut, imagesOut, allowParent: true);
+				var overlaidResults = new JArray();
+				foreach (var token in resultList)
+				{
+					var sourceEntry = token as JObject;
+					var overlaidEntry = sourceEntry != null ? (JObject)sourceEntry.DeepClone() : null;
+					string categoryName = (overlaidEntry != null && FlowIndex.IsLocalEntry(sourceEntry))
+						? clsLookup.Top1Label(sourceEntry, imagesOut)
+						: null;
+					if (overlaidEntry != null && categoryName != null)
+					{
+						var samples = overlaidEntry["sample_results"] as JArray;
+						if (samples != null)
+						{
+							foreach (var sample in samples)
+							{
+								var sampleObject = sample as JObject;
+								if (sampleObject != null) sampleObject["category_name"] = categoryName;
+							}
+						}
+					}
+					overlaidResults.Add(overlaidEntry != null ? (JToken)overlaidEntry : token.DeepClone());
+				}
+				return new ModuleIO(imagesOut, overlaidResults);
 			}
 
 			return new ModuleIO(imagesOut, resultsOut);
-		}
-
-		internal JArray OverlayClsResults(JArray resultList, JArray resultsOut, List<ModuleImage> sourceImages, List<ModuleImage> imagesOut, List<int> validIdx)
-		{
-			bool hasSkipped = validIdx.Count < sourceImages.Count;
-			var origToOut = hasSkipped ? Enumerable.Repeat(-1, sourceImages.Count).ToArray() : null;
-			if (hasSkipped) for (int k = 0; k < validIdx.Count; k++) { origToOut[validIdx[k]] = k; if (k < resultsOut.Count && resultsOut[k] is JObject ro) ro["index"] = validIdx[k]; }
-			var clsLookup = LookupResults(resultsOut, hasSkipped ? sourceImages : imagesOut, allowParent: true);
-			var overlaidResults = new JArray(); int fallbackIdx = 0;
-			foreach (var token in resultList)
-			{
-				var sourceEntry = token as JObject;
-				var overlaidEntry = sourceEntry != null ? (JObject)sourceEntry.DeepClone() : null;
-				string categoryName = null;
-				if (overlaidEntry != null && FlowIndex.IsLocalEntry(sourceEntry))
-				{
-					int curFallback = fallbackIdx++;
-					if (!hasSkipped) categoryName = clsLookup.Top1Label(sourceEntry, imagesOut);
-					else
-					{
-						long eid = FlowIndex.ParsePositiveImageId(sourceEntry["image_id"]);
-						string uid = sourceEntry["unique_id"]?.Type == JTokenType.String ? sourceEntry["unique_id"].Value<string>() : "";
-						bool hasId = eid > 0 || !string.IsNullOrEmpty(uid);
-						int slot = FlowIndex.ParseInt(sourceEntry["index"], curFallback);
-						int mappedOut = hasId ? imagesOut.FindIndex(im => im != null && ((eid > 0 && im.ImageId == eid) || (!string.IsNullOrEmpty(uid) && im.UniqueId == uid))) : (slot >= 0 && slot < origToOut.Length ? origToOut[slot] : -1);
-						categoryName = hasId ? clsLookup.Top1Label(sourceEntry, null, -1) : (mappedOut >= 0 ? clsLookup.Top1Label(sourceEntry, sourceImages, slot) : null);
-						overlaidEntry["index"] = mappedOut;
-					}
-				}
-				if (overlaidEntry != null && categoryName != null && overlaidEntry["sample_results"] is JArray samples)
-					foreach (var sample in samples) if (sample is JObject so) so["category_name"] = categoryName;
-				overlaidResults.Add(overlaidEntry != null ? (JToken)overlaidEntry : token.DeepClone());
-			}
-			return overlaidResults;
 		}
 
 		private static List<ModuleImage> PrepareInferenceImages(

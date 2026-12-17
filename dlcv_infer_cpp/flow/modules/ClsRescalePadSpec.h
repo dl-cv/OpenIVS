@@ -11,17 +11,19 @@ struct ClsRescalePadSpec {
     int channels = 0, minW, minH, maxW, maxH, loW, loH, hiW, hiH, divisor;
     double pad;
 
+    static std::string TrimLower(std::string s) {
+        auto a = s.find_first_not_of(" \t\r\n\v\f"), b = s.find_last_not_of(" \t\r\n\v\f");
+        if (a == std::string::npos) return {};
+        s = s.substr(a, b - a + 1);
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        return s;
+    }
+
     static std::string ReadTaskType(const Json& info) try {
         const Json* p = &info;
         for (int d = 0; d < 16 && p->is_object(); ++d, p = &p->at("model_info")) {
             auto it = p->find("task_type");
-            if (it == p->end() || !it->is_string()) continue;
-            auto s = it->get<std::string>();
-            auto a = s.find_first_not_of(" \t\r\n\v\f"), b = s.find_last_not_of(" \t\r\n\v\f");
-            if (a == std::string::npos) return {};
-            s = s.substr(a, b - a + 1);
-            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-            return s;
+            if (it != p->end() && it->is_string()) return TrimLower(it->get<std::string>());
         }
         return {};
     } catch (const Json::exception&) { return {}; }
@@ -32,17 +34,15 @@ struct ClsRescalePadSpec {
     }
 
     static ClsRescalePadSpec Parse(const Json& info) try {
-        auto known = [](const Json& o, const std::set<std::string>& ok) {
-            for (auto it = o.begin(); it != o.end(); ++it) if (!ok.count(it.key())) return false;
-            return true;
-        };
-        auto task = ReadTaskType(info);
-        if (task != "分类" && task != "cls") return {};
+        auto known = [](const Json& o, const std::set<std::string>& ok) { for (auto it = o.begin(); it != o.end(); ++it) if (!ok.count(it.key())) return false; return true; };
+        std::string task;
         const Json *stepsPtr = nullptr, *shapePtr = nullptr, *cur = &info;
         for (int d = 0; cur->is_object(); ++d) {
             if (d >= 16) return {};
+            auto ti = cur->find("task_type");
+            if (ti != cur->end() && !ti->is_null()) { if (!ti->is_string()) return {}; auto ts = TrimLower(ti->get<std::string>()); if (!task.empty() && task != ts) return {}; task = std::move(ts); }
             auto pi = cur->find("pipeline");
-            if (!stepsPtr && pi != cur->end() && !pi->is_null()) { if (!pi->is_array()) return {}; stepsPtr = &(*pi); }
+            if (pi != cur->end() && !pi->is_null()) { if (!pi->is_array() || (stepsPtr && *stepsPtr != *pi)) return {}; stepsPtr = &(*pi); }
             auto si = cur->find("input_shapes");
             if (si != cur->end() && !si->is_null()) {
                 if (!si->is_object()) return {};
@@ -57,7 +57,7 @@ struct ClsRescalePadSpec {
             if (!mi->is_object()) return {};
             cur = &(*mi);
         }
-        if (!stepsPtr || !stepsPtr->is_array() || !shapePtr) return {};
+        if ((task != "分类" && task != "cls") || !stepsPtr || !shapePtr) return {};
         static const std::set<std::string> sKeys = {"min_shape","max_shape","opt_shape"},
             rKeys = {"type","min_size","max_size","keep_ratio","scale_factor","interpolation"},
             pKeys = {"type","size_divisor","pad_value"},

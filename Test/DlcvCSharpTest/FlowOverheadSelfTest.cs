@@ -725,8 +725,9 @@ namespace DlcvCSharpTest
                 root["extra_info"] = JObject.Parse("{items:[{_mask_id:13}]}");
                 root["result_list"][0]["_mask_id"] = 42;
                 var converted = graph.ConvertFlowResultsToCSharp((JArray)root["result_list"], false, root);
-                var field = typeof(Utils.CSharpResult).GetField("jsonStorage", BindingFlags.NonPublic | BindingFlags.Instance);
-                var lazyObj = (Lazy<string>)field.GetValue(converted);
+                var fields = typeof(Utils.CSharpResult).GetFields(BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Public);
+                Check(fields.Length == 2 && fields[0].FieldType == typeof(List<Utils.CSharpSampleResult>) && fields[1].FieldType == typeof(object), "layout");
+                var lazyObj = (Lazy<string>)fields[1].GetValue(converted);
                 var copy = converted;
                 var expected = root.ToString(Formatting.None);
                 Check(!lazyObj.IsValueCreated && root["result_list"][0]["_mask_id"] == null && (int)root["extra_info"]["items"][0]["_mask_id"] == 13, "conversion boundary");
@@ -794,9 +795,10 @@ namespace DlcvCSharpTest
                         b => b["model_info"]["pipeline"][1]["max_size"][0] = 100, b => b["model_info"]["pipeline"][1]["align_corners"] = true,
                         b => b["model_info"]["input_shapes"]["input"]["opt_shape"] = new JArray(-1), b => b["model_info"]["input_shapes"]["input"]["extra"] = 1,
                         b => b["input_shapes"] = JObject.Parse("{min_shape:[1,1,32,32],max_shape:[8,1,320,320]}"),
-                        b => b["pipeline"] = "invalid" };
+                        b => b["pipeline"] = "invalid", b => b["model_info"]["model_info"] = JObject.Parse("{pipeline:'bad'}"),
+                        b => b["model_info"]["task_type"] = "det" };
                     for (int k = 0; k < bads.Length; k++) { var bad = (JObject)info.DeepClone(); bads[k](bad); Check(ReferenceEquals(ClsRescalePadSpec.Parse(bad).Apply(raw, owned), raw), "cls fallback " + k); }
-                    var deep = (JObject)info.DeepClone(); for (int d = 0; d < 17; d++) deep = new JObject { ["model_info"] = deep };
+                    var deep = (JObject)info.DeepClone(); var tail = deep; for (int d = 0; d < 17; d++) { if (tail["model_info"] == null) tail["model_info"] = new JObject(); tail = (JObject)tail["model_info"]; }
                     Check(ReferenceEquals(ClsRescalePadSpec.Parse(deep).Apply(raw, owned), raw), "cls depth");
                 }
             }
@@ -840,6 +842,9 @@ namespace DlcvCSharpTest
                 var off = Params(module, false, false); Check(!(bool)off["with_mask"] && ReferenceEquals(off, Params(module, false, false)), "mask cache");
                 var on = Params(module, false, true); Check((bool)on["with_mask"] && ReferenceEquals(on, Params(module, true, false)) && !(bool)Params(module, false, false)["with_mask"] && (bool)Params(sem, false, false)["with_mask"], "mask demand");
                 Check((int)typeof(Model).GetMethod("ParseInputChFromModelInfo", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { JObject.Parse("{input_shapes:{max_shape:[4,1,32,32]}}") }) == 1, "direct ch");
+                var nullFlags = JObject.Parse("{sample_results:[{results:[{category_name:'a',score:0.5,area:0,bbox:[1,2,3,4],with_mask:null,with_bbox:null}]}]}");
+                var nf = model.ParseToStructResultInternal(nullFlags, true, false).SampleResults[0].Results[0];
+                Check(!nf.WithMask && !nf.WithBbox && nf.Area == 0f, "null flags");
                 bool Need(float a, bool wb, List<double> b) => DetModel.NeedsMaskFallback(new List<Utils.CSharpSampleResult> { new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, a, b, false, null, wb) }) });
                 Check(!Need(9, true, new List<double> { 1, 2, 3, 3 }) && Need(0, true, new List<double> { 1, 2, 3, 3 }) && Need(9, false, null), "mask fallback");
             }
@@ -864,13 +869,6 @@ namespace DlcvCSharpTest
             var rawBox = new JArray(new JObject { ["bbox"] = new JArray(new JRaw("1,2")) }, new JObject { ["bbox"] = new JArray(1, 2) });
             var rawAux = new JArray(new JObject { ["aux"] = new JRaw("0,\"score\":1") }, new JObject { ["aux"] = 0, ["score"] = 1 });
             Check(FlowGraphModel.DistinctResults(rawEq).Count == 1 && FlowGraphModel.DistinctResults(rawBox).Count == 1 && FlowGraphModel.DistinctResults(rawAux).Count == 1, "raw json distinct");
-            var clsMod = new ClsModel(1);
-            var imgA = new ModuleImage(mat, mat, new TransformationState(mat.Width, mat.Height), 0) { UniqueId = "A" };
-            var imgEmpty = new ModuleImage(new Mat(), new Mat(), new TransformationState(0, 0), 1) { UniqueId = "B" };
-            var clsOut = new JArray(new JObject { ["type"] = "local", ["index"] = 0, ["unique_id"] = "A", ["sample_results"] = new JArray(new JObject { ["category_name"] = "L", ["score"] = 0.9 }) });
-            var upUid = new JArray(new JObject { ["type"] = "local", ["unique_id"] = "B", ["sample_results"] = new JArray(new JObject { ["category_name"] = "orig" }) });
-            var ov = clsMod.OverlayClsResults(upUid, clsOut, new List<ModuleImage> { imgA, imgEmpty }, new List<ModuleImage> { imgA }, new List<int> { 0 });
-            Check((string)ov[0]["sample_results"][0]["category_name"] == "orig" && (int)ov[0]["index"] == -1, "cls empty uid");
             var method = typeof(BBoxIoUDedup).GetMethod("EnsureClockwise", BindingFlags.Static | BindingFlags.NonPublic);
             var quad = new RotatedRect(new Point2f(41,53), new Size2f(45,18), 31).Points();
             foreach (var q in new[] { quad, quad.Reverse().ToArray() }) { object[] args = { q, null }; var ordered = (Point2f[])method.Invoke(null, args); Check(BitConverter.DoubleToInt64Bits((double)args[1]) == BitConverter.DoubleToInt64Bits(Cv2.ContourArea(ordered)), "shoelace exact"); }

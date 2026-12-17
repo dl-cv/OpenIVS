@@ -44,7 +44,7 @@ static int RunFlowOverheadSelfTest() {
         spec.Apply(raw).size() == cv::Size(128,64) && ClsRescalePadSpec::Parse(directInfo).Apply(raw).size() == cv::Size(128,64) &&
         ClsRescalePadSpec::CanOmitInferMask(Json{{"model_info",{{"task_type","实例分割"}}}}) &&
         !ClsRescalePadSpec::CanOmitInferMask(Json{{"model_info",{{"task_type","语义分割"}}}}), "cls type");
-    for (int k = 0; k < 14; k++) {
+    for (int k = 0; k < 16; k++) {
         auto bad = info; auto& pipe = bad["model_info"]["pipeline"];
         if (k == 0) pipe[3]["type"] = "CenterCrop"; else if (k == 1) pipe[1]["scale_factor"] = 0.9999991;
         else if (k == 2) std::swap(pipe[2],pipe[3]); else if (k == 3) pipe[2]["pad_val"] = 0;
@@ -54,7 +54,8 @@ static int RunFlowOverheadSelfTest() {
         else if (k == 10) bad["model_info"]["input_shapes"]["input"]["opt_shape"] = Json::array({-1});
         else if (k == 11) bad["model_info"]["input_shapes"]["input"]["extra"] = 1;
         else if (k == 12) bad["input_shapes"] = Json::parse(R"({"min_shape":[1,1,32,32],"max_shape":[8,1,320,320]})");
-        else bad["pipeline"] = "invalid";
+        else if (k == 13) bad["pipeline"] = "invalid"; else if (k == 14) bad["model_info"]["model_info"] = Json{{"pipeline","bad"}};
+        else { Json* tail = &bad; for (int d = 0; d < 17; ++d) tail = &((*tail)["model_info"]); }
         require(ClsRescalePadSpec::Parse(bad).Apply(raw).data == raw.data, "cls fallback");
     }
     cv::Mat src(317, 509, CV_8UC3);

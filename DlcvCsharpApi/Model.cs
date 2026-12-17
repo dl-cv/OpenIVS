@@ -2426,14 +2426,14 @@ namespace dlcv_infer_csharp
                     bool withBbox = false;
                     if (result.ContainsKey("with_bbox"))
                     {
-                        withBbox = result["with_bbox"]?.Value<bool>() ?? false;
+                        withBbox = result["with_bbox"]?.Value<bool?>() ?? false;
                     }
                     else
                     {
                         withBbox = bbox.Count() > 0;
                     }
 
-                    var withMask = result["with_mask"]?.Value<bool>() ?? false;
+                    var withMask = result["with_mask"]?.Value<bool?>() ?? false;
                     Mat mask_img = null;
 
                     if (withMask)

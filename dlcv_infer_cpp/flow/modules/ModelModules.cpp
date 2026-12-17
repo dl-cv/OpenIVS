@@ -533,9 +533,8 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     }
 
     detail::ClsRescalePadSpec spec{};
-    size_t validCount = 0;
-    for (const auto& img : images) if (!img.ImageObject.empty() && ++validCount >= 2) break;
-    if (IsClsModel() && effectiveBatch > 1 && validCount >= 2)
+    const bool allValid = images.size() >= 2 && std::all_of(images.begin(), images.end(), [](const ModuleImage& img) { return !img.ImageObject.empty(); });
+    if (IsClsModel() && effectiveBatch > 1 && allValid)
         spec = detail::ClsRescalePadSpec::Parse(safeInfo());
     std::vector<cv::Mat> rgbInputs;
     std::vector<ModuleImage> wraps;
@@ -700,12 +699,11 @@ ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, cons
         return ModuleIO{ {}, (resultList.is_array() && !resultList.empty()) ? resultList : Json::array() };
     }
     const bool useAffineImage = _useAffineImage;
-    std::vector<ModuleImage> inferImages;
-    std::vector<size_t> sourceIndices;
-    for (size_t i = 0; i < imageList.size(); ++i) {
-        ModuleImage image = imageList[i];
-        if (useAffineImage && !image.AffineImage.empty()) image.ImageObject = image.AffineImage;
-        if (!image.ImageObject.empty()) { inferImages.push_back(std::move(image)); sourceIndices.push_back(i); }
+    std::vector<ModuleImage> inferImages = imageList;
+    if (useAffineImage) {
+        for (auto& image : inferImages) {
+            if (!image.AffineImage.empty()) image.ImageObject = image.AffineImage;
+        }
     }
 
     ModuleIO baseIo = DetModelModule::Process(inferImages, resultList);
@@ -720,33 +718,19 @@ ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     }
 
     if (useAffineImage) {
-        const size_t count = std::min(baseIo.ImageList.size(), sourceIndices.size());
-        for (size_t i = 0; i < count; i++) baseIo.ImageList[i] = imageList[sourceIndices[i]];
+        const size_t count = std::min(baseIo.ImageList.size(), imageList.size());
+        for (size_t i = 0; i < count; i++) baseIo.ImageList[i] = imageList[i];
     }
     EnsureBboxForAllSamples(baseIo.ImageList, baseIo.ResultList);
 
     if (resultList.is_array() && !resultList.empty()) {
-        const bool hasSkipped = sourceIndices.size() < imageList.size();
-        std::vector<int> origToOut(hasSkipped ? imageList.size() : 0, -1);
-        if (hasSkipped) for (size_t k = 0; k < sourceIndices.size(); ++k) {
-            origToOut[sourceIndices[k]] = static_cast<int>(k);
-            if (k < baseIo.ResultList.size() && baseIo.ResultList[k].is_object()) baseIo.ResultList[k]["index"] = static_cast<int>(sourceIndices[k]);
-        }
-        FlowResultLookup clsLookup = LookupResults(baseIo.ResultList, hasSkipped ? imageList : baseIo.ImageList, false, true);
+        FlowResultLookup clsLookup = LookupResults(baseIo.ResultList, baseIo.ImageList, false, true);
         Json overlaidResults = Json::array();
         int fallbackIdx = 0;
         for (const auto& token : resultList) {
             Json overlaid = token;
             if (overlaid.is_object() && overlaid.value("type", std::string()) == "local") {
-                const int64_t eid = overlaid.contains("image_id") ? ParsePositiveImageId(overlaid["image_id"]) : 0;
-                const std::string uid = overlaid.contains("unique_id") && overlaid["unique_id"].is_string() ? overlaid["unique_id"].get<std::string>() : std::string();
-                const bool hasId = eid > 0 || !uid.empty();
-                const int slot = ParseEntryIndex(overlaid, fallbackIdx);
-                int mappedOut = -1;
-                if (hasSkipped && hasId) { for (size_t k = 0; k < baseIo.ImageList.size(); ++k) if ((eid > 0 && baseIo.ImageList[k].ImageId == eid) || (!uid.empty() && baseIo.ImageList[k].UniqueId == uid)) { mappedOut = static_cast<int>(k); break; } }
-                else if (hasSkipped && slot >= 0 && slot < static_cast<int>(origToOut.size())) mappedOut = origToOut[static_cast<size_t>(slot)];
-                const std::string label = !hasSkipped ? clsLookup.Top1Label(overlaid, &imageList, fallbackIdx) : (hasId ? clsLookup.Top1Label(overlaid, nullptr, -1) : (mappedOut >= 0 ? clsLookup.Top1Label(overlaid, &imageList, slot) : std::string()));
-                if (hasSkipped) overlaid["index"] = mappedOut;
+                const std::string label = clsLookup.Top1Label(overlaid, &imageList, fallbackIdx);
                 if (!label.empty()
                     && overlaid.contains("sample_results")
                     && overlaid["sample_results"].is_array()) {
