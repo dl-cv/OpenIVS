@@ -2488,25 +2488,11 @@ namespace dlcv_infer_csharp
                         }
                     }
 
-                    bool withAngle = false;
-                    float angle = -100;
-
-                    // JSON 字段读取
-                    if (result.ContainsKey("with_angle") && (result["with_angle"]?.Value<bool>() ?? false))
-                    {
-                        withAngle = true;
-                        if (result.ContainsKey("angle"))
-                        {
-                            angle = result["angle"]?.Value<float>() ?? -100f;
-                        }
-                    }
-
-                    // DVP
-                    if (!withAngle && bbox != null && bbox.Count == 5)
-                    {
-                        withAngle = true;
-                        angle = (float)bbox[4];
-                    }
+                    bool withAngle = result["with_angle"]?.Type == JTokenType.Boolean && result["with_angle"].Value<bool>();
+                    float angle = (result["angle"]?.Type == JTokenType.Float || result["angle"]?.Type == JTokenType.Integer) ? result["angle"].Value<float>() : -100f;
+                    if (!withAngle && bbox != null && bbox.Count == 5) { withAngle = true; angle = (float)bbox[4]; }
+                    if (!withAngle && result["with_angle"]?.Type != JTokenType.Boolean && angle > -99f && !float.IsInfinity(angle)) withAngle = true;
+                    if (!withAngle) angle = -100f;
 
                     var extraInfo = result["extra_info"] as JObject;
 

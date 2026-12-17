@@ -31,7 +31,7 @@ struct ClsRescalePadSpec {
     } catch (const Json::exception&) { return {}; }
 
     static bool CanOmitInferMask(const Json& info) {
-        static const std::set<std::string> box = {"目标检测","实例分割","旋转框检测","det","detection","instance_seg","rotated_bbox","rotated_det"};
+        static const std::set<std::string> box = {"目标检测","旋转框检测","det","detection","rotated_bbox","rotated_det"};
         return box.count(ReadTaskType(info)) > 0;
     }
 

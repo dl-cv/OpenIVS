@@ -831,13 +831,13 @@ namespace DlcvCSharpTest
                 var ctx = new ExecutionContext();
                 ctx.Set("flow_loaded_models_by_node", new Dictionary<int, Model> { [1] = model });
                 var module = new DetModel(1, context: ctx);
-                var sem = new SemanticSegModel(1, context: ctx);
+                var sem = new SemanticSegModel(1, context: ctx); var iseg = new InstanceSegModel(1, context: ctx);
                 var cache = typeof(DetModel).GetField("_cachedInferParams", BindingFlags.Instance | BindingFlags.NonPublic);
                 var infoField = typeof(BaseModelModule).GetField("_modelInfo", BindingFlags.Instance | BindingFlags.NonPublic);
-                infoField.SetValue(module, JObject.Parse("{model_info:{task_type:'实例分割'}}"));
+                infoField.SetValue(module, JObject.Parse("{model_info:{task_type:'目标检测'}}")); infoField.SetValue(iseg, JObject.Parse("{model_info:{task_type:'实例分割'}}"));
                 JObject Params(DetModel target, bool req, bool down) { ctx.Set("infer_params", new JObject { ["with_mask"] = req }); target.SetDownstreamMaskPolicy(down, true); target.Process(new List<ModuleImage> { null }); return (JObject)cache.GetValue(target); }
                 var off = Params(module, false, false); Check(!(bool)off["with_mask"] && ReferenceEquals(off, Params(module, false, false)), "mask cache");
-                var on = Params(module, false, true); Check((bool)on["with_mask"] && ReferenceEquals(on, Params(module, true, false)) && !(bool)Params(module, false, false)["with_mask"] && (bool)Params(sem, false, false)["with_mask"], "mask demand");
+                var on = Params(module, false, true); Check((bool)on["with_mask"] && ReferenceEquals(on, Params(module, true, false)) && !(bool)Params(module, false, false)["with_mask"] && (bool)Params(iseg, false, false)["with_mask"] && (bool)Params(sem, false, false)["with_mask"], "mask demand");
                 Check((int)typeof(Model).GetMethod("ParseInputChFromModelInfo", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { JObject.Parse("{input_shapes:{max_shape:[4,1,32,32]}}") }) == 1, "direct ch");
                 string mmfTok = "ovf_" + Guid.NewGuid().ToString("N");
                 using (var mmf = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew("DlcvModelMask_" + mmfTok, 200000))
@@ -849,19 +849,16 @@ namespace DlcvCSharpTest
                 }
                 bool Need(float a, bool wb, List<double> b) => DetModel.NeedsMaskFallback(new List<Utils.CSharpSampleResult> { new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, a, b, false, null, wb) }) });
                 var clsPure = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, -1, new List<double> { -1, -1, -1, -1 }, false, null, false) });
-                var clsRot = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, 0, null, false, null, false, true, 0.5f) });
+                var clsRot = model.ParseToStructResultInternal(JObject.Parse("{sample_results:[{results:[{category_name:'a',score:1,area:0,angle:0.5}]}]}"), true, false).SampleResults[0];
                 var clsArea = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, 10, null, false, null, false) });
-                Check(!Need(9, true, new List<double> { 1, 2, 3, 3 }) && Need(0, true, new List<double> { 1, 2, 3, 3 }) && Need(9, false, null) && !DetModel.HasSpatialOutput(clsPure) && DetModel.HasSpatialOutput(clsRot) && DetModel.HasSpatialOutput(clsArea) && ClsRescalePadSpec.ReadTaskType(JObject.Parse("{task_type:'实例分割',model_info:{task_type:'语义分割'}}")) == null, "fallbacks");
+                Check(!Need(9, true, new List<double> { 1, 2, 3, 3 }) && Need(0, true, new List<double> { 1, 2, 3, 3 }) && Need(9, false, null) && !DetModel.HasSpatialOutput(clsPure) && clsRot.Results[0].WithAngle && DetModel.HasSpatialOutput(clsRot) && DetModel.HasSpatialOutput(clsArea) && ClsRescalePadSpec.ReadTaskType(JObject.Parse("{task_type:'目标检测',model_info:{task_type:'语义分割'}}")) == null, "fallbacks");
             }
             Check(FlowParallel.Degree >= 1 && FlowParallel.Degree <= 8, "parallel degree");
             foreach (var p in new[] { (0.0, 1.0, -72.5 - .5 / 1024, -33.125), (1e-13, 1.0, -72.5 - .5 / 1024, -33.125), (0.0, 1048570.0, -10.0, -10.000488281357423) })
-            using (var transform = Cv2.GetRotationMatrix2D(new Point2f(100, 100), 0, 1))
-            using (var actual = new Mat())
-            using (var expected = new Mat())
+            using (var transform = Cv2.GetRotationMatrix2D(new Point2f(100, 100), 0, 1)) using (var actual = new Mat()) using (var expected = new Mat())
             {
                 transform.Set(0,1,p.Item1); transform.Set(1,1,p.Item2); transform.Set(0,2,p.Item3); transform.Set(1,2,p.Item4);
-                ImageGeneration.WarpCrop(mat, actual, transform, new Size(90,180));
-                Cv2.WarpAffine(mat, expected, transform, actual.Size());
+                ImageGeneration.WarpCrop(mat, actual, transform, new Size(90,180)); Cv2.WarpAffine(mat, expected, transform, actual.Size());
                 Check(Cv2.Norm(actual, expected, NormTypes.INF) == 0, "warp interval");
             }
             var items = new JArray(Enumerable.Range(0, 200).Select(x => Det(x, 3, 4, 5)));

@@ -523,7 +523,7 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     int effectiveBatch = ResolveEffectiveBatchLimit();
     auto safeInfo = [&]() -> Json { try { return LoadedModel()->GetModelInfo(); } catch (...) { return Json::object(); } };
     const auto& ti = typeid(*this);
-    const bool boxType = ti == typeid(DetModelModule) || ti == typeid(InstanceSegModelModule) || ti == typeid(RotatedBBoxModelModule);
+    const bool boxType = ti == typeid(DetModelModule) || ti == typeid(RotatedBBoxModelModule);
     bool inferWithMask = includeMask || forceInferMask || !boxType || !detail::ClsRescalePadSpec::CanOmitInferMask(safeInfo());
     detail::ClsRescalePadSpec spec{};
     const bool allValid = images.size() >= 2 && std::all_of(images.begin(), images.end(), [](const ModuleImage& img) { return !img.ImageObject.empty(); });

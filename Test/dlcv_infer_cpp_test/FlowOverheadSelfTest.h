@@ -42,8 +42,9 @@ static int RunFlowOverheadSelfTest() {
     auto directInfo = Json::parse(R"({"backend":"tensorrt","input_shapes":{"min_shape":[1,3,32,32],"opt_shape":[128,3,128,128],"max_shape":[128,3,320,320]},"model_info":{"task_type":"分类"},"pipeline":[{"type":"LoadImageFromFile"},{"type":"Rescale","keep_ratio":true,"min_size":[32,32],"max_size":[320,320],"scale_factor":1},{"type":"Padding","pad_value":0,"size_divisor":64},{"type":"Normalize"},{"type":"ImageToTensor"},{"type":"Collect"}]})");
     require(spec.Apply(wide).data == wide.data && spec.Apply(bgra).data == bgra.data &&
         spec.Apply(raw).size() == cv::Size(128,64) && ClsRescalePadSpec::Parse(directInfo).Apply(raw).size() == cv::Size(128,64) &&
-        ClsRescalePadSpec::CanOmitInferMask(Json{{"model_info",{{"task_type","实例分割"}}}}) &&
-        !ClsRescalePadSpec::CanOmitInferMask(Json{{"task_type","实例分割"},{"model_info",{{"task_type","语义分割"}}}}) &&
+        ClsRescalePadSpec::CanOmitInferMask(Json{{"model_info",{{"task_type","目标检测"}}}}) &&
+        !ClsRescalePadSpec::CanOmitInferMask(Json{{"model_info",{{"task_type","实例分割"}}}}) &&
+        !ClsRescalePadSpec::CanOmitInferMask(Json{{"task_type","目标检测"},{"model_info",{{"task_type","语义分割"}}}}) &&
         !ClsRescalePadSpec::CanOmitInferMask(Json{{"model_info",{{"task_type","语义分割"}}}}), "cls type");
     for (int k = 0; k < 24; k++) {
         auto bad = info; auto& pipe = bad["model_info"]["pipeline"];
@@ -69,9 +70,9 @@ static int RunFlowOverheadSelfTest() {
     auto numEq = info; numEq["pipeline"] = info["model_info"]["pipeline"]; numEq["model_info"]["pipeline"][2]["pad_value"] = 0.0;
     require(ClsRescalePadSpec::Parse(numEq).Apply(raw).size() == cv::Size(128, 64), "cls pad num eq");
     struct ParseModel : dlcv_infer::Model { using Model::ParseToStructResultPreservingOriginalMask; } pm;
-    Json badCpp = Json::parse(R"({"sample_results":[{"results":[{"category_id":0,"category_name":"a","score":0.5,"area":0,"bbox":[1,2],"with_mask":null},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_bbox":null,"with_mask":true,"mask":null},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_mask":true,"mask":{"width":4,"height":4,"mask_ptr":-1}},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_mask":true,"mask":{"width":1,"height":1,"mask_ptr":9223372036854775808}},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_mask":true,"mask":{"width":65537,"height":65537,"mask_ptr":1}}]}]})");
+    Json badCpp = Json::parse(R"({"sample_results":[{"results":[{"category_id":0,"category_name":"a","score":0.5,"area":0,"bbox":[1,2],"with_mask":null,"angle":0.5},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_bbox":null,"with_mask":true,"mask":null},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_mask":true,"mask":{"width":4,"height":4,"mask_ptr":-1}},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_mask":true,"mask":{"width":1,"height":1,"mask_ptr":9223372036854775808}},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_mask":true,"mask":{"width":65537,"height":65537,"mask_ptr":1}}]}]})");
     const auto cr = pm.ParseToStructResultPreservingOriginalMask(badCpp).sampleResults.at(0).results;
-    require(cr.size() == 5 && !cr[0].withBbox && cr[0].area == 0.0f && !cr[1].withBbox && std::all_of(cr.begin(), cr.end(), [](const dlcv_infer::ObjectResult& o) { return !o.withMask && o.mask.empty(); }), "cpp bad masks");
+    require(cr.size() == 5 && !cr[0].withBbox && cr[0].area == 0.0f && cr[0].withAngle && !cr[1].withBbox && std::all_of(cr.begin(), cr.end(), [](const dlcv_infer::ObjectResult& o) { return !o.withMask && o.mask.empty(); }), "cpp bad masks");
     cv::Mat src(317, 509, CV_8UC3);
     cv::RNG rng(127);
     rng.fill(src, cv::RNG::UNIFORM, 0, 256);

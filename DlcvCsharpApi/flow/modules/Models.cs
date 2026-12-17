@@ -709,13 +709,13 @@ namespace DlcvModules
 		};
 
 		private static readonly HashSet<string> BoxTasks = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-			{ "目标检测", "实例分割", "旋转框检测", "det", "detection", "instance_seg", "rotated_bbox", "rotated_det" };
+			{ "目标检测", "旋转框检测", "det", "detection", "rotated_bbox", "rotated_det" };
 		private JObject SafeModelInfo() { if (_modelInfo != null) return _modelInfo; try { return _modelInfo = _model?.GetCachedModelInfo(); } catch { return null; } }
 		private JObject GetInferParams(int batch, bool withMask) { lock (_inferParamsCacheLock) { if (_cachedInferParams == null || _cachedInferParamsBatch != batch || (bool)_cachedInferParams["with_mask"] != withMask) { var b = _baseInferParams != null ? (JObject)_baseInferParams.DeepClone() : new JObject(); b["batch_size"] = batch; b["with_mask"] = withMask; _cachedInferParams = b; _cachedInferParamsBatch = batch; } return _cachedInferParams; } }
 		internal static bool HasSpatialOutput(Utils.CSharpSampleResult sr) => sr.Results != null &&
 			sr.Results.Any(o => o.WithMask || (o.Mask != null && !o.Mask.Empty()) || o.WithBbox || o.WithAngle || o.Area > 0f);
 		internal static bool NeedsMaskFallback(List<Utils.CSharpSampleResult> samples) => samples != null && samples.Any(s => s.Results != null && s.Results.Any(o => o.Area <= 0f || !o.WithBbox || o.Bbox == null || o.Bbox.Count < 4 || o.Bbox[2] <= 0 || o.Bbox[3] <= 0));
-		private bool CanOmitInferMask() { var t = GetType(); return (t == typeof(DetModel) || t == typeof(InstanceSegModel) || t == typeof(RotatedBBoxModel)) && ClsRescalePadSpec.ReadTaskType(SafeModelInfo()) is string task && BoxTasks.Contains(task); }
+		private bool CanOmitInferMask() { var t = GetType(); return (t == typeof(DetModel) || t == typeof(RotatedBBoxModel)) && ClsRescalePadSpec.ReadTaskType(SafeModelInfo()) is string task && BoxTasks.Contains(task); }
 
 		private JObject BuildInferParams()
 		{
