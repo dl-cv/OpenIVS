@@ -161,13 +161,13 @@ struct FixedStretchResizeSpec {
         if (polygon(sample.extraInfo)) return false;
         for (auto& o : sample.results) {
             auto& b = o.bbox;
-            if (!o.withBbox || b.size() < 4 || polygon(o.extraInfo) || (!o.withAngle && o.angle > -99) || !std::isfinite(o.angle)) return false;
+            if (!o.withBbox || b.size() != 4 || polygon(o.extraInfo) || (!o.withAngle && o.angle > -99) || !std::isfinite(o.angle)) return false;
             for (double v : b) if (!std::isfinite(v)) return false;
             double x = b[0], y = b[1], w = b[2], h = b[3], angle = o.angle;
             bool mask = o.withMask && !o.mask.empty();
             double area = o.area * sx * sy;
             if (o.withAngle) {
-                if (!AllowRotated || angle <= -99 || mask || (b.size() >= 5 && std::abs(b[4] - angle) > 1e-4)) return false;
+                if (!AllowRotated || angle <= -99 || mask) return false;
                 double nw = std::abs(w) * sx, nh = std::abs(h) * sy;
                 if (int64_t(original.width) * Target.height != int64_t(original.height) * Target.width) {
                     // 两组平行边中，沿较长边投影得到较小的外接矩形。

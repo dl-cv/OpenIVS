@@ -190,7 +190,7 @@ namespace DlcvCSharpTest
             }
             var badNan = box; badNan.Bbox = new List<double> { double.NaN, 1, 2, 1 };
             var badAng = box; badAng.WithAngle = false; badAng.Angle = 0.5f;
-            var badRot5 = box; badRot5.WithAngle = true; badRot5.Angle = 0; badRot5.Bbox = new List<double> { 2, 2, 2, 1, 0.785398 };
+            var badRot5 = box; badRot5.WithAngle = true; badRot5.Angle = 0.785398f; badRot5.Bbox = new List<double> { 2, 2, 2, 1, 0.785398 };
             var deg = box; deg.WithAngle = true; deg.Angle = 0; deg.Bbox = new List<double> { 1, 1, 0, 0 }; var degS = Sample(deg);
             var n90 = box; n90.WithAngle = true; n90.Angle = (float)(Math.PI / 2); var m90 = n90; m90.Angle = (float)(-Math.PI / 2);
             Check(!real.TryRestoreSample(Sample(n90), wide) && !rotSpec.TryRestoreSample(Sample(badRot5), wide) && !spec.TryRestoreSample(Sample(badNan), wide) && !spec.TryRestoreSample(Sample(badAng), wide) && rotSpec.TryRestoreSample(degS, wide) && degS.Results[0].Bbox[2] == 0 && degS.Results[0].Bbox[3] == 0, "guards");

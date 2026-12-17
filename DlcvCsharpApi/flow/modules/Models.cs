@@ -183,14 +183,14 @@ namespace DlcvModules
 			{
 				var o = sample.Results[i];
 				var b = o.Bbox;
-				if (!o.WithBbox || b == null || b.Count < 4 || Polygon(o.ExtraInfo) || (!o.WithAngle && o.Angle > -99) ||
+				if (!o.WithBbox || b == null || b.Count != 4 || Polygon(o.ExtraInfo) || (!o.WithAngle && o.Angle > -99) ||
 					b.Exists(v => double.IsNaN(v) || double.IsInfinity(v)) || float.IsNaN(o.Angle) || float.IsInfinity(o.Angle)) return false;
 				double x = b[0], y = b[1], w = b[2], h = b[3], angle = o.Angle;
 				bool mask = o.WithMask && o.Mask != null && !o.Mask.Empty();
 				double area = o.Area * sx * sy;
 				if (o.WithAngle)
 				{
-					if (!AllowRotated || angle <= -99 || mask || (b.Count >= 5 && Math.Abs(b[4] - angle) > 1e-4)) return false;
+					if (!AllowRotated || angle <= -99 || mask) return false;
 					double nw = Math.Abs(w) * sx, nh = Math.Abs(h) * sy;
 					if ((long)original.Width * Target.Height != (long)original.Height * Target.Width)
 					{

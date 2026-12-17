@@ -7218,7 +7218,7 @@ static int RunFixedStretchSelfTest() {
     auto oBig = box; oBig.bbox = {1.25,1,2,1}; oBig.withMask = true; oBig.mask = cv::Mat(4096, 4097, CV_8U, cv::Scalar(0));
     auto badNan = box; badNan.bbox[0] = std::numeric_limits<double>::quiet_NaN();
     auto badAng = box; badAng.withAngle = false; badAng.angle = 0.5f;
-    auto badRot5 = box; badRot5.withAngle = true; badRot5.angle = 0; badRot5.bbox = {2,2,2,1,0.785398}; SampleResult sRot5({badRot5}), sPoly({box}, json{{"poly", json::array()}});
+    auto badRot5 = box; badRot5.withAngle = true; badRot5.angle = 0.785398f; badRot5.bbox = {2,2,2,1,0.785398}; SampleResult sRot5({badRot5}), sPoly({box}, json{{"poly", json::array()}});
     auto deg = box; deg.withAngle = true; deg.angle = 0; deg.bbox = {1,1,0,0}; SampleResult sDeg({deg});
     auto n90 = box; n90.withAngle = true; n90.angle = float(CV_PI / 2); auto m90 = n90; m90.angle = float(-CV_PI / 2); SampleResult rBlk({n90});
     check(fallback(oBig) && fallback(ObjectResult(0, "", 1, 1, {1.25,1,0,1}, true, cv::Mat(1,1,CV_8U,cv::Scalar(255)), true)) &&
