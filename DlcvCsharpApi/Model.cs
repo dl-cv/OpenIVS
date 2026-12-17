@@ -2360,36 +2360,7 @@ namespace dlcv_infer_csharp
                         bbox = new List<double> { x1, y1, x2 - x1, y2 - y1 };
                     }
 
-                    // 补充逻辑：如果是DVP模式且bbox无效，尝试从polygon计算bbox
-                    if (_isDvpMode && (bbox == null || bbox.Count < 4) && result.ContainsKey("polygon"))
-                    {
-                        var poly = result["polygon"] as JArray;
-                        if (poly != null && poly.Count > 0)
-                        {
-                            double minX = double.MaxValue, minY = double.MaxValue;
-                            double maxX = double.MinValue, maxY = double.MinValue;
-                            bool hasPoints = false;
-
-                            foreach (var pointArray in poly)
-                            {
-                                if (pointArray is JArray point && point.Count >= 2)
-                                {
-                                    double px = point[0].Value<double>();
-                                    double py = point[1].Value<double>();
-                                    if (px < minX) minX = px;
-                                    if (px > maxX) maxX = px;
-                                    if (py < minY) minY = py;
-                                    if (py > maxY) maxY = py;
-                                    hasPoints = true;
-                                }
-                            }
-
-                            if (hasPoints)
-                            {
-                                bbox = new List<double> { minX, minY, maxX - minX, maxY - minY };
-                            }
-                        }
-                    }
+                    FillDvpPolygonBbox(result, _isDvpMode, ref bbox);
 
                     bool withBbox = result.ContainsKey("with_bbox")
                         ? (result["with_bbox"]?.Type == JTokenType.Boolean && result["with_bbox"].Value<bool>())
@@ -2785,6 +2756,21 @@ namespace dlcv_infer_csharp
             }
         }
 
+        private static void FillDvpPolygonBbox(JObject item, bool isDvpMode, ref List<double> bbox)
+        {
+            if (!isDvpMode || (bbox != null && bbox.Count >= 4) || !(item["polygon"] is JArray poly) || poly.Count == 0) return;
+            double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
+            bool hasPoints = false;
+            foreach (var pt in poly)
+            {
+                if (!(pt is JArray p) || p.Count < 2) continue;
+                double px = p[0].Value<double>(), py = p[1].Value<double>();
+                if (px < minX) minX = px; if (px > maxX) maxX = px; if (py < minY) minY = py; if (py > maxY) maxY = py;
+                hasPoints = true;
+            }
+            if (hasPoints) bbox = new List<double> { minX, minY, maxX - minX, maxY - minY };
+        }
+
         private JObject StandardizeJsonOutput(JObject item, bool isDvpMode)
         {
             var result = new JObject();
@@ -2807,9 +2793,9 @@ namespace dlcv_infer_csharp
                 bbox = new List<double> { x1, y1, x2 - x1, y2 - y1 };
             }
 
+            FillDvpPolygonBbox(item, isDvpMode, ref bbox);
             result["bbox"] = JArray.FromObject(bbox);
-            bool hasDvpPoly = isDvpMode && item["polygon"] is JArray dp && dp.Any(pt => pt is JArray pa && pa.Count >= 2);
-            result["with_bbox"] = item.ContainsKey("with_bbox") ? (item["with_bbox"]?.Type == JTokenType.Boolean && item["with_bbox"].Value<bool>()) : (bbox.Count >= 4 || hasDvpPoly);
+            result["with_bbox"] = item.ContainsKey("with_bbox") ? (item["with_bbox"]?.Type == JTokenType.Boolean && item["with_bbox"].Value<bool>()) : bbox.Count >= 4;
 
             // 3. Handle Area
             var areaToken = item["area"];
