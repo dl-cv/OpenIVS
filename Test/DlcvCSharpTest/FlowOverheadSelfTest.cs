@@ -733,11 +733,12 @@ namespace DlcvCSharpTest
                 Check(!lazyObj.IsValueCreated && root["result_list"][0]["_mask_id"] == null && (int)root["extra_info"]["items"][0]["_mask_id"] == 13, "conversion boundary");
                 var parallel = System.Threading.Tasks.Task.WhenAll(Enumerable.Range(0, 8).Select(_ => System.Threading.Tasks.Task.Run(() => converted.JsonText))).GetAwaiter().GetResult();
                 var set = new HashSet<Utils.CSharpResult> { converted };
-                Check(parallel.All(t => t == expected) && converted.Equals(copy) && set.Contains(converted) && converted.Equals(new Utils.CSharpResult(converted.SampleResults, expected)), "value");
+                var eager = new Utils.CSharpResult(converted.SampleResults, expected);
+                Check(parallel.All(t => t == expected) && converted.Equals(copy) && set.Contains(converted) && converted.Equals(eager) && converted.GetHashCode() == eager.GetHashCode(), "value");
                 copy.JsonText = "override"; Check(converted.JsonText == expected && copy.JsonText == "override", "setter isolation");
                 copy.JsonText = null; Check(converted.JsonText == expected && copy.JsonText == null, "clear isolation");
-                var eqA = new CustomSampleList(converted.SampleResults); var eqB = new CustomSampleList(converted.SampleResults);
-                Check(new Utils.CSharpResult(eqA, "x").Equals(new Utils.CSharpResult(eqB, "x")), "derived list equals");
+                var eqA = new Utils.CSharpResult(new CustomSampleList(converted.SampleResults), "x"); var eqB = new Utils.CSharpResult(new CustomSampleList(converted.SampleResults), "x");
+                Check(eqA.Equals(eqB) && eqA.GetHashCode() == eqB.GetHashCode(), "derived list equals");
                 converted.SampleResults[0].Results[0].Mask?.Dispose();
             }
         }
@@ -796,7 +797,7 @@ namespace DlcvCSharpTest
                         b => b["model_info"]["input_shapes"]["input"]["opt_shape"] = new JArray(-1), b => b["model_info"]["input_shapes"]["input"]["extra"] = 1,
                         b => b["input_shapes"] = JObject.Parse("{min_shape:[1,1,32,32],max_shape:[8,1,320,320]}"),
                         b => b["pipeline"] = "invalid", b => b["model_info"]["model_info"] = JObject.Parse("{pipeline:'bad'}"),
-                        b => b["model_info"]["task_type"] = "det" };
+                        b => b["model_info"]["task_type"] = "det", b => { b["task_type"] = "   "; b["model_info"]["task_type"] = "cls"; } };
                     for (int k = 0; k < bads.Length; k++) { var bad = (JObject)info.DeepClone(); bads[k](bad); Check(ReferenceEquals(ClsRescalePadSpec.Parse(bad).Apply(raw, owned), raw), "cls fallback " + k); }
                     var deep = (JObject)info.DeepClone(); var tail = deep; for (int d = 0; d < 17; d++) { if (tail["model_info"] == null) tail["model_info"] = new JObject(); tail = (JObject)tail["model_info"]; }
                     Check(ReferenceEquals(ClsRescalePadSpec.Parse(deep).Apply(raw, owned), raw), "cls depth");
@@ -842,11 +843,14 @@ namespace DlcvCSharpTest
                 var off = Params(module, false, false); Check(!(bool)off["with_mask"] && ReferenceEquals(off, Params(module, false, false)), "mask cache");
                 var on = Params(module, false, true); Check((bool)on["with_mask"] && ReferenceEquals(on, Params(module, true, false)) && !(bool)Params(module, false, false)["with_mask"] && (bool)Params(sem, false, false)["with_mask"], "mask demand");
                 Check((int)typeof(Model).GetMethod("ParseInputChFromModelInfo", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { JObject.Parse("{input_shapes:{max_shape:[4,1,32,32]}}") }) == 1, "direct ch");
-                var nullFlags = JObject.Parse("{sample_results:[{results:[{category_name:'a',score:0.5,area:0,bbox:[1,2,3,4],with_mask:null,with_bbox:null}]}]}");
-                var nf = model.ParseToStructResultInternal(nullFlags, true, false).SampleResults[0].Results[0];
-                Check(!nf.WithMask && !nf.WithBbox && nf.Area == 0f, "null flags");
+                var badMasks = JObject.Parse("{sample_results:[{results:[{category_name:'a',score:0.5,area:0,bbox:[1,2,3,4],with_mask:null,with_bbox:null},{category_name:'a',score:0.5,area:1,bbox:[1,2,3,4],with_mask:true,mask:null},{category_name:'a',score:0.5,area:1,bbox:[1,2,3,4],with_mask:true,mask:{width:4,height:4,mask_ptr:-1}},{category_name:'a',score:0.5,area:1,bbox:[1,2,3,4],with_mask:true,mask:{width:100000,height:100000,mask_ptr:1}}]}]}");
+                var bm = model.ParseToStructResultInternal(badMasks, true, false).SampleResults[0].Results;
+                Check(bm.All(r => !r.WithMask && r.Mask.Empty()) && !bm[0].WithBbox && bm[0].Area == 0f, "invalid masks and null flags");
                 bool Need(float a, bool wb, List<double> b) => DetModel.NeedsMaskFallback(new List<Utils.CSharpSampleResult> { new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, a, b, false, null, wb) }) });
-                Check(!Need(9, true, new List<double> { 1, 2, 3, 3 }) && Need(0, true, new List<double> { 1, 2, 3, 3 }) && Need(9, false, null), "mask fallback");
+                var whole = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, 1, new List<double> { 0, 0, 64, 64 }, false, null, true) });
+                var local = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, 1, new List<double> { 1, 2, 10, 10 }, false, null, true) });
+                Check(!Need(9, true, new List<double> { 1, 2, 3, 3 }) && Need(0, true, new List<double> { 1, 2, 3, 3 }) && Need(9, false, null) && !DetModel.HasLocalBbox(whole, 64, 64) && DetModel.HasLocalBbox(local, 64, 64), "fallbacks");
+                Check(ClsRescalePadSpec.ReadTaskType(JObject.Parse("{task_type:'实例分割',model_info:{task_type:'语义分割'}}")) == null, "task conflict");
             }
             Check(FlowParallel.Degree >= 1 && FlowParallel.Degree <= 8, "parallel degree");
             foreach (var p in new[] { (0.0, 1.0, -72.5 - .5 / 1024, -33.125), (1e-13, 1.0, -72.5 - .5 / 1024, -33.125), (0.0, 1048570.0, -10.0, -10.000488281357423) })

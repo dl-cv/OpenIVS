@@ -1444,16 +1444,21 @@ namespace DlcvModules
             double Num(JToken t, bool on, bool flt) { if (!on || (t?.Type != JTokenType.Integer && t?.Type != JTokenType.Float)) return 0; double n = flt ? (float)(double)t : (double)t; return double.IsNaN(n) || double.IsInfinity(n) ? 0 : n; }
             var first = new Dictionary<(double, double, double, string), int>(source.Count);
             var seen = new HashSet<string>(StringComparer.Ordinal);
-            var duplicates = new List<int>();
+            var keep = new bool[source.Count];
+            bool hasDup = false;
             for (int i = 0; i < source.Count; i++)
             {
                 var o = source[i] as JObject; var b = o?["bbox"] as JArray;
                 var key = (Num(o?["score"], useScore, singleScore), Num(b?.Count >= 2 ? b[0] : null, useX, singleX), Num(b?.Count >= 2 ? b[1] : null, useY, singleY), useName ? (o?["category_name"] as JValue)?.Value as string : null);
-                if (!first.TryGetValue(key, out int idx)) { first.Add(key, i); continue; }
+                if (!first.TryGetValue(key, out int idx)) { first.Add(key, i); keep[i] = true; continue; }
                 if (idx >= 0) { seen.Add(source[idx].ToString(Formatting.None)); first[key] = -1; }
-                if (!seen.Add(source[i].ToString(Formatting.None))) duplicates.Add(i);
+                if (seen.Add(source[i].ToString(Formatting.None))) keep[i] = true; else hasDup = true;
             }
-            for (int i = duplicates.Count - 1; i >= 0; i--) source.RemoveAt(duplicates[i]);
+            if (!hasDup) return source;
+            var kept = new List<JToken>(source.Count);
+            for (int i = 0; i < source.Count; i++) if (keep[i]) kept.Add(source[i]);
+            source.Clear();
+            foreach (var k in kept) source.Add(k);
             return source;
         }
 

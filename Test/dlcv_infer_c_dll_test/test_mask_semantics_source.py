@@ -19,9 +19,6 @@ class MaskSemanticsSourceTest(unittest.TestCase):
         cs = read_source(REPOSITORY_ROOT / "DlcvCsharpApi/flow/modules/Models.cs")
         self.assertIn('_cachedInferParams["with_mask"] = inferWithMask;', cpp)
         self.assertIn('GetInferParams(effectiveBatch, inferWithMask)', cs)
-        self.assertIn('b["with_mask"] = withMask;', cs)
-        self.assertIn('CanOmitInferMask', cpp)
-        self.assertIn('CanOmitInferMask', cs)
 
     def test_existing_infer_batch_signature_is_unchanged(self):
         header = read_source(MODEL_HEADER)

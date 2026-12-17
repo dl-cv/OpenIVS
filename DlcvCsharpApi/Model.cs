@@ -2423,17 +2423,11 @@ namespace dlcv_infer_csharp
                         }
                     }
 
-                    bool withBbox = false;
-                    if (result.ContainsKey("with_bbox"))
-                    {
-                        withBbox = result["with_bbox"]?.Value<bool?>() ?? false;
-                    }
-                    else
-                    {
-                        withBbox = bbox.Count() > 0;
-                    }
+                    bool withBbox = result.ContainsKey("with_bbox")
+                        ? (result["with_bbox"]?.Type == JTokenType.Boolean && result["with_bbox"].Value<bool>())
+                        : bbox.Count() > 0;
 
-                    var withMask = result["with_mask"]?.Value<bool?>() ?? false;
+                    var withMask = result["with_mask"]?.Type == JTokenType.Boolean && result["with_mask"].Value<bool>();
                     Mat mask_img = null;
 
                     if (withMask)
@@ -2473,23 +2467,20 @@ namespace dlcv_infer_csharp
                             }
                             else if (mask != null)
                             {
-                                long maskPtrValue = mask["mask_ptr"]?.Value<long>() ?? 0;
-                                if (maskPtrValue != 0)
+                                var pt = mask["mask_ptr"]; var wt = mask["width"]; var ht = mask["height"];
+                                long ptr = pt?.Type == JTokenType.Integer && long.TryParse(pt.ToString(), out long pv) ? pv : 0;
+                                long mw = wt?.Type == JTokenType.Integer && long.TryParse(wt.ToString(), out long wv) ? wv : 0;
+                                long mh = ht?.Type == JTokenType.Integer && long.TryParse(ht.ToString(), out long hv) ? hv : 0;
+                                if (ptr > 0 && mw > 0 && mh > 0 && mw <= int.MaxValue && mh <= int.MaxValue && mw <= int.MaxValue / mh)
                                 {
-                                    IntPtr mask_ptr = new IntPtr(maskPtrValue);
-                                    int mask_width = mask["width"]?.Value<int>() ?? 0;
-                                    int mask_height = mask["height"]?.Value<int>() ?? 0;
-                                    if (mask_width > 0 && mask_height > 0)
-                                    {
-                                        using (var view = Mat.FromPixelData(mask_height, mask_width, MatType.CV_8UC1, mask_ptr))
-                                            mask_img = view.Clone();
-                                    }
+                                    using (var view = Mat.FromPixelData((int)mh, (int)mw, MatType.CV_8UC1, new IntPtr(ptr)))
+                                        mask_img = view.Clone();
                                 }
                             }
                         }
                     }
 
-                    if (mask_img == null) mask_img = new Mat();
+                    if (mask_img == null || mask_img.Empty()) { if (mask_img == null) mask_img = new Mat(); withMask = false; }
                     // 流程后处理需要 DVT 的原始像素网格，普通推理仍按 bbox 尺寸缩放。
                     if (!preserveOriginalMask && !_isDvpMode && !mask_img.Empty() && bbox != null && bbox.Count >= 4)
                     {

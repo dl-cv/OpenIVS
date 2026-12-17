@@ -581,6 +581,16 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
         return a < b;
     });
 
+    auto addTiming = [&]() {
+        try {
+            if (Context != nullptr) {
+                double prev = Context->Get<double>("flow_dlcv_infer_ms_acc", 0.0), sdkMs = 0.0, totalMs = 0.0;
+                dlcv_infer::Model::GetLastInferTiming(sdkMs, totalMs);
+                if (sdkMs <= 0.0) sdkMs = totalMs;
+                if (sdkMs > 0.0) Context->Set<double>("flow_dlcv_infer_ms_acc", prev + sdkMs);
+            }
+        } catch (...) {}
+    };
     for (const auto& key : bucketKeys) {
         const auto& localIndices = buckets[key];
         for (int start = 0; start < static_cast<int>(localIndices.size()); start += effectiveBatch) {
@@ -595,16 +605,6 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
                 chunkMats.push_back(rgbInputs[static_cast<size_t>(localIdx)]);
             }
 
-            auto addTiming = [&]() {
-                try {
-                    if (Context != nullptr) {
-                        double prev = Context->Get<double>("flow_dlcv_infer_ms_acc", 0.0), sdkMs = 0.0, totalMs = 0.0;
-                        dlcv_infer::Model::GetLastInferTiming(sdkMs, totalMs);
-                        if (sdkMs <= 0.0) sdkMs = totalMs;
-                        if (sdkMs > 0.0) Context->Set<double>("flow_dlcv_infer_ms_acc", prev + sdkMs);
-                    }
-                } catch (...) {}
-            };
             dlcv_infer::Result res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, paramsToPass);
             addTiming();
             if (!inferWithMask && std::any_of(res.sampleResults.begin(), res.sampleResults.end(), [](const dlcv_infer::SampleResult& sr) {
@@ -636,8 +636,18 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
         const int srcIdx = sourceIndices[static_cast<size_t>(localIdx)];
         const ModuleImage& wrap = wraps[static_cast<size_t>(localIdx)];
         outImages.push_back(images[static_cast<size_t>(srcIdx)]);
-        if (rgbInputs[localIdx].data != wrap.ImageObject.data)
-            for (auto& sample : sampleByLocal[localIdx]) sample["with_bbox"] = false;
+        if (rgbInputs[localIdx].data != wrap.ImageObject.data) {
+            const int rw = rgbInputs[localIdx].cols, rh = rgbInputs[localIdx].rows;
+            const bool localBox = std::any_of(sampleByLocal[localIdx].begin(), sampleByLocal[localIdx].end(), [&](const Json& s) {
+                return s.value("with_angle", false) || (s.value("with_bbox", false) && s.contains("bbox") && s["bbox"].is_array() && s["bbox"].size() >= 4 &&
+                    (s["bbox"][0].get<double>() != 0 || s["bbox"][1].get<double>() != 0 || s["bbox"][2].get<double>() != rw || s["bbox"][3].get<double>() != rh));
+            });
+            if (localBox) {
+                auto fb = LoadedModel()->InferBatchPreservingOriginalMask({wrap.ImageObject}, paramsToPass);
+                addTiming();
+                sampleByLocal[localIdx] = fb.sampleResults.empty() ? Json::array() : ConvertSampleResultToLocalSamples(fb.sampleResults[0], includeMask, deferred);
+            } else for (auto& sample : sampleByLocal[localIdx]) sample["with_bbox"] = false;
+        }
         outResults.push_back(MakeLocalResult(
             outIndex, &wrap, std::move(sampleByLocal[static_cast<size_t>(localIdx)])));
         outIndex += 1;
