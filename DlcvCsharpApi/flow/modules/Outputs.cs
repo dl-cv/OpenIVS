@@ -573,7 +573,8 @@ namespace DlcvModules
                     ? MapMaskToOriginal(maskInfo, bboxLocal, tC2O, (List<int>)globalBox)
                     : maskInfo;
                 // 混合通道中，已有的标准掩膜也可能通过父节点关联到同组的内部编号。
-                item["mask_rle"] = Context?.Masks != null && mappedMask.Parent != null ? mappedMask.DeepClone() : mappedMask;
+                item["mask_rle"] = (Context?.DetachPublishedMasks == true || Context?.Masks != null) && mappedMask.Parent != null
+                    ? mappedMask.DeepClone() : mappedMask;
                 if (emitPoly && TryBuildMaskPoly(maskInfo, bboxLocal, tC2O, out List<object> poly))
                 {
                     item["poly"] = poly;

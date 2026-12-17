@@ -83,6 +83,7 @@ namespace DlcvModules
 	internal sealed class NodeExecOutput
 	{
 		public ModuleChannel Main;
+		public bool CanTransferResults;
 		public readonly List<ModuleChannel> Extra = new List<ModuleChannel>();
 
 		// 计数等模块会把同一个数组同时发布到主输出和附加输出。
@@ -144,6 +145,7 @@ namespace DlcvModules
 				if (outSlot != null)
 				{
 					outSlot.Main = null;
+					outSlot.CanTransferResults = false;
 					outSlot.Extra.Clear();
 				}
 				if (NodeScalars[i] != null)
@@ -601,8 +603,14 @@ namespace DlcvModules
 			using (var store = buildPublicOutputs ? null : new FlowMaskStore())
 			{
 				context.Masks = store;
+				context.DetachPublishedMasks = true;
 				try { return RunNodes(plan, session, context, buildPublicOutputs); }
-				finally { context.Masks = null; context.OwnsResults = false; }
+				finally
+				{
+					context.Masks = null;
+					context.OwnsResults = false;
+					context.DetachPublishedMasks = false;
+				}
 			}
 		}
 
@@ -656,6 +664,7 @@ namespace DlcvModules
 					ref readonly var binding = ref chInputs[ci];
 					if (binding.Kind == CompiledChannelKind.Result)
 						context.OwnsResults = binding.SrcOutPairConsumerCount == 1 &&
+							session.NodeOutputs[binding.SrcNodeIndex].CanTransferResults &&
 							!session.NodeOutputs[binding.SrcNodeIndex].SharesResults(binding.SrcOutPairIdx);
 				}
 
@@ -844,6 +853,8 @@ namespace DlcvModules
 
 				long publishStart = Stopwatch.GetTimestamp();
 				var nodeOut = session.NodeOutputs[i];
+				// 白名单外的生产者可能在图外保留主通道或附加通道的结果引用。
+				nodeOut.CanTransferResults = !materialize && !buildPublicOutputs;
 				nodeOut.Main = new ModuleChannel(io.ImageList, io.ResultList, io.TemplateList);
 				nodeOut.Extra.Clear();
 				if (runMultiLaneModel)

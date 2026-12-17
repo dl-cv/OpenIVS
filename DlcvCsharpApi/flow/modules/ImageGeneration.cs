@@ -89,7 +89,9 @@ namespace DlcvModules
             var resultsIn = resultList ?? new JArray();
 
             // 与 Python 侧一致的裁剪参数
-            double cropExpand = KeepInstanceMask ? 4.0 : 0.0;
+            bool keepInstanceMask = KeepInstanceMask;
+            bool canParallelize = GetType() == typeof(ImageGeneration) || GetType() == typeof(InstanceCrop);
+            double cropExpand = keepInstanceMask ? 4.0 : 0.0;
             string cropExpandMode = "pixel";
             double cropExpandPercent = 0.0;
             double cropExpandPercentLimit = 32.0;
@@ -353,11 +355,11 @@ namespace DlcvModules
                     transforms[slot] = childA2x3;
                     var outDet = (JObject)srObj.DeepClone();
                     if (outDet["mask_array"] != null) outDet.Remove("mask_array");
-                    bool keepMask = KeepInstanceMask && !withAngle && outDet["mask_rle"] is JObject;
+                    bool keepMask = keepInstanceMask && !withAngle && outDet["mask_rle"] is JObject;
                     if (!keepMask) outDet.Remove("mask_rle");
                     outDet.Remove("_mask_id");
                     if (outDet["mask"] != null) outDet.Remove("mask");
-                    if (KeepInstanceMask && !withAngle && ResultFilterRegion.HasPolygon(srObj))
+                    if (keepInstanceMask && !withAngle && ResultFilterRegion.HasPolygon(srObj))
                         outDet["polygon"] = ResultFilterRegion.MapPolygon(ResultFilterRegion.ReadPolygon(srObj["polygon"]), childA2x3);
                     else outDet.Remove("polygon");
                     if (outDet["poly"] != null) outDet.Remove("poly");
@@ -373,7 +375,10 @@ namespace DlcvModules
                     detections[slot] = outDet;
                 }
 
-                if (sampleResults.Count == 1) Generate(0);
+                if (!canParallelize || sampleResults.Count == 1)
+                {
+                    for (int i = 0; i < sampleResults.Count; i++) Generate(i);
+                }
                 else Parallel.For(0, sampleResults.Count,
                     new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8) }, Generate);
                 var parentState = parentWrap.TransformState ?? new TransformationState(baseMat.Width, baseMat.Height);

@@ -1117,25 +1117,9 @@ namespace DlcvModules
                     // 扩展模块可能保留原数组。清理内部字段和最终阈值过滤只修改本次聚合的副本。
                     if (!isOwned) source = (JArray)source.DeepClone();
                     FlowMaskStore.Normalize(source);
-                    if (direct)
+                    if (direct && HasDistinctScores(source))
                     {
-                        // 同一输出内也可能有完全相同的目标。仅在键碰撞时核对紧凑文本。
-                        var unique = new HashSet<JToken>(comparer);
-                        JArray filtered = null;
-                        for (int j = 0; j < source.Count; j++)
-                        {
-                            if (unique.Add(source[j]))
-                            {
-                                filtered?.Add(source[j]);
-                                continue;
-                            }
-                            if (filtered == null)
-                            {
-                                filtered = new JArray();
-                                for (int k = 0; k < j; k++) filtered.Add(source[k]);
-                            }
-                        }
-                        perImageResults[targetIndex] = filtered ?? source;
+                        perImageResults[targetIndex] = source;
                     }
                     else
                     {
@@ -1435,46 +1419,33 @@ namespace DlcvModules
             return new JArray();
         }
 
+        // 内置输出的分数为 double。分数各异时完整文本必定不同，否则仍按原有文本规则去重。
+        private static bool HasDistinctScores(JArray source)
+        {
+            if (source.Count < 2) return true;
+            var scores = new HashSet<double>();
+            foreach (var token in source)
+                if (!(((token as JObject)?["score"] as JValue)?.Value is double score) || !scores.Add(score))
+                    return false;
+            return true;
+        }
+
         private sealed class DetectionComparer : IEqualityComparer<JToken>
         {
-            private readonly Dictionary<JToken, int> hashes = new Dictionary<JToken, int>(ReferenceEqualityComparer<JToken>.Instance);
-            private Dictionary<JToken, string> text;
+            private readonly Dictionary<JToken, string> text =
+                new Dictionary<JToken, string>(ReferenceEqualityComparer<JToken>.Instance);
 
             private string Compact(JToken token)
             {
                 if (token == null) return null;
-                if (text == null) text = new Dictionary<JToken, string>(ReferenceEqualityComparer<JToken>.Instance);
                 if (!text.TryGetValue(token, out var value))
                     text[token] = value = token.ToString(Formatting.None);
                 return value;
             }
 
-            private static int FieldHash(JToken token)
-            {
-                if (!(token is JValue scalar)) return 0;
-                if (scalar.Value is string s) return s.GetHashCode();
-                if (scalar.Type != JTokenType.Integer && scalar.Type != JTokenType.Float) return 0;
-                double number = (double)scalar;
-                // 0.1f 和 0.1d 的 JSON 相同。浮点值仅在分桶时统一精度，判等仍核对完整文本。
-                return scalar.Type == JTokenType.Float ? ((float)number).GetHashCode() : number.GetHashCode();
-            }
+            public int GetHashCode(JToken token) => token == null ? 0 : StringComparer.Ordinal.GetHashCode(Compact(token));
 
-            public int GetHashCode(JToken token)
-            {
-                if (!(token is JObject det)) return 0;
-                if (hashes.TryGetValue(token, out int cached)) return cached;
-                unchecked
-                {
-                    int hash = FieldHash(det["category_name"]);
-                    hash = hash * 31 + FieldHash(det["category_id"]);
-                    hash = hash * 31 + FieldHash(det["score"]);
-                    if (det["bbox"] is JArray box)
-                        foreach (var coord in box) hash = hash * 31 + FieldHash(coord);
-                    return hashes[token] = hash;
-                }
-            }
-
-            public bool Equals(JToken a, JToken b) => ReferenceEquals(a, b) || Compact(a) == Compact(b);
+            public bool Equals(JToken a, JToken b) => string.Equals(Compact(a), Compact(b), StringComparison.Ordinal);
         }
 
         internal static void ApplyFinalThresholdFilter(List<JArray> perImageResults, JObject paramsJson)

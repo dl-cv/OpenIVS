@@ -408,11 +408,12 @@ namespace DlcvModules
         {
             var images = imageList ?? new List<ModuleImage>();
             var results = resultList ?? new JArray();
-            if (HasProcessItemsOverride(GetType()))
+            var type = GetType();
+            if (HasProcessItemsOverride(type))
             {
                 var packed = PackItems(images, results);
                 // PackItems 已保存各检测项的引用。一次解绑，避免逐项 Remove 的二次复杂度。
-                if (Context.OwnsResults && (this is ResultFilter || this is MultiCategoryFilter || this is PadPostProcess))
+                if (Context.OwnsResults && (type == typeof(ResultFilter) || type == typeof(MultiCategoryFilter) || type == typeof(PadPostProcess)))
                     foreach (var item in packed.Items)
                         (item.RawEntry?["sample_results"] as JArray)?.RemoveAll();
                 ActivePassthroughResults = new List<JToken>(packed.PassthroughResults);

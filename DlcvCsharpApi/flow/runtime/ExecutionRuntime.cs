@@ -75,6 +75,7 @@ namespace DlcvModules
 
         internal FlowMaskStore Masks { get; set; }
         internal bool OwnsResults { get; set; }
+        internal bool DetachPublishedMasks { get; set; }
 
         public ExecutionContext()
         {
