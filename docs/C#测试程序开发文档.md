@@ -493,7 +493,7 @@ DlcvDemo 压力测试输出模板（必须一致，含空格、单位与换行�
 
 ### 9. 配置与持久化（必须一致）
 
-界面语言由 `DlcvDemo/I18n.cs` 写入 `%APPDATA%\dlcv\language.txt`，使用 `zh-Hans` 或 `en`；缺失、旧 `zh` 或无效内容规范化为 `zh-Hans`。中文原文作为翻译键，控件与菜单初次应用时通过 `ConditionalWeakTable` 保存原文，语言切换不覆盖结果和数值等运行期内容。压力统计文本通过 `PressureTestRunner.LocalizeText` 复用同一翻译字典。
+界面语言由 `DlcvDemo/I18n.cs` 写入 `%APPDATA%\dlcv\language.txt`，支持 `zh-Hans`、`zh-Hant` 或 `en`；缺失或无效内容规范化为 `zh-Hans`，遇到预留语种 `ja` 时保留原文件配置不覆盖。中文原文作为翻译键，控件与菜单初次应用时通过 `ConditionalWeakTable` 保存原文，语言切换不覆盖结果和数值等运行期内容。压力统计文本通过 `PressureTestRunner.LocalizeText` 复用同一翻译字典。
 
 使用用户范围设置保存最近路径（跨次启动可复用）：
 

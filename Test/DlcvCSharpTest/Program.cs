@@ -667,8 +667,22 @@ namespace DlcvCSharpTest
 
                 Type i18nType = demoAssembly.GetType("DlcvDemo.I18n", throwOnError: true);
                 string chineseTag = (string)i18nType.GetField("Chinese", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+                string traditionalChineseTag = (string)i18nType.GetField("TraditionalChinese", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
                 string englishTag = (string)i18nType.GetField("English", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
                 MethodInfo setLanguage = i18nType.GetMethod("SetLanguage", BindingFlags.NonPublic | BindingFlags.Static);
+                MethodInfo translate = i18nType.GetMethod("T", BindingFlags.NonPublic | BindingFlags.Static);
+                var enTranslations = (System.Collections.Generic.IDictionary<string, string>)i18nType
+                    .GetField("EnTranslations", BindingFlags.NonPublic | BindingFlags.Static)
+                    .GetValue(null);
+                var zhHantTranslations = (System.Collections.Generic.IDictionary<string, string>)i18nType
+                    .GetField("ZhHantTranslations", BindingFlags.NonPublic | BindingFlags.Static)
+                    .GetValue(null);
+                foreach (string key in enTranslations.Keys)
+                {
+                    RequireCliThreshold(
+                        zhHantTranslations.ContainsKey(key),
+                        "繁体中文字典缺少词条: " + key);
+                }
                 try
                 {
                     setLanguage.Invoke(null, new object[] { englishTag, false });
@@ -677,6 +691,16 @@ namespace DlcvCSharpTest
                         englishDogText.Contains(JoinTextBoxLines(
                             "Sentinel Dongle Features(50): ", "0: 10", "1: 10", "2: 10", "3: 10", "10120: 10")),
                         "英文特性汇总显示错误");
+
+                    setLanguage.Invoke(null, new object[] { traditionalChineseTag, false });
+                    string zhHantDogText = (string)dogFormatter.Invoke(null, new object[] { filledDogInfo, false });
+                    RequireCliThreshold(
+                        zhHantDogText.Contains(JoinTextBoxLines(
+                            "Sentinel 加密鎖特性（50 個）：", "0：10 個", "1：10 個", "2：10 個", "3：10 個", "10120：10 個")),
+                        "繁体中文特性汇总显示错误");
+                    RequireCliThreshold(
+                        string.Equals((string)translate.Invoke(null, new object[] { "加载模型" }), "載入模型", StringComparison.Ordinal),
+                        "繁体中文翻译加载模型错误");
                 }
                 finally
                 {
@@ -886,6 +910,35 @@ namespace DlcvCSharpTest
                 RequireWinFormsSelfTest(
                     screenshotPathProperty.GetValue(noScreenshotResult.Options, null) == null,
                     "省略 --screenshot 时 ScreenshotPath 应为空");
+
+                PropertyInfo languageProperty = optionsType.GetProperty("Language", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                foreach (var pair in new[]
+                {
+                    Tuple.Create("zh-Hans", "zh-Hans"),
+                    Tuple.Create("zh-CN", "zh-Hans"),
+                    Tuple.Create("zh-Hant", "zh-Hant"),
+                    Tuple.Create("zh-TW", "zh-Hant"),
+                    Tuple.Create("en", "en"),
+                })
+                {
+                    UiTestOptionsParseResult langResult = InvokeUiTestOptionsParse(tryParseMethod, new[]
+                    {
+                        "ui-test", "--model", modelPath, "--image", imagePath,
+                        "--output", outputPath, "--language", pair.Item1
+                    });
+                    RequireWinFormsSelfTest(
+                        langResult.Ok && string.Equals((string)languageProperty.GetValue(langResult.Options, null), pair.Item2, StringComparison.Ordinal),
+                        "--language " + pair.Item1 + " 解析失败: " + langResult.Error);
+                }
+                foreach (string unsupportedLanguage in new[] { "ja", "fr" })
+                {
+                    UiTestOptionsParseResult invalidLangResult = InvokeUiTestOptionsParse(tryParseMethod, new[]
+                    {
+                        "ui-test", "--model", modelPath, "--image", imagePath,
+                        "--output", outputPath, "--language", unsupportedLanguage
+                    });
+                    RequireWinFormsSelfTest(!invalidLangResult.Ok, "未支持的 --language 未被拒绝: " + unsupportedLanguage);
+                }
 
                 // 负例：非 .png 后缀。
                 string screenshotBmp = Path.Combine(root, "window.bmp");
