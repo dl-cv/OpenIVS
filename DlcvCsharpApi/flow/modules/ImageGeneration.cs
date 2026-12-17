@@ -379,8 +379,22 @@ namespace DlcvModules
                 {
                     for (int i = 0; i < sampleResults.Count; i++) Generate(i);
                 }
-                else Parallel.For(0, sampleResults.Count,
-                    new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8) }, Generate);
+                else
+                {
+                    var errors = new System.Runtime.ExceptionServices.ExceptionDispatchInfo[sampleResults.Count];
+                    Parallel.For(0, sampleResults.Count,
+                        new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8) },
+                        (i, state) =>
+                        {
+                            try { Generate(i); }
+                            catch (Exception ex)
+                            {
+                                errors[i] = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
+                                state.Stop();
+                            }
+                        });
+                    for (int i = 0; i < errors.Length; i++) errors[i]?.Throw();
+                }
                 var parentState = parentWrap.TransformState ?? new TransformationState(baseMat.Width, baseMat.Height);
                 for (int i = 0; i < crops.Length; i++)
                 {

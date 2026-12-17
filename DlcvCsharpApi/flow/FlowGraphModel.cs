@@ -1071,8 +1071,7 @@ namespace DlcvModules
             }
 
             var payloads = CollectFrontendPayloads(ctx);
-            var perImageSeen = new HashSet<JToken>[perImageResults.Count];
-            var comparer = new DetectionComparer();
+            var perImageSeen = new HashSet<string>[perImageResults.Count];
             foreach (var payload in payloads)
             {
                 if (payload == null || !payload.ContainsKey("by_image"))
@@ -1124,10 +1123,16 @@ namespace DlcvModules
                     else
                     {
                         var target = perImageResults[targetIndex];
-                        var seen = perImageSeen[targetIndex] ??
-                            (perImageSeen[targetIndex] = new HashSet<JToken>(target, comparer));
+                        var seen = perImageSeen[targetIndex];
+                        if (seen == null)
+                        {
+                            seen = new HashSet<string>(StringComparer.Ordinal);
+                            for (int k = 0; k < target.Count; k++)
+                                seen.Add(target[k].ToString(Formatting.None));
+                            perImageSeen[targetIndex] = seen;
+                        }
                         foreach (var token in source)
-                            if (seen.Add(token)) target.Add(token);
+                            if (seen.Add(token.ToString(Formatting.None))) target.Add(token);
                     }
                     if (perImageStatus != null && targetIndex < perImageStatus.Count)
                     {
@@ -1428,24 +1433,6 @@ namespace DlcvModules
                 if (!(((token as JObject)?["score"] as JValue)?.Value is double score) || !scores.Add(score))
                     return false;
             return true;
-        }
-
-        private sealed class DetectionComparer : IEqualityComparer<JToken>
-        {
-            private readonly Dictionary<JToken, string> text =
-                new Dictionary<JToken, string>(ReferenceEqualityComparer<JToken>.Instance);
-
-            private string Compact(JToken token)
-            {
-                if (token == null) return null;
-                if (!text.TryGetValue(token, out var value))
-                    text[token] = value = token.ToString(Formatting.None);
-                return value;
-            }
-
-            public int GetHashCode(JToken token) => token == null ? 0 : StringComparer.Ordinal.GetHashCode(Compact(token));
-
-            public bool Equals(JToken a, JToken b) => string.Equals(Compact(a), Compact(b), StringComparison.Ordinal);
         }
 
         internal static void ApplyFinalThresholdFilter(List<JArray> perImageResults, JObject paramsJson)

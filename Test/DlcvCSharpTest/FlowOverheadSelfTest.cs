@@ -169,21 +169,20 @@ namespace DlcvCSharpTest
             var derived = new DerivedCrop();
             foreach (var crop in new ImageGeneration[] { derived, new InstanceCrop(1) })
             {
-                var pending = new List<Mat[]>();
-                try
+                foreach (var batch in new[] { new JArray(Entry(new JArray(bad))), input })
                 {
-                    crop.ProcessCrops(Images(mat, 2), input, pending);
-                    throw new Exception("expected crop failure");
+                    var pending = new List<Mat[]>();
+                    try
+                    {
+                        crop.ProcessCrops(Images(mat, batch.Count), batch, pending);
+                        throw new Exception("expected crop failure");
+                    }
+                    catch (ArgumentException) { }
+                    Check(pending.Count == batch.Count && (batch.Count < 2 || pending[0][0] != null) &&
+                        pending.SelectMany(items => items).All(x => x == null || x.IsDisposed) && !mat.IsDisposed, "crop release");
                 }
-                catch (ArgumentException) when (crop == derived) { }
-                catch (AggregateException ex) when (crop != derived)
-                {
-                    Check(ex.Flatten().InnerExceptions.All(e => e is ArgumentException), "parallel polygon failure");
-                }
-                Check(pending.Count == 2 && pending[0][0] != null && pending[1][2] != null &&
-                    pending.SelectMany(batch => batch).All(x => x == null || x.IsDisposed) && !mat.IsDisposed, "crop release");
             }
-            Check(derived.Reads == 1, "read virtual crop option once");
+            Check(derived.Reads == 2, "read virtual crop option once per call");
         }
 
         private static JArray ReferenceBox(Mat mask)
