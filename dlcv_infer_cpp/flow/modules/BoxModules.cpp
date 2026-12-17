@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <exception>
 #include <system_error>
 #include <thread>
 #include <cctype>
@@ -53,6 +54,7 @@ private:
             Json* Det;
             cv::Point2f Offset;
             cv::RotatedRect Rect;
+            std::exception_ptr Error;
             bool Valid = false;
         };
         std::vector<Fit> jobs;
@@ -103,18 +105,24 @@ private:
                 if (i >= jobs.size()) return;
                 auto& job = jobs[i];
                 const Json& d = *job.Det;
-                try {
-                    const auto r = d.find("mask_min_area_rect");
-                    if (r != d.end() && r->is_array() && r->size() >= 5) {
+                const auto r = d.find("mask_min_area_rect");
+                if (r != d.end() && r->is_array() && r->size() >= 5) {
+                    try {
                         job.Rect = cv::RotatedRect(
-                            {r->at(0).get<float>(), r->at(1).get<float>()},
-                            {std::abs(r->at(2).get<float>()), std::abs(r->at(3).get<float>())},
-                            r->at(4).get<float>());
+                            {static_cast<float>(r->at(0).get<double>()), static_cast<float>(r->at(1).get<double>())},
+                            {static_cast<float>(std::abs(r->at(2).get<double>())), static_cast<float>(std::abs(r->at(3).get<double>()))},
+                            static_cast<float>(r->at(4).get<double>()));
                         job.Valid = true;
-                    } else {
-                        job.Valid = TryComputeMinAreaRectFromMaskInfo(d.at("mask_rle"), job.Rect);
+                    } catch (...) {
+                        job.Valid = false;
                     }
-                } catch (...) { job.Valid = false; }
+                } else {
+                    try {
+                        job.Valid = TryComputeMinAreaRectFromMaskInfo(d.at("mask_rle"), job.Rect);
+                    } catch (...) {
+                        job.Error = std::current_exception();
+                    }
+                }
             }
         };
         if (jobs.size() >= 64) {
@@ -133,6 +141,9 @@ private:
             }
         } else {
             fit();
+        }
+        for (const auto& job : jobs) {
+            if (job.Error) std::rethrow_exception(job.Error);
         }
 
         size_t pos = 0;

@@ -333,55 +333,56 @@ static bool SameResult(const FlowResultItem& a, const FlowResultItem& b) {
         SameValue(a.Poly, b.Poly) && SameValue(a.Extra, b.Extra) && SameValue(a.MaskRle, b.MaskRle);
 }
 
-static void Deduplicate(std::vector<FlowResultItem>& items, const std::vector<cv::Mat>& masks) {
-    if (items.size() < 2) return;
-    // 仅当非掩膜字段可能重复，且来自不同掩膜时才需要编码。多路输出引用同一掩膜可直接比较索引。
-    struct Group {
-        size_t Count = 0;
-        size_t MaskIndex = 0;
-        bool SameIndex = true;
-    };
-    std::vector<size_t> keys;
-    std::unordered_map<size_t, Group> groups;
-    if (!masks.empty()) {
-        keys.reserve(items.size());
-        groups.reserve(items.size());
-        for (const auto& item : items) {
-            keys.push_back(ResultKey(item));
-            auto& group = groups[keys.back()];
-            if (!item.MaskRle.is_number_unsigned()) group.SameIndex = false;
-            else if (!group.Count) group.MaskIndex = item.MaskRle.get<size_t>();
-            else if (group.MaskIndex != item.MaskRle.get<size_t>()) group.SameIndex = false;
-            ++group.Count;
-        }
-    }
-    std::vector<size_t> hidden;
-    std::unordered_multimap<size_t, size_t> seen;
-    seen.reserve(items.size());
-    size_t kept = 0;
-    for (size_t i = 0; i < items.size(); ++i) {
-        auto& item = items[i];
-        size_t key = keys.empty() ? ResultKey(item) : keys[i];
-        const Group* group = keys.empty() ? nullptr : &groups.at(key);
-        if (!group || group->Count > 1) {
-            const bool deferred = group && !group->SameIndex && item.MaskRle.is_number_unsigned();
-            if (deferred) {
-                try { item.MaskRle = MatToMaskInfo(masks.at(item.MaskRle.get<size_t>())); }
-                catch (...) { item.MaskRle = Json::object(); }
+static void Deduplicate(std::vector<FlowResultItem>& items, const std::vector<cv::Mat>& masks, bool stripMask) {
+    if (items.size() >= 2) {
+        // 仅当非掩膜字段可能重复，且来自不同掩膜时才需要编码。多路输出引用同一掩膜可直接比较索引。
+        struct Group {
+            size_t Count = 0;
+            size_t MaskIndex = 0;
+            bool SameIndex = true;
+        };
+        std::vector<size_t> keys;
+        std::unordered_map<size_t, Group> groups;
+        if (!masks.empty()) {
+            keys.reserve(items.size());
+            groups.reserve(items.size());
+            for (const auto& item : items) {
+                keys.push_back(ResultKey(item));
+                auto& group = groups[keys.back()];
+                if (!item.MaskRle.is_number_unsigned()) group.SameIndex = false;
+                else if (!group.Count) group.MaskIndex = item.MaskRle.get<size_t>();
+                else if (group.MaskIndex != item.MaskRle.get<size_t>()) group.SameIndex = false;
+                ++group.Count;
             }
-            IndexValue(key, item.MaskRle);
-            const auto range = seen.equal_range(key);
-            if (std::any_of(range.first, range.second, [&](const auto& pair) {
-                    return SameResult(items[pair.second], item);
-                })) continue;
-            if (deferred) hidden.push_back(kept);
-            seen.emplace(key, kept);
         }
-        if (kept != i) items[kept] = std::move(item);
-        ++kept;
+        std::unordered_multimap<size_t, size_t> seen;
+        seen.reserve(items.size());
+        size_t kept = 0;
+        for (size_t i = 0; i < items.size(); ++i) {
+            auto& item = items[i];
+            size_t key = keys.empty() ? ResultKey(item) : keys[i];
+            const Group* group = keys.empty() ? nullptr : &groups.at(key);
+            if (!group || group->Count > 1) {
+                const bool deferred = group && !group->SameIndex && item.MaskRle.is_number_unsigned();
+                if (deferred) {
+                    try { item.MaskRle = MatToMaskInfo(masks.at(item.MaskRle.get<size_t>())); }
+                    catch (...) { item.MaskRle = Json::object(); }
+                }
+                IndexValue(key, item.MaskRle);
+                const auto range = seen.equal_range(key);
+                if (std::any_of(range.first, range.second, [&](const auto& pair) {
+                        return SameResult(items[pair.second], item);
+                    })) continue;
+                seen.emplace(key, kept);
+            }
+            if (kept != i) items[kept] = std::move(item);
+            ++kept;
+        }
+        items.resize(kept);
     }
-    items.resize(kept);
-    for (size_t i : hidden) items[i].MaskRle = Json::object();
+    if (stripMask) {
+        for (auto& item : items) item.MaskRle = Json::object();
+    }
 }
 
 static std::vector<FlowFrontendByNodePayload> CollectFrontendPayloads(ExecutionContext& ctx) {
@@ -391,7 +392,9 @@ static std::vector<FlowFrontendByNodePayload> CollectFrontendPayloads(ExecutionC
     try {
         using Payloads = std::vector<FlowFrontendByNodePayload>;
         auto shared = ctx.Get<std::shared_ptr<Payloads>>("flow_output_payloads");
-        auto typed = shared ? std::move(*shared) : ctx.Get<Payloads>("frontend_payloads_by_node");
+        auto legacy = ctx.Get<Payloads>("frontend_payloads_by_node");
+        Payloads typed = shared ? std::move(*shared) : Payloads();
+        for (auto& item : legacy) typed.push_back(std::move(item));
         if (!typed.empty()) {
             std::sort(typed.begin(), typed.end(), [](const FlowFrontendByNodePayload& a, const FlowFrontendByNodePayload& b) {
                 if (a.NodeOrder != b.NodeOrder) return a.NodeOrder < b.NodeOrder;
@@ -506,8 +509,12 @@ static FlowBatchResult AggregateFrontendResults(ExecutionContext& ctx, int image
 
     const auto policy = ctx.Get<std::shared_ptr<FlowMaskPolicy>>("flow_mask_policy");
     const std::vector<cv::Mat> empty;
-    for (auto& items : batch.PerImageResults) Deduplicate(items, policy ? policy->Deferred : empty);
-    if (policy) policy->Deferred.clear();
+    const bool stripMask = policy && !policy->EmitMask;
+    for (auto& items : batch.PerImageResults) Deduplicate(items, policy ? policy->Deferred : empty, stripMask);
+    if (policy) {
+        policy->Deferred.clear();
+        policy->DeferredBytes = 0;
+    }
     return batch;
 }
 
@@ -973,15 +980,15 @@ Json FlowGraphModel::InferInternal(const std::vector<cv::Mat>& images, const Jso
         sessionGuard.Session = GraphExecutor::CreateSession(*plan);
     }
 
+    const auto runStart = std::chrono::steady_clock::now();
     ctx.Set("flow_output_payloads", std::make_shared<std::vector<FlowFrontendByNodePayload>>());
     ctx.Set("flow_mask_policy", std::make_shared<FlowMaskPolicy>(*plan, paramsJson));
-    const auto runStart = std::chrono::steady_clock::now();
     (void)GraphExecutor::RunCompiled(*plan, *sessionGuard.Session, &ctx);
-    const auto runEnd = std::chrono::steady_clock::now();
 
     const FlowBatchResult batch = AggregateFrontendResults(ctx, static_cast<int>(images.size()));
     Json root = batch.ToFlowRootJson();
     ApplyFinalThresholdFilter(root, paramsJson);
+    const auto runEnd = std::chrono::steady_clock::now();
 
     const std::vector<GraphExecutor::UnregisteredNodeInfo>& unregistered = sessionGuard.Session->LastUnregisteredNodes;
     if (!unregistered.empty()) {

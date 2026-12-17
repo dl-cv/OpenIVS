@@ -328,7 +328,7 @@ static Json ModelInferParams(const Json& properties) {
 }
 
 static Json ConvertSampleResultToLocalSamples(
-    dlcv_infer::SampleResult& sr, bool includeMask, std::vector<cv::Mat>* deferred) {
+    dlcv_infer::SampleResult& sr, bool includeMask, FlowMaskPolicy* deferred) {
     Json list = Json::array();
     list.get_ref<Json::array_t&>().reserve(sr.results.size());
     std::unordered_map<std::string, std::string> categoryNameCache;
@@ -348,20 +348,23 @@ static Json ConvertSampleResultToLocalSamples(
         o["bbox"] = obj.bbox;
         o["with_bbox"] = obj.withBbox;
         const bool withMask = includeMask && obj.withMask;
-        o["with_mask"] = withMask && !deferred;
         o["with_angle"] = obj.withAngle;
         o["angle"] = obj.withAngle ? obj.angle : -100.0;
         if (obj.extraInfo.is_object() && !obj.extraInfo.empty()) {
             o["extra_info"] = obj.extraInfo;
         }
 
+        size_t deferredIndex = 0;
         if (withMask && !obj.mask.empty()) {
-            if (deferred) {
-                o["_flow_mask_index"] = deferred->size();
-                deferred->push_back(std::move(obj.mask));
+            if (deferred && deferred->TryDefer(obj.mask, deferredIndex)) {
+                o["_flow_mask_index"] = deferredIndex;
+                o["with_mask"] = false;
             } else {
+                o["with_mask"] = withMask;
                 try { o["mask_rle"] = MatToMaskInfo(obj.mask); } catch (...) {}
             }
+        } else {
+            o["with_mask"] = withMask && !deferred;
         }
         obj.mask.release();
         list.push_back(std::move(o));
@@ -513,7 +516,7 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
         if (it != policy->Models.end()) need = it->second;
     }
     const bool includeMask = _includeMask && need != FlowMaskPolicy::Skip;
-    auto* deferred = need == FlowMaskPolicy::DedupOnly ? &policy->Deferred : nullptr;
+    FlowMaskPolicy* deferred = need == FlowMaskPolicy::DedupOnly ? policy.get() : nullptr;
 
     const int effectiveBatch = ResolveEffectiveBatchLimit();
     if (_cachedInferParamsBatch != effectiveBatch) {

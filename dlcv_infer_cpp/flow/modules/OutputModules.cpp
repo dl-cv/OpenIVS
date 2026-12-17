@@ -1,5 +1,6 @@
 ﻿#include "flow/BaseModule.h"
 #include "flow/FlowPayloadTypes.h"
+#include "flow/GraphExecutor.h"
 #include "flow/ModuleRegistry.h"
 #include "flow/utils/FlowPlatformUtils.h"
 #include "flow/utils/MaskRleUtils.h"
@@ -401,7 +402,8 @@ static void AppendOutResultItemTyped(
     const Json& d,
     const std::vector<double>& T_c2o,
     bool isAxisAlignedTransform,
-    bool includePolygon,
+    bool includeMask,
+    bool keepMaskForDedup,
     const Json* polygonEntry,
     std::vector<FlowResultItem>& outResults, Json* owned = nullptr) {
     if (!d.is_object()) return;
@@ -453,16 +455,16 @@ static void AppendOutResultItemTyped(
         }
     }
 
-    if (d.contains("mask_rle") && d.at("mask_rle").is_object()) {
+    if (keepMaskForDedup && d.contains("mask_rle") && d.at("mask_rle").is_object()) {
         if (owned) item.MaskRle = std::move(owned->at("mask_rle"));
         else item.MaskRle = d.at("mask_rle");
-    } else if (d.contains("_flow_mask_index") && d.at("_flow_mask_index").is_number_unsigned()) {
+    } else if (keepMaskForDedup && d.contains("_flow_mask_index") && d.at("_flow_mask_index").is_number_unsigned()) {
         // 仅用于汇总时的精确比较，ToJson 只输出对象形式的 mask_rle。
         item.MaskRle = d.at("_flow_mask_index");
-    } else if (d.contains("mask_array") && !d.at("mask_array").is_null()) {
+    } else if (keepMaskForDedup && d.contains("mask_array") && !d.at("mask_array").is_null()) {
         Json maskInfo = MaskArrayToMaskInfo(d.at("mask_array"));
         if (maskInfo.is_object() && !maskInfo.empty()) item.MaskRle = std::move(maskInfo);
-    } else if (includePolygon && polygonOnly) {
+    } else if (includeMask && polygonOnly) {
         const auto polygon = ReadResultPolygon(d);
         if (!polygon.empty()) item.Poly.push_back(MapResultPolygon(polygon, geometryTransform));
     }
@@ -478,7 +480,8 @@ static void AppendOutResultItemTyped(
     outResults.push_back(std::move(item));
 }
 
-static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& wrap, const Json& entry, bool includePolygon, Json* owned) {
+static std::vector<FlowResultItem> BuildOutResultItemsTyped(
+    const ModuleImage& wrap, const Json& entry, bool includeMask, bool keepMaskForDedup, Json* owned) {
     const auto& dets = entry.at("sample_results");
     std::vector<FlowResultItem> outResults;
     if (!dets.is_array() || dets.empty()) return outResults;
@@ -487,14 +490,14 @@ static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& w
     const bool isAxisAlignedTransform = IsAxisAlignedTransform(T_c2o);
     outResults.reserve(dets.size());
     for (size_t i = 0; i < dets.size(); ++i) {
-        AppendOutResultItemTyped(dets.at(i), T_c2o, isAxisAlignedTransform, includePolygon, &entry,
+        AppendOutResultItemTyped(dets.at(i), T_c2o, isAxisAlignedTransform, includeMask, keepMaskForDedup, &entry,
             outResults, owned ? &owned->at(i) : nullptr);
     }
     return outResults;
 }
 
 static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& wrap, const std::vector<const Json*>& dets,
-    bool includePolygon, const std::unordered_map<const Json*, const Json*>& polygonEntries) {
+    bool includeMask, bool keepMaskForDedup, const std::unordered_map<const Json*, const Json*>& polygonEntries) {
     std::vector<FlowResultItem> outResults;
     if (dets.empty()) return outResults;
 
@@ -504,7 +507,7 @@ static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& w
     for (const Json* d : dets) {
         if (d == nullptr) continue;
         const auto entry = polygonEntries.find(d);
-        AppendOutResultItemTyped(*d, T_c2o, isAxisAlignedTransform, includePolygon,
+        AppendOutResultItemTyped(*d, T_c2o, isAxisAlignedTransform, includeMask, keepMaskForDedup,
             entry == polygonEntries.end() ? nullptr : entry->second, outResults);
     }
     return outResults;
@@ -581,7 +584,9 @@ private:
         FlowFrontendPayload payload;
         payload.ByImage.reserve(images.size());
         const Json inferParams = Context ? Context->Get<Json>("infer_params", Json::object()) : Json::object();
-        const bool includePolygon = !inferParams.contains("with_mask") || inferParams.at("with_mask") != false;
+        const bool includeMask = FlowMaskPolicy::ShouldEmitMask(inferParams);
+        const bool keepMaskForDedup = includeMask ||
+            (Context && Context->Get<std::shared_ptr<FlowMaskPolicy>>("flow_mask_policy") != nullptr);
 
         const bool consumed = HasCurrentNodeOutputConsumer(Context);
         if (CanUseAlignedFastPath(images, results)) {
@@ -594,7 +599,7 @@ private:
                     if (entry.is_object()) {
                         ApplyInspectionStatus(ReadInspectionStatus(entry), byImageEntry);
                         if (entry.contains("sample_results") && entry.at("sample_results").is_array()) {
-                            byImageEntry.Results = BuildOutResultItemsTyped(wrap, entry, includePolygon,
+                            byImageEntry.Results = BuildOutResultItemsTyped(wrap, entry, includeMask, keepMaskForDedup,
                                 ownedResults && !consumed ? &ownedResults->at(i).at("sample_results") : nullptr);
                         }
                     }
@@ -651,7 +656,7 @@ private:
                 FlowByImageEntry byImageEntry;
                 InitializeByImageEntry(wrap, byImageEntry);
                 if (!detsByImage[i].empty()) {
-                    byImageEntry.Results = BuildOutResultItemsTyped(wrap, detsByImage[i], includePolygon, polygonEntries);
+                    byImageEntry.Results = BuildOutResultItemsTyped(wrap, detsByImage[i], includeMask, keepMaskForDedup, polygonEntries);
                 }
                 if (hasStatusByImage[i]) {
                     ApplyInspectionStatus(statusByImage[i], byImageEntry);

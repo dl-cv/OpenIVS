@@ -127,12 +127,23 @@ inline bool TryReadIntLike(const Json& token, int& outVal) {
 }
 
 inline bool TryReadLongLike(const Json& token, long long& outVal) {
-    if (token.is_number_integer() || token.is_number_unsigned()) {
+    if (token.is_number_unsigned()) {
+        const unsigned long long u = token.get<unsigned long long>();
+        outVal = static_cast<long long>((std::min)(u, static_cast<unsigned long long>((std::numeric_limits<long long>::max)())));
+        return true;
+    }
+    if (token.is_number_integer()) {
         outVal = token.get<long long>();
         return true;
     }
     if (token.is_number_float()) {
-        outVal = static_cast<long long>(token.get<double>());
+        const double v = token.get<double>();
+        if (!std::isfinite(v)) return false;
+        constexpr double maxLl = 9223372036854774784.0;
+        constexpr double minLl = -9223372036854775808.0;
+        if (v >= maxLl) outVal = (std::numeric_limits<long long>::max)();
+        else if (v <= minLl) outVal = (std::numeric_limits<long long>::min)();
+        else outVal = static_cast<long long>(v);
         return true;
     }
     if (token.is_string()) {
@@ -158,10 +169,12 @@ inline bool TryReadMaskInfoHeader(const Json& maskInfo, int& width, int& height,
     const auto itRuns = maskInfo.find("runs");
     if (itW == maskInfo.end() || itH == maskInfo.end() || itRuns == maskInfo.end()) return false;
     if (!itRuns->is_array()) return false;
-    if ((itW->is_number() && itW->get<double>() > INT_MAX) ||
-        (itH->is_number() && itH->get<double>() > INT_MAX)) return false;
-    if (!TryReadIntLike(*itW, width) || !TryReadIntLike(*itH, height)) return false;
-    if (width <= 0 || height <= 0 || width > INT_MAX / height) return false;
+    long long w = 0;
+    long long h = 0;
+    if (!TryReadLongLike(*itW, w) || !TryReadLongLike(*itH, h)) return false;
+    if (w <= 0 || h <= 0 || w > INT_MAX || h > INT_MAX || w > INT_MAX / h) return false;
+    width = static_cast<int>(w);
+    height = static_cast<int>(h);
     runsArr = &itRuns->get_ref<const Json::array_t&>();
     return true;
 }
@@ -365,11 +378,19 @@ inline double CalculateMaskArea(const Json& maskInfo) {
     const Json::array_t* runs = nullptr;
     if (!TryReadMaskInfoHeader(maskInfo, width, height, runs)) return 0.0;
 
+    const int total = width * height;
+    int idx = 0;
+    int value = 0;
     long long area = 0;
-    for (size_t i = 1; i < runs->size(); i += 2) {
-        long long one = 0;
-        if (!TryReadLongLike((*runs)[i], one)) continue;
-        if (one > 0) area += one;
+    for (size_t i = 0; i < runs->size() && idx < total; ++i) {
+        int count = 0;
+        if (!TryReadIntLike((*runs)[i], count)) count = 0;
+        if (count > 0) {
+            const int writeCount = (std::min)(count, total - idx);
+            if (value == 1) area += writeCount;
+            idx += writeCount;
+        }
+        value ^= 1;
     }
     return static_cast<double>(area);
 }
