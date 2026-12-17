@@ -7169,12 +7169,12 @@ static int RunFixedStretchSelfTest() {
     auto rot = box; rot.withAngle = true; rot.angle = float(CV_PI / 4);
     SampleResult iso({rot}), fit({rot});
     check(rotSpec.AllowRotated && !spec.AllowRotated && fallback(rot), "rot gate");
-    check(rotSpec.TryRestoreSample(iso, {8,8}) && iso.results[0].bbox == std::vector<double>{2,2,4,2,rot.angle} && rotSpec.TryRestoreSample(fit, wide) && fit.results[0].area == 4, "rot");
-    auto& b = fit.results[0].bbox;
-    check(b[2] >= b[3] && b[4] >= -CV_PI/2 && b[4] < CV_PI/2 && std::abs(b[2]*b[3] - 5.2) < 1e-5, "le90");
+    check(rotSpec.TryRestoreSample(iso, {8,8}) && iso.results[0].bbox == std::vector<double>{2,2,4,2} && iso.results[0].angle == rot.angle && rotSpec.TryRestoreSample(fit, wide) && fit.results[0].area == 4, "rot");
+    auto& b = fit.results[0].bbox; double aFit = fit.results[0].angle;
+    check(b.size() == 4 && b[2] >= b[3] && aFit >= -CV_PI/2 && aFit < CV_PI/2 && std::abs(b[2]*b[3] - 5.2) < 1e-5, "le90");
     for (int u : {-1,1}) for (double v : {-.5,.5}) {
         double x = 2 + std::sqrt(2.) * (u-v) - b[0], y = 1 + (u+v) / std::sqrt(2.) - b[1];
-        check(std::abs(x*std::cos(b[4]) + y*std::sin(b[4])) <= b[2]/2 + 1e-5 && std::abs(y*std::cos(b[4]) - x*std::sin(b[4])) <= b[3]/2 + 1e-5, "corner");
+        check(std::abs(x*std::cos(aFit) + y*std::sin(aFit)) <= b[2]/2 + 1e-5 && std::abs(y*std::cos(aFit) - x*std::sin(aFit)) <= b[3]/2 + 1e-5, "corner");
     }
     cv::Mat a = (cv::Mat_<uchar>(1,2) << 0,100), t = cv::Mat::zeros(4,4,CV_8U), tail = cv::Mat::zeros(2,2,CV_8U), valid = cv::Mat::zeros(2,8,CV_8U);
     std::vector<cv::Mat> same{a,a}, one{a};
@@ -7225,7 +7225,7 @@ static int RunFixedStretchSelfTest() {
           fallback(ObjectResult(0, "", 1, 2, {0,0,2,1}, true, cv::Mat(1,2,CV_8U,cv::Scalar(255)), true)) &&
           fallback(ObjectResult(0, "", 1, 16, {0,0,4,4}, true, cv::Mat(4,4,CV_8U,cv::Scalar(255)), true)) &&
           fallback(badNan) && fallback(badAng) && !spec.TryRestoreSample(sPoly, wide) && !real.TryRestoreSample(rBlk, wide) && !rotSpec.TryRestoreSample(sRot5, wide) && rotSpec.TryRestoreSample(sDeg, wide) && sDeg.results[0].bbox[2] == 0 && sDeg.results[0].bbox[3] == 0, "guards");
-    for (cv::Size sz : {wide, cv::Size(8,8)}) for (const auto& obj : {n90, m90}) { SampleResult sr({obj}); check(rotSpec.TryRestoreSample(sr, sz) && sr.results[0].angle >= -CV_PI/2 && sr.results[0].angle < CV_PI/2 && sr.results[0].bbox[4] == sr.results[0].angle, "f32 pi/2"); }
+    for (cv::Size sz : {wide, cv::Size(8,8)}) for (const auto& obj : {n90, m90}) { SampleResult sr({obj}); check(rotSpec.TryRestoreSample(sr, sz) && sr.results[0].bbox.size() == 4 && sr.results[0].angle >= -CV_PI/2 && sr.results[0].angle < CV_PI/2, "f32 pi/2"); }
     std::cout << "fixed-stretch passed" << std::endl;
     return 0;
 }

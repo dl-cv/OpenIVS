@@ -207,7 +207,7 @@ namespace DlcvModules
 					float af = (float)angle;
 					if ((double)af >= Math.PI / 2 || (double)af < -Math.PI / 2) af = -1.57079625f;
 					o.Angle = af;
-					o.Bbox = new List<double> { x * sx, y * sy, nw, nh, af };
+					o.Bbox = new List<double> { x * sx, y * sy, nw, nh };
 				}
 				else
 				{

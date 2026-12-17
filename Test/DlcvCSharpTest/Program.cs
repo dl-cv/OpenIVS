@@ -132,13 +132,13 @@ namespace DlcvCSharpTest
             var rot = box; rot.WithAngle = true; rot.Angle = (float)(Math.PI / 4);
             var iso = Sample(rot); var fit = Sample(rot);
             Check(rotSpec.AllowRotated && !spec.AllowRotated && !spec.TryRestoreSample(Sample(rot), wide), "rot gate");
-            Check(rotSpec.TryRestoreSample(iso, new Size(8, 8)) && iso.Results[0].Bbox.SequenceEqual(new double[] { 2, 2, 4, 2, rot.Angle }) && rotSpec.TryRestoreSample(fit, wide) && fit.Results[0].Area == 4, "rot");
-            var b = fit.Results[0].Bbox;
-            Check(b[2] >= b[3] && b[4] >= -Math.PI / 2 && b[4] < Math.PI / 2 && Math.Abs(b[2] * b[3] - 5.2) < 1e-5, "le90");
+            Check(rotSpec.TryRestoreSample(iso, new Size(8, 8)) && iso.Results[0].Bbox.SequenceEqual(new double[] { 2, 2, 4, 2 }) && iso.Results[0].Angle == rot.Angle && rotSpec.TryRestoreSample(fit, wide) && fit.Results[0].Area == 4, "rot");
+            var b = fit.Results[0].Bbox; double aFit = fit.Results[0].Angle;
+            Check(b.Count == 4 && b[2] >= b[3] && aFit >= -Math.PI / 2 && aFit < Math.PI / 2 && Math.Abs(b[2] * b[3] - 5.2) < 1e-5, "le90");
             foreach (int u in new[] { -1, 1 }) foreach (double v in new[] { -.5, .5 })
             {
                 double x = 2 + Math.Sqrt(2) * (u - v) - b[0], y = 1 + (u + v) / Math.Sqrt(2) - b[1];
-                Check(Math.Abs(x * Math.Cos(b[4]) + y * Math.Sin(b[4])) <= b[2] / 2 + 1e-5 && Math.Abs(y * Math.Cos(b[4]) - x * Math.Sin(b[4])) <= b[3] / 2 + 1e-5, "corner");
+                Check(Math.Abs(x * Math.Cos(aFit) + y * Math.Sin(aFit)) <= b[2] / 2 + 1e-5 && Math.Abs(y * Math.Cos(aFit) - x * Math.Sin(aFit)) <= b[3] / 2 + 1e-5, "corner");
             }
             using (var a = new Mat(1, 2, MatType.CV_8UC1, Scalar.All(0))) using (var t = new Mat(4, 4, MatType.CV_8UC1, Scalar.All(0)))
             using (var valid = new Mat(2, 8, MatType.CV_8UC1, Scalar.All(0))) using (var tail = new Mat(2, 2, MatType.CV_8UC1, Scalar.All(0)))
@@ -195,7 +195,7 @@ namespace DlcvCSharpTest
             var n90 = box; n90.WithAngle = true; n90.Angle = (float)(Math.PI / 2); var m90 = n90; m90.Angle = (float)(-Math.PI / 2);
             Check(!real.TryRestoreSample(Sample(n90), wide) && !rotSpec.TryRestoreSample(Sample(badRot5), wide) && !spec.TryRestoreSample(Sample(badNan), wide) && !spec.TryRestoreSample(Sample(badAng), wide) && rotSpec.TryRestoreSample(degS, wide) && degS.Results[0].Bbox[2] == 0 && degS.Results[0].Bbox[3] == 0, "guards");
             foreach (var sz in new[] { wide, new Size(8, 8) }) foreach (var obj in new[] { n90, m90 })
-            { var sr = Sample(obj); Check(rotSpec.TryRestoreSample(sr, sz) && sr.Results[0].Angle >= -Math.PI / 2 && sr.Results[0].Angle < Math.PI / 2 && sr.Results[0].Bbox[4] == sr.Results[0].Angle, "f32 pi/2"); }
+            { var sr = Sample(obj); Check(rotSpec.TryRestoreSample(sr, sz) && sr.Results[0].Bbox.Count == 4 && sr.Results[0].Angle >= -Math.PI / 2 && sr.Results[0].Angle < Math.PI / 2, "f32 pi/2"); }
             foreach (string raw in new[] { "{'results':[{'bbox':[1,1,2,1],'with_angle':false,'angle':0.5}]}", "{'results':[{'bbox':[1,1,2,1],'with_bbox':false}]}", "{'polygon':[[0,0]],'results':[{'bbox':[1,1,2,1]}]}", "{'results':[{'bbox':[],'with_mask':true}]}", "{'extra_info':{'poly':[]},'results':[]}" })
                 Check(FixedStretchResizeSpec.IsUnsafeRawSample(JObject.Parse(raw)), raw);
             Check(!FixedStretchResizeSpec.IsUnsafeRawSample(JObject.Parse("{'results':[{'bbox':[1,1,2,1],'with_angle':false,'angle':-100}]}")), "raw ok");

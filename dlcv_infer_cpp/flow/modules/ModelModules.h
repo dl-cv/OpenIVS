@@ -183,7 +183,7 @@ struct FixedStretchResizeSpec {
                 float af = static_cast<float>(angle);
                 if (double(af) >= CV_PI / 2 || double(af) < -CV_PI / 2) af = -1.57079625f;
                 o.angle = af;
-                b = {x * sx, y * sy, nw, nh, double(af)};
+                b = {x * sx, y * sy, nw, nh};
             } else {
                 double x1 = snap(std::max(0., std::min(double(original.width), x * sx)));
                 double y1 = snap(std::max(0., std::min(double(original.height), y * sy)));
