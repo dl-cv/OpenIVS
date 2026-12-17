@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <iomanip>
 #include <limits>
+#include <map>
+#include <tuple>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -51,11 +53,26 @@ private:
         double Score = 0.0;
     };
 
+    static bool GetCells(const std::array<double, 4>& box, std::vector<uint64_t>& cells) {
+        cells.clear();
+        int p[4];
+        for (int i = 0; i < 4; ++i) {
+            if (!(std::abs(box[i]) < 1e10)) return false;
+            p[i] = static_cast<int>(std::floor(box[i] / 256));
+        }
+        if (p[2] < p[0] || p[3] < p[1] || int64_t(p[2] - p[0] + 1) * (p[3] - p[1] + 1) > 256) return false;
+        for (int y = p[1]; y <= p[3]; ++y)
+            for (int x = p[0]; x <= p[2]; ++x)
+                cells.push_back((uint64_t(uint32_t(y)) << 32) | uint32_t(x));
+        return true;
+    }
+
 public:
 
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
         const std::vector<ModuleImage>& images = imageList;
-        const Json results = resultList.is_array() ? resultList : Json::array();
+        const Json empty = Json::array();
+        const Json& results = resultList.is_array() ? resultList : empty;
 
         std::string metric = NormalizeMetric(ReadString("metric", "iou"));
         const double threshold = Clamp01(ReadDouble("iou_threshold", 0.2));
@@ -139,10 +156,25 @@ public:
                 return a.DetIndex < b.DetIndex;
             });
 
-            std::vector<Candidate> keptItems;
+            std::vector<const Candidate*> keptItems;
+            std::unordered_map<uint64_t, std::vector<size_t>> grid;
+            std::vector<uint64_t> cells;
+            std::vector<size_t> large, nearby;
             for (const auto& item : items) {
                 bool shouldDrop = false;
-                for (const auto& kept : keptItems) {
+                const bool indexed = GetCells(item.Aabb, cells);
+                if (indexed) {
+                    nearby = large;
+                    for (auto cell : cells) {
+                        auto it = grid.find(cell);
+                        if (it != grid.end()) nearby.insert(nearby.end(), it->second.begin(), it->second.end());
+                    }
+                    std::sort(nearby.begin(), nearby.end());
+                    nearby.erase(std::unique(nearby.begin(), nearby.end()), nearby.end());
+                }
+                const size_t count = indexed ? nearby.size() : keptItems.size();
+                for (size_t i = 0; i < count; ++i) {
+                    const auto& kept = *keptItems[indexed ? nearby[i] : i];
                     if (IsCandidateOverlapExceeded(item, kept, threshold, metric)) {
                         shouldDrop = true;
                         break;
@@ -161,7 +193,10 @@ public:
                     continue;
                 }
 
-                keptItems.push_back(item);
+                if (indexed) {
+                    for (auto cell : cells) grid[cell].push_back(keptItems.size());
+                } else large.push_back(keptItems.size());
+                keptItems.push_back(&item);
             }
         }
 
@@ -188,6 +223,11 @@ public:
             }
 
             const std::vector<bool>& flags = it->second;
+            if (std::find(flags.begin(), flags.end(), false) == flags.end()) {
+                keptCount += static_cast<int>(dets.size());
+                outResults.push_back(token);
+                continue;
+            }
             Json newDets = Json::array();
             for (int detIdx = 0; detIdx < static_cast<int>(dets.size()); detIdx++) {
                 if (detIdx < static_cast<int>(flags.size()) && flags[static_cast<size_t>(detIdx)]) {
@@ -196,26 +236,30 @@ public:
             }
             keptCount += static_cast<int>(newDets.size());
 
-            if (newDets.size() == dets.size()) {
-                outResults.push_back(token);
-                continue;
-            }
-
-            Json newEntry = token;
-            newEntry["sample_results"] = newDets;
-            outResults.push_back(newEntry);
+            Json newEntry = Json::object();
+            for (auto p = token.begin(); p != token.end(); ++p)
+                if (p.key() != "sample_results") newEntry[p.key()] = p.value();
+            newEntry["sample_results"] = std::move(newDets);
+            outResults.push_back(std::move(newEntry));
         }
 
         this->ScalarOutputsByName["kept_count"] = keptCount;
         this->ScalarOutputsByName["removed_count"] = removedCount;
-        return ModuleIO(images, outResults, Json::array());
+        return ModuleIO(images, std::move(outResults), Json::array());
     }
 
 private:
     static std::unordered_map<int, std::string> BuildImageGroupsByIndex(const std::vector<ModuleImage>& images) {
         std::unordered_map<int, std::string> groups;
+        std::map<std::tuple<uintptr_t, int, int, size_t, int>, std::string> cache;
         for (int i = 0; i < static_cast<int>(images.size()); ++i) {
-            const std::string fingerprint = ImageFingerprint(images[static_cast<size_t>(i)]);
+            const auto& image = images[i];
+            const auto& mat = image.OriginalImage.empty() ? image.ImageObject : image.OriginalImage;
+            if (mat.empty()) continue;
+            auto key = std::make_tuple(reinterpret_cast<uintptr_t>(mat.data), mat.cols, mat.rows, mat.step[0], mat.type());
+            auto inserted = cache.try_emplace(key);
+            if (inserted.second) inserted.first->second = ImageFingerprint(image);
+            const auto& fingerprint = inserted.first->second;
             if (!fingerprint.empty()) {
                 groups[i] = fingerprint;
             }

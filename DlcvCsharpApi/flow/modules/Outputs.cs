@@ -310,7 +310,7 @@ namespace DlcvModules
             return true;
         }
 
-        private static List<Dictionary<string, object>> BuildByImageAligned(List<ModuleImage> images, JArray results, bool emitPoly, bool includeMask)
+        private List<Dictionary<string, object>> BuildByImageAligned(List<ModuleImage> images, JArray results, bool emitPoly, bool includeMask)
         {
             var byImage = new List<Dictionary<string, object>>(images != null ? images.Count : 0);
             if (images == null || results == null) return byImage;
@@ -470,7 +470,7 @@ namespace DlcvModules
             return item;
         }
 
-        private static List<Dictionary<string, object>> BuildOutResults(ModuleImage wrap, JArray dets, bool emitPoly, bool includeMask)
+        private List<Dictionary<string, object>> BuildOutResults(ModuleImage wrap, JArray dets, bool emitPoly, bool includeMask)
         {
             var outResults = new List<Dictionary<string, object>>(dets != null ? dets.Count : 0);
             if (wrap == null || dets == null || dets.Count == 0) return outResults;
@@ -487,7 +487,7 @@ namespace DlcvModules
             return outResults;
         }
 
-        private static List<Dictionary<string, object>> BuildOutResults(ModuleImage wrap, List<JObject> dets, bool emitPoly, bool includeMask)
+        private List<Dictionary<string, object>> BuildOutResults(ModuleImage wrap, List<JObject> dets, bool emitPoly, bool includeMask)
         {
             var outResults = new List<Dictionary<string, object>>(dets != null ? dets.Count : 0);
             if (wrap == null || dets == null || dets.Count == 0) return outResults;
@@ -503,7 +503,7 @@ namespace DlcvModules
             return outResults;
         }
 
-        private static void AppendOutResult(
+        private void AppendOutResult(
             JObject detObj,
             double[] tC2O,
             bool isAxisAlignedTransform,
@@ -511,6 +511,7 @@ namespace DlcvModules
             bool includeMask,
             List<Dictionary<string, object>> outResults)
         {
+            Context?.Masks?.Materialize(detObj, includeMask);
             var item = new Dictionary<string, object>(9)
             {
                 ["category_id"] = detObj["category_id"]?.Value<int>() ?? 0,

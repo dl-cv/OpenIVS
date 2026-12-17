@@ -49,6 +49,20 @@ namespace DlcvModules
             ModuleRegistry.Register("features/bbox_iou_dedup", typeof(BBoxIoUDedup));
         }
 
+        // 超大或异常框回退到全量比较，避免网格枚举溢出。
+        private static bool GetCells(double[] box, List<long> cells)
+        {
+            cells.Clear();
+            for (int i = 0; i < 4; i++)
+                if (!(Math.Abs(box[i]) < 1e10)) return false;
+            int left = (int)Math.Floor(box[0] / 256), top = (int)Math.Floor(box[1] / 256);
+            int right = (int)Math.Floor(box[2] / 256), bottom = (int)Math.Floor(box[3] / 256);
+            if (right < left || bottom < top || (long)(right - left + 1) * (bottom - top + 1) > 256) return false;
+            for (int y = top; y <= bottom; y++)
+                for (int x = left; x <= right; x++) cells.Add(((long)y << 32) | (uint)x);
+            return true;
+        }
+
         public BBoxIoUDedup(int nodeId, string title = null, Dictionary<string, object> properties = null, ExecutionContext context = null)
             : base(nodeId, title, properties, context)
         {
@@ -176,12 +190,26 @@ namespace DlcvModules
                 });
 
                 var keptItems = new List<Candidate>();
+                var grid = new Dictionary<long, List<int>>();
+                var large = new List<int>();
+                var cells = new List<long>();
+                var nearby = new List<int>();
                 foreach (var item in items)
                 {
                     bool shouldDrop = false;
-                    for (int i = 0; i < keptItems.Count; i++)
+                    bool indexed = GetCells(item.Aabb, cells);
+                    nearby.Clear();
+                    if (indexed)
                     {
-                        if (IsCandidateOverlapExceeded(item, keptItems[i], threshold, metric))
+                        nearby.AddRange(large);
+                        foreach (long cell in cells)
+                            if (grid.TryGetValue(cell, out var indices)) nearby.AddRange(indices);
+                        nearby.Sort();
+                    }
+                    for (int i = 0; i < (indexed ? nearby.Count : keptItems.Count); i++)
+                    {
+                        if (indexed && i > 0 && nearby[i] == nearby[i - 1]) continue;
+                        if (IsCandidateOverlapExceeded(item, keptItems[indexed ? nearby[i] : i], threshold, metric))
                         {
                             shouldDrop = true;
                             break;
@@ -200,54 +228,44 @@ namespace DlcvModules
                         continue;
                     }
 
+                    if (!indexed) large.Add(keptItems.Count);
+                    else foreach (long cell in cells)
+                    {
+                        if (!grid.TryGetValue(cell, out var bucket)) grid[cell] = bucket = new List<int>();
+                        bucket.Add(keptItems.Count);
+                    }
                     keptItems.Add(item);
                 }
             }
 
             int keptCount = 0;
-            var outResults = new JArray();
-            for (int entryIdx = 0; entryIdx < results.Count; entryIdx++)
+            var outResults = Context.OwnsResults ? results : new JArray();
+            for (int i = 0; i < results.Count; i++)
             {
-                var entry = results[entryIdx] as JObject;
-                if (entry == null || !string.Equals(entry.Value<string>("type"), "local", StringComparison.OrdinalIgnoreCase))
+                if (!keepFlags.TryGetValue(i, out var flags) || !flags.Contains(false))
                 {
-                    outResults.Add(results[entryIdx]);
+                    keptCount += flags?.Count ?? 0;
+                    if (!Context.OwnsResults) outResults.Add(results[i]);
                     continue;
                 }
-
-                var dets = entry["sample_results"] as JArray;
-                if (dets == null)
+                var entry = (JObject)results[i];
+                var dets = (JArray)entry["sample_results"];
+                var kept = new JArray();
+                for (int j = 0; j < flags.Count; j++)
                 {
-                    outResults.Add(entry);
-                    continue;
+                    if (!flags[j]) continue;
+                    var det = dets[j];
+                    if (Context.OwnsResults) dets[j] = null;
+                    kept.Add(det);
                 }
-
-                if (!keepFlags.TryGetValue(entryIdx, out List<bool> flags) || flags == null)
+                keptCount += kept.Count;
+                if (Context.OwnsResults) entry["sample_results"] = kept;
+                else
                 {
-                    keptCount += dets.Count;
-                    outResults.Add(entry);
-                    continue;
+                    var copy = new JObject();
+                    foreach (var p in entry.Properties()) copy[p.Name] = p.Name == "sample_results" ? kept : p.Value;
+                    outResults.Add(copy);
                 }
-
-                var newDets = new JArray();
-                for (int detIdx = 0; detIdx < dets.Count; detIdx++)
-                {
-                    if (detIdx < flags.Count && flags[detIdx])
-                    {
-                        newDets.Add(dets[detIdx]);
-                    }
-                }
-                keptCount += newDets.Count;
-
-                if (newDets.Count == dets.Count)
-                {
-                    outResults.Add(entry);
-                    continue;
-                }
-
-                var newEntry = (JObject)entry.DeepClone();
-                newEntry["sample_results"] = newDets;
-                outResults.Add(newEntry);
             }
 
             ScalarOutputsByName["kept_count"] = keptCount;
@@ -270,10 +288,11 @@ namespace DlcvModules
         {
             var groups = new Dictionary<int, string>();
             if (images == null) return groups;
+            var cache = new Dictionary<IntPtr, string>();
 
             for (int i = 0; i < images.Count; i++)
             {
-                string fingerprint = ImageFingerprint(images[i]);
+                string fingerprint = ImageFingerprint(images[i], cache);
                 if (!string.IsNullOrEmpty(fingerprint))
                 {
                     groups[i] = fingerprint;
@@ -304,7 +323,7 @@ namespace DlcvModules
             return string.Format("{0}|{1}|{2}", idx, originIdx, transformSig);
         }
 
-        private static string ImageFingerprint(ModuleImage image)
+        private static string ImageFingerprint(ModuleImage image, Dictionary<IntPtr, string> cache)
         {
             try
             {
@@ -313,6 +332,7 @@ namespace DlcvModules
                 if (mat == null || mat.Empty()) mat = image.ImageObject;
                 if (mat == null || mat.Empty()) return null;
 
+                if (cache.TryGetValue(mat.CvPtr, out var cached)) return cached;
                 using (var md5 = MD5.Create())
                 {
                     string header = string.Format(
@@ -354,7 +374,7 @@ namespace DlcvModules
                     }
 
                     md5.TransformFinalBlock(new byte[0], 0, 0);
-                    return BitConverter.ToString(md5.Hash).Replace("-", "").ToLowerInvariant();
+                    return cache[mat.CvPtr] = BitConverter.ToString(md5.Hash).Replace("-", "").ToLowerInvariant();
                 }
             }
             catch

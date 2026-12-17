@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using OpenCvSharp;
 
@@ -77,6 +78,37 @@ namespace DlcvModules
 			public Point2f[] Hull;
 		}
 
+		// 重叠区与最小矩形的二值阈值不同，只能共享二值化前的图像。
+		private sealed class OverlapMasks : IDisposable
+		{
+			internal readonly Dictionary<long, AlignedBinMaskInfo> Bins = new Dictionary<long, AlignedBinMaskInfo>();
+			private readonly Dictionary<JObject, Mat> sources = new Dictionary<JObject, Mat>(ReferenceEqualityComparer<JObject>.Instance);
+			internal readonly Dictionary<JObject, Mat> Resized = new Dictionary<JObject, Mat>(ReferenceEqualityComparer<JObject>.Instance);
+			private readonly FlowMaskStore store;
+
+			internal OverlapMasks(FlowMaskStore store) { this.store = store; }
+
+			internal Mat Open(JObject det, bool cache = false)
+			{
+				if (sources.TryGetValue(det, out var saved)) return View(saved);
+				var native = store?.Read(det);
+				if (native != null) return View(native);
+				var decoded = DecodeDetMaskMat(det);
+				if (!cache || decoded == null) return decoded;
+				sources.Add(det, decoded);
+				return View(decoded);
+			}
+
+			private static Mat View(Mat mat) => new Mat(mat, new Rect(0, 0, mat.Cols, mat.Rows));
+
+			public void Dispose()
+			{
+				foreach (var value in Bins.Values) value?.Dispose();
+				foreach (var value in sources.Values) value.Dispose();
+				foreach (var value in Resized.Values) value.Dispose();
+			}
+		}
+
 		private sealed class AlignedBinMaskInfo : IDisposable
 		{
 			public Mat BinMask;
@@ -117,6 +149,7 @@ namespace DlcvModules
 			public JObject Metadata;
 			public JToken CategoryIdToken;
 			public JToken MaskRleToken;
+			public JToken MaskId;
 			public string CategoryName;
 			public bool HasCategoryName;
 			public double Score;
@@ -186,7 +219,8 @@ namespace DlcvModules
 
 			if (!hasSlidingMeta && !minRect)
 			{
-				if (TryProcessNoSlidingMetaInPlace(wrappers, results, out ModuleIO passthroughIo))
+				var editable = Context.OwnsResults ? results : CloneJArray(results);
+				if (TryProcessNoSlidingMetaInPlace(wrappers, editable, out ModuleIO passthroughIo))
 				{
 					return passthroughIo;
 				}
@@ -421,26 +455,37 @@ namespace DlcvModules
 				return d2;
 			}
 
+			void ComputeParallel(int count, Action<int, Mat> compute)
+			{
+				Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, Environment.ProcessorCount) },
+					() => Cv2.GetStructuringElement(MorphShapes.Ellipse, new Size(2, 2)),
+					(i, state, kernel) => { compute(i, kernel); return kernel; },
+					kernel => kernel.Dispose());
+			}
+
 			List<JObject> toGlobalItemsForWindow(int winIdx, ModuleImage wrap)
 			{
 				var items = new List<JObject>();
 				if (wrap == null || !windowDets.TryGetValue(winIdx, out List<JObject> dets)) return items;
 				var t = getT(wrap);
 
+				if (minRect)
+				{
+					var geometries = new MinAreaDetGeometry[dets.Count];
+					var polygons = new Point2f[dets.Count][];
+					for (int i = 0; i < dets.Count; i++) polygons[i] = getDetPoly(winIdx, i, dets[i], wrap);
+					using (var masks = new OverlapMasks(Context.Masks))
+						ComputeParallel(dets.Count, (i, kernel) =>
+							geometries[i] = ExtractGlobalMinAreaGeometry(dets[i], wrap, t, polygons[i], kernel, masks));
+					for (int i = 0; i < dets.Count; i++)
+						if (geometries[i]?.Rbox != null) items.Add(BuildMinAreaRectOutputDet(dets[i], geometries[i].Rbox, null));
+					return items;
+				}
+
 				for (int detIdx = 0; detIdx < dets.Count; detIdx++)
 				{
 					var det = dets[detIdx];
 					if (det == null) continue;
-					if (minRect)
-					{
-						var geomMin = ExtractGlobalMinAreaGeometry(det, wrap, t, null, null);
-						if (geomMin == null)
-						{
-							geomMin = ExtractGlobalMinAreaGeometry(det, wrap, t, getDetPoly(winIdx, detIdx, det, wrap), null);
-						}
-						if (geomMin != null && geomMin.Rbox != null) items.Add(BuildMinAreaRectOutputDet(det, geomMin.Rbox, null));
-						continue;
-					}
 					if (IsRotatedDet(det))
 					{
 						var rbox = RBoxLocalToGlobal(det, wrap, t);
@@ -521,6 +566,7 @@ namespace DlcvModules
 			}
 
 			foreach (var group in groups)
+			using (var iouMaskCache = new OverlapMasks(Context.Masks))
 			{
 				var idxList = group.Value;
 				if (idxList == null || idxList.Count == 0)
@@ -590,45 +636,33 @@ namespace DlcvModules
 					winHasMask[idx] = masksW;
 				}
 
-				var iouMaskCache = new Dictionary<long, AlignedBinMaskInfo>();
 				var iouEdges = new List<Tuple<double, int, int, int, int>>();
-				try
+				foreach (var kv in gridToIdx)
 				{
-					foreach (var kv in gridToIdx)
-					{
-						int gx = kv.Key.Item1;
-						int gy = kv.Key.Item2;
-						int curIdx = kv.Value;
-						var detsA = windowDets[curIdx];
-						if (detsA.Count == 0) continue;
-						var rA = winRects[curIdx];
+					int gx = kv.Key.Item1;
+					int gy = kv.Key.Item2;
+					int curIdx = kv.Value;
+					var detsA = windowDets[curIdx];
+					if (detsA.Count == 0) continue;
+					var rA = winRects[curIdx];
 
-						foreach (var nbKey in new[] { Tuple.Create(gx + 1, gy), Tuple.Create(gx, gy + 1) })
-						{
-							if (!gridToIdx.TryGetValue(nbKey, out int nbIdx)) continue;
-							var detsB = windowDets[nbIdx];
-							if (detsB.Count == 0) continue;
-							var rB = winRects[nbIdx];
-							double rx1 = Math.Max(rA[0], rB[0]);
-							double ry1 = Math.Max(rA[1], rB[1]);
-							double rx2 = Math.Min(rA[2], rB[2]);
-							double ry2 = Math.Min(rA[3], rB[3]);
-							if (!(rx2 > rx1 && ry2 > ry1) || !AreFiniteCoords(rx1, ry1, rx2, ry2)) continue;
-
-							CollectOverlapIouEdges(
-								detsA, winPolys[curIdx], winAabbs[curIdx], winIsRot[curIdx], winHasMask[curIdx], curIdx,
-								detsB, winPolys[nbIdx], winAabbs[nbIdx], winIsRot[nbIdx], winHasMask[nbIdx], nbIdx,
-								rx1, ry1, rx2, ry2, iouTh, mergeByCategory, iouMaskCache, iouEdges);
-						}
-					}
-				}
-				finally
-				{
-					foreach (var kv in iouMaskCache)
+					foreach (var nbKey in new[] { Tuple.Create(gx + 1, gy), Tuple.Create(gx, gy + 1) })
 					{
-						if (kv.Value != null) kv.Value.Dispose();
+						if (!gridToIdx.TryGetValue(nbKey, out int nbIdx)) continue;
+						var detsB = windowDets[nbIdx];
+						if (detsB.Count == 0) continue;
+						var rB = winRects[nbIdx];
+						double rx1 = Math.Max(rA[0], rB[0]);
+						double ry1 = Math.Max(rA[1], rB[1]);
+						double rx2 = Math.Min(rA[2], rB[2]);
+						double ry2 = Math.Min(rA[3], rB[3]);
+						if (!(rx2 > rx1 && ry2 > ry1) || !AreFiniteCoords(rx1, ry1, rx2, ry2)) continue;
+
+						CollectOverlapIouEdges(
+							detsA, winPolys[curIdx], winAabbs[curIdx], winIsRot[curIdx], winHasMask[curIdx], curIdx,
+							detsB, winPolys[nbIdx], winAabbs[nbIdx], winIsRot[nbIdx], winHasMask[nbIdx], nbIdx,
+							rx1, ry1, rx2, ry2, iouTh, mergeByCategory, iouMaskCache, iouEdges);
 					}
-					iouMaskCache.Clear();
 				}
 
 				iouEdges.Sort((a, b) =>
@@ -676,7 +710,23 @@ namespace DlcvModules
 					}
 				}
 
-				void AppendMinAreaGroup(List<Tuple<int, int>> members, Mat kernel)
+				var geometries = new Dictionary<int, MinAreaDetGeometry[]>();
+				if (minRect)
+				{
+					foreach (int idx in idxList) geometries[idx] = new MinAreaDetGeometry[windowDets[idx].Count];
+					// 变换和分组已在主线程构造完毕，每个成员只属于一个连通分量。
+					ComputeParallel(rootsInOrder.Count, (i, kernel) =>
+					{
+						foreach (var uid in rootToMembers[rootsInOrder[i]])
+						{
+							int w = uid.Item1, j = uid.Item2;
+							geometries[w][j] = ExtractGlobalMinAreaGeometry(windowDets[w][j], wrappers[w],
+								getT(wrappers[w]), winPolys[w][j], kernel, iouMaskCache);
+						}
+					});
+				}
+
+				void AppendMinAreaGroup(List<Tuple<int, int>> members)
 				{
 					Tuple<int, int> bestUid = null;
 					double bestScore = -1.0;
@@ -690,8 +740,7 @@ namespace DlcvModules
 					foreach (var uid in members)
 					{
 						var d = windowDets[uid.Item1][uid.Item2];
-						var wrap = wrappers[uid.Item1];
-						var geomM = ExtractGlobalMinAreaGeometry(d, wrap, getT(wrap), winPolys[uid.Item1][uid.Item2], kernel);
+						var geomM = geometries[uid.Item1][uid.Item2];
 						if (geomM == null || geomM.Rbox == null) continue;
 						var rb = geomM.Rbox;
 						if (geomM.Hull != null && geomM.Hull.Length > 0)
@@ -738,13 +787,12 @@ namespace DlcvModules
 					if (outDet != null) mergedItems.Add(outDet);
 				}
 
-				using (var kernel = minRect ? Cv2.GetStructuringElement(MorphShapes.Ellipse, new Size(2, 2)) : null)
 				foreach (var root in rootsInOrder)
 				{
 					var members = rootToMembers[root];
 					if (minRect)
 					{
-						AppendMinAreaGroup(members, kernel);
+						AppendMinAreaGroup(members);
 						continue;
 					}
 					bool hasAnyMask = false;
@@ -841,19 +889,20 @@ namespace DlcvModules
 						}
 					}
 					if (unionAabb == null || seedDet == null) continue;
-					var mergedMaskRle = BuildMergedMaskRle(maskPlacements, unionAabb);
+					var mergedMask = BuildMergedMask(maskPlacements, unionAabb, iouMaskCache, Context.Masks, out double area);
 					var merged = mappedAabbDet(seedDet, unionAabb, true, sliceTokens);
 					if (merged != null)
 					{
+						merged.Remove("_mask_id");
 						merged.Remove("mask_min_area_rect");
 						merged["score"] = mergedScore;
 						merged["category_id"] = mergedCatId != null ? mergedCatId : JValue.CreateNull();
 						merged["category_name"] = mergedCatName;
-						if (mergedMaskRle != null)
+						if (mergedMask != null)
 						{
 							merged["with_mask"] = true;
-							merged["mask_rle"] = mergedMaskRle;
-							double area = MaskRleUtils.CalculateMaskArea(mergedMaskRle);
+							merged.Remove("mask_rle");
+							merged[mergedMask.Type == JTokenType.Integer ? "_mask_id" : "mask_rle"] = mergedMask;
 							merged["area"] = area;
 							if (merged["mask_area"] != null) merged["mask_area"] = area;
 							merged.Remove("mask_array");
@@ -871,7 +920,7 @@ namespace DlcvModules
 							metaOut = new JObject();
 							merged["metadata"] = metaOut;
 						}
-						metaOut["merge_mode"] = mergedMaskRle != null ? "mask_union" : "bbox_union";
+						metaOut["merge_mode"] = mergedMask != null ? "mask_union" : "bbox_union";
 						mergedItems.Add(merged);
 					}
 				}
@@ -1117,11 +1166,13 @@ namespace DlcvModules
 				});
 			}
 
+			results.RemoveAll();
 			var outImages = new List<ModuleImage>(plans.Count);
 			var outResults = new JArray();
 			for (int i = 0; i < plans.Count; i++)
 			{
 				var plan = plans[i];
+				(plan.Entry["sample_results"] as JArray)?.RemoveAll();
 				var mappedDets = new JArray();
 				for (int j = 0; j < plan.Updates.Count; j++)
 				{
@@ -1242,6 +1293,7 @@ namespace DlcvModules
 			snap.Metadata = det["metadata"] as JObject;
 			snap.CategoryIdToken = det["category_id"];
 			snap.MaskRleToken = det["mask_rle"];
+			snap.MaskId = det["_mask_id"];
 
 			if (det["category_name"] != null && det["category_name"].Type != JTokenType.Null)
 			{
@@ -1290,6 +1342,7 @@ namespace DlcvModules
 					case "bbox":
 					case "with_bbox":
 					case "with_mask":
+					case "_mask_id":
 					case "mask_rle":
 					case "with_angle":
 					case "angle":
@@ -1368,6 +1421,7 @@ namespace DlcvModules
 			if (snap.HasScore) result["score"] = snap.Score;
 			if (snap.HasArea) result["area"] = snap.Area;
 			if (snap.HasWithMask) result["with_mask"] = snap.WithMask;
+			if (snap.MaskId != null) result["_mask_id"] = snap.MaskId;
 			if (snap.MaskRleToken != null && snap.MaskRleToken.Type != JTokenType.Null) result["mask_rle"] = CloneJsonTokenForOutput(snap.MaskRleToken);
 			result["bbox"] = new JArray { x1, y1, w, h };
 			result["with_bbox"] = true;
@@ -1391,6 +1445,7 @@ namespace DlcvModules
 			if (snap.HasScore) result["score"] = snap.Score;
 			if (snap.HasArea) result["area"] = snap.Area;
 			if (snap.HasWithMask) result["with_mask"] = snap.WithMask;
+			if (snap.MaskId != null) result["_mask_id"] = snap.MaskId;
 			if (snap.MaskRleToken != null && snap.MaskRleToken.Type != JTokenType.Null) result["mask_rle"] = CloneJsonTokenForOutput(snap.MaskRleToken);
 			result["bbox"] = new JArray { rbox[0], rbox[1], rbox[2], rbox[3] };
 			result["with_bbox"] = true;
@@ -1562,6 +1617,7 @@ namespace DlcvModules
 		private static bool HasValidMaskPayload(JObject det)
 		{
 			if (det == null) return false;
+			if (det["_mask_id"]?.Type == JTokenType.Integer) return true;
 			if (det["mask_rle"] is JObject mr)
 			{
 				int w = SafeInt(mr["width"], 0);
@@ -1634,16 +1690,17 @@ namespace DlcvModules
 		}
 
 		private static AlignedBinMaskInfo GetOrBuildIouBinMask(
-			Dictionary<long, AlignedBinMaskInfo> cache,
+			OverlapMasks masks,
 			int winIdx,
 			int detIdx,
 			JObject detObj,
 			double[] aabbG)
 		{
+			var cache = masks.Bins;
 			long key = DetCacheKey(winIdx, detIdx);
 			if (cache.TryGetValue(key, out AlignedBinMaskInfo cached)) return cached;
 			AlignedBinMaskInfo created = null;
-			Mat srcMask = DecodeDetMaskMat(detObj);
+			Mat srcMask = masks.Open(detObj, cache: true);
 			if (srcMask != null && !srcMask.Empty() && aabbG != null && aabbG.Length >= 4 && AreFiniteCoords(aabbG))
 			{
 				Mat resized = null;
@@ -1664,6 +1721,11 @@ namespace DlcvModules
 							resized = new Mat();
 							Cv2.Resize(srcMask, resized, new Size(bw, bh), 0, 0, InterpolationFlags.Linear);
 							working = resized;
+							if (!masks.Resized.ContainsKey(detObj))
+							{
+								masks.Resized.Add(detObj, resized);
+								resized = null;
+							}
 						}
 						binMask = new Mat();
 						Cv2.Threshold(working, binMask, 127.0, 255.0, ThresholdTypes.Binary);
@@ -1704,7 +1766,7 @@ namespace DlcvModules
 			double cbx1, double cby1, double cbx2, double cby2,
 			double rx1, double ry1, int irx1, int iry1, int irx2, int iry2,
 			Point2f[] roiLocalPoly,
-			Dictionary<long, AlignedBinMaskInfo> iouMaskCache)
+			OverlapMasks iouMaskCache)
 		{
 			if (hasMaskA && hasMaskB)
 			{
@@ -1791,7 +1853,7 @@ namespace DlcvModules
 			List<JObject> detsB, Point2f[][] polysB, double[][] aabbsB, bool[] rotsB, bool[] masksB, int nbIdx,
 			double rx1, double ry1, double rx2, double ry2,
 			double iouTh, bool mergeByCategory,
-			Dictionary<long, AlignedBinMaskInfo> iouMaskCache,
+			OverlapMasks iouMaskCache,
 			List<Tuple<double, int, int, int, int>> iouEdges)
 		{
 			int irx1 = (int)Math.Round(rx1);
@@ -1905,7 +1967,7 @@ namespace DlcvModules
 			}
 		}
 
-		private static bool TryBuildAlignedMaskFromDet(JObject det, double[] aabb, out Mat alignedMask)
+		private static bool TryBuildAlignedMaskFromDet(JObject det, double[] aabb, OverlapMasks masks, out Mat alignedMask)
 		{
 			alignedMask = null;
 			if (det == null || aabb == null) return false;
@@ -1917,15 +1979,7 @@ namespace DlcvModules
 			Mat srcMask = null;
 			try
 			{
-				var maskRle = det["mask_rle"];
-				if (maskRle != null && maskRle.Type != JTokenType.Null)
-				{
-					srcMask = MaskRleUtils.MaskInfoToMat(maskRle);
-				}
-				if ((srcMask == null || srcMask.Empty()) && det["mask_array"] != null && det["mask_array"].Type != JTokenType.Null)
-				{
-					srcMask = TryParseMaskArrayToMat(det["mask_array"]);
-				}
+				srcMask = masks.Open(det);
 				if (srcMask == null || srcMask.Empty()) return false;
 
 				if (srcMask.Rows != h || srcMask.Cols != w)
@@ -1935,7 +1989,8 @@ namespace DlcvModules
 				}
 				else
 				{
-					alignedMask = srcMask.Clone();
+					alignedMask = srcMask;
+					srcMask = null;
 				}
 				return alignedMask != null && !alignedMask.Empty();
 			}
@@ -1954,8 +2009,10 @@ namespace DlcvModules
 			}
 		}
 
-		private static JToken BuildMergedMaskRle(List<MaskPlacement> placements, double[] unionAabb)
+		private static JToken BuildMergedMask(List<MaskPlacement> placements, double[] unionAabb,
+			OverlapMasks masks, FlowMaskStore store, out double area)
 		{
+			area = 0;
 			if (placements == null || placements.Count == 0 || unionAabb == null) return null;
 			if (!TryAabbToIntXYXY(unionAabb, out int ux1, out int uy1, out int ux2, out int uy2)) return null;
 			int uw = ux2 - ux1;
@@ -1976,7 +2033,7 @@ namespace DlcvModules
 					Mat src = null;
 					try
 					{
-						if (!TryBuildAlignedMaskFromDet(placement.Det, placement.Aabb, out src) || src == null || src.Empty()) continue;
+						if (!TryBuildAlignedMaskFromDet(placement.Det, placement.Aabb, masks, out src) || src == null || src.Empty()) continue;
 
 						int dstX = sx1 - ux1;
 						int dstY = sy1 - uy1;
@@ -2015,8 +2072,12 @@ namespace DlcvModules
 					}
 				}
 
-				if (Cv2.CountNonZero(mergedMask) <= 0) return null;
-				return MaskRleUtils.MatToMaskInfo(mergedMask);
+				area = Cv2.CountNonZero(mergedMask);
+				if (area <= 0) return null;
+				if (store == null) return MaskRleUtils.MatToMaskInfo(mergedMask);
+				var view = new Mat(mergedMask, new Rect(0, 0, uw, uh));
+				try { return store.Add(view); }
+				catch { view.Dispose(); throw; }
 			}
 		}
 
@@ -2243,11 +2304,11 @@ namespace DlcvModules
 			return Cv2.BoxPoints(rect);
 		}
 
-		private static MinAreaDetGeometry ExtractLocalMinAreaGeometry(JObject det, Mat sharedKernel2x2)
+		private static MinAreaDetGeometry ExtractLocalMinAreaGeometry(JObject det, Mat sharedKernel2x2, OverlapMasks masks)
 		{
 			if (!TryGetLocalBboxXywh(det, out double bx, out double by, out double bwVal, out double bhVal)) return null;
 
-			Mat srcMask = DecodeDetMaskMat(det);
+			Mat srcMask = masks.Open(det);
 			if (srcMask == null) return null;
 
 			Mat ownedKernel = null;
@@ -2260,7 +2321,9 @@ namespace DlcvModules
 				using (var bin = new Mat())
 				{
 					Mat working = srcMask;
-					if (srcMask.Rows != bh || srcMask.Cols != bw)
+					if (masks.Resized.TryGetValue(det, out var cached) && cached.Rows == bh && cached.Cols == bw)
+						working = cached;
+					else if (srcMask.Rows != bh || srcMask.Cols != bw)
 					{
 						Cv2.Resize(srcMask, resized, new Size(bw, bh), 0, 0, InterpolationFlags.Linear);
 						working = resized;
@@ -2416,12 +2479,12 @@ namespace DlcvModules
 			ModuleImage wrap,
 			double[] t,
 			Point2f[] fallbackPoly,
-			Mat sharedKernel2x2)
+			Mat sharedKernel2x2, OverlapMasks masks)
 		{
 			if (det == null) return null;
 			if (t == null && wrap != null) t = BuildTC2O(wrap.TransformState);
 
-			var localGeom = ExtractLocalMinAreaGeometry(det, sharedKernel2x2);
+			var localGeom = ExtractLocalMinAreaGeometry(det, sharedKernel2x2, masks);
 			if (localGeom != null)
 			{
 				if (IsPureTranslationMatrix(t))
@@ -2497,6 +2560,7 @@ namespace DlcvModules
 			if (repDet == null || rbox == null || rbox.Length < 5) return null;
 
 			var d2 = CloneDetForOutput(repDet);
+			d2.Remove("_mask_id");
 			d2.Remove("mask_rle");
 			d2.Remove("mask_array");
 			d2.Remove("mask");

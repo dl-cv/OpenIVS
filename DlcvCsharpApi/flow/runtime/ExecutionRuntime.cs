@@ -3,15 +3,75 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq.Expressions;
 using System.Reflection;
+using Newtonsoft.Json.Linq;
+using OpenCvSharp;
 
 namespace DlcvModules
 {
+    // 每次执行独占。只借出只读矩阵，所有并行消费者汇合后统一释放。
+    internal sealed class FlowMaskStore : IDisposable
+    {
+        private readonly List<Mat> masks = new List<Mat>();
+        private bool disposed;
+
+        internal int Add(Mat mask)
+        {
+            lock (masks)
+            {
+                if (disposed) throw new ObjectDisposedException(nameof(FlowMaskStore));
+                // 与 MatToMaskInfo 再解码的结果一致，缩放前必须已是 0 和 255。
+                Cv2.MinMaxLoc(mask, out double _, out double max);
+                Cv2.Threshold(mask, mask, max > 1 ? 127 : 0, 255, ThresholdTypes.Binary);
+                masks.Add(mask);
+                return masks.Count - 1;
+            }
+        }
+
+        internal Mat Read(JObject det)
+        {
+            if (det?["_mask_id"]?.Type != JTokenType.Integer) return null;
+            int id = (int)det["_mask_id"];
+            lock (masks) return id >= 0 && id < masks.Count ? masks[id] : null;
+        }
+
+        internal void Materialize(JObject det, bool include)
+        {
+            if (det?["_mask_id"] == null) return;
+            var mask = include ? Read(det) : null;
+            det.Remove("_mask_id");
+            if (mask != null) det["mask_rle"] = MaskRleUtils.MatToMaskInfo(mask);
+        }
+
+        internal void Materialize(JArray entries, bool include = true)
+        {
+            if (entries == null) return;
+            foreach (var entry in entries)
+            {
+                if (!((entry as JObject)?["sample_results"] is JArray samples)) continue;
+                foreach (var sample in samples) Materialize(sample as JObject, include);
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (masks)
+            {
+                disposed = true;
+                foreach (var mask in masks) mask.Dispose();
+                masks.Clear();
+            }
+        }
+    }
+
     /// <summary>
     /// 轻量执行上下文：用于在执行图期间传递共享参数与回调
     /// </summary>
     public class ExecutionContext
     {
         private readonly Dictionary<string, object> _map = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+
+        internal FlowMaskStore Masks { get; set; }
+        internal bool OwnsResults { get; set; }
 
         public ExecutionContext()
         {

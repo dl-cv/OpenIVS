@@ -356,6 +356,7 @@ namespace DlcvModules
 				}
 				p = _cachedInferParams;
 			}
+			p = ApplyMaskPolicy(p, preserveMask, _model.UsesNativeInfer);
 
 			var rgbInputs = new List<Mat>();
 			var convertedRgbToDispose = new List<Mat>();
@@ -454,7 +455,7 @@ namespace DlcvModules
 
 					var entry = MakeLocalResult(
 						wrap,
-						ConvertToLocalSamplesInternal(sampleByLocal[localIdx], preserveMask),
+						ConvertToLocalSamplesInternal(sampleByLocal[localIdx], preserveMask, Context?.Masks),
 						index: outIndex,
 						originIndex: wrap != null ? wrap.OriginalIndex : srcIdx);
 					outResults.Add(entry);
@@ -484,6 +485,24 @@ namespace DlcvModules
 			}
 		}
 
+		internal JObject ApplyMaskPolicy(JObject parameters, bool preserve, bool nativeInfer)
+		{
+			if (preserve || !nativeInfer || parameters["with_mask"] != null) return parameters;
+			try
+			{
+				if (Context?.Get<JObject>("infer_params")?["with_mask"]?.Value<bool>() == true) return parameters;
+				if (Properties.TryGetValue("with_mask", out var requested) && Convert.ToBoolean(requested)) return parameters;
+			}
+			catch (Exception ex) when (ex is FormatException || ex is InvalidCastException)
+			{
+				return parameters;
+			}
+			// 缓存可跨请求复用，不能把本次请求的策略写回缓存。
+			var request = (JObject)parameters.DeepClone();
+			request["with_mask"] = false;
+			return request;
+		}
+
 		private static void DisposeSampleMasks(Utils.CSharpSampleResult sr)
 		{
 			if (sr.Results == null) return;
@@ -502,12 +521,13 @@ namespace DlcvModules
 			return ConvertToLocalSamplesInternal(sr, preserveMask: true);
 		}
 
-		private static JArray ConvertToLocalSamplesInternal(Utils.CSharpSampleResult sr, bool preserveMask)
+		internal static JArray ConvertToLocalSamplesInternal(Utils.CSharpSampleResult sr, bool preserveMask, FlowMaskStore store = null)
 		{
 			var list = new JArray();
 			if (sr.Results == null) return list;
-			foreach (var obj in sr.Results)
+			for (int i = 0; i < sr.Results.Count; i++)
 			{
+				var obj = sr.Results[i];
 				JArray bboxJa = null;
 				if (obj.Bbox != null)
 				{
@@ -526,16 +546,19 @@ namespace DlcvModules
 					["with_angle"] = obj.WithAngle,
 					["angle"] = obj.Angle
 				};
-				// 将 mask 以 RLE 的形式存储到 JSON（mask_rle），避免直接写入原始像素或多边形点集
 				if (preserveMask && obj.WithMask && obj.Mask != null && !obj.Mask.Empty())
 				{
-					try
+					if (store != null && obj.Mask.Type() == MatType.CV_8UC1)
 					{
-						var maskInfo = MaskRleUtils.MatToMaskInfo(obj.Mask);
-						o["mask_rle"] = maskInfo;
+						int id = store.Add(obj.Mask);
+						obj.Mask = null;
+						sr.Results[i] = obj;
+						o["_mask_id"] = id;
 					}
-					catch
+					else
 					{
+						try { o["mask_rle"] = MaskRleUtils.MatToMaskInfo(obj.Mask); }
+						catch { }
 					}
 				}
 				var extraInfo = obj.ExtraInfo;

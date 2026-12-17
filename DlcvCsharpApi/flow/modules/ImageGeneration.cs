@@ -4,6 +4,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using OpenCvSharp;
 
@@ -28,6 +29,37 @@ namespace DlcvModules
         public ImageGeneration(int nodeId, string title = null, Dictionary<string, object> properties = null, ExecutionContext context = null)
             : base(nodeId, title, properties, context)
         {
+        }
+
+        // 在逆映射中减去整数偏移，保留用于结果坐标的原矩阵。
+        internal static void WarpCrop(Mat src, Mat dst, Mat transform, Size size)
+        {
+            using (var inverse = new Mat())
+            {
+                Cv2.InvertAffineTransform(transform, inverse);
+                double a = inverse.At<double>(0, 0), b = inverse.At<double>(0, 1), x = inverse.At<double>(0, 2);
+                double c = inverse.At<double>(1, 0), d = inverse.At<double>(1, 1), y = inverse.At<double>(1, 2);
+                double w = size.Width - 1, h = size.Height - 1;
+                int left = (int)Math.Max(0, Math.Floor(x + Math.Min(0, a*w) + Math.Min(0, b*h)) - 2);
+                int top = (int)Math.Max(0, Math.Floor(y + Math.Min(0, c*w) + Math.Min(0, d*h)) - 2);
+                int right = (int)Math.Min(src.Cols, Math.Ceiling(x + Math.Max(0, a*w) + Math.Max(0, b*h)) + 3);
+                int bottom = (int)Math.Min(src.Rows, Math.Ceiling(y + Math.Max(0, c*w) + Math.Max(0, d*h)) + 3);
+                // OpenCV 线性插值按行将平移量量化到 1/1024。临界舍入或坐标饱和时保留整图路径。
+                bool safe = left >= 0 && top >= 0 && right > left && bottom > top &&
+                    src.Cols < 32767 && src.Rows < 32767 && w < 32767 && h < 32767;
+                for (int i = 0; safe && i < size.Height; i++)
+                    safe = Math.Round((b*i + x) * 1024) - left * 1024 == Math.Round((b*i + (x-left)) * 1024)
+                        && Math.Round((d*i + y) * 1024) - top * 1024 == Math.Round((d*i + (y-top)) * 1024);
+                if (!safe)
+                {
+                    Cv2.WarpAffine(src, dst, transform, size);
+                    return;
+                }
+                inverse.Set(0, 2, x - left);
+                inverse.Set(1, 2, y - top);
+                using (var view = new Mat(src, new Rect(left, top, right - left, bottom - top)))
+                    Cv2.WarpAffine(view, dst, inverse, size, InterpolationFlags.Linear | InterpolationFlags.WarpInverseMap);
+            }
         }
 
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
@@ -119,19 +151,22 @@ namespace DlcvModules
                 var sampleResults = item.Results;
                 if (sampleResults == null || sampleResults.Count == 0) continue;
 
-                foreach (var sr in sampleResults)
+                var crops = new Mat[sampleResults.Count];
+                var transforms = new double[sampleResults.Count][];
+                var detections = new JObject[sampleResults.Count];
+                void Generate(int slot)
                 {
-                    if (!(sr is JObject srObj)) continue;
+                    if (!(sampleResults[slot] is JObject srObj)) return;
                     // 每个 sr 应为一个对象结果，可能含 bbox、with_angle/angle、with_bbox
                     var bbox = srObj["bbox"] as JArray;
                     bool withAngle = srObj["with_angle"]?.Value<bool>() ?? false;
                     double angle = srObj["angle"]?.Value<double?>() ?? -100.0;
                     bool withBbox = srObj["with_bbox"]?.Value<bool?>() ?? (bbox != null && bbox.Count > 0);
-                    if (!withBbox || bbox == null || bbox.Count < 4) continue;
+                    if (!withBbox || bbox == null || bbox.Count < 4) return;
 
                     Mat cropped = null;
                     double[] childA2x3 = null;
-                    int cw, ch;
+
                     double rbx0 = 0.0, rbx1 = 0.0, rbx2 = 0.0, rbx3 = 0.0;
                     double rebuiltAngle = -100.0;
                     bool rebuiltWithAngle = false;
@@ -162,21 +197,20 @@ namespace DlcvModules
                         int iw = Math.Max(minSize, (int)w2);
                         int ih = Math.Max(minSize, (int)h2);
 
-                        var rotMat = Cv2.GetRotationMatrix2D(new Point2f((float)cx, (float)cy), (float)(angle * 180.0 / Math.PI), 1.0);
-                        rotMat.Set<double>(0, 2, rotMat.Get<double>(0, 2) + (w2 / 2.0) - cx);
-                        rotMat.Set<double>(1, 2, rotMat.Get<double>(1, 2) + (h2 / 2.0) - cy);
-
-                        var dst = new Mat();
-                        Cv2.WarpAffine(baseMat, dst, rotMat, new Size(iw, ih));
-                        cropped = dst;
-
-                        cw = iw;
-                        ch = ih;
-                        childA2x3 = new double[]
+                        using (var rotMat = Cv2.GetRotationMatrix2D(new Point2f((float)cx, (float)cy), (float)(angle * 180.0 / Math.PI), 1.0))
                         {
-                            rotMat.Get<double>(0, 0), rotMat.Get<double>(0, 1), rotMat.Get<double>(0, 2),
-                            rotMat.Get<double>(1, 0), rotMat.Get<double>(1, 1), rotMat.Get<double>(1, 2),
-                        };
+                            rotMat.Set<double>(0, 2, rotMat.Get<double>(0, 2) + (w2 / 2.0) - cx);
+                            rotMat.Set<double>(1, 2, rotMat.Get<double>(1, 2) + (h2 / 2.0) - cy);
+
+                            cropped = crops[slot] = new Mat();
+                            WarpCrop(baseMat, cropped, rotMat, new Size(iw, ih));
+
+                            childA2x3 = new double[]
+                            {
+                                rotMat.Get<double>(0, 0), rotMat.Get<double>(0, 1), rotMat.Get<double>(0, 2),
+                                rotMat.Get<double>(1, 0), rotMat.Get<double>(1, 1), rotMat.Get<double>(1, 2),
+                            };
+                        }
 
                         // 旋转框重建：将原框4点映射到裁剪图坐标系后重拟合最小外接旋转框
                         try
@@ -199,8 +233,8 @@ namespace DlcvModules
                                 double dy = offs[pi, 1];
                                 double ox = cx + c * dx - s * dy;
                                 double oy = cy + s * dx + c * dy;
-                                double nx = rotMat.Get<double>(0, 0) * ox + rotMat.Get<double>(0, 1) * oy + rotMat.Get<double>(0, 2);
-                                double ny = rotMat.Get<double>(1, 0) * ox + rotMat.Get<double>(1, 1) * oy + rotMat.Get<double>(1, 2);
+                                double nx = childA2x3[0] * ox + childA2x3[1] * oy + childA2x3[2];
+                                double ny = childA2x3[3] * ox + childA2x3[4] * oy + childA2x3[5];
                                 ptsNew[pi] = new Point2f((float)nx, (float)ny);
                             }
 
@@ -277,12 +311,10 @@ namespace DlcvModules
 
                         int rw = nx2 - nx1;
                         int rh = ny2 - ny1;
-                        if (rw <= 0 || rh <= 0) continue;
+                        if (rw <= 0 || rh <= 0) return;
 
                         var rect = new OpenCvSharp.Rect(nx1, ny1, rw, rh);
-                        cropped = new Mat(baseMat, rect).Clone();
-                        cw = rect.Width;
-                        ch = rect.Height;
+                        using (var view = new Mat(baseMat, rect)) cropped = crops[slot] = view.Clone();
                         childA2x3 = new double[] { 1, 0, -nx1, 0, 1, -ny1 };
 
                         rbx0 = x - nx1;
@@ -294,17 +326,14 @@ namespace DlcvModules
                         rebuiltWithAngle = false;
                     }
 
-                    if (cropped == null) continue;
+                    if (cropped == null) return;
 
-                    var parentState = parentWrap.TransformState ?? new TransformationState(baseMat.Width, baseMat.Height);
-                    var childState = parentState.DeriveChild(childA2x3, cw, ch);
-                    var childWrap = parentWrap.DeriveCrop(cropped, childState, uniqueId: Guid.NewGuid().ToString());
-                    imagesOut.Add(childWrap);
-
+                    transforms[slot] = childA2x3;
                     var outDet = (JObject)srObj.DeepClone();
                     if (outDet["mask_array"] != null) outDet.Remove("mask_array");
                     bool keepMask = KeepInstanceMask && !withAngle && outDet["mask_rle"] is JObject;
                     if (!keepMask) outDet.Remove("mask_rle");
+                    outDet.Remove("_mask_id");
                     if (outDet["mask"] != null) outDet.Remove("mask");
                     if (KeepInstanceMask && !withAngle && ResultFilterRegion.HasPolygon(srObj))
                         outDet["polygon"] = ResultFilterRegion.MapPolygon(ResultFilterRegion.ReadPolygon(srObj["polygon"]), childA2x3);
@@ -319,6 +348,29 @@ namespace DlcvModules
                     outDet["with_angle"] = rebuiltWithAngle;
                     outDet["angle"] = rebuiltWithAngle ? rebuiltAngle : -100.0;
 
+                    detections[slot] = outDet;
+                }
+
+                try
+                {
+                    if (sampleResults.Count == 1) Generate(0);
+                    else Parallel.For(0, sampleResults.Count,
+                        new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8) }, Generate);
+                }
+                catch
+                {
+                    foreach (var crop in crops) crop?.Dispose();
+                    throw;
+                }
+                var parentState = parentWrap.TransformState ?? new TransformationState(baseMat.Width, baseMat.Height);
+                for (int i = 0; i < crops.Length; i++)
+                {
+                    var cropped = crops[i];
+                    if (cropped == null) continue;
+                    var outDet = detections[i];
+                    var childState = parentState.DeriveChild(transforms[i], cropped.Width, cropped.Height);
+                    var childWrap = parentWrap.DeriveCrop(cropped, childState, uniqueId: Guid.NewGuid().ToString());
+                    imagesOut.Add(childWrap);
                     var outEntry = MakeLocalResult(
                         childWrap,
                         new JArray(outDet),

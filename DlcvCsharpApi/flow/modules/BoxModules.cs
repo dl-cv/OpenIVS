@@ -34,9 +34,8 @@ namespace DlcvModules
             public JObject Det;
             public float Bx;
             public float By;
-            public int Width;
-            public int Height;
-            public int[] Runs;
+            public Mat Native;
+            public JToken MaskInfo;
             public bool Valid;
             public RotatedRect Rect;
         }
@@ -44,7 +43,7 @@ namespace DlcvModules
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
         {
             var images = imageList ?? new List<ModuleImage>();
-            var results = resultList ?? new JArray();
+            var results = resultList == null ? new JArray() : Context.OwnsResults ? resultList : (JArray)resultList.DeepClone();
             var outResults = new JArray();
             var hasEntryDets = new bool[results.Count];
             var workItems = new List<MaskRBoxWorkItem>(results.Count * 2);
@@ -75,13 +74,11 @@ namespace DlcvModules
                     if (!(dToken is JObject d)) continue;
 
                     var maskRleToken = d["mask_rle"];
-                    if (maskRleToken == null) continue;
+                    var native = Context.Masks?.Read(d);
+                    if (native == null && maskRleToken == null) continue;
 
                     var bbox = d["bbox"] as JArray;
                     if (bbox == null || bbox.Count < 4) continue;
-
-                    if (!MaskRleUtils.TryGetMaskRuns(maskRleToken, out int mw, out int mh, out int[] runs))
-                        continue;
 
                     var item = new MaskRBoxWorkItem
                     {
@@ -89,9 +86,8 @@ namespace DlcvModules
                         Det = d,
                         Bx = bbox[0].Value<float>(),
                         By = bbox[1].Value<float>(),
-                        Width = mw,
-                        Height = mh,
-                        Runs = runs
+                        Native = native,
+                        MaskInfo = maskRleToken
                     };
                     workItems.Add(item);
                 }
@@ -154,6 +150,7 @@ namespace DlcvModules
                 double angRad = NormalizeAngleLe90Rad(angDeg * Math.PI / 180.0);
 
                 var d = item.Det;
+                d.Remove("_mask_id");
                 d.Remove("mask_rle");
                 d.Remove("mask");
                 d["bbox"] = new JArray(rr.Center.X, rr.Center.Y, rw, rh, angRad);
@@ -184,7 +181,8 @@ namespace DlcvModules
         {
             try
             {
-                item.Valid = TryComputeLargestComponentRect(item.Width, item.Height, item.Runs, kernel2x2, out item.Rect);
+                using (var decoded = item.Native == null ? MaskRleUtils.MaskInfoToMat(item.MaskInfo) : null)
+                    item.Valid = TryComputeLargestComponentRect(item.Native ?? decoded, kernel2x2, out item.Rect);
             }
             catch
             {
@@ -192,53 +190,79 @@ namespace DlcvModules
             }
         }
 
-        private static bool TryComputeLargestComponentRect(int width, int height, int[] runs, Mat kernel2x2, out RotatedRect rotatedRect)
+        private static bool TryComputeLargestComponentRect(Mat mask, Mat kernel2x2, out RotatedRect rotatedRect)
         {
             rotatedRect = default(RotatedRect);
-            using (var mask = MaskRleUtils.MaskRunsToMat(width, height, runs))
+            if (mask == null || mask.Empty()) return false;
+            Cv2.FindContours(mask, out Point[][] outer, out _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
+            if (outer.Length == 0) return false;
+            if (outer.Length == 1)
             {
-                if (mask.Empty()) return false;
-                using (var labels = new Mat())
-                using (var stats = new Mat())
-                using (var centroids = new Mat())
+                // 外轮廓可能包围孔洞中的独立岛。确认没有内轮廓才用全图非零像素数。
+                Cv2.FindContours(mask, out Point[][] all, out _, RetrievalModes.List, ContourApproximationModes.ApproxSimple);
+                if (all.Length == 1)
                 {
-                    int count = Cv2.ConnectedComponentsWithStats(mask, labels, stats, centroids,
-                        PixelConnectivity.Connectivity8, MatType.CV_32S);
-                    if (count <= 1) return false;
+                    if (Math.Min(mask.Rows, mask.Cols) >= 60 && Cv2.CountNonZero(mask) > 100)
+                        return ErodedRect(mask, kernel2x2, out rotatedRect);
+                    rotatedRect = Cv2.MinAreaRect(outer[0]);
+                    return true;
+                }
+            }
+            return LargestByStats(mask, kernel2x2, out rotatedRect);
+        }
 
-                    int maxLabel = 1;
-                    int maxArea = stats.At<int>(1, (int)ConnectedComponentsTypes.Area);
-                    for (int label = 2; label < count; label++)
+        private static bool ErodedRect(Mat mask, Mat kernel, out RotatedRect rect)
+        {
+            using (var eroded = new Mat())
+            {
+                Cv2.Erode(mask, eroded, kernel);
+                return MaskRleUtils.TryComputeMinAreaRect(eroded, out rect);
+            }
+        }
+
+        private static bool LargestByStats(Mat mask, Mat kernel2x2, out RotatedRect rotatedRect)
+        {
+            rotatedRect = default(RotatedRect);
+            using (var labels = new Mat())
+            using (var stats = new Mat())
+            using (var centroids = new Mat())
+            {
+                int count = Cv2.ConnectedComponentsWithStats(mask, labels, stats, centroids,
+                    PixelConnectivity.Connectivity8, MatType.CV_32S);
+                if (count <= 1) return false;
+
+                int maxLabel = 1;
+                int maxArea = stats.At<int>(1, (int)ConnectedComponentsTypes.Area);
+                for (int label = 2; label < count; label++)
+                {
+                    int area = stats.At<int>(label, (int)ConnectedComponentsTypes.Area);
+                    if (area > maxArea)
                     {
-                        int area = stats.At<int>(label, (int)ConnectedComponentsTypes.Area);
-                        if (area > maxArea)
-                        {
-                            maxArea = area;
-                            maxLabel = label;
-                        }
+                        maxArea = area;
+                        maxLabel = label;
                     }
+                }
 
-                    int kernelSize = Math.Max(1, Math.Min(2, Math.Min(mask.Cols, mask.Rows) / 30));
-                    bool needErode = maxArea > 100 && kernelSize > 1;
+                int kernelSize = Math.Max(1, Math.Min(2, Math.Min(mask.Cols, mask.Rows) / 30));
+                bool needErode = maxArea > 100 && kernelSize > 1;
 
-                    if (count == 2)
+                if (count == 2)
+                {
+                    if (needErode)
                     {
-                        if (needErode)
-                        {
-                            Cv2.Erode(mask, mask, kernel2x2);
-                        }
-                        return MaskRleUtils.TryComputeMinAreaRect(mask, out rotatedRect);
+                        return ErodedRect(mask, kernel2x2, out rotatedRect);
                     }
+                    return MaskRleUtils.TryComputeMinAreaRect(mask, out rotatedRect);
+                }
 
-                    using (var largest = new Mat())
+                using (var largest = new Mat())
+                {
+                    Cv2.Compare(labels, Scalar.All(maxLabel), largest, CmpType.EQ);
+                    if (needErode)
                     {
-                        Cv2.Compare(labels, Scalar.All(maxLabel), largest, CmpType.EQ);
-                        if (needErode)
-                        {
-                            Cv2.Erode(largest, largest, kernel2x2);
-                        }
-                        return MaskRleUtils.TryComputeMinAreaRect(largest, out rotatedRect);
+                        Cv2.Erode(largest, largest, kernel2x2);
                     }
+                    return MaskRleUtils.TryComputeMinAreaRect(largest, out rotatedRect);
                 }
             }
         }

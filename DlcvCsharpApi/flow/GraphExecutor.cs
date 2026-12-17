@@ -84,6 +84,18 @@ namespace DlcvModules
 	{
 		public ModuleChannel Main;
 		public readonly List<ModuleChannel> Extra = new List<ModuleChannel>();
+
+		// 计数等模块会把同一个数组同时发布到主输出和附加输出。
+		internal bool SharesResults(int pair)
+		{
+			if (Extra.Count == 0 || pair > Extra.Count) return false;
+			var value = (pair == 0 ? Main : Extra[pair - 1])?.ResultList;
+			if (value == null) return false;
+			if (pair != 0 && ReferenceEquals(Main?.ResultList, value)) return true;
+			for (int i = 0; i < Extra.Count; i++)
+				if (i + 1 != pair && ReferenceEquals(Extra[i]?.ResultList, value)) return true;
+			return false;
+		}
 	}
 
 	internal sealed class GraphExecutionSession
@@ -338,6 +350,7 @@ namespace DlcvModules
 			}
 
 			// 统计每个 (srcNodeIndex, srcOutPairIdx) 的下游消费次数，支持单消费者免拷贝共享 ImageList
+			var resultConsumers = new Dictionary<long, int>();
 			var outPairConsumerCounts = new Dictionary<long, int>();
 			for (int i = 0; i < count; i++)
 			{
@@ -352,8 +365,13 @@ namespace DlcvModules
 					int linkId = inp.TryGetValue("link", out object lv) ? SafeToInt(lv, -1) : -1;
 					if (linkId < 0 || !linkToSource.TryGetValue(linkId, out Tuple<int, int> src)) continue;
 					if (src.Item1 >= i) continue;
-					if (!string.Equals(dtype, "image_chan", StringComparison.OrdinalIgnoreCase)) continue;
 					long key = ((long)src.Item1 << 32) | (uint)(src.Item2 / 2);
+					if (string.Equals(dtype, "result_chan", StringComparison.OrdinalIgnoreCase))
+					{
+						resultConsumers.TryGetValue(key, out int readers);
+						resultConsumers[key] = readers + 1;
+					}
+					if (!string.Equals(dtype, "image_chan", StringComparison.OrdinalIgnoreCase)) continue;
 					outPairConsumerCounts.TryGetValue(key, out int c);
 					outPairConsumerCounts[key] = c + 1;
 				}
@@ -416,7 +434,7 @@ namespace DlcvModules
 									Kind = CompiledChannelKind.Result,
 									SrcNodeIndex = src.Item1,
 									SrcOutPairIdx = srcOutPairIdx,
-									SrcOutPairConsumerCount = 1
+									SrcOutPairConsumerCount = resultConsumers[((long)src.Item1 << 32) | (uint)srcOutPairIdx]
 								});
 								if (pairIdx > maxPairIdx) maxPairIdx = pairIdx;
 							}
@@ -641,6 +659,19 @@ namespace DlcvModules
 			ExecutionContext context,
 			bool buildPublicOutputs)
 		{
+			// 公开执行会保留所有中间通道，直接沿用标准掩膜格式。
+			context = context ?? new ExecutionContext();
+			using (var store = buildPublicOutputs ? null : new FlowMaskStore())
+			{
+				context.Masks = store;
+				try { return RunNodes(plan, session, context, buildPublicOutputs); }
+				finally { context.Masks = null; context.OwnsResults = false; }
+			}
+		}
+
+		private static Dictionary<int, Dictionary<string, object>> RunNodes(
+			CompiledGraphPlan plan, GraphExecutionSession session, ExecutionContext context, bool buildPublicOutputs)
+		{
 			if (plan == null) throw new ArgumentNullException(nameof(plan));
 			if (session == null) throw new ArgumentNullException(nameof(session));
 
@@ -682,6 +713,29 @@ namespace DlcvModules
 				}
 
 				var chInputs = node.ChannelInputs;
+				context.OwnsResults = !buildPublicOutputs;
+				for (int ci = 0; context.OwnsResults && ci < chInputs.Length; ci++)
+				{
+					ref readonly var binding = ref chInputs[ci];
+					if (binding.Kind == CompiledChannelKind.Result)
+						context.OwnsResults = binding.SrcOutPairConsumerCount == 1 &&
+							!session.NodeOutputs[binding.SrcNodeIndex].SharesResults(binding.SrcOutPairIdx);
+				}
+
+				bool materialize = context.Masks != null && !(module is SlidingMergeResults || module is MaskToRBox)
+					&& IsMaskConsumingModule(node.Type, node.BaseProperties);
+				// 这些模块在共享模式下自行构造独立输出，无需先复制完整输入。
+				bool readsShared = !materialize && (module is BBoxIoUDedup || module is MaskToRBox ||
+					module is MergeResults || module is PadPostProcess || module is TextReplacement ||
+					module is ResultFilter || module is MultiCategoryFilter || module is SlidingMergeResults);
+				JArray ReadResults(JArray input)
+				{
+					if (input == null) return new JArray();
+					// 隔离共享通道，包括后续可能原样透传此数组的模块。
+					var value = context.OwnsResults || readsShared ? input : (JArray)input.DeepClone();
+					if (materialize) context.Masks.Materialize(value);
+					return value;
+				}
 				for (int ci = 0; ci < chInputs.Length; ci++)
 				{
 					ref readonly var binding = ref chInputs[ci];
@@ -712,7 +766,7 @@ namespace DlcvModules
 						}
 						else if (binding.Kind == CompiledChannelKind.Result)
 						{
-							mainResults = picked.ResultList ?? new JArray();
+							mainResults = ReadResults(picked.ResultList);
 						}
 						else
 						{
@@ -734,7 +788,7 @@ namespace DlcvModules
 						}
 						else if (binding.Kind == CompiledChannelKind.Result)
 						{
-							curRes = picked.ResultList ?? new JArray();
+							curRes = ReadResults(picked.ResultList);
 						}
 						else
 						{

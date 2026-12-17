@@ -411,6 +411,10 @@ namespace DlcvModules
             if (HasProcessItemsOverride(GetType()))
             {
                 var packed = PackItems(images, results);
+                // PackItems 已保存各检测项的引用。一次解绑，避免逐项 Remove 的二次复杂度。
+                if (Context.OwnsResults && (this is ResultFilter || this is MultiCategoryFilter || this is PadPostProcess))
+                    foreach (var item in packed.Items)
+                        (item.RawEntry?["sample_results"] as JArray)?.RemoveAll();
                 ActivePassthroughResults = new List<JToken>(packed.PassthroughResults);
                 ExtraOutputs.Clear();
                 List<FlowItem> outItems;

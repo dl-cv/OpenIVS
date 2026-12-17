@@ -1268,7 +1268,8 @@ public:
 
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
         const std::vector<ModuleImage>& wrappers = imageList;
-        const Json inResults = resultList.is_array() ? resultList : Json::array();
+        const Json empty = Json::array();
+        const Json& inResults = resultList.is_array() ? resultList : empty;
         if (wrappers.empty()) {
             return ModuleIO(std::vector<ModuleImage>(), inResults, Json::array());
         }
@@ -1440,13 +1441,18 @@ public:
                 const auto transform = minRect ? BuildTC2O(wrap.TransformState) : std::vector<double>();
                 const bool translation = minRect && IsPureTranslation2x3Sliding(transform);
                 std::vector<WindowGeometrySliding> geomsW(detsW.size());
-                for (size_t j = 0; j < detsW.size(); j++) {
-                    auto& geom = geomsW[j];
-                    if (!ExtractWindowGeometrySliding(detsW[j], wrap, geom)) continue;
-                    if (minRect) {
-                        geom.Valid = ExtractGlobalMinAreaGeometrySliding(detsW[j], transform, translation, geom.Rect);
+                // 每个目标只写自己的槽位，后续仍按原窗口和检测顺序构造边。
+                auto extract = [&](const cv::Range& range) {
+                    for (int j = range.start; j < range.end; ++j) {
+                        auto& geom = geomsW[j];
+                        if (!ExtractWindowGeometrySliding(detsW[j], wrap, geom)) continue;
+                        if (minRect)
+                            geom.Valid = ExtractGlobalMinAreaGeometrySliding(detsW[j], transform, translation, geom.Rect);
                     }
-                }
+                };
+                const cv::Range range(0, static_cast<int>(detsW.size()));
+                if (minRect && detsW.size() >= 16) cv::parallel_for_(range, extract);
+                else extract(range);
                 winGeoms[idx] = std::move(geomsW);
             }
 

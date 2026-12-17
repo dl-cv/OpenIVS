@@ -25,11 +25,37 @@
 namespace dlcv_infer {
 namespace flow {
 
+static void WarpCrop(const cv::Mat& src, cv::Mat& dst, const cv::Mat& transform, cv::Size size) {
+    cv::Mat inv;
+    cv::invertAffineTransform(transform, inv);
+    auto* p = inv.ptr<double>();
+    const double w = size.width - 1, h = size.height - 1;
+    const double x = p[2], y = p[5];
+    const int left = cvFloor(std::max(0., x + std::min(0., p[0]*w) + std::min(0., p[1]*h) - 2));
+    const int top = cvFloor(std::max(0., y + std::min(0., p[3]*w) + std::min(0., p[4]*h) - 2));
+    const int right = cvCeil(std::min(double(src.cols), x + std::max(0., p[0]*w) + std::max(0., p[1]*h) + 3));
+    const int bottom = cvCeil(std::min(double(src.rows), y + std::max(0., p[3]*w) + std::max(0., p[4]*h) + 3));
+    // Preserve warpAffine's fixed-point row offsets, including rounding ties.
+    bool safe = left >= 0 && top >= 0 && right > left && bottom > top &&
+        src.cols < 32767 && src.rows < 32767 && w < 32767 && h < 32767;
+    for (int i = 0; safe && i < size.height; ++i) {
+        safe = cvRound((p[1]*i + x)*1024) - left*1024 == cvRound((p[1]*i + (x-left))*1024)
+            && cvRound((p[4]*i + y)*1024) - top*1024 == cvRound((p[4]*i + (y-top))*1024);
+    }
+    if (!safe) {
+        cv::warpAffine(src, dst, transform, size);
+        return;
+    }
+    p[2] -= left;
+    p[5] -= top;
+    cv::warpAffine(src(cv::Rect(left, top, right-left, bottom-top)), dst, inv, size,
+                   cv::INTER_LINEAR | cv::WARP_INVERSE_MAP);
+}
+
 static std::string GenerateUuidString() {
-    static std::random_device rd;
-    static std::mt19937 gen(rd());
-    static std::uniform_int_distribution<> dis(0, 15);
-    static std::uniform_int_distribution<> dis2(8, 11);
+    thread_local std::mt19937 gen(std::random_device{}());
+    std::uniform_int_distribution<> dis(0, 15);
+    std::uniform_int_distribution<> dis2(8, 11);
     std::stringstream ss;
     ss << std::hex;
     for (int i = 0; i < 8; i++) ss << dis(gen);
@@ -53,7 +79,8 @@ public:
 
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
         const std::vector<ModuleImage>& imagesIn = imageList;
-        const Json resultsIn = resultList.is_array() ? resultList : Json::array();
+        const Json empty = Json::array();
+        const Json& resultsIn = resultList.is_array() ? resultList : empty;
 
         const double cropExpand = std::max(0.0, GetDoubleProp(Properties, "crop_expand", KeepInstanceMask() ? 4.0 : 0.0));
         std::string cropExpandMode = ReadString("crop_expand_mode", "pixel");
@@ -164,7 +191,7 @@ public:
                     rotMat.at<double>(0, 2) += (w2 / 2.0) - cx;
                     rotMat.at<double>(1, 2) += (h2 / 2.0) - cy;
 
-                    cv::warpAffine(src, cropped, rotMat, cv::Size(iw, ih));
+                    WarpCrop(src, cropped, rotMat, cv::Size(iw, ih));
                     cw = iw; ch = ih;
                     childA2x3 = {
                         rotMat.at<double>(0,0), rotMat.at<double>(0,1), rotMat.at<double>(0,2),

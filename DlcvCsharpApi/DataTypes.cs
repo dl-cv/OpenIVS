@@ -191,7 +191,22 @@ namespace dlcv_infer_csharp
             /// <summary>
             /// 推理返回的 JSON 原始文本，便于解析和打印。
             /// </summary>
-            public string JsonText { get; set; }
+            public string JsonText
+            {
+                get => _deferred != null ? _deferred.Value : _jsonText;
+                set { _deferred = null; _jsonText = value; }
+            }
+
+            private string _jsonText;
+            private Lazy<string> _deferred;
+
+            internal static CSharpResult Deferred(List<CSharpSampleResult> samples, JToken root)
+            {
+                return new CSharpResult(samples)
+                {
+                    _deferred = new Lazy<string>(() => root?.ToString(Newtonsoft.Json.Formatting.None))
+                };
+            }
 
             public CSharpResult(List<CSharpSampleResult> sampleResults)
                 : this(sampleResults, null)
@@ -201,7 +216,8 @@ namespace dlcv_infer_csharp
             public CSharpResult(List<CSharpSampleResult> sampleResults, string jsonText)
             {
                 SampleResults = sampleResults;
-                JsonText = jsonText;
+                _jsonText = jsonText;
+                _deferred = null;
             }
         }
     }
