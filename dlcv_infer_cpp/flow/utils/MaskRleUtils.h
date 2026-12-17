@@ -399,6 +399,41 @@ inline double CalculateMaskArea(const Json& maskInfo) {
     return static_cast<double>(area);
 }
 
+inline Json MaskArrayToMaskInfo(const Json& maskArray) {
+    if (!maskArray.is_array() || maskArray.empty()) return Json();
+    const size_t height = maskArray.size();
+    size_t width = 0;
+    for (size_t y = 0; y < height; ++y) {
+        if (!maskArray.at(y).is_array()) return Json();
+        if (y == 0) {
+            width = maskArray.at(y).size();
+        } else if (maskArray.at(y).size() != width) {
+            return Json();
+        }
+    }
+    if (width == 0 || height > static_cast<size_t>(INT_MAX) || width > static_cast<size_t>(INT_MAX) ||
+        width > static_cast<size_t>(INT_MAX) / height) {
+        return Json();
+    }
+
+    cv::Mat mask(static_cast<int>(height), static_cast<int>(width), CV_8UC1, cv::Scalar(0));
+    for (size_t y = 0; y < height; ++y) {
+        const Json& row = maskArray.at(y);
+        for (size_t x = 0; x < width; ++x) {
+            int value = 0;
+            try {
+                value = row.at(x).get<int>();
+            } catch (...) {
+                return Json();
+            }
+            if (value < 0) value = 0;
+            else if (value > 255) value = 255;
+            mask.at<unsigned char>(static_cast<int>(y), static_cast<int>(x)) = static_cast<unsigned char>(value);
+        }
+    }
+    return MatToMaskInfo(mask);
+}
+
 } // namespace flow
 } // namespace dlcv_infer
 

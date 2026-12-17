@@ -7068,6 +7068,25 @@ static int RunLeanFlowSelfTest() {
     const auto dualOnA = runGraph(makeDualBlob(10, 20), {{"with_mask", true}});
     const auto dualOnB = runGraph(makeDualBlob(20, 10), {{"with_mask", true}});
     check(dualOnA == blobOn && dualOnB == blobOn, "dual branch with_mask=true order independent");
+    // 圆形轮廓模块（polygon + with_mask）端到端验证：with_mask=false 隐藏轮廓，with_mask=true 保留 poly。
+    const Json circleGraph = Json::array({
+        {{"id", 1}, {"type", "input/frontend_image"},
+            {"outputs", {{{"type", "image_chan"}, {"links", {10}}}}}},
+        {{"id", 2}, {"type", "pre_process/circular_region"},
+            {"properties", {{"radius", 6}}},
+            {"inputs", {{{"type", "image_chan"}, {"link", 10}}}},
+            {"outputs", {{{"type", "image_chan"}, {"links", {20}}}, {{"type", "result_chan"}, {"links", {21}}}}}},
+        {{"id", 3}, {"type", "output/return_json"},
+            {"inputs", {{{"type", "image_chan"}, {"link", 20}}, {{"type", "result_chan"}, {"link", 21}}}}}
+    });
+    const auto circleOff = runGraph(circleGraph, off);
+    const auto circleOn = runGraph(circleGraph, {{"with_mask", true}});
+    check(circleOff.size() == 1 && !circleOff[0].contains("poly") && !circleOff[0].contains("polygon") &&
+        !circleOff[0].contains("mask_rle"), "circular_region with_mask=false hides polygon");
+    check(circleOn.size() == 1 && circleOn[0].contains("poly") && !circleOn[0].at("poly").empty(),
+        "circular_region with_mask=true keeps poly");
+    check(MaskArrayToMaskInfo(Json::array({Json::array({0, 255}), Json::array({255, 0})})).at("runs") ==
+        Json::array({1, 2, 1}), "MaskArrayToMaskInfo conversion");
 
     // 无模型图，多次输出同一个目标，并保留同框不同分数的目标。
     Json graphNodes = Json::array();

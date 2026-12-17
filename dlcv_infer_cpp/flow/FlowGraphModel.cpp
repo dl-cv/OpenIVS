@@ -334,6 +334,18 @@ static bool SameResult(const FlowResultItem& a, const FlowResultItem& b) {
 }
 
 static void Deduplicate(std::vector<FlowResultItem>& items, const std::vector<cv::Mat>& masks, bool stripMask) {
+    for (auto& item : items) {
+        if (!item.Extra.is_object()) continue;
+        item.Extra.erase("_flow_mask_index");
+        const auto itArr = item.Extra.find("mask_array");
+        if (itArr != item.Extra.end()) {
+            if ((!stripMask || items.size() >= 2) && (!item.MaskRle.is_object() || item.MaskRle.empty())) {
+                Json maskInfo = MaskArrayToMaskInfo(*itArr);
+                if (maskInfo.is_object() && !maskInfo.empty()) item.MaskRle = std::move(maskInfo);
+            }
+            item.Extra.erase(itArr);
+        }
+    }
     if (items.size() >= 2) {
         // 仅当非掩膜字段可能重复，且来自不同掩膜时才需要编码。多路输出引用同一掩膜可直接比较索引。
         struct Group {
@@ -379,15 +391,18 @@ static void Deduplicate(std::vector<FlowResultItem>& items, const std::vector<cv
         }
         items.resize(kept);
     }
-    if (stripMask) {
-        for (auto& item : items) {
+    for (auto& item : items) {
+        if (stripMask) {
             item.MaskRle = Json::object();
             item.Poly = Json::array();
             if (item.Extra.is_object()) {
-                for (const char* key : {"mask_rle", "mask_array", "poly", "_flow_mask_index"}) {
+                for (const char* key : {"mask_rle", "mask_array", "mask", "poly", "polygon", "_flow_mask_index"}) {
                     item.Extra.erase(key);
                 }
+                if (item.Extra.contains("with_mask")) item.Extra["with_mask"] = false;
             }
+        } else if (item.MaskRle.is_number_unsigned()) {
+            item.MaskRle = Json::object();
         }
     }
 }
