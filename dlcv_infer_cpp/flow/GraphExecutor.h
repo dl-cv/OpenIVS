@@ -175,6 +175,7 @@ struct FlowMaskPolicy final {
     bool TryDefer(cv::Mat& mask, size_t& outIndex) {
         const size_t bytes = mask.total() * mask.elemSize();
         if (bytes > MaxDeferredBytes - DeferredBytes) return false;
+        if (mask.isSubmatrix()) mask = mask.clone();
         outIndex = Deferred.size();
         Deferred.push_back(std::move(mask));
         DeferredBytes += bytes;

@@ -6885,6 +6885,8 @@ static int RunLeanFlowSelfTest() {
     check(MatToMaskInfo(cv::Mat()).at("runs").empty(), "empty mask");
     check(MaskInfoToMat({{"width", INT_MAX}, {"height", 2}, {"runs", {1}}}).empty(), "oversize mask");
     check(MaskInfoToMat({{"width", "4294967296"}, {"height", "1"}, {"runs", {1}}}).empty(), "oversize string dim");
+    check(MaskInfoToMat({{"width", "2xyz"}, {"height", "2"}, {"runs", {1}}}).empty(), "dirty string dim");
+    check(CalculateMaskArea({{"width", "2xyz"}, {"height", "2"}, {"runs", {0, 1}}}) == 0.0, "dirty string area");
     check(CalculateMaskArea({{"width", "4294967296"}, {"height", "1"}, {"runs", {0, 1}}}) == 0.0, "oversize string area");
     const Json oversizeRun{{"width", 2}, {"height", 2}, {"runs", {0, 4294967296LL}}};
     check(cv::countNonZero(MaskInfoToMat(oversizeRun)) == 4 && CalculateMaskArea(oversizeRun) == 4.0,
@@ -6945,6 +6947,10 @@ static int RunLeanFlowSelfTest() {
             budgetPolicy.DeferredBytes == FlowMaskPolicy::MaxDeferredBytes, "defer fits budget");
         cv::Mat extraMask(1, 1, CV_8UC1, cv::Scalar(1));
         check(!budgetPolicy.TryDefer(extraMask, idx) && budgetPolicy.Deferred.size() == 1, "defer rejects over budget");
+        FlowMaskPolicy roiPolicy(plan, off);
+        cv::Mat subRoi = roi;
+        check(subRoi.isSubmatrix() && roiPolicy.TryDefer(subRoi, idx) && !roiPolicy.Deferred[0].isSubmatrix(),
+            "defer detaches ROI submatrix");
     }
 
     ExecutionContext ctx;

@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <climits>
 #include <cmath>
@@ -27,7 +28,7 @@ inline Json MatToMaskInfo(const cv::Mat& mask) {
     if (!mask.empty()) {
         height = std::max(0, mask.rows);
         width = std::max(0, mask.cols);
-        if (width > 0 && height > 0) {
+        if (width > 0 && height > 0 && width <= INT_MAX / height) {
             cv::Mat src = mask;
             cv::Mat single;
             if (src.channels() == 1) {
@@ -72,15 +73,14 @@ inline Json MatToMaskInfo(const cv::Mat& mask) {
                         runs.push_back(count);
                         foreground = bit;
                         count = 0;
-                    } else if (count == (std::numeric_limits<int>::max)()) {
-                        runs.push_back(count);
-                        runs.push_back(0); // 零长度反色段，后续保持当前颜色
-                        count = 0;
                     }
                     ++count;
                 }
             }
             runs.push_back(count);
+        } else {
+            width = 0;
+            height = 0;
         }
     }
 
@@ -114,6 +114,8 @@ inline bool TryReadIntLike(const Json& token, int& outVal) {
         char* endPtr = nullptr;
         const long long v = std::strtoll(s.c_str(), &endPtr, 10);
         if (endPtr == s.c_str()) return false;
+        while (*endPtr && std::isspace(static_cast<unsigned char>(*endPtr))) ++endPtr;
+        if (*endPtr != '\0') return false;
         if (v > static_cast<long long>(std::numeric_limits<int>::max())) {
             outVal = std::numeric_limits<int>::max();
         } else if (v < static_cast<long long>(std::numeric_limits<int>::min())) {
@@ -152,6 +154,8 @@ inline bool TryReadLongLike(const Json& token, long long& outVal) {
         char* endPtr = nullptr;
         const long long v = std::strtoll(s.c_str(), &endPtr, 10);
         if (endPtr == s.c_str()) return false;
+        while (*endPtr && std::isspace(static_cast<unsigned char>(*endPtr))) ++endPtr;
+        if (*endPtr != '\0') return false;
         outVal = v;
         return true;
     }

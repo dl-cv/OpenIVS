@@ -365,8 +365,7 @@ static void Deduplicate(std::vector<FlowResultItem>& items, const std::vector<cv
             if (!group || group->Count > 1) {
                 const bool deferred = group && !group->SameIndex && item.MaskRle.is_number_unsigned();
                 if (deferred) {
-                    try { item.MaskRle = MatToMaskInfo(masks.at(item.MaskRle.get<size_t>())); }
-                    catch (...) { item.MaskRle = Json::object(); }
+                    item.MaskRle = MatToMaskInfo(masks.at(item.MaskRle.get<size_t>()));
                 }
                 IndexValue(key, item.MaskRle);
                 const auto range = seen.equal_range(key);
@@ -381,7 +380,15 @@ static void Deduplicate(std::vector<FlowResultItem>& items, const std::vector<cv
         items.resize(kept);
     }
     if (stripMask) {
-        for (auto& item : items) item.MaskRle = Json::object();
+        for (auto& item : items) {
+            item.MaskRle = Json::object();
+            item.Poly = Json::array();
+            if (item.Extra.is_object()) {
+                for (const char* key : {"mask_rle", "mask_array", "poly", "_flow_mask_index"}) {
+                    item.Extra.erase(key);
+                }
+            }
+        }
     }
 }
 

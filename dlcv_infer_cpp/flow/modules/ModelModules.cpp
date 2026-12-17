@@ -361,7 +361,7 @@ static Json ConvertSampleResultToLocalSamples(
                 o["with_mask"] = false;
             } else {
                 o["with_mask"] = withMask;
-                try { o["mask_rle"] = MatToMaskInfo(obj.mask); } catch (...) {}
+                o["mask_rle"] = MatToMaskInfo(obj.mask);
             }
         } else {
             o["with_mask"] = withMask && !deferred;
