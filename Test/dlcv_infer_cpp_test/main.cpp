@@ -7114,7 +7114,109 @@ static int RunLeanFlowSelfTest() {
     return 0;
 }
 
+static int RunFixedStretchSelfTest() {
+    using Spec = dlcv_infer::flow::detail::FixedStretchResizeSpec;
+    using dlcv_infer::SampleResult;
+    using dlcv_infer::ObjectResult;
+    auto check = [](bool ok, const char* label) { if (!ok) throw std::runtime_error(label); };
+    auto info = json::parse(R"({"model_info":{"input_shapes":{"input":{"min_shape":[1,3,4,4],"max_shape":[3,3,4,4]}},
+        "pipeline":[{"type":"Resize","size":[4,4],"keep_ratio":false},{"type":"Pad","size_divisor":2}]}})");
+    auto spec = Spec::Parse(info);
+    check(spec.IsValid() && spec.MaxN == 3, "valid");
+    auto targetPad = info;
+    targetPad["model_info"]["pipeline"][1] = {{"type","Pad"},{"mode","target"},{"target_size",{4,4}}};
+    check(Spec::Parse(targetPad).IsValid(), "target pad");
+    for (auto change : std::vector<void(*)(json&)>{
+        [](json& j){ j["pipeline"][0]["type"] = "Rescale"; }, [](json& j){ j["pipeline"][0]["keep_ratio"] = true; },
+        [](json& j){ j["input_shapes"]["input"]["min_shape"][2] = 2; }, [](json& j){ j["pipeline"][0]["scale_factor"] = 1; },
+        [](json& j){ auto& p = j["pipeline"]; p.insert(p.begin(), json{{"type","Normalize"}}); },
+        [](json& j){ j["pipeline"].push_back(json{{"type","LoadImageFromFile"}}); },
+        [](json& j){ j["batch_size"] = 4; }, [](json& j){ j["in_channels"] = 1; }, [](json& j){ j["input_layout"] = "NHWC"; },
+        [](json& j){ j["pipeline"][1]["size_divisor"] = 3; }, [](json& j){ j["pipeline"][0]["interpolation"] = "nearest"; }}) {
+        auto bad = info;
+        change(bad["model_info"]);
+        auto rejected = Spec::Parse(bad);
+        check(!rejected.IsValid() && rejected.MaxN == 3, bad.dump().c_str());
+    }
+    cv::Size wide(8,4);
+    ObjectResult box(0, "", 1, 2, {1,1,2,1}, false, {});
+    auto clipped = box;
+    clipped.bbox = {-1,1,2,1};
+    SampleResult result({clipped});
+    check(spec.TryRestoreSample(result, wide) && result.results[0].area == 2 &&
+          result.results[0].bbox == std::vector<double>{0,1,2,1}, "clip");
+    auto fallback = [&](ObjectResult o, cv::Size size = {8,4}) {
+        SampleResult s({o});
+        return !spec.TryRestoreSample(s, size);
+    };
+    auto masked = box;
+    masked.withMask = true; masked.mask = cv::Mat::ones(1,2,CV_8U);
+    auto bad = masked; bad.withAngle = true; bad.angle = 0;
+    check(fallback(bad), "rotated mask");
+    bad = masked; bad.bbox = clipped.bbox;
+    check(fallback(bad), "outside");
+    bad = masked; bad.mask = cv::Mat::ones(4,4,CV_8U);
+    check(fallback(bad), "full mask");
+    check(fallback(masked, {16384,16384}), "large");
+    bad = box; bad.extraInfo = {{"polygon", json::array()}};
+    check(fallback(bad), "polygon");
+    bad = box; bad.withBbox = false;
+    check(fallback(bad), "missing");
+    for (int hi : {1, 255, 128}) {
+        masked.mask = (cv::Mat_<uchar>(1,2) << (hi == 128 ? 127 : 0), hi);
+        SampleResult s({masked});
+        check(spec.TryRestoreSample(s, wide), "mask");
+        auto& item = s.results.front();
+        check(item.mask.size() == cv::Size(4,1) && item.mask.at<uchar>(0,2) == 255, "mask grid");
+        SampleResult hidden({masked});
+        check(spec.TryRestoreSample(hidden, wide, false) && hidden.results[0].mask.empty() &&
+              hidden.results[0].area == 2 && item.area == 2, "hidden mask area");
+    }
+    auto rot = box; rot.withAngle = true; rot.angle = float(CV_PI / 4);
+    SampleResult iso({rot}), fit({rot});
+    check(spec.TryRestoreSample(iso, {8,8}) && iso.results[0].bbox == std::vector<double>{2,2,4,2,rot.angle}, "iso");
+    check(spec.TryRestoreSample(fit, wide) && fit.results[0].area == 4, "fit");
+    auto& b = fit.results[0].bbox;
+    check(b[2] >= b[3] && b[4] >= -CV_PI/2 && b[4] < CV_PI/2 && std::abs(b[2]*b[3] - 5.2) < 1e-5, "le90");
+    for (int u : {-1,1}) for (double v : {-.5,.5}) {
+        double x = 2 + std::sqrt(2.) * (u-v) - b[0], y = 1 + (u+v) / std::sqrt(2.) - b[1];
+        check(std::abs(x*std::cos(b[4]) + y*std::sin(b[4])) <= b[2]/2 + 1e-5 &&
+              std::abs(y*std::cos(b[4]) - x*std::sin(b[4])) <= b[3]/2 + 1e-5, "corner");
+    }
+    cv::Mat a = (cv::Mat_<uchar>(1,2) << 0,100), t = cv::Mat::zeros(4,4,CV_8U), tail = cv::Mat::zeros(2,2,CV_8U);
+    std::vector<cv::Mat> same{a,a}, one{a};
+    check(spec.BucketKey(a) == spec.BucketKey(t) && !spec.Prepare(same) && !spec.Prepare(one), "bucket");
+    for (int type : {CV_8UC3, CV_16UC1, CV_32FC1})
+        check(spec.BucketKey(a) != spec.BucketKey(cv::Mat(1,2,type)), "isolate");
+    int calls = 0;
+    std::vector<int> output(4);
+    cv::Mat valid = cv::Mat::zeros(2,8,CV_8U);
+    spec.RunBucket({tail,a,t,valid}, {2,1,3,0}, 3, true, [&](const std::vector<cv::Mat>& chunk, bool retry) {
+        ++calls;
+        check(retry == (calls == 2) && chunk.size() == (calls == 1 ? 3 : 1), "split");
+        check(calls == 1 ? chunk[0].data == t.data && chunk[1].at<uchar>(0,1) == 25 :
+              chunk[0].data == (retry ? a : tail).data, "linear");
+        auto item = box; item.categoryId = calls;
+        std::vector<SampleResult> samples{SampleResult({item})};
+        if (calls == 1) {
+            samples.push_back(SampleResult({bad}));
+            samples.push_back(SampleResult({item}));
+        }
+        return samples;
+    }, [&](int id, SampleResult& s) {
+        if (id == 3) check(s.results[0].bbox[2] == 4, "restore");
+        output[id] = s.results[0].categoryId;
+    });
+    check(calls == 3 && a.at<uchar>(0,1) == 100 && output == std::vector<int>{3,2,1,1}, "order");
+    std::cout << "fixed-stretch passed" << std::endl;
+    return 0;
+}
+
 int wmain(int argc, wchar_t* argv[]) {
+    if (argc == 2 && std::wstring(argv[1]) == L"fixed-stretch-selftest") {
+        try { return RunFixedStretchSelfTest(); }
+        catch (const std::exception& e) { std::cerr << e.what() << std::endl; return 1; }
+    }
     if (argc == 2 && std::wstring(argv[1]) == L"lean-flow-selftest") {
         try { return RunLeanFlowSelfTest(); }
         catch (const std::exception& e) { std::cerr << e.what() << std::endl; return 1; }

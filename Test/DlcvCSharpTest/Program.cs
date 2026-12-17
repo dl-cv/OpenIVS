@@ -78,6 +78,108 @@ namespace DlcvCSharpTest
             public string Error;
         }
 
+        private static int FixedStretchSelfTest()
+        {
+            void Check(bool ok, string label) { if (!ok) throw new Exception("fixed-stretch " + label); }
+            var info = JObject.Parse(@"{'model_info':{'input_shapes':{'input':{'min_shape':[1,3,4,4],'max_shape':[3,3,4,4]}},
+                'pipeline':[{'type':'Resize','size':[4,4],'keep_ratio':false},{'type':'Pad','size_divisor':2}]}}");
+            var spec = FixedStretchResizeSpec.Parse(info);
+            Check(spec.IsValid && spec.MaxN == 3, "valid");
+            var targetPad = (JObject)info.DeepClone();
+            targetPad["model_info"]["pipeline"][1] = JObject.Parse("{'type':'Pad','mode':'target','target_size':[4,4]}");
+            Check(FixedStretchResizeSpec.Parse(targetPad).IsValid, "target pad");
+            foreach (Action<JObject> change in new Action<JObject>[] {
+                j => j["pipeline"][0]["type"] = "Rescale", j => j["pipeline"][0]["keep_ratio"] = true,
+                j => j["input_shapes"]["input"]["min_shape"][2] = 2, j => j["pipeline"][0]["scale_factor"] = 1,
+                j => ((JArray)j["pipeline"]).AddFirst(new JObject { ["type"] = "Normalize" }),
+                j => ((JArray)j["pipeline"]).Add(new JObject { ["type"] = "LoadImageFromFile" }),
+                j => j["max_batch"] = 4, j => j["in_channels"] = 1, j => j["input_layout"] = "NHWC",
+                j => j["pipeline"][1]["size_divisor"] = 3, j => j["pipeline"][0]["interpolation"] = "nearest" })
+            {
+                var bad = (JObject)info.DeepClone();
+                change((JObject)bad["model_info"]);
+                var rejected = FixedStretchResizeSpec.Parse(bad);
+                Check(!rejected.IsValid && rejected.MaxN == 3, bad.ToString());
+            }
+            Utils.CSharpSampleResult Sample(Utils.CSharpObjectResult o) =>
+                new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { o });
+            var wide = new Size(8, 4);
+            var box = new Utils.CSharpObjectResult(0, "", 1, 2, new List<double> { 1, 1, 2, 1 }, false, null, true);
+            var clipped = box;
+            clipped.Bbox = new List<double> { -1, 1, 2, 1 };
+            var result = Sample(clipped);
+            Check(spec.TryRestoreSample(result, wide) && result.Results[0].Area == 2 &&
+                  result.Results[0].Bbox.SequenceEqual(new double[] { 0, 1, 2, 1 }), "clip");
+            using (var mask = new Mat(1, 2, MatType.CV_8UC1, Scalar.All(0)))
+            using (var full = new Mat(4, 4, MatType.CV_8UC1, Scalar.All(0)))
+            {
+                var masked = box;
+                masked.WithMask = true; masked.Mask = mask;
+                var bad = masked; bad.WithAngle = true; bad.Angle = 0;
+                Check(!spec.TryRestoreSample(Sample(bad), wide), "rotated mask");
+                bad = masked; bad.Bbox = clipped.Bbox;
+                Check(!spec.TryRestoreSample(Sample(bad), wide), "outside");
+                bad = masked; bad.Mask = full;
+                Check(!spec.TryRestoreSample(Sample(bad), wide), "full mask");
+                Check(!spec.TryRestoreSample(Sample(masked), new Size(16384, 16384)), "large");
+                bad = box; bad.ExtraInfo = new JObject { ["polygon"] = new JArray() };
+                Check(!spec.TryRestoreSample(Sample(bad), wide), "polygon");
+                bad = box; bad.WithBbox = false;
+                Check(!spec.TryRestoreSample(Sample(bad), wide), "missing");
+            }
+            foreach (byte hi in new byte[] { 1, 255, 128 })
+            using (var m = new Mat(1, 2, MatType.CV_8UC1, Scalar.All(hi == 128 ? 127 : 0)))
+            {
+                m.Set(0, 1, hi);
+                var o = box; o.WithMask = true; o.Mask = m;
+                var skip = Sample(o);
+                Check(spec.TryRestoreSample(skip, wide, false) && skip.Results[0].Area == 2, "skip");
+                var s = Sample(o);
+                Check(spec.TryRestoreSample(s, wide) && m.Size() == new Size(4, 1) && m.At<byte>(0, 2) == 255, "mask");
+                var hidden = DetModel.ConvertToLocalSamplesInternal(skip, false)[0];
+                Check((int)hidden["area"] == 2 && hidden["mask_rle"] == null && DetModel.ConvertToLocalSamples(s)[0]["mask_rle"] != null, "area");
+            }
+            var rot = box; rot.WithAngle = true; rot.Angle = (float)(Math.PI / 4);
+            var iso = Sample(rot);
+            Check(spec.TryRestoreSample(iso, new Size(8, 8)) && iso.Results[0].Bbox.SequenceEqual(new double[] { 2, 2, 4, 2, rot.Angle }), "iso");
+            var fit = Sample(rot);
+            Check(spec.TryRestoreSample(fit, wide) && fit.Results[0].Area == 4, "fit");
+            var b = fit.Results[0].Bbox;
+            Check(b[2] >= b[3] && b[4] >= -Math.PI / 2 && b[4] < Math.PI / 2 && Math.Abs(b[2] * b[3] - 5.2) < 1e-5, "le90");
+            foreach (int u in new[] { -1, 1 }) foreach (double v in new[] { -.5, .5 })
+            {
+                double x = 2 + Math.Sqrt(2) * (u - v) - b[0], y = 1 + (u + v) / Math.Sqrt(2) - b[1];
+                Check(Math.Abs(x * Math.Cos(b[4]) + y * Math.Sin(b[4])) <= b[2] / 2 + 1e-5 &&
+                      Math.Abs(y * Math.Cos(b[4]) - x * Math.Sin(b[4])) <= b[3] / 2 + 1e-5, "corner");
+            }
+            using (var a = new Mat(1, 2, MatType.CV_8UC1, Scalar.All(0)))
+            using (var t = new Mat(4, 4, MatType.CV_8UC1, Scalar.All(0)))
+            using (var valid = new Mat(2, 8, MatType.CV_8UC1, Scalar.All(0)))
+            using (var tail = new Mat(2, 2, MatType.CV_8UC1, Scalar.All(0)))
+            {
+                a.Set(0, 1, (byte)100);
+                Check(spec.BucketKey(a) == spec.BucketKey(t) && !spec.Prepare(new List<Mat> { a, a }) &&
+                      !spec.Prepare(new List<Mat> { a }), "bucket");
+                foreach (var type in new[] { MatType.CV_8UC3, MatType.CV_16UC1, MatType.CV_32FC1 })
+                    using (var other = new Mat(1, 2, type)) Check(spec.BucketKey(a) != spec.BucketKey(other), "isolate");
+                int calls = 0;
+                var output = new Utils.CSharpSampleResult[4].ToList();
+                DetModel.RunBucket(spec, new List<Mat> { tail, a, t, valid }, new List<int> { 2, 1, 3, 0 }, 3, true, (chunk, retry) =>
+                {
+                    calls++;
+                    Check(retry == (calls == 2) && chunk.Count == (calls == 1 ? 3 : 1), "split");
+                    Check(calls == 1 ? ReferenceEquals(chunk[0], t) && chunk[1].At<byte>(0, 1) == 25 : ReferenceEquals(chunk[0], retry ? a : tail), "linear");
+                    var item = box; item.CategoryId = calls;
+                    return calls == 1 ? new List<Utils.CSharpSampleResult> { Sample(item), Sample(default), Sample(item) } :
+                        new List<Utils.CSharpSampleResult> { Sample(item) };
+                }, output);
+                Check(calls == 3 && a.At<byte>(0, 1) == 100 && output[3].Results[0].Bbox[2] == 4, "restore");
+                Check(output.Select(s => s.Results[0].CategoryId).SequenceEqual(new[] { 3, 2, 1, 1 }), "order");
+            }
+            Console.WriteLine("fixed-stretch passed");
+            return 0;
+        }
+
         private static int Main(string[] args)
         {
             Console.OutputEncoding = Encoding.UTF8;
@@ -238,6 +340,8 @@ namespace DlcvCSharpTest
                     return RunAiOrientationAffineSelfTest();
                 }
 
+                if (args != null && args.Length >= 1 && string.Equals(args[0], "fixed-stretch-selftest", StringComparison.OrdinalIgnoreCase))
+                    return FixedStretchSelfTest();
                 if (args != null && args.Length >= 1 && string.Equals(args[0], "mask-area-selftest", StringComparison.OrdinalIgnoreCase))
                 {
                     return MaskAreaSelfTest.Run();
