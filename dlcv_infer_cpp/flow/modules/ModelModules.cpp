@@ -412,48 +412,18 @@ static int FindMaxBatchSizeRecursively(const Json& token, int current) {
     return std::max(1, best);
 }
 
-static int GetCachedModelBatchLimit(const std::shared_ptr<dlcv_infer::Model>& model, detail::FixedStretchResizeSpec& stretch) {
-    if (!model) return 1;
-    static std::mutex s_mu;
-    static std::unordered_map<int, std::pair<int, detail::FixedStretchResizeSpec>> s_modelLimit;
-
-    const int modelIndex = model->modelIndex;
-    {
-        std::lock_guard<std::mutex> lk(s_mu);
-        auto it = s_modelLimit.find(modelIndex);
-        if (it != s_modelLimit.end()) {
-            stretch = it->second.second;
-            return it->second.first;
-        }
-    }
-
-    int limit = 1;
-    try {
-        const Json info = model->GetModelInfo();
-        stretch = detail::FixedStretchResizeSpec::Parse(info);
-        limit = stretch.ResolveBatch(FindMaxBatchSizeRecursively(info, 1));
-    } catch (...) {
-        limit = 1;
-    }
-    limit = std::max(1, limit);
-
-    {
-        std::lock_guard<std::mutex> lk(s_mu);
-        s_modelLimit[modelIndex] = {limit, stretch};
-    }
-    return limit;
-}
-
 int BaseModelModule::ResolveEffectiveBatchLimit() const {
     if (_cachedModelBatchLimit <= 0) {
         const auto model = LoadedModel();
         if (model) {
-            _cachedModelBatchLimit = GetCachedModelBatchLimit(model, _stretch);
+            try {
+                const Json info = model->GetModelInfo();
+                _stretch = detail::FixedStretchResizeSpec::Parse(info);
+                _cachedModelBatchLimit = _stretch.ResolveBatch(FindMaxBatchSizeRecursively(info, 1));
+            } catch (...) { _cachedModelBatchLimit = 1; }
         }
     }
-    const int modelLimit = std::max(1, _cachedModelBatchLimit);
-    if (_configuredBatchSize <= 0) return modelLimit;
-    return std::max(1, std::min(modelLimit, _configuredBatchSize));
+    return _stretch.ResolveBatch(_cachedModelBatchLimit, _configuredBatchSize);
 }
 
 void DetModelModule::RefreshDetProperties(bool isClsModel) {
@@ -535,8 +505,8 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
         !dynamic_cast<const OcrModelModule*>(this) &&
         !(_cachedInferParams.contains("return_polygon") && _cachedInferParams.at("return_polygon").is_boolean() &&
           _cachedInferParams.at("return_polygon").get<bool>());
-    const detail::FixedStretchResizeSpec emptyStretch;
-    const auto& activeStretch = allowStretch ? _stretch : emptyStretch;
+    detail::FixedStretchResizeSpec activeStretch = allowStretch ? _stretch : detail::FixedStretchResizeSpec();
+    if (dynamic_cast<const InstanceSegModelModule*>(this) && activeStretch.IsValid()) activeStretch.AllowRotated = false;
 
     std::vector<cv::Mat> rgbInputs;
     std::vector<ModuleImage> wraps;

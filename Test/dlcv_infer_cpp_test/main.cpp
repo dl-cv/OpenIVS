@@ -7167,62 +7167,57 @@ static int RunFixedStretchSelfTest() {
     }
     auto rot = box; rot.withAngle = true; rot.angle = float(CV_PI / 4);
     SampleResult iso({rot}), fit({rot});
-    check(spec.TryRestoreSample(iso, {8,8}) && iso.results[0].bbox == std::vector<double>{2,2,4,2,rot.angle}, "iso");
-    check(spec.TryRestoreSample(fit, wide) && fit.results[0].area == 4, "fit");
+    check(spec.TryRestoreSample(iso, {8,8}) && iso.results[0].bbox == std::vector<double>{2,2,4,2,rot.angle} && spec.TryRestoreSample(fit, wide) && fit.results[0].area == 4, "rot");
     auto& b = fit.results[0].bbox;
     check(b[2] >= b[3] && b[4] >= -CV_PI/2 && b[4] < CV_PI/2 && std::abs(b[2]*b[3] - 5.2) < 1e-5, "le90");
     for (int u : {-1,1}) for (double v : {-.5,.5}) {
         double x = 2 + std::sqrt(2.) * (u-v) - b[0], y = 1 + (u+v) / std::sqrt(2.) - b[1];
-        check(std::abs(x*std::cos(b[4]) + y*std::sin(b[4])) <= b[2]/2 + 1e-5 &&
-              std::abs(y*std::cos(b[4]) - x*std::sin(b[4])) <= b[3]/2 + 1e-5, "corner");
+        check(std::abs(x*std::cos(b[4]) + y*std::sin(b[4])) <= b[2]/2 + 1e-5 && std::abs(y*std::cos(b[4]) - x*std::sin(b[4])) <= b[3]/2 + 1e-5, "corner");
     }
-    cv::Mat a = (cv::Mat_<uchar>(1,2) << 0,100), t = cv::Mat::zeros(4,4,CV_8U), tail = cv::Mat::zeros(2,2,CV_8U);
+    cv::Mat a = (cv::Mat_<uchar>(1,2) << 0,100), t = cv::Mat::zeros(4,4,CV_8U), tail = cv::Mat::zeros(2,2,CV_8U), valid = cv::Mat::zeros(2,8,CV_8U);
     std::vector<cv::Mat> same{a,a}, one{a};
     check(spec.BucketKey(a) == spec.BucketKey(t) && !spec.Prepare(same) && !spec.Prepare(one), "bucket");
-    for (int type : {CV_8UC3, CV_16UC1, CV_32FC1})
-        check(spec.BucketKey(a) != spec.BucketKey(cv::Mat(1,2,type)), "isolate");
-    int calls = 0;
-    std::vector<int> output(4);
-    cv::Mat valid = cv::Mat::zeros(2,8,CV_8U);
+    for (int type : {CV_8UC3, CV_16UC1, CV_32FC1}) check(spec.BucketKey(a) != spec.BucketKey(cv::Mat(1,2,type)), "isolate");
+    int calls = 0; std::vector<int> output(4);
     spec.RunBucket({tail,a,t,valid}, {2,1,3,0}, 3, true, [&](const std::vector<cv::Mat>& chunk, bool retry) {
         ++calls;
         check(retry == (calls == 2) && chunk.size() == (calls == 1 ? 3 : 1), "split");
-        check(calls == 1 ? chunk[0].data == t.data && chunk[1].at<uchar>(0,1) == 25 :
-              chunk[0].data == (retry ? a : tail).data, "linear");
+        check(calls == 1 ? chunk[0].data == t.data && chunk[1].at<uchar>(0,1) == 25 : chunk[0].data == (retry ? a : tail).data, "linear");
         auto item = box; item.categoryId = calls;
-        std::vector<SampleResult> samples{SampleResult({item})};
-        if (calls == 1) {
-            samples.push_back(SampleResult({bad}));
-            samples.push_back(SampleResult({item}));
-        }
-        return samples;
-    }, [&](int id, SampleResult& s) {
-        if (id == 3) check(s.results[0].bbox[2] == 4, "restore");
-        output[id] = s.results[0].categoryId;
-    });
+        return calls == 1 ? std::vector<SampleResult>{SampleResult({item}), SampleResult({bad}), SampleResult({item})} : std::vector<SampleResult>{SampleResult({item})};
+    }, [&](int id, SampleResult& s) { if (id == 3) check(s.results[0].bbox[2] == 4, "restore"); output[id] = s.results[0].categoryId; });
     check(calls == 3 && a.at<uchar>(0,1) == 100 && output == std::vector<int>{3,2,1,1}, "order");
+    bool threw = false;
+    try { spec.RunBucket({a, valid}, {0,1}, 2, true, [](const std::vector<cv::Mat>&, bool) -> std::vector<SampleResult> { throw std::runtime_error("boom"); }, [](int, SampleResult&){}); }
+    catch (const std::runtime_error&) { threw = true; }
+    check(threw && a.at<uchar>(0,1) == 100, "throw");
     auto real = Spec::Parse(json::parse(R"({"backend":"tensorrt","input_shapes":{"min_shape":[1,3,336,672],"max_shape":[16,3,336,672],"opt_shape":[8,3,336,672]},
-        "model_info":{"in_channels":3,"input_shape":[1,3,336,672],"task_type":"实例分割","input_shapes":{"input":{"min_shape":[1,3,336,672],"max_shape":[16,3,336,672]}}},
+        "model_info":{"in_channels":3,"input_shape":[1,3,336,672],"task_type":"实例分割","input_shapes":{"input":{"min_shape":[1,3,336,672],"max_shape":[16,3,336,672],"opt_shape":[8,3,336,672]}}},
         "pipeline":[{"type":"LoadImageFromFile"},{"type":"Resize","size":[672,336],"keep_ratio":false},{"type":"Normalize"},{"type":"ImageToTensor"},{"type":"Pad","size_divisor":24},{"type":"Collect"}]})"));
-    check(real.IsValid() && real.Target == cv::Size(672,336) && real.Channels == 3 && real.MaxN == 16, "real trt");
-    auto dupC = Spec::Parse(json::parse(R"({"max_batch_size":8,"input_shapes":{"min_shape":[1,3,4,4],"max_shape":[1,3,4,4]},
-        "model_info":{"input_shapes":{"input":{"min_shape":[1,3,4,4],"max_shape":[1,3,4,4]}},"pipeline":[{"type":"Resize","size":[4,4],"keep_ratio":false}]}})"));
-    auto lowC = Spec::Parse(json::parse(R"({"model_info":{"max_batch_size":1,"input_shapes":{"input":{"min_shape":[1,3,4,4],"max_shape":[8,3,4,4]}},"pipeline":[{"type":"Resize","size":[4,4],"keep_ratio":false}]}})"));
+    check(real.IsValid() && !real.AllowRotated && real.Target == cv::Size(672,336) && real.Channels == 3 && real.MaxN == 16, "real trt");
+    auto dupC = Spec::Parse(json::parse(R"({"max_batch_size":8,"input_shapes":{"min_shape":[1,3,4,4],"max_shape":[1,3,4,4]},"model_info":{"input_shapes":{"input":{"min_shape":[1,3,4,4],"max_shape":[1,3,4,4]}},"pipeline":[{"type":"Resize","size":[4,4],"keep_ratio":false}]}})"));
+    auto lowC = Spec::Parse(json::parse(R"({"max_batch_size":8,"input_shapes":{"input":{"max_shape":[8,3,4,4],"max_batch_size":1},"aux":{"max_shape":[8,1,4,4]}},"pipeline":[{"type":"Resize","size":[4,4],"keep_ratio":false}]})"));
+    auto badOpt = Spec::Parse(json::parse(R"({"input_shapes":{"min_shape":[1,3,336,672],"max_shape":[16,3,336,672],"opt_shape":[8,3,336,672]},"model_info":{"input_shapes":{"input":{"min_shape":[1,3,336,672],"max_shape":[16,3,336,672],"opt_shape":[8,3,672,336]}}},"pipeline":[{"type":"Resize","size":[672,336],"keep_ratio":false}]})"));
+    auto badMix = Spec::Parse(json::parse(R"({"input_shapes":{"min_shape":[1,3,4,4],"max_shape":[8,3,4,4],"aux":{"max_shape":[2,1,4,4]}},"pipeline":[{"type":"Resize","size":[4,4],"keep_ratio":false}]})"));
+    auto badOrder = Spec::Parse(json::parse(R"({"input_shapes":{"min_shape":[1,3,4,4],"max_shape":[8,3,4,4]},"pipeline":[{"type":"Resize","size":[4,4],"keep_ratio":false},{"type":"Collect"},{"type":"Normalize"}]})"));
+    auto badStr = Spec::Parse(json::parse(R"({"input_shapes":"Failed","pipeline":[{"type":"Resize","size":[4,4],"keep_ratio":false}]})"));
     auto badTask = info; badTask["model_info"]["task_type"] = "语义分割";
-    check(!dupC.IsValid() && dupC.MaxN == 1 && dupC.ResolveBatch(8) == 1 && !lowC.IsValid() && lowC.MaxN == 1 && lowC.ResolveBatch(8) == 1 && !Spec::Parse(badTask).IsValid(), "ceilings");
+    check(!dupC.IsValid() && dupC.ResolveBatch(8) == 1 && !lowC.IsValid() && lowC.ResolveBatch(8) == 1 && !badOpt.IsValid() && !badMix.IsValid() && badMix.MaxN == 2 && !badOrder.IsValid() && !badStr.IsValid() && !Spec::Parse(badTask).IsValid(), "ceilings");
     auto snapSpec = Spec::Parse(json::parse(R"({"input_shapes":{"min_shape":[1,3,640,640],"max_shape":[8,3,640,640]},"pipeline":[{"type":"Resize","size":[640,640],"keep_ratio":false}]})"));
-    SampleResult s50({ObjectResult(0, "", 1, 50, {100,10,50,1}, true, cv::Mat(1,50,CV_8U,cv::Scalar(255)), true)});
-    check(snapSpec.TryRestoreSample(s50, {704,640}) && s50.results[0].mask.size() == cv::Size(55,1) && s50.results[0].area == 55, "snap 55");
-    auto oBig = box; oBig.withMask = true; oBig.mask = cv::Mat(4096, 4097, CV_8U, cv::Scalar(0));
+    SampleResult s50({ObjectResult(0, "", 1, 50, {0,10,50,1}, true, cv::Mat(1,50,CV_8U,cv::Scalar(255)), true)});
+    check(snapSpec.TryRestoreSample(s50, {704,640}) && s50.results[0].mask.size() == cv::Size(55,1) && s50.results[0].area == 55 && std::ceil(s50.results[0].bbox[0] + s50.results[0].bbox[2]) == 55, "snap 55");
+    auto oBig = box; oBig.bbox = {1.25,1,2,1}; oBig.withMask = true; oBig.mask = cv::Mat(4096, 4097, CV_8U, cv::Scalar(0));
     auto oSyn = ObjectResult(0, "", 1, 2, {0,0,2,1}, true, cv::Mat(1,2,CV_8U,cv::Scalar(255)), true);
+    auto oFull = ObjectResult(0, "", 1, 16, {0,0,4,4}, true, cv::Mat(4,4,CV_8U,cv::Scalar(255)), true);
     auto badNan = box; badNan.bbox[0] = std::numeric_limits<double>::quiet_NaN();
     auto badAng = box; badAng.withAngle = false; badAng.angle = 0.5f;
     SampleResult sPoly({box}, json{{"poly", json::array()}});
-    check(fallback(oBig) && fallback(oSyn) && fallback(badNan) && fallback(badAng) && !spec.TryRestoreSample(sPoly, wide), "extra guards");
-    auto deg = box; deg.withAngle = true; deg.angle = 0; deg.bbox = {1,1,0,0};
-    SampleResult sDeg({deg}); check(spec.TryRestoreSample(sDeg, wide) && sDeg.results[0].bbox[2] == 0 && sDeg.results[0].bbox[3] == 0, "deg rot");
-    auto n90 = box; n90.withAngle = true; n90.angle = float(CV_PI / 2 - 1e-7);
-    SampleResult s90({n90}); check(spec.TryRestoreSample(s90, wide) && s90.results[0].angle >= -CV_PI/2 && s90.results[0].angle < CV_PI/2 && s90.results[0].bbox[4] == s90.results[0].angle, "f32 pi/2");
+    auto deg = box; deg.withAngle = true; deg.angle = 0; deg.bbox = {1,1,0,0}; SampleResult sDeg({deg});
+    auto n90 = box; n90.withAngle = true; n90.angle = float(CV_PI / 2); SampleResult s90({n90}), iso90({n90}), rBlk({n90});
+    auto m90 = n90; m90.angle = float(-CV_PI / 2); SampleResult isoM90({m90});
+    check(fallback(oBig) && fallback(oSyn) && fallback(oFull) && fallback(badNan) && fallback(badAng) && !spec.TryRestoreSample(sPoly, wide) && !real.TryRestoreSample(rBlk, wide), "guards");
+    check(spec.TryRestoreSample(sDeg, wide) && sDeg.results[0].bbox[2] == 0 && sDeg.results[0].bbox[3] == 0, "deg rot");
+    for (auto* sr : {&s90, &iso90, &isoM90}) check(spec.TryRestoreSample(*sr, sr == &s90 ? wide : cv::Size(8,8)) && sr->results[0].angle >= -CV_PI/2 && sr->results[0].angle < CV_PI/2 && sr->results[0].bbox[4] == sr->results[0].angle, "f32 pi/2");
     std::cout << "fixed-stretch passed" << std::endl;
     return 0;
 }
