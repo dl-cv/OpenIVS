@@ -403,7 +403,7 @@ static void AppendOutResultItemTyped(
     bool isAxisAlignedTransform,
     bool includePolygon,
     const Json* polygonEntry,
-    std::vector<FlowResultItem>& outResults) {
+    std::vector<FlowResultItem>& outResults, Json* owned = nullptr) {
     if (!d.is_object()) return;
 
     FlowResultItem item;
@@ -454,10 +454,14 @@ static void AppendOutResultItemTyped(
     }
 
     if (d.contains("mask_rle") && d.at("mask_rle").is_object()) {
-        item.MaskRle = d.at("mask_rle");
+        if (owned) item.MaskRle = std::move(owned->at("mask_rle"));
+        else item.MaskRle = d.at("mask_rle");
+    } else if (d.contains("_flow_mask_index") && d.at("_flow_mask_index").is_number_unsigned()) {
+        // 仅用于汇总时的精确比较，ToJson 只输出对象形式的 mask_rle。
+        item.MaskRle = d.at("_flow_mask_index");
     } else if (d.contains("mask_array") && !d.at("mask_array").is_null()) {
-        const Json maskInfo = MaskArrayToMaskInfo(d.at("mask_array"));
-        if (maskInfo.is_object() && !maskInfo.empty()) item.MaskRle = maskInfo;
+        Json maskInfo = MaskArrayToMaskInfo(d.at("mask_array"));
+        if (maskInfo.is_object() && !maskInfo.empty()) item.MaskRle = std::move(maskInfo);
     } else if (includePolygon && polygonOnly) {
         const auto polygon = ReadResultPolygon(d);
         if (!polygon.empty()) item.Poly.push_back(MapResultPolygon(polygon, geometryTransform));
@@ -466,15 +470,15 @@ static void AppendOutResultItemTyped(
     if (d.contains("area")) {
         item.Extra["area"] = d.at("area");
     }
-    const Json extraInfo = MapExtraInfoToGlobal(d, T_c2o);
+    Json extraInfo = MapExtraInfoToGlobal(d, T_c2o);
     if (extraInfo.is_object() && !extraInfo.empty()) {
-        item.Extra["extra_info"] = extraInfo;
+        item.Extra["extra_info"] = std::move(extraInfo);
     }
 
     outResults.push_back(std::move(item));
 }
 
-static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& wrap, const Json& entry, bool includePolygon) {
+static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& wrap, const Json& entry, bool includePolygon, Json* owned) {
     const auto& dets = entry.at("sample_results");
     std::vector<FlowResultItem> outResults;
     if (!dets.is_array() || dets.empty()) return outResults;
@@ -482,8 +486,9 @@ static std::vector<FlowResultItem> BuildOutResultItemsTyped(const ModuleImage& w
     const std::vector<double> T_c2o = BuildTC2O(wrap.TransformState);
     const bool isAxisAlignedTransform = IsAxisAlignedTransform(T_c2o);
     outResults.reserve(dets.size());
-    for (const auto& d : dets) {
-        AppendOutResultItemTyped(d, T_c2o, isAxisAlignedTransform, includePolygon, &entry, outResults);
+    for (size_t i = 0; i < dets.size(); ++i) {
+        AppendOutResultItemTyped(dets.at(i), T_c2o, isAxisAlignedTransform, includePolygon, &entry,
+            outResults, owned ? &owned->at(i) : nullptr);
     }
     return outResults;
 }
@@ -578,6 +583,7 @@ private:
         const Json inferParams = Context ? Context->Get<Json>("infer_params", Json::object()) : Json::object();
         const bool includePolygon = !inferParams.contains("with_mask") || inferParams.at("with_mask") != false;
 
+        const bool consumed = HasCurrentNodeOutputConsumer(Context);
         if (CanUseAlignedFastPath(images, results)) {
             for (size_t i = 0; i < images.size(); i++) {
                 const ModuleImage& wrap = images[i];
@@ -588,7 +594,8 @@ private:
                     if (entry.is_object()) {
                         ApplyInspectionStatus(ReadInspectionStatus(entry), byImageEntry);
                         if (entry.contains("sample_results") && entry.at("sample_results").is_array()) {
-                            byImageEntry.Results = BuildOutResultItemsTyped(wrap, entry, includePolygon);
+                            byImageEntry.Results = BuildOutResultItemsTyped(wrap, entry, includePolygon,
+                                ownedResults && !consumed ? &ownedResults->at(i).at("sample_results") : nullptr);
                         }
                     }
                 } catch (...) {}
@@ -656,18 +663,20 @@ private:
         // 写入 Context
         if (Context != nullptr) {
             try {
-                std::vector<FlowFrontendByNodePayload> typedByNode = Context->Get<std::vector<FlowFrontendByNodePayload>>(
-                    "frontend_payloads_by_node",
-                    std::vector<FlowFrontendByNodePayload>());
+                using Payloads = std::vector<FlowFrontendByNodePayload>;
+                auto shared = Context->Get<std::shared_ptr<Payloads>>("flow_output_payloads");
+                Payloads local;
+                if (!shared) local = Context->Get<Payloads>("frontend_payloads_by_node");
+                auto& typedByNode = shared ? *shared : local;
                 FlowFrontendByNodePayload current;
                 current.NodeOrder = NodeId;
                 current.FallbackOrder = static_cast<int>(typedByNode.size());
                 current.Payload = std::move(payload);
                 typedByNode.push_back(std::move(current));
-                Context->Set<std::vector<FlowFrontendByNodePayload>>("frontend_payloads_by_node", std::move(typedByNode));
+                if (!shared) Context->Set<Payloads>("frontend_payloads_by_node", std::move(local));
             } catch (...) {}
         }
-        if (!HasCurrentNodeOutputConsumer(Context)) {
+        if (!consumed) {
             return ModuleIO(std::vector<ModuleImage>(), Json::array(), Json::array());
         }
         if (ownedResults != nullptr) {
