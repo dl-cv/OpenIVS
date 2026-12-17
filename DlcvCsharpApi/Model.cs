@@ -2808,7 +2808,8 @@ namespace dlcv_infer_csharp
             }
 
             result["bbox"] = JArray.FromObject(bbox);
-            result["with_bbox"] = item.ContainsKey("with_bbox") ? (item["with_bbox"]?.Type == JTokenType.Boolean && item["with_bbox"].Value<bool>()) : bbox.Count >= 4;
+            bool hasDvpPoly = isDvpMode && item["polygon"] is JArray dp && dp.Any(pt => pt is JArray pa && pa.Count >= 2);
+            result["with_bbox"] = item.ContainsKey("with_bbox") ? (item["with_bbox"]?.Type == JTokenType.Boolean && item["with_bbox"].Value<bool>()) : (bbox.Count >= 4 || hasDvpPoly);
 
             // 3. Handle Area
             var areaToken = item["area"];
