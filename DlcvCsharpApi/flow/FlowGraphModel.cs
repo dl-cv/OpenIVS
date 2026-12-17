@@ -2,7 +2,6 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
-using System.Globalization;
 using System.Linq;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -797,11 +796,16 @@ namespace DlcvModules
         public Utils.CSharpResult Infer(Mat image, JObject paramsJson = null)
         {
             var batch = InferBatch(new List<Mat> { image }, paramsJson);
-            // 保留延迟文本使用的列表键。
-            var samples = batch.SampleResults;
-            if (samples.Count == 0) samples.Add(new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>()));
-            else if (samples.Count > 1) samples.RemoveRange(1, samples.Count - 1);
-            return batch;
+            var single = new List<Utils.CSharpSampleResult>();
+            if (batch.SampleResults != null && batch.SampleResults.Count > 0)
+            {
+                single.Add(batch.SampleResults[0]);
+            }
+            else
+            {
+                single.Add(new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>()));
+            }
+            return new Utils.CSharpResult(single, batch.JsonText);
         }
 
         public Utils.CSharpResult InferBatch(List<Mat> imageList, JObject paramsJson = null)
@@ -1109,7 +1113,9 @@ namespace DlcvModules
                         continue;
                     }
 
-                    var source = ExtractResultsArray(item);
+                    var source = ExtractResultsArray(item, out bool isOwned);
+                    // 扩展模块可能保留原数组。清理内部字段和最终阈值过滤只修改本次聚合的副本。
+                    if (!isOwned) source = (JArray)source.DeepClone();
                     FlowMaskStore.Normalize(source);
                     if (direct)
                     {
@@ -1142,7 +1148,6 @@ namespace DlcvModules
                     if (perImageStatus != null && targetIndex < perImageStatus.Count)
                     {
                         MergeStatusFields(perImageStatus[targetIndex], item);
-                        FlowMaskStore.Normalize(perImageStatus[targetIndex]);
                     }
                 }
             }
@@ -1398,11 +1403,17 @@ namespace DlcvModules
             return JToken.FromObject(value);
         }
 
-        private static JArray ExtractResultsArray(Dictionary<string, object> item)
+        private static JArray ExtractResultsArray(Dictionary<string, object> item, out bool isOwned)
         {
+            isOwned = true;
             if (item == null || !item.ContainsKey("results")) return new JArray();
             var resultsObj = item["results"];
-            if (resultsObj is JArray ja) return ja;
+            var external = resultsObj as JArray ?? (resultsObj as JObject)?["result_list"] as JArray;
+            if (external != null)
+            {
+                isOwned = false;
+                return external;
+            }
             if (resultsObj is List<Dictionary<string, object>> ldo)
             {
                 var arr = new JArray();
@@ -1421,12 +1432,12 @@ namespace DlcvModules
                 }
                 return arr;
             }
-            if (resultsObj is JObject jo && jo["result_list"] is JArray jarr) return jarr;
             return new JArray();
         }
 
         private sealed class DetectionComparer : IEqualityComparer<JToken>
         {
+            private readonly Dictionary<JToken, int> hashes = new Dictionary<JToken, int>(ReferenceEqualityComparer<JToken>.Instance);
             private Dictionary<JToken, string> text;
 
             private string Compact(JToken token)
@@ -1443,15 +1454,15 @@ namespace DlcvModules
                 if (!(token is JValue scalar)) return 0;
                 if (scalar.Value is string s) return s.GetHashCode();
                 if (scalar.Type != JTokenType.Integer && scalar.Type != JTokenType.Float) return 0;
-                // 单精度数按其 JSON 往返表示归一，保证与相同文本的 double 落在同一个桶。
-                if (scalar.Value is float f)
-                    return double.Parse(f.ToString("R", CultureInfo.InvariantCulture), CultureInfo.InvariantCulture).GetHashCode();
-                return ((double)scalar).GetHashCode();
+                double number = (double)scalar;
+                // 0.1f 和 0.1d 的 JSON 相同。浮点值仅在分桶时统一精度，判等仍核对完整文本。
+                return scalar.Type == JTokenType.Float ? ((float)number).GetHashCode() : number.GetHashCode();
             }
 
             public int GetHashCode(JToken token)
             {
                 if (!(token is JObject det)) return 0;
+                if (hashes.TryGetValue(token, out int cached)) return cached;
                 unchecked
                 {
                     int hash = FieldHash(det["category_name"]);
@@ -1459,14 +1470,14 @@ namespace DlcvModules
                     hash = hash * 31 + FieldHash(det["score"]);
                     if (det["bbox"] is JArray box)
                         foreach (var coord in box) hash = hash * 31 + FieldHash(coord);
-                    return hash;
+                    return hashes[token] = hash;
                 }
             }
 
             public bool Equals(JToken a, JToken b) => ReferenceEquals(a, b) || Compact(a) == Compact(b);
         }
 
-        private static void ApplyFinalThresholdFilter(List<JArray> perImageResults, JObject paramsJson)
+        internal static void ApplyFinalThresholdFilter(List<JArray> perImageResults, JObject paramsJson)
         {
             if (perImageResults == null || !TryReadFinalThreshold(paramsJson, out double threshold))
             {
@@ -1551,8 +1562,6 @@ namespace DlcvModules
             bool includeMask = true,
             JObject rootStatus = null)
         {
-            FlowMaskStore.Normalize(rootStatus);
-            if (resultList != rootStatus?["result_list"]) FlowMaskStore.Normalize(resultList);
             var samples = new List<Utils.CSharpSampleResult>();
             if (resultList == null || resultList.Count == 0)
             {
@@ -1561,7 +1570,7 @@ namespace DlcvModules
                     ReadStatusOk(rootStatus != null ? rootStatus["ok"] : null),
                     ReadStatusReason(rootStatus != null ? rootStatus["reason"] : null),
                     rootStatus?["extra_info"] is JObject extraInfo ? (JObject)extraInfo.DeepClone() : null));
-                return Utils.CSharpResult.Deferred(samples, rootStatus);
+                return new Utils.CSharpResult(samples, rootStatus?.ToString(Formatting.None));
             }
 
             // 判断是否是 Batch 容器格式
@@ -1587,7 +1596,7 @@ namespace DlcvModules
                 samples.Add(ParseSingleImageResults(resultList, includeMask, rootStatus));
             }
 
-            return Utils.CSharpResult.Deferred(samples, (JToken)rootStatus ?? resultList);
+            return new Utils.CSharpResult(samples, ((JToken)rootStatus ?? resultList).ToString(Formatting.None));
         }
 
         private Utils.CSharpSampleResult ParseSingleImageResults(
@@ -1595,6 +1604,7 @@ namespace DlcvModules
             bool includeMask = true,
             JObject status = null)
         {
+            FlowMaskStore.Normalize(list);
             var objects = new List<Utils.CSharpObjectResult>(list != null ? list.Count : 0);
             if (list == null)
             {

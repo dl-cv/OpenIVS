@@ -36,18 +36,23 @@ namespace DlcvModules
             lock (masks) return id >= 0 && id < masks.Count ? masks[id] : null;
         }
 
-        // 扩展模块接收标准掩膜。最终对外边界只清除内部标识，包括嵌套的附加信息。
-        internal static void Normalize(JToken token, FlowMaskStore store = null)
+        // 只解析流程通道的检测项。业务附加信息中的同名字段不属于掩膜协议。
+        internal static void Normalize(JArray entries, FlowMaskStore store = null)
         {
-            if (token is JObject obj && obj.Property("_mask_id") != null)
+            if (entries == null) return;
+            foreach (var entry in entries)
             {
-                var mask = store?.Read(obj);
-                obj.Remove("_mask_id");
-                if (mask != null) obj["mask_rle"] = MaskRleUtils.MatToMaskInfo(mask);
+                if (!(entry is JObject obj)) continue;
+                if (store == null) obj.Remove("_mask_id");
+                if (!(obj["sample_results"] is JArray samples)) continue;
+                foreach (var sample in samples)
+                {
+                    if (!(sample is JObject det) || det["_mask_id"] == null) continue;
+                    var mask = store?.Read(det);
+                    det.Remove("_mask_id");
+                    if (mask != null) det["mask_rle"] = MaskRleUtils.MatToMaskInfo(mask);
+                }
             }
-            if (!(token is JContainer)) return;
-            for (var child = token.First; child != null; child = child.Next)
-                if (child is JContainer) Normalize(child, store);
         }
 
         public void Dispose()

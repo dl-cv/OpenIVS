@@ -1,8 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading.Tasks;
-using System.Runtime.CompilerServices;
 using System.Reflection;
 using DlcvModules;
 using dlcv_infer_csharp;
@@ -245,13 +243,28 @@ namespace DlcvCSharpTest
                 Check(!boxes.ToString().Contains("_mask_id") && boxes[0]["sample_results"].Count() == expected.Count, "mask count");
                 for (int i = 0; i < expected.Count; ++i)
                     Check(expected[i].ToString() == boxes[0]["sample_results"][i]["bbox"].ToString(), "stats " + i);
+                InvalidBoxes(images, (JObject)encoded[0], expected[0]);
+                var forOutput = (JArray)original.DeepClone();
+                var first = forOutput[0]["sample_results"][0];
+                forOutput[0]["sample_results"][1] = encoded[1];
+                first["area"] = 123;
+                first["extra_info"] = new JObject { ["tag"] = 9 };
                 foreach (bool include in new[] { true, false })
                 {
                     ctx.Set("infer_params", new JObject { ["with_mask"] = include });
-                    var before = original.DeepClone();
-                    var forwarded = new ReturnJson(1, context: ctx).Process(images, original).ResultList;
-                    Check(JToken.DeepEquals(before, original) && ReferenceEquals(forwarded, original), "read-only output");
-                    var payload = JObject.FromObject(ctx.Get<Dictionary<string, object>>("frontend_json"));
+                    var before = forOutput.DeepClone();
+                    var forwarded = new ReturnJson(1, context: ctx).Process(images, forOutput).ResultList;
+                    Check(JToken.DeepEquals(before, forOutput) && ReferenceEquals(forwarded, forOutput), "read-only output");
+                    var frontend = ctx.Get<Dictionary<string, object>>("frontend_json");
+                    var last = (Dictionary<string, object>)frontend["last"];
+                    var row = ((List<Dictionary<string, object>>)last["by_image"])[0];
+                    var results = (List<Dictionary<string, object>>)row["results"];
+                    if (include) Check(((JToken)results[1]["mask_rle"]).Parent == null, "detached standard mask");
+                    var published = results[0];
+                    Check(!(published["area"] is JToken) && Convert.ToInt32(published["area"]) == 123 &&
+                        published["extra_info"] is JObject extra && extra.Parent == null &&
+                        JToken.DeepEquals(extra, first["extra_info"]), "detached output fields");
+                    var payload = JObject.FromObject(frontend);
                     Check(!payload.ToString().Contains("_mask_id") && payload.ToString().Contains("mask_rle") == include, "output");
                 }
                 var bad = Det(0, 0, 3, 3);
@@ -291,27 +304,86 @@ namespace DlcvCSharpTest
             Check(native.All(mask => mask.IsDisposed), "dispose");
         }
 
+        private static void InvalidBoxes(List<ModuleImage> images, JObject valid, JToken expected)
+        {
+            JArray ConvertBoxes(JArray input) => (JArray)new MaskToRBox(1)
+                .Process(images, new JArray(Entry(input))).ResultList[0]["sample_results"];
+            var invalid = new JArray();
+            foreach (var value in new JArray(double.NaN, double.PositiveInfinity, double.NegativeInfinity,
+                double.MaxValue, -double.MaxValue, "bad"))
+            {
+                var det = (JObject)valid.DeepClone();
+                det["bbox"][invalid.Count % 4] = value;
+                invalid.Add(det);
+            }
+            Check(ConvertBoxes(invalid).Count == 0, "valid mask with invalid coordinates");
+            var badMask = (JObject)valid.DeepClone();
+            badMask["mask_rle"] = new JObject { ["runs"] = new JArray() };
+            Check(ConvertBoxes(new JArray(badMask)).Count == 0, "invalid mask with valid coordinates");
+            foreach (int repeats in new[] { 1, 3 })
+            {
+                var mixed = new JArray();
+                for (int i = 0; i < repeats; i++)
+                {
+                    foreach (var bad in invalid) mixed.Add(bad);
+                    var good = (JObject)valid.DeepClone();
+                    good["category_id"] = i;
+                    mixed.Add(good);
+                    mixed.Add(badMask);
+                }
+                var kept = ConvertBoxes(mixed);
+                Check(kept.Count == repeats, "mixed masks");
+                for (int i = 0; i < repeats; i++)
+                    Check((int)kept[i]["category_id"] == i && kept[i]["bbox"].ToString() == expected.ToString(), "valid geometry");
+            }
+        }
+
+        // 两个同源窗口经内置滑窗合并后产生真实的请求内掩膜编号。
         private sealed class Source : BaseModule
         {
-            internal Mat Mask;
-            internal Mat Image;
-            internal bool Fail;
-            internal Source() : base(0) { }
+            private readonly Mat image;
+            internal Source(Mat image) : base(0) { this.image = image; }
+
             public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
             {
-                var det = Det(0, 0, 8, 8);
-                if (Context.Masks != null)
+                Check(Context.Masks == null, "source isolation");
+                var images = Images(image);
+                images.Add(Images(image)[0]);
+                var entries = new JArray();
+                using (var mask = new Mat(8, 8, MatType.CV_8UC1, Scalar.White))
+                for (int i = 0; i < images.Count; i++)
                 {
-                    Mask = new Mat(8, 8, MatType.CV_8UC1, Scalar.White);
-                    det["_mask_id"] = Context.Masks.Add(Mask);
+                    images[i].SlidingMeta = new JObject { ["grid_x"] = i, ["grid_y"] = 0 };
+                    var det = Det(0, 0, 8, 8);
+                    det["mask_rle"] = MaskRleUtils.MatToMaskInfo(mask);
+                    var entry = Entry(new JArray(det), i);
+                    entry["image_id"] = images[i].ImageId;
+                    entries.Add(entry);
                 }
-                if (Fail) throw new ApplicationException();
-                return new ModuleIO(Image == null ? new List<ModuleImage>() : Images(Image), new JArray(Entry(new JArray(det))));
+                return new ModuleIO(images, entries);
+            }
+        }
+
+        private sealed class DerivedMerge : SlidingMergeResults
+        {
+            public DerivedMerge(int id, string title, Dictionary<string, object> properties, ExecutionContext context)
+                : base(id, title, properties, context) { }
+
+            public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
+            {
+                var output = base.Process(imageList, resultList);
+                var det = output.ResultList[0]["sample_results"][0];
+                Check(Context.Masks == null && det["_mask_id"] == null &&
+                    MaskRleUtils.CalculateMaskArea(det["mask_rle"]) == 64, "derived merge isolation");
+                det["_mask_id"] = 0;
+                return output;
             }
         }
 
         private sealed class CustomOutput : ReturnJson
         {
+            internal bool Fail;
+
             public CustomOutput(int id, string title, Dictionary<string, object> properties, ExecutionContext context)
                 : base(id, title, properties, context) { }
 
@@ -319,7 +391,11 @@ namespace DlcvCSharpTest
             {
                 var sample = resultList[0]["sample_results"][0];
                 Check(sample["_mask_id"] == null && MaskRleUtils.CalculateMaskArea(sample["mask_rle"]) == 64, "extension input");
-                var extra = JObject.Parse("{nested:[{_mask_id:42,ok:true}]}");
+                Check(Context.Masks == null, "output isolation");
+                if (Fail) throw new ApplicationException();
+                var extra = JObject.Parse("{nested:[{_mask_id:0,ok:true}]}");
+                ((JObject)sample).Remove("mask_rle");
+                sample["_mask_id"] = 0;
                 sample["extra_info"] = extra;
                 var byImage = new List<Dictionary<string, object>>
                 {
@@ -333,64 +409,92 @@ namespace DlcvCSharpTest
             }
         }
 
-        private static void Extension(List<Dictionary<string, object>> nodes)
+        private static Dictionary<string, object> Node(int id, string type, params int[] sources)
+        {
+            var inputs = new JArray();
+            foreach (int source in sources)
+            {
+                inputs.Add(new JObject { ["type"] = "image_chan", ["link"] = source * 2 + 2 });
+                inputs.Add(new JObject { ["type"] = "result_chan", ["link"] = source * 2 + 3 });
+            }
+            return new Dictionary<string, object>
+            {
+                ["id"] = id, ["type"] = type, ["inputs"] = inputs,
+                ["outputs"] = new JArray(
+                    new JObject { ["type"] = "image_chan", ["links"] = new JArray(id * 2 + 2) },
+                    new JObject { ["type"] = "result_chan", ["links"] = new JArray(id * 2 + 3) })
+            };
+        }
+
+        private static void Extension(Mat image)
         {
             const string name = "output/return_json";
+            const string model = "model/instance_seg";
             var original = ModuleRegistry.Get(name);
+            var originalModel = ModuleRegistry.Get(model);
             try
             {
-                ModuleRegistry.Register(name, typeof(CustomOutput));
-                foreach (int custom in new[] { 1, 2 })
+                ModuleRegistry.Register(model, typeof(DerivedMerge));
+                foreach (var sources in new[] { new[] { 0 }, new[] { 0, 0 } })
                 {
-                    nodes[custom]["type"] = name;
-                    nodes[3 - custom]["type"] = "post_process/text_replacement";
-                    var plan = GraphExecutor.Compile(nodes);
-                    Check(plan.Nodes[0].DownstreamNeedsMaskAlways, "extension demand");
+                    var plan = GraphExecutor.Compile(new List<Dictionary<string, object>>
+                        { Node(0, "source"), Node(1, model, sources) });
                     var session = new GraphExecutionSession(plan);
-                    session.Modules[0] = new Source();
+                    session.Modules[0] = new Source(image);
+                    GraphExecutor.RunCompiled(plan, session, new ExecutionContext(), false);
+                    var output = session.NodeOutputs[1];
+                    Check(output.Extra.Count == sources.Length - 1, "lane count");
+                    foreach (var channel in output.Extra.Concat(new[] { output.Main }))
+                    {
+                        var det = channel.ResultList[0]["sample_results"][0];
+                        Check(det["_mask_id"] == null && det["mask_rle"] != null, "lane output");
+                    }
+                }
+
+                ModuleRegistry.Register(name, typeof(CustomOutput));
+                foreach (int custom in new[] { 2, 3 })
+                {
+                    var nodes = new List<Dictionary<string, object>>
+                    {
+                        Node(0, "source"), Node(1, "post_process/sliding_merge", 0),
+                        Node(2, "post_process/text_replacement", 1), Node(3, "post_process/text_replacement", 1),
+                        Node(4, "features/contour_smooth", custom)
+                    };
+                    nodes[custom]["type"] = name;
+                    nodes[5 - custom]["properties"] = new JObject { ["mapping"] = new JObject { ["a"] = "b" } };
+                    var plan = GraphExecutor.Compile(nodes);
+                    Check(plan.Nodes[2].ChannelInputs[1].SrcOutPairConsumerCount == 2, "consumer count");
+                    Check(plan.Nodes[1].DownstreamNeedsMaskAlways, "extension demand");
+                    var session = new GraphExecutionSession(plan);
+                    session.Modules[0] = new Source(image);
+                    session.Modules[4] = new BaseModule(4);
                     var ctx = new ExecutionContext();
                     GraphExecutor.RunCompiled(plan, session, ctx, false);
-                    var sibling = session.NodeOutputs[3 - custom].Main.ResultList[0]["sample_results"][0];
-                    Check(sibling["_mask_id"] != null && sibling["mask_rle"] == null && sibling["extra_info"] == null, "branch order");
+                    var sibling = session.NodeOutputs[5 - custom].Main.ResultList[0]["sample_results"][0];
+                    Check((string)sibling["category_name"] == "b" && (int)sibling["_mask_id"] == 0 && sibling["mask_rle"] == null && sibling["extra_info"] == null, "branch order");
+                    var forwarded = session.NodeOutputs[4].Main.ResultList[0]["sample_results"][0];
+                    var expected = JObject.Parse("{nested:[{_mask_id:0,ok:true}]}");
+                    Check((string)forwarded["category_name"] == "a" && forwarded["_mask_id"] == null && forwarded["mask_rle"] == null &&
+                        JToken.DeepEquals(forwarded["extra_info"], expected), "forged id and nested data");
                     var lists = new List<JArray> { new JArray() };
                     var status = new List<JObject> { new JObject() };
                     FlowGraphModel.AggregateFrontendResults(ctx, lists, status);
-                    Check(lists[0].Count == 1 && !lists[0].ToString().Contains("_mask_id") &&
-                        !status[0].ToString().Contains("_mask_id") && (bool)status[0]["extra_info"]["nested"][0]["ok"], "extension output");
+                    Check(lists[0].Count == 1 && lists[0][0]["_mask_id"] == null &&
+                        JToken.DeepEquals(lists[0][0]["extra_info"], expected) &&
+                        JToken.DeepEquals(status[0]["extra_info"], expected), "extension output");
+                    ((CustomOutput)session.Modules[custom]).Fail = true;
+                    try { GraphExecutor.RunCompiled(plan, session, ctx, false); throw new Exception("missing exception"); }
+                    catch (ApplicationException) { Check(ctx.Masks == null && !ctx.OwnsResults, "exception cleanup"); }
                 }
             }
-            finally { ModuleRegistry.Register(name, original); }
-        }
-
-        private static void ChainedOutputs(Mat image)
-        {
-            var nodes = new List<Dictionary<string, object>>();
-            var types = new[] { "model/instance_seg", "output/return_json", "post_process/mask_to_rbox", "output/return_json" };
-            for (int i = 0; i < types.Length; ++i)
+            finally
             {
-                var node = new Dictionary<string, object> { ["id"] = i, ["type"] = types[i] };
-                if (i > 0) node["inputs"] = new JArray(
-                    new JObject { ["type"] = "image_chan", ["link"] = i * 2 },
-                    new JObject { ["type"] = "result_chan", ["link"] = i * 2 + 1 });
-                node["outputs"] = new JArray(
-                    new JObject { ["type"] = "image_chan", ["links"] = new JArray(i * 2 + 2) },
-                    new JObject { ["type"] = "result_chan", ["links"] = new JArray(i * 2 + 3) });
-                nodes.Add(node);
+                ModuleRegistry.Register(name, original);
+                ModuleRegistry.Register(model, originalModel);
             }
-            var plan = GraphExecutor.Compile(nodes);
-            Check(plan.Nodes[0].DownstreamNeedsMaskAlways, "mask demand past output");
-            var session = new GraphExecutionSession(plan);
-            session.Modules[0] = new Source { Image = image };
-            var ctx = new ExecutionContext();
-            ctx.Set("infer_params", new JObject { ["with_mask"] = false });
-            GraphExecutor.RunCompiled(plan, session, ctx, false);
-            var payload = JObject.FromObject(ctx.Get<Dictionary<string, object>>("frontend_json_by_node"));
-            Check(payload["1"]["by_image"][0]["results"][0]["bbox"].Count() == 4 &&
-                payload["3"]["by_image"][0]["results"][0]["bbox"].Count() == 5 &&
-                !payload.ToString().Contains("_mask_id") && !payload.ToString().Contains("mask_rle"), "compiled output chain");
         }
 
-        private static void Graph()
+        private static void Graph(Mat image)
         {
             var outputs = new NodeExecOutput { Main = new ModuleChannel(new List<ModuleImage>(), new JArray()) };
             outputs.Extra.Add(new ModuleChannel(new List<ModuleImage>(), outputs.Main.ResultList));
@@ -398,34 +502,24 @@ namespace DlcvCSharpTest
             Check(outputs.SharesResults(0) && outputs.SharesResults(1) && !outputs.SharesResults(2), "channel alias");
             var nodes = new List<Dictionary<string, object>>
             {
-                new Dictionary<string, object> { ["id"] = 0, ["type"] = "source",
-                    ["outputs"] = JArray.Parse("[{type:'result_chan',links:[10,11]}]") }
+                Node(0, "source"), Node(1, "post_process/sliding_merge", 0), Node(2, "output/return_json", 1),
+                Node(3, "post_process/mask_to_rbox", 2), Node(4, "output/return_json", 3)
             };
-            for (int i = 0; i < 2; i++)
-                nodes.Add(new Dictionary<string, object> { ["id"] = i+1,
-                    ["type"] = i == 0 ? "post_process/text_replacement" : "features/contour_smooth",
-                    ["inputs"] = new JArray(new JObject { ["type"] = "result_chan", ["link"] = 10+i }),
-                    ["properties"] = new JObject { ["mapping"] = new JObject { ["a"] = "b" } } });
             var plan = GraphExecutor.Compile(nodes);
+            Check(plan.Nodes[1].DownstreamNeedsMaskAlways, "mask demand past output");
             var session = new GraphExecutionSession(plan);
-            var source = new Source();
-            session.Modules[0] = source;
-            session.Modules[2] = new BaseModule(2);
+            session.Modules[0] = new Source(image);
             var ctx = new ExecutionContext();
+            ctx.Set("infer_params", new JObject { ["with_mask"] = false });
             GraphExecutor.RunCompiled(plan, session, ctx, false);
-            Check(plan.Nodes[1].ChannelInputs[0].SrcOutPairConsumerCount == 2, "consumer count");
-            var first = session.NodeOutputs[1].Main.ResultList[0]["sample_results"][0];
-            var sibling = session.NodeOutputs[2].Main.ResultList[0]["sample_results"][0];
-            Check((string)first["category_name"] == "b" && (string)sibling["category_name"] == "a"
-                && sibling["mask_rle"] != null && sibling["_mask_id"] == null, "graph sibling");
-            Check(source.Mask.IsDisposed && ctx.Masks == null, "graph dispose");
+            var payload = JObject.FromObject(ctx.Get<Dictionary<string, object>>("frontend_json_by_node"));
+            Check(payload["2"]["by_image"][0]["results"][0]["bbox"].Count() == 4 &&
+                payload["4"]["by_image"][0]["results"][0]["bbox"].Count() == 5 &&
+                !payload.ToString().Contains("_mask_id") && !payload.ToString().Contains("mask_rle"), "compiled output chain");
+            Check(ctx.Masks == null, "graph cleanup");
             var pub = GraphExecutor.RunCompiled(plan, session, ctx, true);
-            Check(!JObject.FromObject(pub[0]).ToString().Contains("_mask_id") &&
-                (string)((JArray)pub[0]["result_list"])[0]["sample_results"][0]["category_name"] == "a", "public output");
-            source.Fail = true;
-            try { GraphExecutor.RunCompiled(plan, session, ctx, false); throw new Exception("missing exception"); }
-            catch (ApplicationException) { Check(source.Mask.IsDisposed && ctx.Masks == null, "exception cleanup"); }
-            Extension(nodes);
+            Check(!((JArray)pub[1]["result_list"]).ToString().Contains("_mask_id"), "public output");
+            Extension(image);
         }
 
         private static void Results()
@@ -478,6 +572,21 @@ namespace DlcvCSharpTest
                 byImage.Add(new Dictionary<string, object> { ["results"] = new JArray(det, Det(1, 2.25, 4, 8)), ["origin_index"] = 1 });
             }
             byImage.Clear();
+            var external = new JArray(Det(1, 2, 3, 4, .25), Det(1, 2, 3, 4, .75));
+            external[0]["_mask_id"] = 0;
+            var unchanged = external.DeepClone();
+            foreach (var results in new JToken[] { external, new JObject { ["result_list"] = external } })
+            {
+                byImage.Clear();
+                byImage.Add(new Dictionary<string, object> { ["results"] = results });
+                var filtered = new List<JArray> { new JArray() };
+                FlowGraphModel.AggregateFrontendResults(ctx, filtered, null);
+                Check(filtered[0][0]["_mask_id"] == null, "reserved field");
+                FlowGraphModel.ApplyFinalThresholdFilter(filtered, new JObject { ["threshold"] = .5 });
+                Check(filtered[0].Count == 1 && JToken.DeepEquals(filtered[0][0], unchanged[1]) &&
+                    JToken.DeepEquals(external, unchanged), "external array kept intact");
+            }
+            byImage.Clear();
             var scored = new JArray();
             for (int i = 0; i < 200; i++)
             {
@@ -492,6 +601,11 @@ namespace DlcvCSharpTest
                     scored.Add(different);
                 }
             }
+            var singlePrecision = Det(1, 2.125, 4, 8, .1);
+            singlePrecision["score"] = new JValue(.1f);
+            scored.Add(singlePrecision);
+            scored.Add(Det(1, 2.125, 4, 8, .1));
+            scored.Add(Det(1, 2.125, 4, 8, .10000000001));
             var expectedText = scored.Select(x => x.ToString(Formatting.None)).Distinct(StringComparer.Ordinal).ToList();
             byImage.Add(new Dictionary<string, object> { ["results"] = scored });
             ctx.Get<Dictionary<string, object>>("frontend_json_by_node")["2"] = payload;
@@ -508,26 +622,15 @@ namespace DlcvCSharpTest
                 var fields = typeof(Utils.CSharpResult).GetFields(flags);
                 Check(fields.Length == 2 && fields[0].FieldType == typeof(List<Utils.CSharpSampleResult>) &&
                     fields[1].FieldType == typeof(string), "layout");
-                var table = (ConditionalWeakTable<List<Utils.CSharpSampleResult>, Lazy<string>>)typeof(Utils.CSharpResult)
-                    .GetField("DeferredText", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
                 var copy = converted;
-                Check(table.TryGetValue(copy.SampleResults, out var lazy) && !lazy.IsValueCreated, "deferred");
-                string expected = root.ToString(Formatting.None);
-                Check(!expected.Contains("_mask_id"), "conversion boundary");
-                Parallel.For(0, 256, i => Check(converted.JsonText == expected && copy.JsonText == expected, "concurrent"));
-                Check(lazy.IsValueCreated && converted.Equals(copy) && converted.GetHashCode() == copy.GetHashCode(), "value");
-                Parallel.Invoke(() => converted.JsonText = "override", () =>
-                {
-                    for (int i = 0; i < 256; ++i)
-                    {
-                        var value = converted.JsonText;
-                        Check(value == expected || value == "override", "concurrent setter");
-                    }
-                });
-                Check(converted.JsonText == "override" && !table.TryGetValue(copy.SampleResults, out _) &&
-                    converted.Equals(new Utils.CSharpResult(copy.SampleResults, "override")), "setter");
-                converted.JsonText = null;
-                Check(converted.JsonText == null && default(Utils.CSharpResult).JsonText == null, "clear");
+                var expected = root.ToString(Formatting.None);
+                Check(root["result_list"][0]["_mask_id"] == null && (int)root["extra_info"]["items"][0]["_mask_id"] == 13,
+                    "conversion boundary");
+                Check(converted.Equals(copy) && converted.GetHashCode() == copy.GetHashCode(), "value");
+                copy.JsonText = "override";
+                Check(converted.JsonText == expected && copy.JsonText == "override", "setter isolation");
+                copy.JsonText = null;
+                Check(converted.JsonText == expected && copy.JsonText == null, "clear isolation");
                 converted.SampleResults[0].Results[0].Mask?.Dispose();
             }
         }
@@ -544,9 +647,8 @@ namespace DlcvCSharpTest
                 Crops(mat);
                 CropFailure(mat);
                 Masks(mat);
-                ChainedOutputs(mat);
+                Graph(mat);
             }
-            Graph();
             Results();
             Console.WriteLine("flow-overhead-selftest passed");
             return 0;

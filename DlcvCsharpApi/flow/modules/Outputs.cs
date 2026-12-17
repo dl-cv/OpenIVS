@@ -520,10 +520,7 @@ namespace DlcvModules
                 ["score"] = detObj["score"]?.Value<double>() ?? 0.0
             };
 
-            if (detObj["area"] != null)
-            {
-                item["area"] = detObj["area"];
-            }
+            if (detObj["area"] is JValue area) item["area"] = area.Value;
 
             var polygon = nativeMask == null && ResultFilterRegion.HasPolygon(detObj) && !ResultFilterRegion.HasMask(detObj)
                 ? ResultFilterRegion.ReadPolygon(detObj["polygon"]) : null;
@@ -572,9 +569,11 @@ namespace DlcvModules
             }
             if (includeMask && maskInfo != null && maskInfo.Type != JTokenType.Null)
             {
-                item["mask_rle"] = !isRot && item.TryGetValue("bbox", out object globalBox)
+                var mappedMask = !isRot && item.TryGetValue("bbox", out object globalBox)
                     ? MapMaskToOriginal(maskInfo, bboxLocal, tC2O, (List<int>)globalBox)
                     : maskInfo;
+                // 混合通道中，已有的标准掩膜也可能通过父节点关联到同组的内部编号。
+                item["mask_rle"] = Context?.Masks != null && mappedMask.Parent != null ? mappedMask.DeepClone() : mappedMask;
                 if (emitPoly && TryBuildMaskPoly(maskInfo, bboxLocal, tC2O, out List<object> poly))
                 {
                     item["poly"] = poly;
@@ -589,20 +588,11 @@ namespace DlcvModules
             var extraInfoSource = detObj["extra_info"] as JObject;
             if (extraInfoSource != null && extraInfoSource.HasValues)
             {
-                var localPolyline = Utils.GetExtraInfoPolyline(extraInfoSource);
+                var extraInfoOut = (JObject)extraInfoSource.DeepClone();
+                var localPolyline = Utils.GetExtraInfoPolyline(extraInfoOut);
                 if (TryMapLocalPolyline(localPolyline, tC2O, out List<Point2d> polylineOut))
-                {
-                    var extraInfoOut = (JObject)extraInfoSource.DeepClone();
                     Utils.SetExtraInfoPolyline(extraInfoOut, polylineOut);
-                    if (extraInfoOut.HasValues)
-                    {
-                        item["extra_info"] = extraInfoOut;
-                    }
-                }
-                else
-                {
-                    item["extra_info"] = extraInfoSource;
-                }
+                if (extraInfoOut.HasValues) item["extra_info"] = extraInfoOut;
             }
 
             outResults.Add(item);

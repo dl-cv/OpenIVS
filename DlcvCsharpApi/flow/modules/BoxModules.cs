@@ -175,18 +175,19 @@ namespace DlcvModules
             return new ModuleIO(images, outResults);
         }
 
+        private static bool IsFinite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
+
         private static void EvaluateWorkItem(MaskRBoxWorkItem item, Mat kernel2x2)
         {
             try
             {
+                var bbox = (JArray)item.Det["bbox"];
+                item.Bx = bbox[0].Value<float>();
+                item.By = bbox[1].Value<float>();
+                if (!IsFinite(item.Bx) || !IsFinite(item.By) ||
+                    !IsFinite(bbox[2].Value<float>()) || !IsFinite(bbox[3].Value<float>())) return;
                 using (var decoded = item.Native == null ? MaskRleUtils.MaskInfoToMat(item.MaskInfo) : null)
-                {
-                    if (!TryComputeLargestComponentRect(item.Native ?? decoded, kernel2x2, out item.Rect)) return;
-                    var bbox = (JArray)item.Det["bbox"];
-                    item.Bx = bbox[0].Value<float>();
-                    item.By = bbox[1].Value<float>();
-                    item.Valid = true;
-                }
+                    item.Valid = TryComputeLargestComponentRect(item.Native ?? decoded, kernel2x2, out item.Rect);
             }
             catch
             {

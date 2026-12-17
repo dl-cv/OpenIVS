@@ -1,8 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
-using System.Runtime.CompilerServices;
-using System.Threading;
 using Newtonsoft.Json.Linq;
 using OpenCvSharp;
 
@@ -193,37 +191,7 @@ namespace dlcv_infer_csharp
             /// <summary>
             /// 推理返回的 JSON 原始文本，便于解析和打印。
             /// </summary>
-            public string JsonText
-            {
-                get
-                {
-                    var text = Volatile.Read(ref _jsonText);
-                    var key = SampleResults;
-                    if (text != null || key == null) return text;
-                    return DeferredText.TryGetValue(key, out var lazy) ? lazy.Value : Volatile.Read(ref _jsonText);
-                }
-                set
-                {
-                    Volatile.Write(ref _jsonText, value);
-                    var key = SampleResults;
-                    if (key != null) DeferredText.Remove(key);
-                }
-            }
-
-            private string _jsonText;
-            private static readonly ConditionalWeakTable<List<CSharpSampleResult>, Lazy<string>> DeferredText =
-                new ConditionalWeakTable<List<CSharpSampleResult>, Lazy<string>>();
-
-            internal static CSharpResult Deferred(List<CSharpSampleResult> samples, JToken root)
-            {
-                // 仅流程内部新建的列表作为弱键，结构体副本共享一次序列化。
-                DeferredText.Add(samples, new Lazy<string>(() =>
-                {
-                    var token = Interlocked.Exchange(ref root, null);
-                    return token?.ToString(Newtonsoft.Json.Formatting.None);
-                }, LazyThreadSafetyMode.ExecutionAndPublication));
-                return new CSharpResult(samples);
-            }
+            public string JsonText { get; set; }
 
             public CSharpResult(List<CSharpSampleResult> sampleResults)
                 : this(sampleResults, null)
@@ -233,7 +201,7 @@ namespace dlcv_infer_csharp
             public CSharpResult(List<CSharpSampleResult> sampleResults, string jsonText)
             {
                 SampleResults = sampleResults;
-                _jsonText = jsonText;
+                JsonText = jsonText;
             }
         }
     }

@@ -792,6 +792,9 @@ namespace DlcvModules
 				ModuleIO io = null;
 				List<ModuleChannel> extraLanes = null;
 				long nodeStart = Stopwatch.GetTimestamp();
+				// 派生模块调用基类时也只能生成标准掩膜。
+				var store = context.Masks;
+				if (materialize) context.Masks = null;
 				try
 				{
 					if (runMultiLaneModel)
@@ -831,6 +834,7 @@ namespace DlcvModules
 				}
 				finally
 				{
+					context.Masks = store;
 					InferTiming.AddFlowNodeMs(
 						node.NodeId,
 						node.Type,
@@ -854,12 +858,15 @@ namespace DlcvModules
 					nodeOut.Extra.AddRange(module.ExtraOutputs);
 				}
 
+				// 扩展模块返回的编号不可信，不能用于读取本次请求的掩膜。
+				if (materialize || buildPublicOutputs) FlowMaskStore.Normalize(nodeOut.Main.ResultList);
 				flowRelations.StampChannelOutputs(nodeOut.Main.ImageList, nodeOut.Main.ResultList, syncIndex: false);
 				for (int ei = 0; ei < nodeOut.Extra.Count; ei++)
 				{
 					var extraCh = nodeOut.Extra[ei];
 					if (extraCh != null)
 					{
+						if (materialize || buildPublicOutputs) FlowMaskStore.Normalize(extraCh.ResultList);
 						flowRelations.StampChannelOutputs(extraCh.ImageList, extraCh.ResultList, syncIndex: false);
 					}
 				}
@@ -899,7 +906,6 @@ namespace DlcvModules
 
 				if (buildPublicOutputs)
 				{
-					FlowMaskStore.Normalize(io.ResultList);
 					var pub = new Dictionary<string, object>
 					{
 						{ "image_list", io.ImageList ?? new List<ModuleImage>() },
