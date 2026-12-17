@@ -8,6 +8,7 @@
 
 #include "opencv2/imgproc.hpp"
 
+#include "MaskAreaSelfTest.h"
 #include "flow/BaseModule.h"
 #include "flow/FlowGraphModel.h"
 #include "flow/ModuleRegistry.h"
@@ -168,17 +169,28 @@ inline int RunContourSmoothSelfTest() {
             ModuleImage img(imgMat, imgMat, TransformationState(180, 180), 0);
             auto factory = ModuleRegistry::Get("post_process/contour_smooth");
 
+            // 模拟 DVT 指针结果，先走流程使用的解析入口，再把原始网格编码给平滑节点。
+            MaskAreaParseModel model;
+            Json object{
+                {"category_id", 1}, {"category_name", "pad"}, {"score", 0.96}, {"area", origArea},
+                {"bbox", {20.8, 30.75, 99.3, 99.45}}, {"with_mask", true},
+                {"mask", {{"width", mask.cols}, {"height", mask.rows}, {"mask_ptr", reinterpret_cast<uintptr_t>(mask.data)}}}
+            };
+            Json raw{{"sample_results", Json::array({Json{{"results", Json::array({object})}}})}};
+            const auto parsed = model.ParseToStructResultPreservingOriginalMask(raw);
+            const auto& sample = parsed.sampleResults.at(0).results.at(0);
+            check(sample.mask.size() == mask.size() && cv::norm(sample.mask, mask, cv::NORM_INF) == 0,
+                  "flow model must preserve the original 101x101 mask");
             for (double cutoff : {4.0, 8.0, 16.0}) {
                 Json det = Json::object({
                     {"category_id", 1},
                     {"category_name", "pad"},
                     {"score", 0.96},
-                    {"bbox", Json::array({20.8, 30.75, 99.3, 99.45})},
-                    {"with_bbox", true},
-                    {"with_mask", true},
-                    {"mask_rle", MatToMaskInfo(mask)},
-                    {"mask_area", static_cast<double>(origArea)},
-                    {"area", static_cast<double>(origArea)}
+                    {"bbox", sample.bbox},
+                    {"with_bbox", sample.withBbox},
+                    {"with_mask", sample.withMask},
+                    {"mask_rle", MatToMaskInfo(sample.mask)},
+                    {"area", sample.area}
                 });
                 Json entry = Json::object({
                     {"type", "local"},

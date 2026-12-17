@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using DlcvModules;
+using dlcv_infer_csharp;
 using Newtonsoft.Json.Linq;
 using OpenCvSharp;
 
@@ -162,6 +163,7 @@ namespace DlcvCSharpTest
             }
 
             // 3. 浮点 bbox 匹配整数像素网格掩膜时不收缩、不偏移、无平切
+            using (var model = new Model())
             using (var mask = new Mat(101, 101, MatType.CV_8UC1, Scalar.Black))
             using (var imgMat = new Mat(180, 180, MatType.CV_8UC3, Scalar.Black))
             {
@@ -181,26 +183,30 @@ namespace DlcvCSharpTest
                 using (var origCrop = new Mat(mask, new Rect(2, 2, 97, 97)))
                 {
                     var modImg = new ModuleImage(imgMat, imgMat, new TransformationState(180, 180), 0);
+                    // 从 DVT 指针结果走流程解析和模型节点的 RLE 转换。
+                    var obj = new JObject
+                    {
+                        ["category_id"] = 1, ["category_name"] = "pad", ["score"] = 0.96,
+                        ["bbox"] = new JArray(20.8, 30.75, 99.3, 99.45), ["with_mask"] = true,
+                        ["mask"] = new JObject { ["width"] = mask.Cols, ["height"] = mask.Rows, ["mask_ptr"] = mask.Data.ToInt64() }
+                    };
+                    var raw = new JObject { ["sample_results"] = new JArray(new JObject { ["results"] = new JArray(obj) }) };
+                    var sample = model.ParseToStructResultInternal(raw, preserveOriginalMask: true).SampleResults[0];
+                    JArray detections;
+                    using (var parsed = sample.Results[0].Mask)
+                    {
+                        Require(parsed.Size() == mask.Size() && Cv2.Norm(parsed, mask, NormTypes.INF) == 0,
+                                "流程模型应原样保留 101x101 掩膜");
+                        detections = DetModel.ConvertToLocalSamples(sample);
+                    }
                     foreach (double cutoff in new[] { 4.0, 8.0, 16.0 })
                     {
-                        var det = new JObject
-                        {
-                            ["category_id"] = 1,
-                            ["category_name"] = "pad",
-                            ["score"] = 0.96,
-                            ["bbox"] = new JArray(20.8, 30.75, 99.3, 99.45),
-                            ["with_bbox"] = true,
-                            ["with_mask"] = true,
-                            ["mask_rle"] = MaskRleUtils.MatToMaskInfo(mask),
-                            ["mask_area"] = (double)origArea,
-                            ["area"] = (double)origArea
-                        };
                         var entry = new JObject
                         {
                             ["type"] = "local",
                             ["index"] = 0,
                             ["origin_index"] = 0,
-                            ["sample_results"] = new JArray { det }
+                            ["sample_results"] = detections.DeepClone()
                         };
                         var props = new Dictionary<string, object>
                         {

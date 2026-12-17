@@ -46,6 +46,29 @@ class MaskSemanticsSourceTest(unittest.TestCase):
             c_api_source,
         )
 
+    def test_cpp_flow_preserves_original_mask_before_rle_encoding(self):
+        cpp = read_source(MODEL_SOURCE.parent / "flow/modules/ModelModules.cpp")
+        self.assertIn("LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, paramsToPass)", cpp)
+        self.assertNotIn("LoadedModel()->InferBatch(chunkMats", cpp)
+        converter = cpp.split("static Json ConvertSampleResultToLocalSamples(", 1)[1].split("return list;", 1)[0]
+        self.assertIn('o["mask_rle"] = MatToMaskInfo(obj.mask)', converter)
+
+    def test_csharp_flow_preserves_original_mask_before_rle_encoding(self):
+        cs = read_source(REPOSITORY_ROOT / "DlcvCsharpApi/flow/modules/Models.cs")
+        self.assertIn("_model.InferBatchPreservingOriginalMask(chunkMats,", cs)
+        self.assertNotIn("_model.InferBatch(chunkMats", cs)
+        self.assertIn("MaskRleUtils.MatToMaskInfo(obj.Mask)", cs)
+
+    def test_csharp_only_flow_bypasses_dvt_resize(self):
+        source = read_source(REPOSITORY_ROOT / "DlcvCsharpApi/Model.cs")
+        self.assertRegex(source, r"public Utils.CSharpResult InferBatch\(List<Mat> image_list, JObject params_json = null\)\s*"
+                                 r"\{\s*return InferBatchInternal\(image_list, params_json, false\);")
+        self.assertRegex(source, r"internal Utils.CSharpResult InferBatchPreservingOriginalMask\([^{}]+\)\s*"
+                                 r"\{\s*return InferBatchInternal\(image_list, params_json, true\);")
+        self.assertIn("return ParseToStructResultInternal(resultTuple.Item1, preserveOriginalMask);", source)
+        self.assertIn("if (!preserveOriginalMask && !_isDvpMode && !mask_img.Empty()", source)
+        self.assertIn("Cv2.Resize(original, mask_img, new Size(bboxW, bboxH), 0, 0, InterpolationFlags.Nearest);", source)
+
     def test_shared_mask_helper_keeps_input_checks_and_nearest_interpolation(self):
         source = read_source(MASK_UTILS_SOURCE)
         self.assertRegex(source, r"if \(mask\.empty\(\)\) return cv::Mat\(\);")
