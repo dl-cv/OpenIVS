@@ -400,6 +400,8 @@ namespace DlcvCSharpTest
         private sealed class CustomOutput : ReturnJson
         {
             internal bool Fail;
+            internal JToken RetainedMain;
+            internal JToken RetainedExtra;
 
             public CustomOutput(int id, string title, Dictionary<string, object> properties, ExecutionContext context)
                 : base(id, title, properties, context) { }
@@ -424,6 +426,11 @@ namespace DlcvCSharpTest
                 ((JObject)sample).Remove("mask_rle");
                 sample["_mask_id"] = 0;
                 sample["extra_info"] = extra;
+                RetainedMain = sample;
+                var extraResults = (JArray)resultList.DeepClone();
+                RetainedExtra = extraResults[0]["sample_results"][0];
+                ExtraOutputs.Clear();
+                ExtraOutputs.Add(new ModuleChannel(imageList, extraResults));
                 var byImage = new List<Dictionary<string, object>>
                 {
                     new Dictionary<string, object> { ["results"] = resultList[0]["sample_results"], ["extra_info"] = extra }
@@ -499,6 +506,9 @@ namespace DlcvCSharpTest
                     Check((string)sibling["category_name"] == "b" && (int)sibling["_mask_id"] == 0 && sibling["mask_rle"] == null && sibling["extra_info"] == null, "branch order");
                     var forwarded = session.NodeOutputs[5].Main.ResultList[0]["sample_results"][0];
                     var expected = JObject.Parse("{nested:[{_mask_id:0,ok:true}]}");
+                    var customMod = (CustomOutput)session.Modules[custom];
+                    Check((int)customMod.RetainedMain["_mask_id"] == 0 && (int)customMod.RetainedExtra["_mask_id"] == 0, "publisher retained objects intact");
+                    Check(session.NodeOutputs[custom].Extra[0].ResultList[0]["sample_results"][0]["_mask_id"] == null, "extra lane stripped");
                     Check((string)forwarded["category_name"] == "a" && forwarded["_mask_id"] == null && forwarded["mask_rle"] == null &&
                         JToken.DeepEquals(forwarded["extra_info"], expected), "forged id and nested data");
                     var lists = new List<JArray> { new JArray() };

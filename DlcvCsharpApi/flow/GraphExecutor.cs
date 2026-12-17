@@ -855,7 +855,8 @@ namespace DlcvModules
 				var nodeOut = session.NodeOutputs[i];
 				// 白名单外的生产者可能在图外保留主通道或附加通道的结果引用。
 				nodeOut.CanTransferResults = !materialize && !buildPublicOutputs;
-				nodeOut.Main = new ModuleChannel(io.ImageList, io.ResultList, io.TemplateList);
+				var publishedMainResults = materialize && io.ResultList != null ? (JArray)io.ResultList.DeepClone() : io.ResultList;
+				nodeOut.Main = new ModuleChannel(io.ImageList, publishedMainResults, io.TemplateList);
 				nodeOut.Extra.Clear();
 				if (runMultiLaneModel)
 				{
@@ -869,7 +870,7 @@ namespace DlcvModules
 					nodeOut.Extra.AddRange(module.ExtraOutputs);
 				}
 
-				// 扩展模块返回的编号不可信，不能用于读取本次请求的掩膜。
+				// 扩展模块返回的编号不可信，不能用于读取本次请求的掩膜；先复制再清理，避免修改扩展模块保留的原始对象。
 				if (materialize || buildPublicOutputs) FlowMaskStore.Normalize(nodeOut.Main.ResultList);
 				flowRelations.StampChannelOutputs(nodeOut.Main.ImageList, nodeOut.Main.ResultList, syncIndex: false);
 				for (int ei = 0; ei < nodeOut.Extra.Count; ei++)
@@ -877,6 +878,11 @@ namespace DlcvModules
 					var extraCh = nodeOut.Extra[ei];
 					if (extraCh != null)
 					{
+						if (materialize && extraCh.ResultList != null)
+						{
+							extraCh = new ModuleChannel(extraCh.ImageList, (JArray)extraCh.ResultList.DeepClone(), extraCh.TemplateList);
+							nodeOut.Extra[ei] = extraCh;
+						}
 						if (materialize || buildPublicOutputs) FlowMaskStore.Normalize(extraCh.ResultList);
 						flowRelations.StampChannelOutputs(extraCh.ImageList, extraCh.ResultList, syncIndex: false);
 					}
