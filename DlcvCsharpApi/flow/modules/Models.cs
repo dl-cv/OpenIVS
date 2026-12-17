@@ -14,7 +14,7 @@ namespace DlcvModules
 		internal static readonly FixedStretchResizeSpec Disabled = new FixedStretchResizeSpec();
 		internal Size Target;
 		internal int Channels, MaxN = int.MaxValue;
-		internal bool AllowRotated = true;
+		internal bool AllowRotated;
 		internal bool IsValid => Channels != 0;
 
 		internal int ResolveBatch(int fallback, int configured = 0) =>
@@ -24,14 +24,16 @@ namespace DlcvModules
 		{
 			if (sample == null) return false;
 			bool Poly(JObject e) => e != null && (e["polygon"] != null || e["poly"] != null || e["polyline"] != null);
-			if (Poly(sample["extra_info"] as JObject)) return true;
+			if (Poly(sample) || Poly(sample["extra_info"] as JObject)) return true;
 			if (!(sample["results"] is JArray arr)) return false;
 			foreach (var tok in arr)
 			{
 				if (!(tok is JObject o) || Poly(o) || Poly(o["extra_info"] as JObject) || !(o["bbox"] is JArray b) || b.Count < 4) return true;
 				if (o["with_bbox"] != null && (o["with_bbox"].Type != JTokenType.Boolean || !o["with_bbox"].Value<bool>())) return true;
-				if (!(o["with_angle"]?.Type == JTokenType.Boolean && o["with_angle"].Value<bool>()) && o["angle"] != null && o["angle"].Type != JTokenType.Null &&
-					double.TryParse(o["angle"].ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double a) && a > -99) return true;
+				var ang = o["angle"];
+				if (!(o["with_angle"]?.Type == JTokenType.Boolean && o["with_angle"].Value<bool>()) && ang != null && ang.Type != JTokenType.Null &&
+					((ang.Type == JTokenType.Float || ang.Type == JTokenType.Integer) ? ang.Value<double>() > -99 :
+					 double.TryParse(ang.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double a) && a > -99)) return true;
 			}
 			return false;
 		}
@@ -46,11 +48,10 @@ namespace DlcvModules
 			bool bad = false; int tensorMaxN = int.MaxValue;
 			void RecordShape(JToken s)
 			{
-				if (!(s is JArray a) || a.Count == 0) { bad = true; return; }
+				if (!(s is JArray a) || a.Count != 4) { bad = true; spec.MaxN = 1; return; }
 				int n = Num(a[0]);
 				if (n < 1) { bad = true; spec.MaxN = 1; return; }
 				spec.MaxN = Math.Min(spec.MaxN, n); tensorMaxN = Math.Min(tensorMaxN, n);
-				if (a.Count != 4) bad = true;
 			}
 			for (var node = root; node != null;)
 			{
@@ -66,22 +67,19 @@ namespace DlcvModules
 					if (shapesTok is JObject shapes && shapes["max_shape"] != null)
 					{
 						tensor = shapes; RecordShape(shapes["max_shape"]);
-						foreach (var p in shapes.Properties()) if (p.Value is JObject sub) { tensors.Add(sub); if (sub["max_shape"] != null) RecordShape(sub["max_shape"]); bad = true; }
+						foreach (var p in shapes.Properties()) if (p.Value is JObject sub) { tensors.Add(sub); if (sub["max_shape"] != null) RecordShape(sub["max_shape"]); bad = true; spec.MaxN = 1; }
 					}
 					else if (shapesTok is JObject map)
 					{
 						foreach (var p in map.Properties()) if (p.Value is JObject sub) { tensors.Add(sub); if (sub["max_shape"] != null) RecordShape(sub["max_shape"]); }
-						if (map.Count == 1 && map.First.First is JObject only && only["max_shape"] != null) tensor = only; else bad = true;
+						if (map.Count == 1 && map.First.First is JObject only && only["max_shape"] != null) tensor = only; else { bad = true; spec.MaxN = 1; }
 					}
-					else bad = true;
+					else { bad = true; spec.MaxN = 1; }
 					if (tensor != null)
 					{
 						if (ReferenceEquals(tensor, shapesTok)) tensors.Add(tensor);
 						if (firstTensor == null) firstTensor = tensor;
 						else if (!JToken.DeepEquals(tensor["max_shape"], firstTensor["max_shape"]) || !JToken.DeepEquals(tensor["min_shape"], firstTensor["min_shape"])) bad = true;
-						var opt = tensor["opt_shape"];
-						if (opt != null && opt.Type != JTokenType.Null)
-							if (firstOpt == null) firstOpt = opt; else if (!JToken.DeepEquals(opt, firstOpt)) bad = true;
 					}
 				}
 				var next = node["model_info"];
@@ -90,31 +88,36 @@ namespace DlcvModules
 				node = nextObj;
 			}
 			layers.AddRange(tensors);
-			foreach (var layer in layers) foreach (var key in new[] { "max_batch_size", "max_batch", "batch_size" })
-				if (layer[key] != null && layer[key].Type != JTokenType.Null)
-				{
-					int v = Num(layer[key]);
-					if (v < 1) { bad = true; spec.MaxN = 1; }
-					else { if (tensorMaxN < int.MaxValue && v > tensorMaxN) bad = true; spec.MaxN = Math.Min(spec.MaxN, v); }
-				}
+			foreach (var layer in layers)
+			{
+				var opt = layer["opt_shape"];
+				if (opt != null && opt.Type != JTokenType.Null) if (firstOpt == null) firstOpt = opt; else if (!JToken.DeepEquals(opt, firstOpt)) bad = true;
+				foreach (var key in new[] { "max_batch_size", "max_batch", "batch_size" }) if (layer[key] != null && layer[key].Type != JTokenType.Null)
+				{ int v = Num(layer[key]); if (v < 1) { bad = true; spec.MaxN = 1; } else { if (tensorMaxN < int.MaxValue && v > tensorMaxN) bad = true; spec.MaxN = Math.Min(spec.MaxN, v); } }
+			}
 			if (bad || firstTensor == null || spec.MaxN <= 1 || !(firstTensor["max_shape"] is JArray hi) || hi.Count != 4) return spec;
 			int c = Num(hi[1]), h = Num(hi[2]), w = Num(hi[3]);
 			bool ShapeOk(JToken s) => s is JArray a && a.Count == 4 && Num(a[0]) >= 1 && Num(a[0]) <= tensorMaxN && Num(a[1]) == c && Num(a[2]) == h && Num(a[3]) == w;
 			if ((c != 1 && c != 3) || h <= 0 || w <= 0 || !JToken.DeepEquals(firstTensor["min_shape"], new JArray(1, c, h, w)) || (firstOpt != null && !ShapeOk(firstOpt)) || !(pipeline is JArray ops)) return spec;
+			bool hasHoriz = false, hasRot = false;
 			foreach (var layer in layers)
 			{
 				if (layer["in_channels"] != null && layer["in_channels"].Type != JTokenType.Null && Num(layer["in_channels"]) != c ||
 					layer["input_layout"] != null && layer["input_layout"].Type != JTokenType.Null && layer["input_layout"].ToString() != "NCHW" ||
-					layer["input_shape"] != null && layer["input_shape"].Type != JTokenType.Null && !ShapeOk(layer["input_shape"])) return spec;
+					layer["input_shape"] != null && layer["input_shape"].Type != JTokenType.Null && !ShapeOk(layer["input_shape"]) ||
+					layer["max_shape"] != null && layer["max_shape"].Type != JTokenType.Null && !JToken.DeepEquals(layer["max_shape"], firstTensor["max_shape"]) ||
+					layer["min_shape"] != null && layer["min_shape"].Type != JTokenType.Null && !JToken.DeepEquals(layer["min_shape"], firstTensor["min_shape"])) return spec;
 				var tt = layer["task_type"];
 				if (tt != null && tt.Type != JTokenType.Null)
 				{
 					string t = tt.Type == JTokenType.String ? tt.ToString() : null;
-					bool horiz = t == "目标检测" || t == "实例分割" || t == "det" || t == "detection" || t == "instance_seg";
-					if (!horiz && t != "旋转框检测" && t != "rotated_bbox" && t != "rotated_det") return spec;
-					if (horiz) spec.AllowRotated = false;
+					if (t == "目标检测" || t == "实例分割" || t == "det" || t == "detection" || t == "instance_seg") hasHoriz = true;
+					else if (t == "旋转框检测" || t == "rotated_bbox" || t == "rotated_det") hasRot = true;
+					else return spec;
 				}
 			}
+			if (hasHoriz && hasRot) return spec;
+			spec.AllowRotated = hasRot;
 			var size = new JArray(w, h); int stage = 0, seen = 0;
 			foreach (var token in ops)
 			{
@@ -467,6 +470,9 @@ namespace DlcvModules
 				{
 					_modelInfo = _model.GetCachedModelInfo() ?? _model.GetModelInfo();
 					Stretch = FixedStretchResizeSpec.Parse(_modelInfo);
+					bool isPlain = false;
+					try { _model.GetDvsModelInfo(); } catch (InvalidOperationException ex) when (ex.Message.Contains("仅支持")) { isPlain = true; } catch { }
+					if (!isPlain) Stretch.Channels = 0;
 					_maxBatchSize = Stretch.ResolveBatch(_model.GetMaxBatchSize());
 				}
 				catch { _maxBatchSize = 1; }

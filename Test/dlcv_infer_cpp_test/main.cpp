@@ -7165,9 +7165,12 @@ static int RunFixedStretchSelfTest() {
         check(item.mask.size() == cv::Size(4,1) && item.mask.at<uchar>(0,2) == 255 && hidden.results[0].mask.empty() &&
               hidden.results[0].area == expect && item.area == expect && dec.size() == cv::Size(4,1) && cv::countNonZero(dec) == expect, "rle");
     }
+    auto rotInfo = info; rotInfo["model_info"]["task_type"] = "旋转框检测";
+    auto rotSpec = Spec::Parse(rotInfo);
     auto rot = box; rot.withAngle = true; rot.angle = float(CV_PI / 4);
     SampleResult iso({rot}), fit({rot});
-    check(spec.TryRestoreSample(iso, {8,8}) && iso.results[0].bbox == std::vector<double>{2,2,4,2,rot.angle} && spec.TryRestoreSample(fit, wide) && fit.results[0].area == 4, "rot");
+    check(rotSpec.AllowRotated && !spec.AllowRotated && fallback(rot), "rot gate");
+    check(rotSpec.TryRestoreSample(iso, {8,8}) && iso.results[0].bbox == std::vector<double>{2,2,4,2,rot.angle} && rotSpec.TryRestoreSample(fit, wide) && fit.results[0].area == 4, "rot");
     auto& b = fit.results[0].bbox;
     check(b[2] >= b[3] && b[4] >= -CV_PI/2 && b[4] < CV_PI/2 && std::abs(b[2]*b[3] - 5.2) < 1e-5, "le90");
     for (int u : {-1,1}) for (double v : {-.5,.5}) {
@@ -7199,13 +7202,15 @@ static int RunFixedStretchSelfTest() {
     auto lowC = Spec::Parse(json::parse(R"({"max_batch_size":8,"input_shapes":{"input":{"max_shape":[8,3,4,4],"max_batch_size":1},"aux":{"max_shape":[8,1,4,4]}},"pipeline":[{"type":"Resize","size":[4,4],"keep_ratio":false}]})"));
     auto badOpt = Spec::Parse(json::parse(R"({"input_shapes":{"min_shape":[1,3,336,672],"max_shape":[16,3,336,672],"opt_shape":[8,3,336,672]},"model_info":{"input_shapes":{"input":{"min_shape":[1,3,336,672],"max_shape":[16,3,336,672],"opt_shape":[8,3,672,336]}}},"pipeline":[{"type":"Resize","size":[672,336],"keep_ratio":false}]})"));
     auto badMix = Spec::Parse(json::parse(R"({"input_shapes":{"min_shape":[1,3,4,4],"max_shape":[8,3,4,4],"aux":{"max_shape":[2,1,4,4]}},"pipeline":[{"type":"Resize","size":[4,4],"keep_ratio":false}]})"));
+    auto bad3d = Spec::Parse(json::parse(R"({"max_batch_size":8,"input_shapes":{"input":{"max_shape":[8,3,640]}},"pipeline":[{"type":"Resize","size":[640,640],"keep_ratio":false}]})"));
+    auto badOuter = Spec::Parse(json::parse(R"({"max_shape":[8,3,320,320],"opt_shape":[4,3,320,320],"input_shapes":{"min_shape":[1,3,640,640],"max_shape":[8,3,640,640],"opt_shape":[4,3,640,640]},"pipeline":[{"type":"Resize","size":[640,640],"keep_ratio":false}]})"));
     auto badOrder = Spec::Parse(json::parse(R"({"input_shapes":{"min_shape":[1,3,4,4],"max_shape":[8,3,4,4]},"pipeline":[{"type":"Resize","size":[4,4],"keep_ratio":false},{"type":"Collect"},{"type":"Normalize"}]})"));
     auto badStr = Spec::Parse(json::parse(R"({"input_shapes":"Failed","pipeline":[{"type":"Resize","size":[4,4],"keep_ratio":false}]})"));
     auto badTask = info; badTask["model_info"]["task_type"] = "语义分割";
-    check(!dupC.IsValid() && dupC.ResolveBatch(8) == 1 && !lowC.IsValid() && lowC.ResolveBatch(8) == 1 && !badOpt.IsValid() && !badMix.IsValid() && badMix.MaxN == 2 && !badOrder.IsValid() && !badStr.IsValid() && !Spec::Parse(badTask).IsValid(), "ceilings");
+    check(!dupC.IsValid() && dupC.ResolveBatch(8) == 1 && !lowC.IsValid() && lowC.ResolveBatch(8) == 1 && !badOpt.IsValid() && !badMix.IsValid() && badMix.MaxN == 1 && !bad3d.IsValid() && bad3d.ResolveBatch(8) == 1 && !badOuter.IsValid() && !badOrder.IsValid() && !badStr.IsValid() && !Spec::Parse(badTask).IsValid(), "ceilings");
     auto snapSpec = Spec::Parse(json::parse(R"({"input_shapes":{"min_shape":[1,3,640,640],"max_shape":[8,3,640,640]},"pipeline":[{"type":"Resize","size":[640,640],"keep_ratio":false}]})"));
     SampleResult s50({ObjectResult(0, "", 1, 50, {0,10,50,1}, true, cv::Mat(1,50,CV_8U,cv::Scalar(255)), true)});
-    check(snapSpec.TryRestoreSample(s50, {704,640}) && s50.results[0].mask.size() == cv::Size(55,1) && s50.results[0].area == 55 && std::ceil(s50.results[0].bbox[0] + s50.results[0].bbox[2]) == 55, "snap 55");
+    check(snapSpec.TryRestoreSample(s50, {704,640}) && s50.results[0].mask.size() == cv::Size(55,1) && s50.results[0].area == 55 && s50.results[0].bbox[2] == 55.0 && std::ceil(s50.results[0].bbox[0] + s50.results[0].bbox[2]) == 55, "snap 55");
     auto oBig = box; oBig.bbox = {1.25,1,2,1}; oBig.withMask = true; oBig.mask = cv::Mat(4096, 4097, CV_8U, cv::Scalar(0));
     auto oSyn = ObjectResult(0, "", 1, 2, {0,0,2,1}, true, cv::Mat(1,2,CV_8U,cv::Scalar(255)), true);
     auto oFull = ObjectResult(0, "", 1, 16, {0,0,4,4}, true, cv::Mat(4,4,CV_8U,cv::Scalar(255)), true);
@@ -7213,11 +7218,12 @@ static int RunFixedStretchSelfTest() {
     auto badAng = box; badAng.withAngle = false; badAng.angle = 0.5f;
     SampleResult sPoly({box}, json{{"poly", json::array()}});
     auto deg = box; deg.withAngle = true; deg.angle = 0; deg.bbox = {1,1,0,0}; SampleResult sDeg({deg});
-    auto n90 = box; n90.withAngle = true; n90.angle = float(CV_PI / 2); SampleResult s90({n90}), iso90({n90}), rBlk({n90});
-    auto m90 = n90; m90.angle = float(-CV_PI / 2); SampleResult isoM90({m90});
+    auto n90 = box; n90.withAngle = true; n90.angle = float(CV_PI / 2); auto m90 = n90; m90.angle = float(-CV_PI / 2); SampleResult rBlk({n90});
     check(fallback(oBig) && fallback(oSyn) && fallback(oFull) && fallback(badNan) && fallback(badAng) && !spec.TryRestoreSample(sPoly, wide) && !real.TryRestoreSample(rBlk, wide), "guards");
-    check(spec.TryRestoreSample(sDeg, wide) && sDeg.results[0].bbox[2] == 0 && sDeg.results[0].bbox[3] == 0, "deg rot");
-    for (auto* sr : {&s90, &iso90, &isoM90}) check(spec.TryRestoreSample(*sr, sr == &s90 ? wide : cv::Size(8,8)) && sr->results[0].angle >= -CV_PI/2 && sr->results[0].angle < CV_PI/2 && sr->results[0].bbox[4] == sr->results[0].angle, "f32 pi/2");
+    check(rotSpec.TryRestoreSample(sDeg, wide) && sDeg.results[0].bbox[2] == 0 && sDeg.results[0].bbox[3] == 0, "deg rot");
+    for (cv::Size sz : {wide, cv::Size(8,8)}) for (const auto& obj : {n90, m90}) {
+        SampleResult sr({obj}); check(rotSpec.TryRestoreSample(sr, sz) && sr.results[0].angle >= -CV_PI/2 && sr.results[0].angle < CV_PI/2 && sr.results[0].bbox[4] == sr.results[0].angle, "f32 pi/2");
+    }
     std::cout << "fixed-stretch passed" << std::endl;
     return 0;
 }

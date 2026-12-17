@@ -27,7 +27,7 @@ namespace detail {
 struct FixedStretchResizeSpec {
     cv::Size Target;
     int Channels = 0, MaxN = std::numeric_limits<int>::max();
-    bool AllowRotated = true;
+    bool AllowRotated = false;
     bool IsValid() const { return Channels != 0; }
 
     int ResolveBatch(int fallback, int configured = 0) const {
@@ -43,11 +43,10 @@ struct FixedStretchResizeSpec {
         const Json *firstTensor = nullptr, *pipeline = nullptr, *firstOpt = nullptr;
         bool bad = false; int tensorMaxN = std::numeric_limits<int>::max();
         auto recordShape = [&](const Json& s) {
-            if (!s.is_array() || s.empty()) { bad = true; return; }
+            if (!s.is_array() || s.size() != 4) { bad = true; spec.MaxN = 1; return; }
             int n = num(s[0]);
             if (n < 1) { bad = true; spec.MaxN = 1; return; }
             spec.MaxN = std::min(spec.MaxN, n); tensorMaxN = std::min(tensorMaxN, n);
-            if (s.size() != 4) bad = true;
         };
         for (const Json* node = &root; node;) {
             if (layers.size() == 64) { bad = true; break; }
@@ -59,18 +58,16 @@ struct FixedStretchResizeSpec {
                 const auto& sh = node->at("input_shapes"); const Json* tensor = nullptr;
                 if (sh.is_object() && sh.contains("max_shape")) {
                     tensor = &sh; recordShape(sh.at("max_shape"));
-                    for (auto it = sh.begin(); it != sh.end(); ++it) if (it.value().is_object()) { tensors.push_back(&it.value()); if (it.value().contains("max_shape")) recordShape(it.value().at("max_shape")); bad = true; }
+                    for (auto it = sh.begin(); it != sh.end(); ++it) if (it.value().is_object()) { tensors.push_back(&it.value()); if (it.value().contains("max_shape")) recordShape(it.value().at("max_shape")); bad = true; spec.MaxN = 1; }
                 } else if (sh.is_object()) {
                     for (auto it = sh.begin(); it != sh.end(); ++it) if (it.value().is_object()) { tensors.push_back(&it.value()); if (it.value().contains("max_shape")) recordShape(it.value().at("max_shape")); }
-                    if (sh.size() == 1 && sh.begin()->is_object() && sh.begin()->contains("max_shape")) tensor = &(*sh.begin()); else bad = true;
-                } else bad = true;
+                    if (sh.size() == 1 && sh.begin()->is_object() && sh.begin()->contains("max_shape")) tensor = &(*sh.begin()); else { bad = true; spec.MaxN = 1; }
+                } else { bad = true; spec.MaxN = 1; }
                 if (tensor) {
                     if (tensor == &sh) tensors.push_back(tensor);
                     if (!firstTensor) firstTensor = tensor;
                     else if (tensor->at("max_shape") != firstTensor->at("max_shape") || tensor->contains("min_shape") != firstTensor->contains("min_shape") ||
                              (tensor->contains("min_shape") && tensor->at("min_shape") != firstTensor->at("min_shape"))) bad = true;
-                    if (tensor->contains("opt_shape") && !tensor->at("opt_shape").is_null())
-                        if (!firstOpt) firstOpt = &tensor->at("opt_shape"); else if (*firstOpt != tensor->at("opt_shape")) bad = true;
                 }
             }
             if (!node->contains("model_info") || node->at("model_info").is_null()) break;
@@ -78,12 +75,14 @@ struct FixedStretchResizeSpec {
             node = &node->at("model_info");
         }
         layers.insert(layers.end(), tensors.begin(), tensors.end());
-        for (auto layer : layers) for (auto key : {"max_batch_size", "max_batch", "batch_size"})
-            if (layer->contains(key) && !layer->at(key).is_null()) {
+        for (auto layer : layers) {
+            if (layer->contains("opt_shape") && !layer->at("opt_shape").is_null())
+                if (!firstOpt) firstOpt = &layer->at("opt_shape"); else if (*firstOpt != layer->at("opt_shape")) bad = true;
+            for (auto key : {"max_batch_size", "max_batch", "batch_size"}) if (layer->contains(key) && !layer->at(key).is_null()) {
                 int v = num(layer->at(key));
-                if (v < 1) { bad = true; spec.MaxN = 1; }
-                else { if (tensorMaxN < std::numeric_limits<int>::max() && v > tensorMaxN) bad = true; spec.MaxN = std::min(spec.MaxN, v); }
+                if (v < 1) { bad = true; spec.MaxN = 1; } else { if (tensorMaxN < std::numeric_limits<int>::max() && v > tensorMaxN) bad = true; spec.MaxN = std::min(spec.MaxN, v); }
             }
+        }
         if (bad || !firstTensor || spec.MaxN <= 1 || !firstTensor->at("max_shape").is_array() || firstTensor->at("max_shape").size() != 4) return spec;
         const auto& hi = firstTensor->at("max_shape");
         int c = num(hi[1]), h = num(hi[2]), w = num(hi[3]);
@@ -94,18 +93,23 @@ struct FixedStretchResizeSpec {
             return true;
         };
         if ((c != 1 && c != 3) || !w || !h || !matches(*firstTensor, "min_shape", {1,c,h,w}) || (firstOpt && !shapeOk(*firstOpt)) || !pipeline || !pipeline->is_array()) return spec;
+        bool hasHoriz = false, hasRot = false;
         for (auto layer : layers) {
             if ((layer->contains("in_channels") && !layer->at("in_channels").is_null() && num(layer->at("in_channels")) != c) ||
                 (layer->contains("input_layout") && !layer->at("input_layout").is_null() && layer->at("input_layout") != "NCHW") ||
-                (layer->contains("input_shape") && !layer->at("input_shape").is_null() && !shapeOk(layer->at("input_shape")))) return spec;
+                (layer->contains("input_shape") && !layer->at("input_shape").is_null() && !shapeOk(layer->at("input_shape"))) ||
+                (layer->contains("max_shape") && !layer->at("max_shape").is_null() && layer->at("max_shape") != firstTensor->at("max_shape")) ||
+                (layer->contains("min_shape") && !layer->at("min_shape").is_null() && layer->at("min_shape") != firstTensor->at("min_shape"))) return spec;
             if (layer->contains("task_type") && !layer->at("task_type").is_null()) {
                 if (!layer->at("task_type").is_string()) return spec;
                 const auto& t = layer->at("task_type").get_ref<const std::string&>();
-                bool horiz = t == "目标检测" || t == "实例分割" || t == "det" || t == "detection" || t == "instance_seg";
-                if (!horiz && t != "旋转框检测" && t != "rotated_bbox" && t != "rotated_det") return spec;
-                if (horiz) spec.AllowRotated = false;
+                if (t == "目标检测" || t == "实例分割" || t == "det" || t == "detection" || t == "instance_seg") hasHoriz = true;
+                else if (t == "旋转框检测" || t == "rotated_bbox" || t == "rotated_det") hasRot = true;
+                else return spec;
             }
         }
+        if (hasHoriz && hasRot) return spec;
+        spec.AllowRotated = hasRot;
         int stage = 0, seen = 0;
         for (const auto& op : *pipeline) {
             if (!op.contains("type") || stage == 2) return spec;
