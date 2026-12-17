@@ -1,6 +1,8 @@
 ﻿#pragma once
 
+#include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -309,6 +311,135 @@ inline void ComputeDownstreamMaskRequirements(
             }
         }
     }
+}
+
+inline Json ExtractEffectivePropOverrides(const Json& inferParams) {
+    Json out = Json::object();
+    if (!inferParams.is_object() || inferParams.empty()) return out;
+    for (auto it = inferParams.begin(); it != inferParams.end(); ++it) {
+        std::string keyLower = TrimLowerAscii(it.key());
+        if (keyLower == "with_mask" || keyLower == "threshold") {
+            continue;
+        }
+        const Json& value = it.value();
+        if (value.is_primitive() || value.is_null()) {
+            out[it.key()] = value;
+        }
+    }
+    return out;
+}
+
+inline void ApplyInferParamOverrides(Json& props, const Json& inferParams) {
+    if (!props.is_object() || !inferParams.is_object()) return;
+    for (auto it = inferParams.begin(); it != inferParams.end(); ++it) {
+        std::string keyLower = TrimLowerAscii(it.key());
+        if (keyLower == "with_mask" || keyLower == "threshold") {
+            continue;
+        }
+        const Json& value = it.value();
+        if (value.is_primitive() || value.is_null()) {
+            props[it.key()] = value;
+        }
+    }
+}
+
+inline void NormalizeBboxPropertiesJson(Json& props) {
+    if (!props.is_object()) return;
+    if (!(props.contains("bbox_x1") && props.contains("bbox_y1") &&
+          props.contains("bbox_x2") && props.contains("bbox_y2"))) {
+        return;
+    }
+
+    double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0;
+    try { x1 = props.at("bbox_x1").get<double>(); } catch (...) { return; }
+    try { y1 = props.at("bbox_y1").get<double>(); } catch (...) { return; }
+    try { x2 = props.at("bbox_x2").get<double>(); } catch (...) { return; }
+    try { y2 = props.at("bbox_y2").get<double>(); } catch (...) { return; }
+
+    const double bx = std::min(x1, x2);
+    const double by = std::min(y1, y2);
+    const double bw = std::abs(x2 - x1);
+    const double bh = std::abs(y2 - y1);
+
+    if (!props.contains("bbox_x")) props["bbox_x"] = bx;
+    if (!props.contains("bbox_y")) props["bbox_y"] = by;
+    if (!props.contains("bbox_w")) props["bbox_w"] = bw;
+    if (!props.contains("bbox_h")) props["bbox_h"] = bh;
+}
+
+inline void RefreshSessionPropertiesAndMaskPolicy(
+    const CompiledGraphPlan& plan,
+    GraphExecutionSession& session,
+    const Json* inferParamsPtr) {
+    Json effectiveOverrides = inferParamsPtr ? ExtractEffectivePropOverrides(*inferParamsPtr) : Json::object();
+    const bool hasOverrides = !effectiveOverrides.empty();
+    if (!(hasOverrides || session.HasCustomInferParams || session.PropertiesDirty)) {
+        return;
+    }
+    const bool needRefresh = session.PropertiesDirty || (!hasOverrides) || (effectiveOverrides != session.LastInferParams);
+    if (!needRefresh) {
+        return;
+    }
+
+    std::vector<Json> newProps(plan.Nodes.size());
+    for (size_t i = 0; i < plan.Nodes.size(); i++) {
+        const CompiledNodePlan& np = plan.Nodes[i];
+        if (hasOverrides) {
+            Json merged = np.RawProperties;
+            ApplyInferParamOverrides(merged, effectiveOverrides);
+            try { NormalizeBboxPropertiesJson(merged); } catch (...) {}
+            newProps[i] = std::move(merged);
+        } else {
+            newProps[i] = np.BaseProperties;
+        }
+    }
+
+    std::vector<uint8_t> newReqAlways;
+    std::vector<uint8_t> newReachesOut;
+    if (hasOverrides) {
+        ComputeDownstreamMaskRequirements(
+            plan.Nodes,
+            nullptr,
+            newReqAlways,
+            newReachesOut,
+            &newProps);
+    }
+
+    std::vector<Json> prevProps(plan.Nodes.size());
+    session.PropertiesDirty = true;
+    size_t updatedCount = 0;
+    try {
+        for (size_t i = 0; i < plan.Nodes.size(); i++) {
+            BaseModule* mod = (i < session.Modules.size()) ? session.Modules[i].get() : nullptr;
+            if (!mod) continue;
+            prevProps[i] = std::move(mod->Properties);
+            mod->Properties = std::move(newProps[i]);
+            ++updatedCount;
+            mod->OnPropertiesUpdated();
+        }
+    } catch (...) {
+        for (size_t rev = updatedCount; rev > 0; --rev) {
+            const size_t j = rev - 1;
+            BaseModule* mod = (j < session.Modules.size()) ? session.Modules[j].get() : nullptr;
+            if (!mod) continue;
+            mod->Properties = std::move(prevProps[j]);
+            try { mod->OnPropertiesUpdated(); } catch (...) {}
+        }
+        throw;
+    }
+
+    session.HasCustomInferParams = hasOverrides;
+    session.LastInferParams = std::move(effectiveOverrides);
+    if (hasOverrides) {
+        session.SessionDownstreamNeedsMaskAlways = std::move(newReqAlways);
+        session.SessionDownstreamReachesOutput = std::move(newReachesOut);
+        session.HasSessionMaskPolicy = true;
+    } else {
+        session.SessionDownstreamNeedsMaskAlways.clear();
+        session.SessionDownstreamReachesOutput.clear();
+        session.HasSessionMaskPolicy = false;
+    }
+    session.PropertiesDirty = false;
 }
 
 } // namespace detail

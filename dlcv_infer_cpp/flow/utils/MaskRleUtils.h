@@ -1,12 +1,16 @@
 ﻿#pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #include "flow/FlowTypes.h"
@@ -207,13 +211,39 @@ inline bool TryReadLongLike(const Json& token, long long& outVal) {
         return true;
     }
     if (token.is_string()) {
-        const std::string& s = token.get_ref<const std::string&>();
-        if (s.empty()) return false;
+        const std::string& raw = token.get_ref<const std::string&>();
+        size_t begin = 0;
+        while (begin < raw.size() && std::isspace(static_cast<unsigned char>(raw[begin])) != 0) {
+            ++begin;
+        }
+        size_t end = raw.size();
+        while (end > begin && std::isspace(static_cast<unsigned char>(raw[end - 1])) != 0) {
+            --end;
+        }
+        if (begin >= end) return false;
+
+        const std::string trimmed = raw.substr(begin, end - begin);
+        if (trimmed[0] == '-') {
+            char* endPtr = nullptr;
+            errno = 0;
+            const long long v = std::strtoll(trimmed.c_str(), &endPtr, 10);
+            if (endPtr == trimmed.c_str() || *endPtr != '\0' || errno == ERANGE) return false;
+            outVal = v;
+            return true;
+        }
+
+        const char* parseStart = trimmed.c_str();
+        if (parseStart[0] == '+') ++parseStart;
+        if (std::isdigit(static_cast<unsigned char>(*parseStart)) == 0) return false;
         char* endPtr = nullptr;
         errno = 0;
-        const long long v = std::strtoll(s.c_str(), &endPtr, 10);
-        if (endPtr == s.c_str() || errno == ERANGE) return false;
-        outVal = v;
+        const unsigned long long u = std::strtoull(parseStart, &endPtr, 10);
+        if (endPtr == parseStart || *endPtr != '\0') return false;
+        if (errno == ERANGE || u > static_cast<unsigned long long>((std::numeric_limits<long long>::max)())) {
+            outVal = (std::numeric_limits<long long>::max)();
+            return true;
+        }
+        outVal = static_cast<long long>(u);
         return true;
     }
     return false;
@@ -504,6 +534,76 @@ inline double CalculateMaskArea(const Json& maskInfo) {
     }
     return static_cast<double>(area);
 }
+
+namespace detail {
+
+template <typename Fn>
+inline void RunIndexedWorkers(size_t total, size_t parallelThreshold, Fn&& fn) {
+    if (total == 0) return;
+    if (total < parallelThreshold) {
+        for (size_t idx = 0; idx < total; ++idx) {
+            fn(idx);
+        }
+        return;
+    }
+
+    struct ThreadJoinGuard final {
+        std::vector<std::thread>& Threads;
+        ~ThreadJoinGuard() {
+            for (auto& th : Threads) {
+                if (th.joinable()) th.join();
+            }
+        }
+    };
+
+    const unsigned int hw = std::thread::hardware_concurrency();
+    const size_t maxWorkers = std::min<size_t>(8, hw > 0 ? static_cast<size_t>(hw) : 4);
+    const size_t workerCount = std::min(maxWorkers, std::max<size_t>(1, total / 4));
+    if (workerCount <= 1) {
+        for (size_t idx = 0; idx < total; ++idx) {
+            fn(idx);
+        }
+        return;
+    }
+
+    std::vector<std::thread> workers;
+    workers.reserve(workerCount);
+    std::vector<std::exception_ptr> workerExceptions(workerCount);
+    ThreadJoinGuard joinGuard{ workers };
+    const size_t chunkSize = (total + workerCount - 1) / workerCount;
+    size_t coveredEnd = 0;
+    for (size_t w = 0; w < workerCount; ++w) {
+        const size_t beginIdx = w * chunkSize;
+        if (beginIdx >= total) break;
+        const size_t endIdx = std::min(total, beginIdx + chunkSize);
+        try {
+            workers.emplace_back([&, w, beginIdx, endIdx]() {
+                try {
+                    for (size_t m = beginIdx; m < endIdx; ++m) {
+                        fn(m);
+                    }
+                } catch (...) {
+                    workerExceptions[w] = std::current_exception();
+                }
+            });
+            coveredEnd = endIdx;
+        } catch (const std::system_error&) {
+            // 线程派生受限时，由当前线程串行完成剩余分片。
+            break;
+        }
+    }
+    for (size_t m = coveredEnd; m < total; ++m) {
+        fn(m);
+    }
+    for (auto& th : workers) {
+        if (th.joinable()) th.join();
+    }
+    for (const auto& ex : workerExceptions) {
+        if (ex) std::rethrow_exception(ex);
+    }
+}
+
+} // namespace detail
 
 } // namespace flow
 } // namespace dlcv_infer

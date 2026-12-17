@@ -64,43 +64,12 @@ inline int ReadCapabilityIntLike(const Json& v, int dv) {
     return dv;
 }
 
-inline int FindMaxBatchSizeRecursively(const Json& token, int current) {
-    int best = std::max(1, current);
-    try {
-        if (token.is_object()) {
-            if (token.contains("max_batch_size")) {
-                best = std::max(best, std::max(1, ReadCapabilityIntLike(token.at("max_batch_size"), 1)));
-            }
-            if (token.contains("max_batch")) {
-                best = std::max(best, std::max(1, ReadCapabilityIntLike(token.at("max_batch"), 1)));
-            }
-            if (token.contains("batch_size")) {
-                best = std::max(best, std::max(1, ReadCapabilityIntLike(token.at("batch_size"), 1)));
-            }
-            if (token.contains("max_shape")) {
-                const Json& ms = token.at("max_shape");
-                if (ms.is_array() && !ms.empty()) {
-                    best = std::max(best, std::max(1, ReadCapabilityIntLike(ms.at(0), 1)));
-                }
-            }
-            for (auto it = token.begin(); it != token.end(); ++it) {
-                const std::string& key = it.key();
-                // 跳过嵌套子流程结构，避免将子阶段批量上限误认为当前模型能力
-                if (key == "pipeline" || key == "nodes" || key == "subflows") {
-                    continue;
-                }
-                best = std::max(best, FindMaxBatchSizeRecursively(it.value(), best));
-            }
-        } else if (token.is_array()) {
-            for (const auto& one : token) {
-                best = std::max(best, FindMaxBatchSizeRecursively(one, best));
-            }
-        }
-    } catch (...) {}
-    return std::max(1, best);
+inline bool IsExcludedBatchSectionKey(const std::string& key) {
+    return key == "pipeline" || key == "nodes" || key == "subflows" ||
+           key == "training" || key == "train" || key == "train_config" || key == "dataset";
 }
 
-inline int ReadBatchLimitFromFields(const Json& obj) {
+inline int ReadDirectBatchFields(const Json& obj) {
     if (!obj.is_object()) return 0;
     int best = 0;
     if (obj.contains("max_batch_size")) {
@@ -118,20 +87,27 @@ inline int ReadBatchLimitFromFields(const Json& obj) {
             best = std::max(best, ReadCapabilityIntLike(ms.at(0), 0));
         }
     }
+    return best;
+}
+
+inline int ReadBatchLimitFromFields(const Json& obj) {
+    if (!obj.is_object()) return 0;
+    int best = ReadDirectBatchFields(obj);
     if (obj.contains("input_shapes")) {
         const Json& shapes = obj.at("input_shapes");
         if (shapes.is_object()) {
-            best = std::max(best, ReadBatchLimitFromFields(shapes));
+            best = std::max(best, ReadDirectBatchFields(shapes));
             for (auto it = shapes.begin(); it != shapes.end(); ++it) {
+                if (IsExcludedBatchSectionKey(it.key())) continue;
                 if (it.value().is_object()) {
-                    best = std::max(best, ReadBatchLimitFromFields(it.value()));
+                    best = std::max(best, ReadDirectBatchFields(it.value()));
                 } else if (it.value().is_array() && !it.value().empty() && it.key() == "max_shape") {
                     best = std::max(best, ReadCapabilityIntLike(it.value().at(0), 0));
                 }
             }
         } else if (shapes.is_array()) {
             for (const auto& entry : shapes) {
-                best = std::max(best, ReadBatchLimitFromFields(entry));
+                best = std::max(best, ReadDirectBatchFields(entry));
             }
         }
     }
@@ -147,9 +123,7 @@ inline int FindModelBatchLimit(const Json& info) {
             best = std::max(best, ReadBatchLimitFromFields(mi.at("model_info")));
         }
     }
-    if (best > 0) return best;
-
-    return FindMaxBatchSizeRecursively(info, 1);
+    return std::max(1, best);
 }
 
 inline bool ReadModelSupportsVariableSizeBatch(const Json& info) {

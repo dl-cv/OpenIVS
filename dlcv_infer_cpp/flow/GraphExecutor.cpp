@@ -142,46 +142,8 @@ bool GraphExecutor::IsScalarPortType(const std::string& tLower) {
             tLower == "scalar");
 }
 
-static void ApplyInferParamOverrides(Json& props, const Json& inferParams) {
-    if (!props.is_object() || !inferParams.is_object()) return;
-    for (auto it = inferParams.begin(); it != inferParams.end(); ++it) {
-        // with_mask 只控制最终返回格式；threshold 只筛选流程最终对外结果。
-        // threshold 不能覆盖节点属性，模型节点必须使用流程文件中自身的阈值。
-        std::string keyLower = it.key();
-        std::transform(keyLower.begin(), keyLower.end(), keyLower.begin(), [](unsigned char ch) {
-            return static_cast<char>(std::tolower(ch));
-        });
-        if (keyLower == "with_mask" || keyLower == "threshold") {
-            continue;
-        }
-
-        const Json& value = it.value();
-        // 推理参数只透传基础配置，避免把复杂结构误覆盖到节点属性。
-        if (value.is_primitive() || value.is_null()) {
-            props[it.key()] = value;
-        }
-    }
-}
-
 void GraphExecutor::NormalizeBboxProperties(Json& props) {
-    if (!props.is_object()) return;
-    if (!(props.contains("bbox_x1") && props.contains("bbox_y1") && props.contains("bbox_x2") && props.contains("bbox_y2"))) return;
-
-    double x1, y1, x2, y2;
-    try { x1 = props.at("bbox_x1").get<double>(); } catch (...) { return; }
-    try { y1 = props.at("bbox_y1").get<double>(); } catch (...) { return; }
-    try { x2 = props.at("bbox_x2").get<double>(); } catch (...) { return; }
-    try { y2 = props.at("bbox_y2").get<double>(); } catch (...) { return; }
-
-    const double bx = std::min(x1, x2);
-    const double by = std::min(y1, y2);
-    const double bw = std::abs(x2 - x1);
-    const double bh = std::abs(y2 - y1);
-
-    if (!props.contains("bbox_x")) props["bbox_x"] = bx;
-    if (!props.contains("bbox_y")) props["bbox_y"] = by;
-    if (!props.contains("bbox_w")) props["bbox_w"] = bw;
-    if (!props.contains("bbox_h")) props["bbox_h"] = bh;
+    detail::NormalizeBboxPropertiesJson(props);
 }
 
 std::unordered_map<int, std::pair<int, int>> GraphExecutor::BuildLinkSourceMap(const std::vector<Json>& nodesOrdered) {
@@ -213,25 +175,6 @@ static std::uint64_t BuildOutputChannelKey(int nodeIdx, int srcPairIdx, int chKi
     return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(nodeIdx)) << 32) |
            ((static_cast<std::uint64_t>(static_cast<std::uint32_t>(srcPairIdx)) & 0x0FFFFFFFULL) << 4) |
            static_cast<std::uint64_t>(static_cast<unsigned int>(chKind) & 0xFU);
-}
-
-static Json ExtractEffectivePropOverrides(const Json& inferParams) {
-    Json out = Json::object();
-    if (!inferParams.is_object() || inferParams.empty()) return out;
-    for (auto it = inferParams.begin(); it != inferParams.end(); ++it) {
-        std::string keyLower = it.key();
-        std::transform(keyLower.begin(), keyLower.end(), keyLower.begin(), [](unsigned char ch) {
-            return static_cast<char>(std::tolower(ch));
-        });
-        if (keyLower == "with_mask" || keyLower == "threshold") {
-            continue;
-        }
-        const Json& value = it.value();
-        if (value.is_primitive() || value.is_null()) {
-            out[it.key()] = value;
-        }
-    }
-    return out;
 }
 
 static bool IsSingleImageMultiLaneModel(const std::string& nodeType, const std::vector<Json>& inMetaList) {
@@ -498,57 +441,7 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
     session.LastUnregisteredNodes.clear();
 
     const Json* inferParamsPtr = ctx->GetPtr<Json>("infer_params");
-    Json effectiveOverrides = inferParamsPtr ? ExtractEffectivePropOverrides(*inferParamsPtr) : Json::object();
-    const bool hasOverrides = !effectiveOverrides.empty();
-    if (hasOverrides || session.HasCustomInferParams || session.PropertiesDirty) {
-        const bool needRefresh = session.PropertiesDirty || (!hasOverrides) || (effectiveOverrides != session.LastInferParams);
-        if (needRefresh) {
-            std::vector<Json> newProps(plan.Nodes.size());
-            for (size_t i = 0; i < plan.Nodes.size(); i++) {
-                const CompiledNodePlan& np = plan.Nodes[i];
-                if (hasOverrides) {
-                    Json merged = np.RawProperties;
-                    ApplyInferParamOverrides(merged, effectiveOverrides);
-                    try { NormalizeBboxProperties(merged); } catch (...) {}
-                    newProps[i] = std::move(merged);
-                } else {
-                    newProps[i] = np.BaseProperties;
-                }
-            }
-
-            std::vector<uint8_t> newReqAlways;
-            std::vector<uint8_t> newReachesOut;
-            if (hasOverrides) {
-                detail::ComputeDownstreamMaskRequirements(
-                    plan.Nodes,
-                    nullptr,
-                    newReqAlways,
-                    newReachesOut,
-                    &newProps);
-            }
-
-            session.PropertiesDirty = true;
-            for (size_t i = 0; i < plan.Nodes.size(); i++) {
-                BaseModule* mod = session.Modules[i].get();
-                if (!mod) continue;
-                mod->Properties = std::move(newProps[i]);
-                mod->OnPropertiesUpdated();
-            }
-
-            session.HasCustomInferParams = hasOverrides;
-            session.LastInferParams = std::move(effectiveOverrides);
-            if (hasOverrides) {
-                session.SessionDownstreamNeedsMaskAlways = std::move(newReqAlways);
-                session.SessionDownstreamReachesOutput = std::move(newReachesOut);
-                session.HasSessionMaskPolicy = true;
-            } else {
-                session.SessionDownstreamNeedsMaskAlways.clear();
-                session.SessionDownstreamReachesOutput.clear();
-                session.HasSessionMaskPolicy = false;
-            }
-            session.PropertiesDirty = false;
-        }
-    }
+    detail::RefreshSessionPropertiesAndMaskPolicy(plan, session, inferParamsPtr);
 
     struct NodeExecOutput final {
         ModuleChannel Main;

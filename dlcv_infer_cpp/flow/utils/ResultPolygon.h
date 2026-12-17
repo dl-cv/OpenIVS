@@ -64,11 +64,15 @@ inline Json MapResultPolygon(const std::vector<cv::Point2d>& points, const std::
     return ring;
 }
 
+inline bool IsJsonPointPair(const Json& pt) {
+    return pt.is_array() && pt.size() >= 2 && pt[0].is_number() && pt[1].is_number();
+}
+
 inline Json MapJsonPointArray2x3(const Json& arr, const std::vector<double>& transform) {
     if (!arr.is_array() || transform.size() < 6) return arr;
     Json out = Json::array();
     for (const auto& pt : arr) {
-        if (!pt.is_array() || pt.size() < 2 || !pt[0].is_number() || !pt[1].is_number()) {
+        if (!IsJsonPointPair(pt)) {
             return arr;
         }
         const double x = pt[0].get<double>();
@@ -82,17 +86,30 @@ inline Json MapJsonPointArray2x3(const Json& arr, const std::vector<double>& tra
     return out;
 }
 
+inline Json MapPolyJson2x3(const Json& poly, const std::vector<double>& transform) {
+    if (!poly.is_array() || poly.empty() || transform.size() < 6) return poly;
+    for (const auto& elem : poly) {
+        if (IsJsonPointPair(elem)) {
+            return MapJsonPointArray2x3(poly, transform);
+        }
+        if (elem.is_array()) {
+            break;
+        }
+    }
+    Json newPoly = Json::array();
+    for (const auto& ring : poly) {
+        newPoly.push_back(MapJsonPointArray2x3(ring, transform));
+    }
+    return newPoly;
+}
+
 inline void TransformDetPolygonsAndPolyline(Json& det, const std::vector<double>& transform) {
     if (!det.is_object() || transform.size() < 6) return;
     if (det.contains("polygon") && det.at("polygon").is_array()) {
         det["polygon"] = MapJsonPointArray2x3(det.at("polygon"), transform);
     }
     if (det.contains("poly") && det.at("poly").is_array()) {
-        Json newPoly = Json::array();
-        for (const auto& ring : det.at("poly")) {
-            newPoly.push_back(MapJsonPointArray2x3(ring, transform));
-        }
-        det["poly"] = std::move(newPoly);
+        det["poly"] = MapPolyJson2x3(det.at("poly"), transform);
     }
     if (det.contains("extra_info") && det.at("extra_info").is_object()) {
         Json& ei = det.at("extra_info");

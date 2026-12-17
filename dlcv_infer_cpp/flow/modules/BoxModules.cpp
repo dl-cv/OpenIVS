@@ -135,65 +135,9 @@ private:
                 TryComputeMinAreaRectFromMaskInfo(*item.MaskInfoPtr, item.Rect);
         };
 
-        if (maskComputeIndices.size() >= 16) {
-            struct ThreadJoinGuard final {
-                std::vector<std::thread>& Threads;
-                ~ThreadJoinGuard() {
-                    for (auto& th : Threads) {
-                        if (th.joinable()) th.join();
-                    }
-                }
-            };
-            const unsigned int hw = std::thread::hardware_concurrency();
-            const size_t maxWorkers = std::min<size_t>(8, hw > 0 ? static_cast<size_t>(hw) : 4);
-            const size_t total = maskComputeIndices.size();
-            const size_t workerCount = std::min(maxWorkers, std::max<size_t>(1, total / 4));
-            if (workerCount > 1) {
-                std::vector<std::thread> workers;
-                workers.reserve(workerCount);
-                std::vector<std::exception_ptr> workerExceptions(workerCount);
-                ThreadJoinGuard joinGuard{ workers };
-                const size_t chunkSize = (total + workerCount - 1) / workerCount;
-                size_t coveredEnd = 0;
-                for (size_t w = 0; w < workerCount; ++w) {
-                    const size_t beginIdx = w * chunkSize;
-                    if (beginIdx >= total) break;
-                    const size_t endIdx = std::min(total, beginIdx + chunkSize);
-                    try {
-                        workers.emplace_back([&, w, beginIdx, endIdx]() {
-                            try {
-                                for (size_t m = beginIdx; m < endIdx; ++m) {
-                                    evaluateMaskWorkItem(workItems[maskComputeIndices[m]]);
-                                }
-                            } catch (...) {
-                                workerExceptions[w] = std::current_exception();
-                            }
-                        });
-                        coveredEnd = endIdx;
-                    } catch (const std::system_error&) {
-                        // 线程派生受限时，由当前线程串行完成剩余分片。
-                        break;
-                    }
-                }
-                for (size_t m = coveredEnd; m < total; ++m) {
-                    evaluateMaskWorkItem(workItems[maskComputeIndices[m]]);
-                }
-                for (auto& th : workers) {
-                    if (th.joinable()) th.join();
-                }
-                for (const auto& ex : workerExceptions) {
-                    if (ex) std::rethrow_exception(ex);
-                }
-            } else {
-                for (size_t idx : maskComputeIndices) {
-                    evaluateMaskWorkItem(workItems[idx]);
-                }
-            }
-        } else {
-            for (size_t idx : maskComputeIndices) {
-                evaluateMaskWorkItem(workItems[idx]);
-            }
-        }
+        detail::RunIndexedWorkers(maskComputeIndices.size(), 16, [&](size_t m) {
+            evaluateMaskWorkItem(workItems[maskComputeIndices[m]]);
+        });
 
         std::vector<Json> newDetsBySlot(outEntries.size());
         for (size_t i = 0; i < outEntries.size(); ++i) {
@@ -360,12 +304,22 @@ public:
                             const double h = bb.at(3).get<double>();
                             double ang = so.value("angle", -100.0);
                             if (bb.size() >= 5) ang = bb.at(4).get<double>();
-                            const cv::Point2f nc(
-                                static_cast<float>(A[0] * cx + A[1] * cy + A[2]),
-                                static_cast<float>(A[3] * cx + A[4] * cy + A[5]));
-                            so["bbox"] = Json::array({ nc.x, nc.y, w, h, ang });
+                            const double ncx = A[0] * cx + A[1] * cy + A[2];
+                            const double ncy = A[3] * cx + A[4] * cy + A[5];
+                            const double ux = std::cos(ang);
+                            const double uy = std::sin(ang);
+                            const double vx = -std::sin(ang);
+                            const double vy = std::cos(ang);
+                            const double tuxX = A[0] * ux + A[1] * uy;
+                            const double tuxY = A[3] * ux + A[4] * uy;
+                            const double tvxX = A[0] * vx + A[1] * vy;
+                            const double tvxY = A[3] * vx + A[4] * vy;
+                            const double nw = std::abs(w) * std::hypot(tuxX, tuxY);
+                            const double nh = std::abs(h) * std::hypot(tvxX, tvxY);
+                            const double nang = std::atan2(tuxY, tuxX);
+                            so["bbox"] = Json::array({ ncx, ncy, nw, nh, nang });
                             so["with_angle"] = true;
-                            so["angle"] = ang;
+                            so["angle"] = nang;
                         } else {
                             const double x = bb.at(0).get<double>();
                             const double y = bb.at(1).get<double>();
@@ -386,7 +340,9 @@ public:
                     TransformDetPolygonsAndPolyline(so, A);
                     so.erase("mask_rle");
                     so.erase("_mask_identity");
+                    so.erase("mask_array");
                     so.erase("mask");
+                    so["with_mask"] = false;
                     newSrs.push_back(so);
                 }
                 entry["sample_results"] = newSrs;

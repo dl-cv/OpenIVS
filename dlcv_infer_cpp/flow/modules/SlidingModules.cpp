@@ -912,7 +912,10 @@ static bool ExtractGlobalMinAreaGeometrySliding(
     return true;
 }
 
-static Json BuildMinAreaRectOutputDetSliding(const Json& repDet, const std::array<double, 5>& rbox) {
+static Json BuildMinAreaRectOutputDetSliding(
+    const Json& repDet,
+    const std::array<double, 5>& rbox,
+    const std::vector<double>* singleTransform = nullptr) {
     Json d2 = CloneDetForMergeOutput(repDet);
     d2.erase("mask_rle");
     d2.erase("_mask_identity");
@@ -920,7 +923,11 @@ static Json BuildMinAreaRectOutputDetSliding(const Json& repDet, const std::arra
     d2.erase("mask");
     d2.erase("mask_min_area_rect");
     d2.erase("mask_area");
-    InvalidateMergedLocalGeometriesSliding(d2);
+    if (singleTransform != nullptr) {
+        TransformDetPolygonsAndPolyline(d2, *singleTransform);
+    } else {
+        InvalidateMergedLocalGeometriesSliding(d2);
+    }
     d2["bbox"] = Json::array({ rbox[0], rbox[1], rbox[2], rbox[3], rbox[4] });
     d2["with_bbox"] = true;
     d2["with_angle"] = true;
@@ -1267,6 +1274,7 @@ static double ComputeIouPairInOverlapSliding(
 /// pre_process/sliding_merge, features/sliding_merge（对齐 DlcvCsharpApi/SlidingMerge.cs）
 static void AppendMinAreaGroupSliding(
     const std::vector<std::pair<int, int>>& members,
+    const std::vector<ModuleImage>& wrappers,
     const std::vector<std::vector<Json>>& windowDets,
     const std::unordered_map<int, std::vector<WindowGeometrySliding>>& winGeoms,
     std::vector<Json>& outItems) {
@@ -1276,6 +1284,7 @@ static void AppendMinAreaGroupSliding(
     std::vector<cv::Point2f> points;
     std::unordered_set<std::string> seen;
     Json slices = Json::array();
+    int bestWinIdx = -1;
     for (const auto& uid : members) {
         const auto& det = windowDets[uid.first][uid.second];
         const auto& geom = winGeoms.at(uid.first)[uid.second].Rect;
@@ -1287,13 +1296,21 @@ static void AppendMinAreaGroupSliding(
             bestScore = score;
             bestArea = area;
             box = geom.Rbox;
+            bestWinIdx = uid.first;
         }
         if (members.size() > 1) points.insert(points.end(), geom.Hull.begin(), geom.Hull.end());
         CollectSliceIndexTokenSliding(det, seen, slices);
     }
     if (!best) return;
     if (!points.empty()) box = FitRBoxFromPointsSliding(points);
-    Json result = BuildMinAreaRectOutputDetSliding(*best, box);
+    std::vector<double> singleTransform;
+    if (members.size() == 1 && bestWinIdx >= 0 && static_cast<size_t>(bestWinIdx) < wrappers.size()) {
+        singleTransform = BuildTC2O(wrappers[static_cast<size_t>(bestWinIdx)].TransformState);
+    }
+    Json result = BuildMinAreaRectOutputDetSliding(
+        *best,
+        box,
+        singleTransform.empty() ? nullptr : &singleTransform);
     if (!slices.empty()) result["metadata"]["slice_index"] = std::move(slices);
     outItems.push_back(std::move(result));
 }
@@ -1435,7 +1452,7 @@ private:
                 if (minRect) {
                     MinAreaGeomSliding geom;
                     if (ExtractGlobalMinAreaGeometrySliding(det, tC2O, isPureTrans, geom)) {
-                        outItems.push_back(BuildMinAreaRectOutputDetSliding(det, geom.Rbox));
+                        outItems.push_back(BuildMinAreaRectOutputDetSliding(det, geom.Rbox, &tC2O));
                     }
                     continue;
                 }
@@ -1650,7 +1667,7 @@ private:
             for (const int64_t root : rootsInOrder) {
                 const auto& members = rootToMembers.at(root);
                 if (minRect) {
-                    AppendMinAreaGroupSliding(members, windowDets, winGeoms, outItems);
+                    AppendMinAreaGroupSliding(members, wrappers, windowDets, winGeoms, outItems);
                     continue;
                 }
                 bool hasAnyMask = false;

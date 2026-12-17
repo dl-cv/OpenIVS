@@ -75,7 +75,7 @@ public:
                     continue;
                 }
 
-                for (const char* key : {"polygon", "poly", "mask_array", "mask_rle", "mask"}) {
+                for (const char* key : {"polygon", "poly", "mask_array", "mask_rle", "_mask_identity", "mask"}) {
                     det.erase(key);
                 }
                 if (det.contains("with_mask")) det["with_mask"] = false;

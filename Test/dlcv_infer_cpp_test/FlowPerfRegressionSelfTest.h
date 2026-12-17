@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -132,8 +134,125 @@ inline int RunFlowPerfRegressionSelfTest() {
             check(!dlcv_infer::flow::detail::ShouldPreserveMaskInFlowPolicy(true, false, false, &ctx),
                   "unreachable output skips mask");
 
-            // 真实 FlowGraphModel + GraphExecutor::RunCompiled 会话池复用连续切换：
-            // 默认(enable_mask_area=false) -> 运行时开启(true) -> 显式关闭(false) -> 恢复默认
+            // 1a. 会话级 RefreshSessionPropertiesAndMaskPolicy 连续切换与 F4 异常回滚测试
+            {
+                auto modelFactory = ModuleRegistry::Get("model/instance_seg");
+                dlcv_infer::flow::CompiledGraphPlan policyPlan;
+                policyPlan.Nodes.resize(3);
+                policyPlan.Nodes[0].NodeIndex = 0;
+                policyPlan.Nodes[0].NodeId = 1;
+                policyPlan.Nodes[0].Type = "model/instance_seg";
+
+                policyPlan.Nodes[1].NodeIndex = 1;
+                policyPlan.Nodes[1].NodeId = 2;
+                policyPlan.Nodes[1].Type = "post_process/result_filter_advanced";
+                policyPlan.Nodes[1].RawProperties = Json::object({{"enable_mask_area", false}});
+                policyPlan.Nodes[1].BaseProperties = policyPlan.Nodes[1].RawProperties;
+                policyPlan.Nodes[1].ChannelInputs.push_back(b01);
+
+                policyPlan.Nodes[2].NodeIndex = 2;
+                policyPlan.Nodes[2].NodeId = 3;
+                policyPlan.Nodes[2].Type = "output/return_json";
+                policyPlan.Nodes[2].ChannelInputs.push_back(b12);
+
+                dlcv_infer::flow::GraphExecutionSession session;
+                session.Modules.resize(3);
+                session.Modules[1] = filterFactory(2, "", policyPlan.Nodes[1].BaseProperties, nullptr);
+
+                ExecutionContext sessCtx;
+                const Json wmFalse = Json::object({{"with_mask", false}});
+                const Json wmFalseAreaTrue = Json::object({{"with_mask", false}, {"enable_mask_area", true}});
+                const Json wmFalseAreaFalse = Json::object({{"with_mask", false}, {"enable_mask_area", false}});
+
+                auto evalSessionPolicy = [&]() {
+                    const bool needsAlways = session.HasSessionMaskPolicy
+                        ? (session.SessionDownstreamNeedsMaskAlways[0] != 0)
+                        : policyPlan.Nodes[0].DownstreamNeedsMaskAlways;
+                    const bool reachesOut = session.HasSessionMaskPolicy
+                        ? (session.SessionDownstreamReachesOutput[0] != 0)
+                        : policyPlan.Nodes[0].DownstreamReachesOutput;
+                    return dlcv_infer::flow::detail::ShouldPreserveMaskInFlowPolicy(
+                        true, needsAlways, reachesOut, &sessCtx);
+                };
+
+                dlcv_infer::flow::detail::ComputeDownstreamMaskRequirements(
+                    policyPlan.Nodes, nullptr, reqAlways, reachesOut);
+                policyPlan.Nodes[0].DownstreamNeedsMaskAlways = (reqAlways[0] != 0);
+                policyPlan.Nodes[0].DownstreamReachesOutput = (reachesOut[0] != 0);
+
+                // 请求 1：默认参数（enable_mask_area=false）
+                sessCtx.Set<Json>("infer_params", wmFalse);
+                dlcv_infer::flow::detail::RefreshSessionPropertiesAndMaskPolicy(policyPlan, session, &wmFalse);
+                check(!session.HasSessionMaskPolicy && !evalSessionPolicy(),
+                      "H1 session default enable_mask_area=false skips mask");
+
+                // 请求 2：运行时开启 enable_mask_area=true
+                sessCtx.Set<Json>("infer_params", wmFalseAreaTrue);
+                dlcv_infer::flow::detail::RefreshSessionPropertiesAndMaskPolicy(policyPlan, session, &wmFalseAreaTrue);
+                check(session.HasSessionMaskPolicy &&
+                      session.SessionDownstreamNeedsMaskAlways[0] == 1 &&
+                      session.Modules[1]->Properties.at("enable_mask_area").get<bool>() &&
+                      !policyPlan.Nodes[0].DownstreamNeedsMaskAlways &&
+                      evalSessionPolicy(),
+                      "H1 session runtime override enable_mask_area=true forces mask preservation");
+
+                // 请求 3：显式关闭 enable_mask_area=false
+                sessCtx.Set<Json>("infer_params", wmFalseAreaFalse);
+                dlcv_infer::flow::detail::RefreshSessionPropertiesAndMaskPolicy(policyPlan, session, &wmFalseAreaFalse);
+                check(session.HasSessionMaskPolicy &&
+                      session.SessionDownstreamNeedsMaskAlways[0] == 0 &&
+                      !session.Modules[1]->Properties.at("enable_mask_area").get<bool>() &&
+                      !evalSessionPolicy(),
+                      "H1 session explicit enable_mask_area=false restores skip");
+
+                // 请求 4：恢复默认（无覆盖参数）
+                sessCtx.Set<Json>("infer_params", wmFalse);
+                dlcv_infer::flow::detail::RefreshSessionPropertiesAndMaskPolicy(policyPlan, session, &wmFalse);
+                check(!session.HasSessionMaskPolicy && !evalSessionPolicy(),
+                      "H1 session restored default clears custom session policy");
+
+                // F4：模拟 OnPropertiesUpdated 抛出异常，验证回滚与 Dirty 恢复
+                class ThrowingPropsModule final : public BaseModule {
+                public:
+                    bool ShouldThrow = true;
+                    using BaseModule::BaseModule;
+                    void OnPropertiesUpdated() override {
+                        if (ShouldThrow && Properties.value("enable_mask_area", false)) {
+                            throw std::runtime_error("injected_props_error");
+                        }
+                    }
+                    ModuleIO Process(const std::vector<ModuleImage>& images, const Json& results) override {
+                        return ModuleIO(images, results, Json::array());
+                    }
+                };
+                auto throwingMod = std::make_unique<ThrowingPropsModule>(
+                    3, "", policyPlan.Nodes[2].BaseProperties, nullptr);
+                ThrowingPropsModule* throwingRaw = throwingMod.get();
+                session.Modules[2] = std::move(throwingMod);
+
+                bool threwProps = false;
+                try {
+                    dlcv_infer::flow::detail::RefreshSessionPropertiesAndMaskPolicy(
+                        policyPlan, session, &wmFalseAreaTrue);
+                } catch (const std::runtime_error&) {
+                    threwProps = true;
+                }
+                check(threwProps && session.PropertiesDirty &&
+                      !session.HasSessionMaskPolicy &&
+                      session.LastInferParams.empty() &&
+                      !session.Modules[1]->Properties.at("enable_mask_area").get<bool>(),
+                      "F4 OnPropertiesUpdated throw rolls back prior module properties and keeps PropertiesDirty");
+
+                throwingRaw->ShouldThrow = false;
+                dlcv_infer::flow::detail::RefreshSessionPropertiesAndMaskPolicy(
+                    policyPlan, session, &wmFalseAreaTrue);
+                check(!session.PropertiesDirty && session.HasSessionMaskPolicy &&
+                      session.SessionDownstreamNeedsMaskAlways[0] == 1 &&
+                      evalSessionPolicy(),
+                      "F4 session recovers cleanly on next refresh after exception");
+            }
+
+            // 1b. 真实 FlowGraphModel + GraphExecutor::RunCompiled 使用独立临时文件连续执行属性切换
             const Json flow = Json::object({
                 {"nodes", Json::array({
                     Json::object({
@@ -144,13 +263,11 @@ inline int RunFlowPerfRegressionSelfTest() {
                         })}
                     }),
                     Json::object({
-                        {"id", 2}, {"order", 2}, {"type", "pre_process/blob_analysis"},
+                        {"id", 2}, {"order", 2}, {"type", "input/build_results"},
                         {"properties", Json::object({
-                            {"polarity", "bright"},
-                            {"threshold_mode", "manual"},
-                            {"threshold", 128},
-                            {"min_area", 1.0},
-                            {"category_name", "blob"}
+                            {"category_name", "item"},
+                            {"score", 0.9},
+                            {"bbox_x", 10.0}, {"bbox_y", 10.0}, {"bbox_w", 6.0}, {"bbox_h", 6.0}
                         })},
                         {"inputs", Json::array({
                             Json::object({{"type", "image_chan"}, {"link", 10}}),
@@ -164,9 +281,9 @@ inline int RunFlowPerfRegressionSelfTest() {
                     Json::object({
                         {"id", 3}, {"order", 3}, {"type", "post_process/result_filter_advanced"},
                         {"properties", Json::object({
-                            {"enable_mask_area", false},
-                            {"mask_area_min", 50.0},
-                            {"mask_area_max", 500.0}
+                            {"enable_bbox_area", false},
+                            {"bbox_area_min", 100.0},
+                            {"bbox_area_max", 500.0}
                         })},
                         {"inputs", Json::array({
                             Json::object({{"type", "image_chan"}, {"link", 20}}),
@@ -188,17 +305,23 @@ inline int RunFlowPerfRegressionSelfTest() {
                 })}
             });
 
+            static std::atomic<std::uint64_t> s_tempSeq{0};
+            const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+            const std::uint64_t seq = ++s_tempSeq;
             std::string tempPath;
 #ifdef _WIN32
             char tmpDirBuf[MAX_PATH] = {0};
             GetTempPathA(MAX_PATH, tmpDirBuf);
-            tempPath = std::string(tmpDirBuf) + "openivs_flow_perf_regression_h1.json";
+            tempPath = std::string(tmpDirBuf) + "openivs_perf_reg_" +
+                std::to_string(GetCurrentProcessId()) + "_" +
+                std::to_string(tick) + "_" + std::to_string(seq) + ".json";
 #else
-            tempPath = "/tmp/openivs_flow_perf_regression_h1.json";
+            tempPath = "/tmp/openivs_perf_reg_" +
+                std::to_string(tick) + "_" + std::to_string(seq) + ".json";
 #endif
             {
                 std::ofstream ofs(tempPath, std::ios::binary);
-                check(static_cast<bool>(ofs), "write temp flow json for RunCompiled test");
+                check(static_cast<bool>(ofs), "write unique temp flow json for RunCompiled test");
                 ofs << flow.dump(2);
             }
             struct TempCleanup {
@@ -210,30 +333,26 @@ inline int RunFlowPerfRegressionSelfTest() {
             const Json loadReport = fg.Load(tempPath, 0);
             check(loadReport.is_object() && loadReport.value("code", 1) == 0, "H1 FlowGraphModel Load");
 
-            cv::Mat blobImg(64, 64, CV_8UC3, cv::Scalar(0, 0, 0));
-            cv::rectangle(blobImg, cv::Rect(10, 10, 10, 10), cv::Scalar(255, 255, 255), -1); // area=100
-            cv::rectangle(blobImg, cv::Rect(40, 40, 3, 3), cv::Scalar(255, 255, 255), -1);   // area=9
-
-            const Json outDefault1 = fg.InferOneOutJson(blobImg, Json::object({{"with_mask", false}}));
-            const Json outEnabled = fg.InferOneOutJson(blobImg, Json::object({
+            cv::Mat img64(64, 64, CV_8UC3, cv::Scalar(0, 0, 0));
+            const Json outDefault1 = fg.InferOneOutJson(img64, Json::object({{"with_mask", false}}));
+            const Json outEnabled = fg.InferOneOutJson(img64, Json::object({
                 {"with_mask", false},
-                {"enable_mask_area", true}
+                {"enable_bbox_area", true}
             }));
-            const Json outDisabled = fg.InferOneOutJson(blobImg, Json::object({
+            const Json outDisabled = fg.InferOneOutJson(img64, Json::object({
                 {"with_mask", false},
-                {"enable_mask_area", false}
+                {"enable_bbox_area", false}
             }));
-            const Json outRestored = fg.InferOneOutJson(blobImg, Json::object({{"with_mask", false}}));
+            const Json outRestored = fg.InferOneOutJson(img64, Json::object({{"with_mask", false}}));
 
-            check(outDefault1.is_array() && outDefault1.size() == 2,
-                  "H1 RunCompiled default enable_mask_area=false returns both blobs");
-            check(outEnabled.is_array() && outEnabled.size() == 1 &&
-                  outEnabled[0].at("bbox") == Json::array({10, 10, 20, 20}),
-                  "H1 RunCompiled runtime override enable_mask_area=true filters small blob");
-            check(outDisabled.is_array() && outDisabled.size() == 2,
-                  "H1 RunCompiled explicit enable_mask_area=false returns both blobs");
-            check(outRestored.is_array() && outRestored.size() == 2,
-                  "H1 RunCompiled restored default enable_mask_area=false returns both blobs");
+            check(outDefault1.is_array() && outDefault1.size() == 1,
+                  "H1 RunCompiled default enable_bbox_area=false keeps item");
+            check(outEnabled.is_array() && outEnabled.empty(),
+                  "H1 RunCompiled runtime override enable_bbox_area=true filters 6x6 item");
+            check(outDisabled.is_array() && outDisabled.size() == 1,
+                  "H1 RunCompiled explicit enable_bbox_area=false keeps item");
+            check(outRestored.is_array() && outRestored.size() == 1,
+                  "H1 RunCompiled restored default enable_bbox_area=false keeps item");
         }
 
         // 2. F1: rbox_correction 清除 _mask_identity，增减掩膜旁支时主分支输出条数与内容完全一致
@@ -277,10 +396,11 @@ inline int RunFlowPerfRegressionSelfTest() {
             detNoSide2["with_mask"] = false;
             detNoSide2["_mask_identity"] = idB;
 
-            // 场景 2：存在掩膜旁支 -> 模型产生完整 mask_rle
+            // 场景 2：存在掩膜旁支 -> 模型产生完整 mask_rle 与 mask_array
             Json detWithSide1 = baseDet;
             detWithSide1["with_mask"] = true;
             detWithSide1["mask_rle"] = rleA;
+            detWithSide1["mask_array"] = Json::array({Json::array({255, 0}), Json::array({0, 0})});
             Json detWithSide2 = baseDet;
             detWithSide2["with_mask"] = true;
             detWithSide2["mask_rle"] = rleB;
@@ -302,8 +422,9 @@ inline int RunFlowPerfRegressionSelfTest() {
                 check(corrIo.ResultList.size() == 1 && corrIo.ResultList[0].at("sample_results").size() == 2,
                       "F1 rbox_correction emitted 2 sample_results");
                 for (const auto& sr : corrIo.ResultList[0].at("sample_results")) {
-                    check(!sr.contains("_mask_identity") && !sr.contains("mask_rle"),
-                          "F1 rbox_correction erased mask_rle and _mask_identity");
+                    check(!sr.contains("_mask_identity") && !sr.contains("mask_rle") &&
+                          !sr.contains("mask_array") && !sr.value("with_mask", true),
+                          "F1 rbox_correction erased mask_rle/_mask_identity/mask_array and reset with_mask");
                 }
                 ret->Process(corrIo.ImageList, corrIo.ResultList);
                 auto* typed = ctx.GetMutablePtr<std::vector<FlowFrontendByNodePayload>>("frontend_payloads_by_node");
@@ -324,6 +445,34 @@ inline int RunFlowPerfRegressionSelfTest() {
             check(rootNoSide.at("result_list").size() == 1 &&
                   rootNoSide == rootWithSide,
                   "F1 rbox_correction + return_json keeps identical result count and content regardless of mask side-branch");
+
+            // PolyFilter 删除掩膜时同步清理 _mask_identity
+            auto polyFilterFactory = ModuleRegistry::Get("post_process/poly_filter");
+            check(static_cast<bool>(polyFilterFactory), "F1 poly_filter registered");
+            auto pfMod = polyFilterFactory(12, "", Json::object({{"fit_line", false}}), nullptr);
+            Json pfDet = Json::object({
+                {"category_id", 1},
+                {"category_name", "pf"},
+                {"score", 0.9},
+                {"bbox", Json::array({0.0, 0.0, 20.0, 20.0})},
+                {"with_mask", true},
+                {"mask_rle", rleA},
+                {"_mask_identity", idA}
+            });
+            const ModuleIO pfOut = pfMod->Process(images, Json::array({Json::object({
+                {"type", "local"},
+                {"index", 0},
+                {"origin_index", 0},
+                {"image_id", wrap.ImageId},
+                {"transform", nullptr},
+                {"sample_results", Json::array({pfDet})}
+            })}));
+            check(pfOut.ResultList.size() == 1 && pfOut.ResultList[0].at("sample_results").size() == 1,
+                  "F1 poly_filter emitted 1 item");
+            const Json& pfRes = pfOut.ResultList[0].at("sample_results")[0];
+            check(!pfRes.contains("mask_rle") && !pfRes.contains("_mask_identity") &&
+                  !pfRes.value("with_mask", true),
+                  "F1 poly_filter erases mask_rle and _mask_identity cleanly");
         }
 
         // 3. F2 + H2: OutputModules / SlidingMerge / rbox_correction 的 bbox、polygon 与 polyline 坐标一致性
@@ -435,7 +584,14 @@ inline int RunFlowPerfRegressionSelfTest() {
                 winWrap.SlidingMeta.W = 80;
                 winWrap.SlidingMeta.H = 80;
 
-                const Json localPolyDet = Json::object({
+                const Json singleRingPoly = Json::array({
+                    Json::array({2.0, 3.0}),
+                    Json::array({12.0, 3.0}),
+                    Json::array({12.0, 13.0})
+                });
+                const Json multiRingPoly = Json::array({singleRingPoly});
+
+                Json localPolySingle = Json::object({
                     {"category_id", 1},
                     {"category_name", "edge"},
                     {"score", 0.9},
@@ -443,11 +599,8 @@ inline int RunFlowPerfRegressionSelfTest() {
                     {"with_bbox", true},
                     {"with_angle", false},
                     {"with_mask", false},
-                    {"polygon", Json::array({
-                        Json::array({2.0, 3.0}),
-                        Json::array({12.0, 3.0}),
-                        Json::array({12.0, 13.0})
-                    })},
+                    {"polygon", singleRingPoly},
+                    {"poly", singleRingPoly},
                     {"extra_info", Json::object({
                         {"polyline", Json::array({
                             Json::array({2.0, 3.0}),
@@ -455,13 +608,16 @@ inline int RunFlowPerfRegressionSelfTest() {
                         })}
                     })}
                 });
+                Json localPolyMulti = localPolySingle;
+                localPolyMulti["poly"] = multiRingPoly;
+
                 const Json winIn = Json::array({Json::object({
                     {"type", "local"},
                     {"index", 0},
                     {"origin_index", 0},
                     {"image_id", winWrap.ImageId},
                     {"transform", st.ToJson()},
-                    {"sample_results", Json::array({localPolyDet})}
+                    {"sample_results", Json::array({localPolySingle, localPolyMulti})}
                 })});
 
                 for (bool dedupFlag : {false, true}) {
@@ -469,44 +625,166 @@ inline int RunFlowPerfRegressionSelfTest() {
                     const ModuleIO smOut = smMod->Process({winWrap}, winIn);
                     check(smOut.ResultList.size() == 1 &&
                           smOut.ResultList[0].at("transform").is_null() &&
-                          smOut.ResultList[0].at("sample_results").size() == 1,
-                          "F2 sliding_merge output entry present with null transform");
-                    const Json& outDet = smOut.ResultList[0].at("sample_results")[0];
-                    check(outDet.at("bbox") == Json::array({102, 53, 10, 10}),
-                          "F2 sliding_merge global bbox mapped");
-                    check(outDet.at("polygon")[0] == Json::array({102.0, 53.0}) &&
-                          outDet.at("polygon")[2] == Json::array({112.0, 63.0}),
-                          "F2 sliding_merge global polygon mapped");
-                    check(outDet.at("extra_info").at("polyline")[0] == Json::array({102.0, 53.0}) &&
-                          outDet.at("extra_info").at("polyline")[1] == Json::array({112.0, 63.0}),
-                          "F2 sliding_merge global polyline mapped");
+                          smOut.ResultList[0].at("sample_results").size() == 2,
+                          "F2-1 sliding_merge output entry present with null transform");
+
+                    const Json& outSingle = smOut.ResultList[0].at("sample_results")[0];
+                    check(outSingle.at("bbox") == Json::array({102, 53, 10, 10}),
+                          "F2-1 sliding_merge global bbox mapped");
+                    check(outSingle.at("polygon")[0] == Json::array({102.0, 53.0}) &&
+                          outSingle.at("polygon")[2] == Json::array({112.0, 63.0}),
+                          "F2-1 sliding_merge global polygon mapped");
+                    check(outSingle.at("poly").is_array() && outSingle.at("poly").size() == 3 &&
+                          outSingle.at("poly")[0] == Json::array({102.0, 53.0}) &&
+                          outSingle.at("poly")[2] == Json::array({112.0, 63.0}),
+                          "F2-1 sliding_merge single-ring poly preserves shape and maps coords");
+                    check(outSingle.at("extra_info").at("polyline")[0] == Json::array({102.0, 53.0}) &&
+                          outSingle.at("extra_info").at("polyline")[1] == Json::array({112.0, 63.0}),
+                          "F2-1 sliding_merge global polyline mapped");
+
+                    const Json& outMulti = smOut.ResultList[0].at("sample_results")[1];
+                    check(outMulti.at("poly").is_array() && outMulti.at("poly").size() == 1 &&
+                          outMulti.at("poly")[0].is_array() && outMulti.at("poly")[0].size() == 3 &&
+                          outMulti.at("poly")[0][0] == Json::array({102.0, 53.0}),
+                          "F2-1 sliding_merge multi-ring poly preserves shape and maps coords");
                 }
+
+                // F2-3: min_area_rect 单窗口 / dedup_results=false / 单成员簇保留并变换 polyline，多成员合并清理
+                cv::Mat rleMat(20, 20, CV_8UC1, cv::Scalar(0));
+                cv::rectangle(rleMat, cv::Rect(2, 3, 10, 10), cv::Scalar(255), -1);
+                const Json mrDet = Json::object({
+                    {"category_id", 1},
+                    {"category_name", "mr"},
+                    {"score", 0.9},
+                    {"bbox", Json::array({2.0, 3.0, 10.0, 10.0})},
+                    {"with_bbox", true},
+                    {"with_mask", true},
+                    {"mask_rle", MatToMaskInfo(rleMat)},
+                    {"extra_info", Json::object({
+                        {"polyline", Json::array({
+                            Json::array({2.0, 3.0}),
+                            Json::array({12.0, 13.0})
+                        })}
+                    })}
+                });
+                const Json mrSingleIn = Json::array({Json::object({
+                    {"type", "local"},
+                    {"index", 0},
+                    {"origin_index", 0},
+                    {"image_id", winWrap.ImageId},
+                    {"transform", st.ToJson()},
+                    {"sample_results", Json::array({mrDet})}
+                })});
+                for (bool dedupFlag : {false, true}) {
+                    auto smMr = slidingMergeFactory(14, "", Json::object({
+                        {"dedup_results", dedupFlag},
+                        {"merge_mode", "min_area_rect"}
+                    }), nullptr);
+                    const ModuleIO mrOut = smMr->Process({winWrap}, mrSingleIn);
+                    check(mrOut.ResultList.size() == 1 && mrOut.ResultList[0].at("sample_results").size() == 1,
+                          "F2-3 single-window min_area_rect emitted 1 item");
+                    const Json& d = mrOut.ResultList[0].at("sample_results")[0];
+                    check(d.contains("extra_info") && d.at("extra_info").contains("polyline") &&
+                          d.at("extra_info").at("polyline")[0] == Json::array({102.0, 53.0}) &&
+                          d.at("extra_info").at("polyline")[1] == Json::array({112.0, 63.0}),
+                          "F2-3 single-target min_area_rect preserves and maps polyline");
+                }
+
+                // 多窗口（2 窗口）：一个孤立单成员簇（保留并映射 polyline），一个跨窗重叠合并簇（清理局部几何）
+                cv::Mat win0Mat = img(cv::Rect(0, 0, 80, 80)).clone();
+                TransformationState st0(200, 200);
+                st0 = st0.DeriveChild({1.0, 0.0, 0.0, 0.0, 1.0, 0.0}, 80, 80);
+                st0.CropBox = {0, 0, 80, 80};
+                ModuleImage w0(win0Mat, img, st0, 0, "win-a");
+                w0.SlidingMeta.Valid = true;
+                w0.SlidingMeta.GridX = 0; w0.SlidingMeta.GridY = 0;
+                w0.SlidingMeta.X = 0; w0.SlidingMeta.Y = 0; w0.SlidingMeta.W = 80; w0.SlidingMeta.H = 80;
+
+                cv::Mat win1Mat = img(cv::Rect(40, 0, 80, 80)).clone();
+                TransformationState st1 = TransformationState(200, 200).DeriveChild({1.0, 0.0, -40.0, 0.0, 1.0, 0.0}, 80, 80);
+                st1.CropBox = {40, 0, 80, 80};
+                ModuleImage w1(win1Mat, img, st1, 0, "win-b");
+                w1.SlidingMeta.Valid = true;
+                w1.SlidingMeta.GridX = 1; w1.SlidingMeta.GridY = 0;
+                w1.SlidingMeta.X = 40; w1.SlidingMeta.Y = 0; w1.SlidingMeta.W = 80; w1.SlidingMeta.H = 80;
+
+                // w0: 孤立框在 [5, 5, 10, 10]，重叠框在 [35, 20, 20, 20]（跨越 w0[0..80] 与 w1[40..120] 接缝）
+                cv::Mat mIso(10, 10, CV_8UC1, cv::Scalar(255));
+                cv::Mat mOv(20, 20, CV_8UC1, cv::Scalar(255));
+                const Json isoDet = Json::object({
+                    {"category_id", 1}, {"category_name", "iso"}, {"score", 0.9},
+                    {"bbox", Json::array({5.0, 5.0, 10.0, 10.0})},
+                    {"with_bbox", true}, {"with_mask", true}, {"mask_rle", MatToMaskInfo(mIso)},
+                    {"extra_info", Json::object({{"polyline", Json::array({Json::array({5.0, 5.0}), Json::array({15.0, 15.0})})}})}
+                });
+                const Json ovDet0 = Json::object({
+                    {"category_id", 1}, {"category_name", "ov"}, {"score", 0.95},
+                    {"bbox", Json::array({35.0, 20.0, 20.0, 20.0})},
+                    {"with_bbox", true}, {"with_mask", true}, {"mask_rle", MatToMaskInfo(mOv)},
+                    {"polygon", Json::array({Json::array({35.0, 20.0}), Json::array({55.0, 20.0}), Json::array({55.0, 40.0})})},
+                    {"extra_info", Json::object({{"polyline", Json::array({Json::array({35.0, 20.0}), Json::array({55.0, 40.0})})}})}
+                });
+                // 在 w1 本地坐标 [0, 20, 15, 20] -> 全局 [40, 20, 55, 40]，与 w0 合并后成员数为 2
+                cv::Mat mOv1(20, 15, CV_8UC1, cv::Scalar(255));
+                const Json ovDet1 = Json::object({
+                    {"category_id", 1}, {"category_name", "ov"}, {"score", 0.85},
+                    {"bbox", Json::array({0.0, 20.0, 15.0, 20.0})},
+                    {"with_bbox", true}, {"with_mask", true}, {"mask_rle", MatToMaskInfo(mOv1)},
+                    {"extra_info", Json::object({{"polyline", Json::array({Json::array({0.0, 20.0}), Json::array({15.0, 40.0})})}})}
+                });
+                const Json multiMrIn = Json::array({
+                    Json::object({{"type", "local"}, {"index", 0}, {"origin_index", 0}, {"image_id", w0.ImageId}, {"transform", st0.ToJson()}, {"sample_results", Json::array({isoDet, ovDet0})}}),
+                    Json::object({{"type", "local"}, {"index", 1}, {"origin_index", 0}, {"image_id", w1.ImageId}, {"transform", st1.ToJson()}, {"sample_results", Json::array({ovDet1})}})
+                });
+                auto smMrMulti = slidingMergeFactory(15, "", Json::object({
+                    {"dedup_results", true},
+                    {"merge_mode", "min_area_rect"}
+                }), nullptr);
+                const ModuleIO multiMrOut = smMrMulti->Process({w0, w1}, multiMrIn);
+                check(multiMrOut.ResultList.size() == 1 && multiMrOut.ResultList[0].at("sample_results").size() == 2,
+                      "F2-3 multi-window min_area_rect keeps 1 single-cluster and 1 merged-cluster item");
+                bool checkedIso = false, checkedOv = false;
+                for (const auto& d : multiMrOut.ResultList[0].at("sample_results")) {
+                    if (d.at("category_name") == "iso") {
+                        checkedIso = true;
+                        check(d.contains("extra_info") && d.at("extra_info").contains("polyline") &&
+                              d.at("extra_info").at("polyline")[0] == Json::array({5.0, 5.0}),
+                              "F2-3 single-member cluster in multi-window keeps polyline");
+                    } else if (d.at("category_name") == "ov") {
+                        checkedOv = true;
+                        check(!d.contains("polygon") && !d.contains("poly") &&
+                              (!d.contains("extra_info") || !d.at("extra_info").contains("polyline")),
+                              "F2-3 multi-member merged cluster clears stale local geometries");
+                    }
+                }
+                check(checkedIso && checkedOv, "F2-3 checked both single-member and multi-member items");
             }
 
-            // 3d. rbox_correction 90 度旋转回正时同步变换 polygon 与 extra_info.polyline
+            // 3d. F2-2: rbox_correction 90 度旋转回正时同步更新旋转框角度、宽高及匹配 polygon/polyline
             {
                 cv::Mat rimg(100, 100, CV_8UC3, cv::Scalar(0, 0, 0));
                 const std::vector<double> rot2x3{0.0, 1.0, 0.0, -1.0, 0.0, 100.0};
                 const TransformationState rotSt = TransformationState(100, 100).DeriveChild(rot2x3, 100, 100);
                 ModuleImage rwrap(rimg, rimg, rotSt, 0, "img-rbox-corr");
-                const double halfPi = 3.14159265358979323846 * 0.5;
+                // 水平框 cx=20, cy=30, w=10, h=6, angle=0 -> 四角点 (15,27),(25,27),(25,33),(15,33)，主轴 (15,30)->(25,30)
                 const Json rotDet = Json::object({
                     {"category_id", 1},
                     {"category_name", "rot"},
                     {"score", 0.9},
-                    {"bbox", Json::array({20.0, 30.0, 10.0, 6.0, halfPi})},
+                    {"bbox", Json::array({20.0, 30.0, 10.0, 6.0, 0.0})},
                     {"with_bbox", true},
                     {"with_angle", true},
-                    {"angle", halfPi},
+                    {"angle", 0.0},
                     {"polygon", Json::array({
-                        Json::array({10.0, 20.0}),
-                        Json::array({30.0, 20.0}),
-                        Json::array({30.0, 40.0})
+                        Json::array({15.0, 27.0}),
+                        Json::array({25.0, 27.0}),
+                        Json::array({25.0, 33.0}),
+                        Json::array({15.0, 33.0})
                     })},
                     {"extra_info", Json::object({
                         {"polyline", Json::array({
-                            Json::array({10.0, 20.0}),
-                            Json::array({30.0, 40.0})
+                            Json::array({15.0, 30.0}),
+                            Json::array({25.0, 30.0})
                         })}
                     })}
                 });
@@ -521,22 +799,38 @@ inline int RunFlowPerfRegressionSelfTest() {
                 auto corrMod = rboxCorrFactory(13, "", Json::object(), nullptr);
                 const ModuleIO corrOut = corrMod->Process({rwrap}, inArr);
                 check(corrOut.ResultList.size() == 1 && corrOut.ResultList[0].at("sample_results").size() == 1,
-                      "F2 rbox_correction emitted 1 item");
+                      "F2-2 rbox_correction emitted 1 item");
                 const Json& outDet = corrOut.ResultList[0].at("sample_results")[0];
-                // 验证多边形点已经与校正后的旋转框坐标系一致（不再停留在原未旋转点 (10,20)）
-                const double px = outDet.at("polygon")[0][0].get<double>();
-                const double py = outDet.at("polygon")[0][1].get<double>();
-                check(std::abs(px - 10.0) > 1.0 || std::abs(py - 20.0) > 1.0,
-                      "F2 rbox_correction transforms polygon coordinates");
-                const double lx = outDet.at("extra_info").at("polyline")[0][0].get<double>();
-                const double ly = outDet.at("extra_info").at("polyline")[0][1].get<double>();
-                const double pxEnd = outDet.at("polygon")[2][0].get<double>();
-                const double pyEnd = outDet.at("polygon")[2][1].get<double>();
-                const double lxEnd = outDet.at("extra_info").at("polyline")[1][0].get<double>();
-                const double lyEnd = outDet.at("extra_info").at("polyline")[1][1].get<double>();
-                check(std::abs(lx - px) < 1e-4 && std::abs(ly - py) < 1e-4 &&
-                      std::abs(lxEnd - pxEnd) < 1e-4 && std::abs(lyEnd - pyEnd) < 1e-4,
-                      "F2 rbox_correction transforms polyline identically to polygon");
+                const double ncx = outDet.at("bbox")[0].get<double>();
+                const double ncy = outDet.at("bbox")[1].get<double>();
+                const double nw = outDet.at("bbox")[2].get<double>();
+                const double nh = outDet.at("bbox")[3].get<double>();
+                const double nang = outDet.at("bbox")[4].get<double>();
+                check(std::abs(std::sin(nang)) > 0.999 && std::abs(nw - 10.0) < 1e-3 && std::abs(nh - 6.0) < 1e-3,
+                      "F2-2 rbox_correction rotated box angle by ~90 deg while keeping w=10, h=6");
+                check(std::abs(outDet.at("angle").get<double>() - nang) < 1e-9,
+                      "F2-2 outDet angle matches bbox[4]");
+
+                // 验证旋转框主轴与变换后的折线方向一致
+                const double lx0 = outDet.at("extra_info").at("polyline")[0][0].get<double>();
+                const double ly0 = outDet.at("extra_info").at("polyline")[0][1].get<double>();
+                const double lx1 = outDet.at("extra_info").at("polyline")[1][0].get<double>();
+                const double ly1 = outDet.at("extra_info").at("polyline")[1][1].get<double>();
+                const double dx = lx1 - lx0;
+                const double dy = ly1 - ly0;
+                const double norm = std::hypot(dx, dy);
+                check(norm > 9.9, "F2-2 transformed polyline length matches w=10");
+                const double dot = (dx / norm) * std::cos(nang) + (dy / norm) * std::sin(nang);
+                check(std::abs(dot) > 0.999, "F2-2 rbox angle aligns with transformed polyline/polygon");
+
+                // 验证按更新后角度重建的四角点与变换后 polygon 一致
+                const double cu = std::cos(nang), su = std::sin(nang);
+                const double p0x = ncx - 0.5 * nw * cu - 0.5 * nh * (-su);
+                const double p0y = ncy - 0.5 * nw * su - 0.5 * nh * cu;
+                const double gx0 = outDet.at("polygon")[0][0].get<double>();
+                const double gy0 = outDet.at("polygon")[0][1].get<double>();
+                check(std::abs(p0x - gx0) < 1e-3 && std::abs(p0y - gy0) < 1e-3,
+                      "F2-2 reconstructed rotated corner matches transformed polygon corner");
             }
         }
 
@@ -794,6 +1088,23 @@ inline int RunFlowPerfRegressionSelfTest() {
             check(dlcv_infer::flow::detail::ReadModelSupportsVariableSizeBatch(explicitWithNested),
                   "F3 explicit model_info.supports_variable_size_batch=true respected");
 
+            // F3 绕过路径：input_shapes.pipeline 与 training.batch_size 均不得误用，保守回退为 1
+            const Json inputShapesBypass = Json::object({
+                {"model_info", Json::object({
+                    {"input_shapes", Json::object({
+                        {"pipeline", Json::object({{"max_batch_size", 32}})}
+                    })}
+                })}
+            });
+            check(dlcv_infer::flow::detail::FindModelBatchLimit(inputShapesBypass) == 1,
+                  "F3 model_info.input_shapes.pipeline.max_batch_size falls back conservatively to 1");
+
+            const Json trainingBypass = Json::object({
+                {"training", Json::object({{"batch_size", 32}})}
+            });
+            check(dlcv_infer::flow::detail::FindModelBatchLimit(trainingBypass) == 1,
+                  "F3 training.batch_size falls back conservatively to 1");
+
             // 像素深度隔离：8U 与 16U 单通道不得混批，同深度异尺寸开启异构批量时同桶
             cv::Mat m8(480, 640, CV_8UC1);
             cv::Mat m16(480, 640, CV_16UC1);
@@ -853,6 +1164,30 @@ inline int RunFlowPerfRegressionSelfTest() {
             check(calcArea == 100.0 &&
                   calcArea == static_cast<double>(cv::countNonZero(decodedOverflow)),
                   "F6 CalculateMaskArea clamps huge run to total pixels matching MaskInfoToMat");
+
+            // F6: 超 LLONG_MAX / ULLONG_MAX 十进制字符串饱和与非数值拒绝
+            const Json strOverflowAreaInfo = Json::object({
+                {"width", 10},
+                {"height", 10},
+                {"runs", Json::array({0, "9223372036854775808"})}
+            });
+            check(CalculateMaskArea(strOverflowAreaInfo) == 100.0 &&
+                  cv::countNonZero(MaskInfoToMat(strOverflowAreaInfo)) == 100,
+                  "F6 string run >LLONG_MAX saturates identically to unsigned integer");
+
+            const Json strHugeAreaInfo = Json::object({
+                {"width", 10},
+                {"height", 10},
+                {"runs", Json::array({0, "99999999999999999999999999"})}
+            });
+            check(CalculateMaskArea(strHugeAreaInfo) == 100.0,
+                  "F6 string run >ULLONG_MAX saturates cleanly to total pixels");
+
+            long long parsedBad = 0;
+            check(!dlcv_infer::flow::TryReadLongLike(Json("-9223372036854775809"), parsedBad) &&
+                  !dlcv_infer::flow::TryReadLongLike(Json("12abc"), parsedBad) &&
+                  !dlcv_infer::flow::TryReadLongLike(Json(""), parsedBad),
+                  "F6 TryReadLongLike rejects overflowing negative and invalid strings");
 
             const Json hugeUnsignedRunInfo = Json::object({
                 {"width", 10},
@@ -1066,6 +1401,24 @@ inline int RunFlowPerfRegressionSelfTest() {
                 check(DoubleBits(pd.at("angle").get<double>()) ==
                       DoubleBits(sd.at("angle").get<double>()),
                       "F7 MaskToRBox parallel angle double bits match serial exactly");
+            }
+
+            // H5 / M4: 并行工作线程异常传播与线程全量回收
+            {
+                std::atomic<int> nonThrowCompleted{0};
+                bool caughtWorkerErr = false;
+                try {
+                    dlcv_infer::flow::detail::RunIndexedWorkers(20, 16, [&](size_t idx) {
+                        if (idx == 13) {
+                            throw std::runtime_error("injected_worker_error");
+                        }
+                        ++nonThrowCompleted;
+                    });
+                } catch (const std::runtime_error& e) {
+                    caughtWorkerErr = (std::string(e.what()) == "injected_worker_error");
+                }
+                check(caughtWorkerErr && nonThrowCompleted.load() >= 15,
+                      "H5/M4 parallel worker exception propagates cleanly after joining workers");
             }
         }
 
