@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <iomanip>
 #include <limits>
+#include <map>
+#include <tuple>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -53,10 +55,14 @@ static std::string NormalizeTextSimple(std::string s) {
     out.reserve(s.size());
     for (char c : s) {
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
-        if (c == 'l') c = 'I';
-        if (c == '1') c = 'I';
-        if (c == 'o' || c == 'O') c = '0';
-        out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (c == 'L' || c == '1') c = 'I';
+        if (c == 'O') c = '0';
+        if (c == 'S') c = '5';
+        if (c == 'Z') c = '2';
+        if (c == 'G') c = '6';
+        if (c == 'B') c = '8';
+        out.push_back(c);
     }
     return out;
 }
@@ -149,7 +155,15 @@ static std::string NormalizeTextWithMappings(const std::string& text, const std:
     s.reserve(text.size());
     for (char c : text) if (c != ' ' && c != '\t' && c != '\r' && c != '\n') s.push_back(c);
     for (const auto& r : rules) s = ReplaceAsciiIgnoreCase(s, r.first, r.second);
-    return NormalizeTextSimple(std::move(s));
+    s = NormalizeTextSimple(std::move(s));
+    static const std::pair<std::string, std::string> punctuation[] = {
+        {u8"°C", u8"℃"}, {u8"°", ""}, {u8"。", "."}, {u8"！", "!"}, {u8"，", ","},
+        {"(", u8"（"}, {")", u8"）"}, {":", u8"："}, {"[", u8"【"}, {"]", u8"】"},
+        {u8"“", "\""}, {u8"”", "\""}, {"'", "\""}, {u8"—", "-"}, {"--", "-"}
+    };
+    for (const auto& rule : punctuation)
+        if (s.find(rule.first) != std::string::npos) s = ReplaceAsciiIgnoreCase(s, rule.first, rule.second);
+    return s;
 }
 
 // -------------------- Templates (简化版) --------------------
@@ -194,7 +208,7 @@ public:
 
         // OCRResults from local entries
         Json ocrArr = Json::array();
-        std::unordered_set<std::string> seen;
+        std::unordered_map<std::string, std::vector<size_t>> seen;
         for (const auto& token : results) {
             if (!token.is_object()) continue;
             const Json& entry = token;
@@ -207,6 +221,7 @@ public:
                 }
             } catch (...) {}
 
+            std::vector<std::pair<std::string, Json>> local;
             for (const auto& s : entry.at("sample_results")) {
                 if (!s.is_object()) continue;
                 const Json& so = s;
@@ -251,8 +266,7 @@ public:
                 const int iy = (int)std::floor(miny);
                 const int iw = std::max(1, (int)std::ceil(maxx - minx));
                 const int ih = std::max(1, (int)std::ceil(maxy - miny));
-                const std::string key = NormalizeTextSimple(text) + "|" + std::to_string(ix) + "," + std::to_string(iy) + "," + std::to_string(iw) + "," + std::to_string(ih);
-                if (!seen.insert(key).second) continue;
+                const std::string key = text + "|" + std::to_string(ix) + "," + std::to_string(iy) + "," + std::to_string(iw) + "," + std::to_string(ih);
                 Json item = Json::object();
                 item["text"] = text;
                 item["confidence"] = conf;
@@ -260,7 +274,32 @@ public:
                 item["y"] = iy;
                 item["width"] = iw;
                 item["height"] = ih;
-                ocrArr.push_back(item);
+                local.emplace_back(key, std::move(item));
+            }
+            // Keep multiplicity within one result, merge copies across branches by confidence rank.
+            std::unordered_map<std::string, size_t> occurrences;
+            std::vector<size_t> order;
+            for (size_t i = 0; i < local.size(); ++i) order.push_back(i);
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return local[a].second.at("confidence") > local[b].second.at("confidence");
+            });
+            std::vector<size_t> indices(local.size());
+            for (size_t i : order) {
+                const auto& key = local[i].first;
+                auto& copies = seen[key];
+                size_t rank = occurrences[key]++;
+                if (rank < copies.size()) {
+                    auto& current = ocrArr[copies[rank]]["confidence"];
+                    if (local[i].second["confidence"] > current) current = local[i].second["confidence"];
+                } else {
+                    indices[i] = rank + 1;
+                    copies.push_back(0);
+                }
+            }
+            for (size_t i = 0; i < local.size(); ++i) {
+                if (!indices[i]) continue;
+                seen[local[i].first][indices[i] - 1] = ocrArr.size();
+                ocrArr.push_back(std::move(local[i].second));
             }
         }
         tpl["OCRResults"] = ocrArr;
@@ -339,6 +378,98 @@ public:
 };
 DLCV_FLOW_REGISTER_MODULE("features/template_load", TemplateLoadModule);
 
+namespace {
+struct MatchBox {
+    size_t index;
+    double x, y, w, h, confidence;
+    std::string text, tie;
+
+    bool operator<(const MatchBox& b) const {
+        return std::tie(x, y, w, h, text, confidence, tie) < std::tie(b.x, b.y, b.w, b.h, b.text, b.confidence, b.tie);
+    }
+
+    double cost(const MatchBox& b, bool overlap, double radius) const {
+        if (!overlap) {
+            const double dx = (x + w * .5) - (b.x + b.w * .5);
+            const double dy = (y + h * .5) - (b.y + b.h * .5);
+            const double distance = std::sqrt(dx * dx + dy * dy);
+            return distance <= radius ? distance : -1;
+        }
+        const double iw = std::min(x + w, b.x + b.w) - std::max(x, b.x);
+        const double ih = std::min(y + h, b.y + b.h) - std::max(y, b.y);
+        if (iw <= 0 || ih <= 0) return -1;
+        return 1 - iw * ih / (w * h + b.w * b.h - iw * ih);
+    }
+};
+
+// Rectangular Hungarian assignment. A dummy column costs (1,0), a real
+// edge (0,error). Lexicographic costs keep cardinality independent of scale.
+using AssignmentCost = std::pair<int, double>;
+AssignmentCost subtractCost(AssignmentCost a, AssignmentCost b) {
+    return {a.first - b.first, a.second - b.second};
+}
+
+void assignBoxes(std::vector<MatchBox>& templates, std::vector<MatchBox>& detections,
+                 double radius, bool overlap, std::vector<std::string>& status) {
+    if (templates.empty() || detections.empty()) return;
+    auto& rows = templates.size() <= detections.size() ? templates : detections;
+    auto& cols = templates.size() <= detections.size() ? detections : templates;
+    const size_t n = rows.size(), m = cols.size() + n;
+    std::vector<AssignmentCost> u(n + 1), v(m + 1);
+    std::vector<size_t> owner(m + 1), prev(m + 1);
+    const AssignmentCost infinity{std::numeric_limits<int>::max(), 0};
+    for (size_t i = 1; i <= n; ++i) {
+        owner[0] = i;
+        size_t j = 0;
+        std::vector<AssignmentCost> slack(m + 1, infinity);
+        std::vector<bool> used(m + 1);
+        do {
+            used[j] = true;
+            const size_t r = owner[j];
+            size_t next = 0;
+            AssignmentCost delta = infinity;
+            for (size_t k = 1; k <= m; ++k) {
+                if (used[k]) continue;
+                const bool dummy = k > cols.size();
+                const double error = dummy ? 0 : rows[r-1].cost(cols[k-1], overlap, radius);
+                if (error >= 0) {
+                    const auto reduced = subtractCost(subtractCost({dummy ? 1 : 0, error}, u[r]), v[k]);
+                    if (reduced < slack[k]) { slack[k] = reduced; prev[k] = j; }
+                }
+                if (slack[k] < delta) { delta = slack[k]; next = k; }
+            }
+            for (size_t k = 0; k <= m; ++k) {
+                if (used[k]) {
+                    u[owner[k]].first += delta.first;
+                    u[owner[k]].second += delta.second;
+                    v[k] = subtractCost(v[k], delta);
+                } else if (slack[k] != infinity) slack[k] = subtractCost(slack[k], delta);
+            }
+            j = next;
+        } while (owner[j]);
+        do {
+            owner[j] = owner[prev[j]];
+            j = prev[j];
+        } while (j);
+    }
+    std::vector<bool> rowUsed(n), colUsed(cols.size());
+    for (size_t k = 1; k <= cols.size(); ++k) {
+        if (!owner[k]) continue;
+        rowUsed[owner[k]-1] = colUsed[k-1] = true;
+        const auto& d = &rows == &detections ? rows[owner[k]-1] : cols[k-1];
+        status[d.index] = overlap ? "PositionDeviation" : "Correct";
+    }
+    auto remaining = [](std::vector<MatchBox>& boxes, const std::vector<bool>& used) {
+        size_t count = 0;
+        for (size_t i = 0; i < boxes.size(); ++i)
+            if (!used[i]) boxes[count++] = boxes[i];
+        boxes.resize(count);
+    };
+    remaining(rows, rowUsed);
+    remaining(cols, colUsed);
+}
+} // namespace
+
 class TemplateMatchModule final : public BaseModule {
 public:
     using BaseModule::BaseModule;
@@ -361,6 +492,8 @@ public:
         const double posTolY = ReadDouble("position_tolerance_y", 20.0);
         const double minConf = ReadDouble("min_confidence_threshold", 0.5);
         const bool checkPos = ReadBool("check_position", true);
+        if (!std::isfinite(posTolX) || !std::isfinite(posTolY) || posTolX < 0 || posTolY < 0)
+            throw std::invalid_argument("Position tolerances must be finite and non-negative");
         const double errTh = std::sqrt(posTolX * posTolX + posTolY * posTolY);
         const auto ignoreSet = ParseIgnoreCategories(Properties);
         const auto charMappings = ParseCharMappings(Properties);
@@ -403,35 +536,45 @@ public:
             }
         }
 
+        const bool countPriority = ReadBool("count_priority", false);
+        struct Group { std::vector<MatchBox> templates, detections; };
+        std::map<std::string, Group> groups;
+        auto add = [&](const Json& it, size_t index, bool detection) {
+            const std::string text = it.value("text", "");
+            const auto key = countPriority ? ToLowerAsciiCopy(TrimCopy(text)) : NormalizeTextWithMappings(text, charMappings);
+            auto& group = groups[key];
+            auto& boxes = detection ? group.detections : group.templates;
+            boxes.push_back({index, it.value("x", 0.0), it.value("y", 0.0), it.value("width", 0.0),
+                             it.value("height", 0.0), it.value("confidence", 0.0), text, it.dump()});
+        };
+        for (size_t i = 0; i < tplItems.size(); ++i) add(tplItems[i], i, false);
+        for (size_t i : activeDetIndices) add(validDetItems[i], i, true);
+
+        const bool countsOnly = !checkPos || (countPriority && std::all_of(groups.begin(), groups.end(),
+            [](const auto& entry) { return entry.second.templates.size() == entry.second.detections.size(); }));
         int matched = 0;
-        std::vector<bool> matchedDet(validDetItems.size(), false);
-        for (const auto& t : tplItems) {
-            const std::string tText = NormalizeTextWithMappings(t.value("text", ""), charMappings);
-            const double tcx = t.value("x", 0) + t.value("width", 0) / 2.0;
-            const double tcy = t.value("y", 0) + t.value("height", 0) / 2.0;
-            for (const size_t detIdx : activeDetIndices) {
-                if (matchedDet[detIdx]) continue;
-                const Json& d = validDetItems[detIdx];
-                const std::string dText = NormalizeTextWithMappings(d.value("text", ""), charMappings);
-                if (tText != dText) continue;
-                if (checkPos) {
-                    const double dcx = d.value("x", 0) + d.value("width", 0) / 2.0;
-                    const double dcy = d.value("y", 0) + d.value("height", 0) / 2.0;
-                    const double dx = tcx - dcx;
-                    const double dy = tcy - dcy;
-                    const double dist = std::sqrt(dx * dx + dy * dy);
-                    if (dist > errTh) continue;
-                }
-                matchedDet[detIdx] = true;
-                matched++;
-                break;
+        std::vector<std::string> status(validDetItems.size(), "OverDetection");
+        for (auto& entry : groups) {
+            auto& t = entry.second.templates;
+            auto& d = entry.second.detections;
+            std::sort(t.begin(), t.end());
+            std::sort(d.begin(), d.end());
+            if (countsOnly) {
+                const size_t count = std::min(t.size(), d.size());
+                for (size_t i = 0; i < count; ++i) status[d[i].index] = "Correct";
+                matched += static_cast<int>(count);
+            } else {
+                const size_t before = t.size();
+                assignBoxes(t, d, errTh, false, status);
+                assignBoxes(t, d, errTh, true, status);
+                matched += static_cast<int>(before - t.size());
             }
         }
 
         Json ocrResults = Json::array();
         for (size_t i = 0; i < validDetItems.size(); ++i) {
             Json o = validDetItems[i];
-            o["match_status"] = (isIgnoredDet[i] || matchedDet[i]) ? "Correct" : "OverDetection";
+            o["match_status"] = isIgnoredDet[i] ? "Correct" : status[i];
             ocrResults.push_back(std::move(o));
         }
 

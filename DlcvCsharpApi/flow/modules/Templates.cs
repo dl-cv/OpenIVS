@@ -143,28 +143,9 @@ namespace DlcvModules
 			return list;
 		}
 
-		public static string ReplaceOrdinalIgnoreCase(string input, string oldValue, string newValue)
-		{
-			if (string.IsNullOrEmpty(input) || string.IsNullOrEmpty(oldValue)) return input ?? string.Empty;
-			int index = input.IndexOf(oldValue, StringComparison.OrdinalIgnoreCase);
-			if (index < 0) return input;
-			var sb = new System.Text.StringBuilder(input.Length);
-			int previous = 0;
-			string replacement = newValue ?? string.Empty;
-			while (index >= 0)
-			{
-				sb.Append(input, previous, index - previous);
-				sb.Append(replacement);
-				previous = index + oldValue.Length;
-				index = input.IndexOf(oldValue, previous, StringComparison.OrdinalIgnoreCase);
-			}
-			sb.Append(input, previous, input.Length - previous);
-			return sb.ToString();
-		}
-
 		public static double Distance(int x1, int y1, int x2, int y2)
 		{
-			int dx = x1 - x2; int dy = y1 - y2; return Math.Sqrt(dx * dx + dy * dy);
+			double dx = (double)x1 - x2; double dy = (double)y1 - y2; return Math.Sqrt(dx * dx + dy * dy);
 		}
 
 		public static string MakeSafeFileName(string name)
@@ -255,7 +236,7 @@ namespace DlcvModules
 			catch { }
 
 			// 收集所有 local entries 的 OCR，转换为原图坐标并去重
-			var seen = new HashSet<string>(StringComparer.Ordinal);
+			var seen = new Dictionary<string, List<SimpleOcrItem>>(StringComparer.Ordinal);
 			foreach (var token in results)
 			{
 				var entry = token as JObject; if (entry == null) continue;
@@ -268,6 +249,7 @@ namespace DlcvModules
 				double[] inv = null;
 				try { if (st != null && st.AffineMatrix2x3 != null) inv = TransformationState.Inverse2x3(st.AffineMatrix2x3); } catch { inv = null; }
 
+				var localItems = new List<SimpleOcrItem>();
 				foreach (var s in srs)
 				{
 					var so = s as JObject; if (so == null) continue;
@@ -332,12 +314,28 @@ namespace DlcvModules
 						string.Empty;
 					text = text != null ? text.Trim() : string.Empty;
 					float conf = SimpleTemplateUtils.SafeToFloat(so["score"]);
-					string key = SimpleTemplateUtils.NormalizeText(text) + "|" + ix + "," + iy + "," + iw + "," + ih;
-						if (seen.Add(key))
-						{
-							tpl.OCRResults.Add(new SimpleOcrItem { Text = text, Confidence = conf, X = ix, Y = iy, Width = iw, Height = ih, RecognitionTime = DateTime.Now, MatchStatus = 0 });
-						}
+					localItems.Add(new SimpleOcrItem { Text = text, Confidence = conf, X = ix, Y = iy, Width = iw, Height = ih });
 				}
+
+				// 同一结果内的重复框各占一个名额。跨分支只合并原文和几何完全相同的副本，
+				// 按置信度从高到低对齐，避免低分副本先到导致有效框被过滤。
+				var occurrences = new Dictionary<string, int>(StringComparer.Ordinal);
+				var added = new HashSet<SimpleOcrItem>();
+				foreach (var item in localItems.OrderByDescending(o => o.Confidence))
+				{
+					string key = item.Text + "|" + item.X + "," + item.Y + "," + item.Width + "," + item.Height;
+					if (!seen.TryGetValue(key, out var copies)) seen[key] = copies = new List<SimpleOcrItem>();
+					occurrences.TryGetValue(key, out int rank);
+					occurrences[key] = rank + 1;
+					if (rank < copies.Count)
+						copies[rank].Confidence = Math.Max(copies[rank].Confidence, item.Confidence);
+					else
+					{
+						copies.Add(item);
+						added.Add(item);
+					}
+				}
+				tpl.OCRResults.AddRange(localItems.Where(added.Contains));
 			}
 
 			if (string.IsNullOrWhiteSpace(tpl.TemplateId))
@@ -560,71 +558,6 @@ namespace DlcvModules
 				return new ModuleIO(new List<ModuleImage>(), new JArray(), new List<SimpleTemplate>());
 			}
 
-			private static string NormalizeTextPM(string text, IReadOnlyList<KeyValuePair<string, string>> charMappings = null)
-			{
-				if (string.IsNullOrWhiteSpace(text)) return string.Empty;
-				string s = text.Replace("\t", "").Replace("\r", "").Replace("\n", "");
-				// 去空白
-				s = s.Replace(" ", "");
-				// 按顺序执行自定义字符映射（大小写不敏感纯字面替换）
-				if (charMappings != null && charMappings.Count > 0)
-				{
-					for (int i = 0; i < charMappings.Count; i++)
-					{
-						s = SimpleTemplateUtils.ReplaceOrdinalIgnoreCase(s, charMappings[i].Key, charMappings[i].Value);
-					}
-				}
-				// PrintMatch 对易混字符与符号的归一
-				s = s
-					.Replace('l', 'I')
-					.Replace('O', '0')
-					.Replace('o', '0')
-					.Replace('1', 'I')
-					.Replace('S', '5')
-					.Replace('Z', '2')
-					.Replace('G', '6')
-					.Replace('B', '8')
-					.Replace("°C", "℃")
-					.Replace("°", "")
-					.Replace('。', '.')
-					.Replace('！', '!')
-					.Replace('，', ',')
-					.Replace('(', '（')
-					.Replace(')', '）')
-					.Replace(':', '：')
-					.Replace('[', '【')
-					.Replace(']', '】')
-					.Replace('“', '"')
-					.Replace('”', '"')
-					.Replace('\'', '"')
-					.Replace("—", "-")
-					.Replace("--", "-");
-				return s.ToUpperInvariant();
-			}
-
-			private static double CalculatePositionError(SimpleOcrItem a, SimpleOcrItem b)
-			{
-				int ax = a.X + a.Width / 2;
-				int ay = a.Y + a.Height / 2;
-				int bx = b.X + b.Width / 2;
-				int by = b.Y + b.Height / 2;
-				int dx = ax - bx;
-				int dy = ay - by;
-				return Math.Sqrt(dx * dx + dy * dy);
-			}
-
-			private static double PositionErrorThreshold(double xTol, double yTol)
-			{
-				return Math.Sqrt(xTol * xTol + yTol * yTol);
-			}
-
-			private static bool HasOverlap(SimpleOcrItem t, SimpleOcrItem d)
-			{
-				int ax2 = t.X + t.Width, ay2 = t.Y + t.Height;
-				int bx2 = d.X + d.Width, by2 = d.Y + d.Height;
-				return !(ax2 < d.X || bx2 < t.X || ay2 < d.Y || by2 < t.Y);
-			}
-
 		private static JObject BuildOcrResultObject(SimpleOcrItem item, string status)
 		{
 			return new JObject
@@ -672,6 +605,7 @@ namespace DlcvModules
 				}
 			}
 
+			double radius = TemplateAssignment.Radius(posTolXVal, posTolYVal);
 			var expectedCount = templateItems.Count;
 			var categoryCountsMatch = HaveSameCategoryCounts(templateItems, activeDetections);
 
@@ -680,214 +614,106 @@ namespace DlcvModules
 				return BuildCountPrioritySuccess(golden, validDetectionsAll, activeDetections.Count, expectedCount);
 			}
 			
-			// 不检查位置时：只按文本内容和数量匹配
-			if (!checkPosition)
+			TemplateAssignment.Box ToBox(SimpleOcrItem item, int index)
 			{
-				var textCountResult = MatchByTextAndCountOnly(
-					golden,
-					validDetectionsAll,
-					activeDetections,
-					templateItems,
-					countPriority,
-					charMappings,
-					ignoredDetections);
-				AppendCountPrioritySummary(
-					textCountResult,
-					countPriority,
-					activeDetections.Count,
-					expectedCount);
-				return textCountResult;
+				return new TemplateAssignment.Box
+				{
+					Index = index, Text = item.Text, Confidence = item.Confidence, Time = item.RecognitionTime,
+					X = item.X, Y = item.Y, Width = item.Width, Height = item.Height,
+					Key = countPriority ? NormalizeCategoryName(item.Text) : TemplateAssignment.Normalize(item.Text, charMappings)
+				};
 			}
-				
-				// 按当前匹配规则生成的类别键分组
-				var allTexts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-				var tplGroups = new Dictionary<string, List<SimpleOcrItem>>(StringComparer.OrdinalIgnoreCase);
-				var detGroups = new Dictionary<string, List<SimpleOcrItem>>(StringComparer.OrdinalIgnoreCase);
-				for (int i = 0; i < templateItems.Count; i++)
+
+			var assignment = TemplateAssignment.Match(templateItems.Select(ToBox), activeDetections.Select(ToBox), radius, checkPosition);
+			var missedTemplatesGlobal = assignment.Missing.Select(b => templateItems[b.Index]).ToList();
+			var deviationPairs = assignment.Deviations;
+			var misjudgmentPairs = assignment.Misjudgments;
+			int correctCount = assignment.Correct.Count;
+			int deviationCount = deviationPairs.Count;
+			int overCount = assignment.Extra.Count;
+			int missCount = missedTemplatesGlobal.Count;
+			int misjudgeCount = misjudgmentPairs.Count;
+			int totalTpl = Math.Max(0, templateItems.Count);
+			double score = 0.0;
+			if (totalTpl > 0)
+			{
+				var correctRatio = (double)correctCount / totalTpl;
+				var deviationPenalty = Math.Min(deviationCount * 0.1, 0.3);
+				var overPenalty = Math.Min(overCount * 0.15, 0.4);
+				var missPenalty = Math.Min(missCount * 0.2, 0.5);
+				var misPenalty = Math.Min(misjudgeCount * 0.5, 0.8);
+				score = !checkPosition ? correctRatio : Math.Max(0.0, correctRatio - deviationPenalty - overPenalty - missPenalty - misPenalty);
+			}
+			bool isMatch = (missCount == 0 && overCount == 0 && misjudgeCount == 0);
+
+			// 构造输出 JSON（与 PrintMatch 字段一致）
+			var root = new JObject();
+			var statuses = Enumerable.Repeat("OverDetection", activeDetections.Count).ToArray();
+			foreach (var pair in assignment.Correct) statuses[pair.Detection.Index] = "Correct";
+			foreach (var pair in deviationPairs) statuses[pair.Detection.Index] = "PositionDeviation";
+			foreach (var pair in misjudgmentPairs) statuses[pair.Detection.Index] = "Misjudgment";
+			var ocrArray = new JArray();
+			int activeIndex = 0;
+			foreach (var d in validDetectionsAll)
+			{
+				string status = ignoredDetections.Contains(d) ? "Correct" : statuses[activeIndex++];
+				ocrArray.Add(BuildOcrResultObject(d, status));
+			}
+			root["ocr_results"] = ocrArray;
+			// missing_template_items
+			var missingArr = new JArray();
+			for (int i = 0; i < missedTemplatesGlobal.Count; i++)
+			{
+				var t = missedTemplatesGlobal[i];
+				missingArr.Add(new JObject
 				{
-					string key = GetMatchCategoryKey(templateItems[i].Text, countPriority, charMappings);
-					allTexts.Add(key);
-					if (!tplGroups.ContainsKey(key)) tplGroups[key] = new List<SimpleOcrItem>();
-					tplGroups[key].Add(templateItems[i]);
-				}
-				for (int i = 0; i < activeDetections.Count; i++)
+					["text"] = t.Text ?? string.Empty,
+					["x"] = t.X,
+					["y"] = t.Y,
+					["width"] = t.Width,
+					["height"] = t.Height,
+					["status"] = "missing"
+				});
+			}
+			root["missing_template_items"] = missingArr;
+			// deviation_template_items（用于绘制模版虚线框）
+			var devTplArr = new JArray();
+			for (int i = 0; i < deviationPairs.Count; i++)
+			{
+				var t = templateItems[deviationPairs[i].Template.Index];
+				devTplArr.Add(new JObject
 				{
-					string key = GetMatchCategoryKey(activeDetections[i].Text, countPriority, charMappings);
-					allTexts.Add(key);
-					if (!detGroups.ContainsKey(key)) detGroups[key] = new List<SimpleOcrItem>();
-					detGroups[key].Add(activeDetections[i]);
-				}
-				
-				var overDetectionsGlobal = new List<SimpleOcrItem>();
-				var missedTemplatesGlobal = new List<SimpleOcrItem>();
-				var deviationPairs = new List<Tuple<SimpleOcrItem, SimpleOcrItem>>(); // (tpl, det)
-				var correctPairs = new List<Tuple<SimpleOcrItem, SimpleOcrItem>>();
-				var misjudgmentPairs = new List<Tuple<SimpleOcrItem, SimpleOcrItem>>(); // (tpl, det)
-				
-				double errTh = PositionErrorThreshold(posTolXVal, posTolYVal);
-				
-				foreach (var text in allTexts)
+					["text"] = t.Text ?? string.Empty,
+					["x"] = t.X,
+					["y"] = t.Y,
+					["width"] = t.Width,
+					["height"] = t.Height
+				});
+			}
+			root["deviation_template_items"] = devTplArr;
+			// misjudgment_pairs
+			var misPairsArr = new JArray();
+			for (int i = 0; i < misjudgmentPairs.Count; i++)
+			{
+				var pair = misjudgmentPairs[i];
+				var t = templateItems[pair.Template.Index];
+				var d = activeDetections[pair.Detection.Index];
+				misPairsArr.Add(new JObject
 				{
-					var groupTpl = tplGroups.ContainsKey(text) ? new List<SimpleOcrItem>(tplGroups[text]) : new List<SimpleOcrItem>();
-					var groupDet = detGroups.ContainsKey(text) ? new List<SimpleOcrItem>(detGroups[text]) : new List<SimpleOcrItem>();
-					var usedDet = new HashSet<SimpleOcrItem>();
-					var matchedTpl = new HashSet<SimpleOcrItem>();
-					// 第一轮：精确位置（欧氏距离）
-					for (int ti = 0; ti < groupTpl.Count; ti++)
-					{
-						var t = groupTpl[ti];
-						for (int di = 0; di < groupDet.Count; di++)
-						{
-							var d = groupDet[di]; if (usedDet.Contains(d)) continue;
-							double pe = CalculatePositionError(t, d);
-							if (pe <= errTh)
-							{
-								correctPairs.Add(Tuple.Create(t, d));
-								usedDet.Add(d);
-								matchedTpl.Add(t);
-								break;
-							}
-						}
-						// 未匹配留给第二轮
-					}
-					// 第二轮：重叠偏差
-					var tplRemain = groupTpl.Where(x => !matchedTpl.Contains(x)).ToList();
-					var detRemain = groupDet.Where(x => !usedDet.Contains(x)).ToList();
-					for (int ti = 0; ti < tplRemain.Count; ti++)
-					{
-						var t = tplRemain[ti];
-						for (int di = 0; di < detRemain.Count; di++)
-						{
-							var d = detRemain[di]; if (usedDet.Contains(d)) continue;
-							if (HasOverlap(t, d))
-							{
-								deviationPairs.Add(Tuple.Create(t, d));
-								usedDet.Add(d);
-								matchedTpl.Add(t);
-								break;
-							}
-						}
-					}
-					// 本组剩余
-					for (int di = 0; di < groupDet.Count; di++)
-					{
-						var d = groupDet[di]; if (!usedDet.Contains(d)) overDetectionsGlobal.Add(d);
-					}
-					for (int ti = 0; ti < groupTpl.Count; ti++)
-					{
-						var t = groupTpl[ti]; if (!matchedTpl.Contains(t)) missedTemplatesGlobal.Add(t);
-					}
-				}
-				
-				// 组间误判配对：过检与漏检重叠 → 误判
-				var usedOver = new HashSet<SimpleOcrItem>();
-				var usedMiss = new HashSet<SimpleOcrItem>();
-				for (int oi = 0; oi < overDetectionsGlobal.Count; oi++)
-				{
-					var d = overDetectionsGlobal[oi]; if (usedOver.Contains(d)) continue;
-					for (int mi = 0; mi < missedTemplatesGlobal.Count; mi++)
-					{
-						var t = missedTemplatesGlobal[mi]; if (usedMiss.Contains(t)) continue;
-						if (HasOverlap(t, d))
-						{
-							misjudgmentPairs.Add(Tuple.Create(t, d));
-							usedOver.Add(d);
-							usedMiss.Add(t);
-							break;
-						}
-					}
-				}
-				// 移除已并入误判的过检与漏检
-				overDetectionsGlobal = overDetectionsGlobal.Where(d => !usedOver.Contains(d)).ToList();
-				missedTemplatesGlobal = missedTemplatesGlobal.Where(t => !usedMiss.Contains(t)).ToList();
-				
-				// 统计
-				int correctCount = correctPairs.Count;
-				int deviationCount = deviationPairs.Count;
-				int overCount = overDetectionsGlobal.Count;
-				int missCount = missedTemplatesGlobal.Count;
-				int misjudgeCount = misjudgmentPairs.Count;
-				int totalTpl = Math.Max(0, templateItems.Count);
-				double score = 0.0;
-				if (totalTpl > 0)
-				{
-					var correctRatio = (double)correctCount / totalTpl;
-					var deviationPenalty = Math.Min(deviationCount * 0.1, 0.3);
-					var overPenalty = Math.Min(overCount * 0.15, 0.4);
-					var missPenalty = Math.Min(missCount * 0.2, 0.5);
-					var misPenalty = Math.Min(misjudgeCount * 0.5, 0.8);
-					score = Math.Max(0.0, correctRatio - deviationPenalty - overPenalty - missPenalty - misPenalty);
-				}
-				bool isMatch = (missCount == 0 && overCount == 0 && misjudgeCount == 0);
-				
-				// 构造输出 JSON（与 PrintMatch 字段一致）
-				var root = new JObject();
-				// ocr_results
-				var ocrArray = new JArray();
-				for (int i = 0; i < validDetectionsAll.Count; i++)
-				{
-					var d = validDetectionsAll[i];
-					string status;
-					if (ignoredDetections.Contains(d) || correctPairs.Any(p => ReferenceEquals(p.Item2, d))) status = "Correct";
-					else if (deviationPairs.Any(p => ReferenceEquals(p.Item2, d))) status = "PositionDeviation";
-					else if (misjudgmentPairs.Any(p => ReferenceEquals(p.Item2, d))) status = "Misjudgment";
-					else status = "OverDetection";
-					ocrArray.Add(BuildOcrResultObject(d, status));
-				}
-				root["ocr_results"] = ocrArray;
-				// missing_template_items
-				var missingArr = new JArray();
-				for (int i = 0; i < missedTemplatesGlobal.Count; i++)
-				{
-					var t = missedTemplatesGlobal[i];
-					missingArr.Add(new JObject
-					{
-						["text"] = t.Text ?? string.Empty,
-						["x"] = t.X,
-						["y"] = t.Y,
-						["width"] = t.Width,
-						["height"] = t.Height,
-						["status"] = "missing"
-					});
-				}
-				root["missing_template_items"] = missingArr;
-				// deviation_template_items（用于绘制模版虚线框）
-				var devTplArr = new JArray();
-				for (int i = 0; i < deviationPairs.Count; i++)
-				{
-					var t = deviationPairs[i].Item1;
-					devTplArr.Add(new JObject
-					{
-						["text"] = t.Text ?? string.Empty,
-						["x"] = t.X,
-						["y"] = t.Y,
-						["width"] = t.Width,
-						["height"] = t.Height
-					});
-				}
-				root["deviation_template_items"] = devTplArr;
-				// misjudgment_pairs
-				var misPairsArr = new JArray();
-				for (int i = 0; i < misjudgmentPairs.Count; i++)
-				{
-					var pair = misjudgmentPairs[i];
-					var t = pair.Item1; var d = pair.Item2;
-					misPairsArr.Add(new JObject
-					{
-						["d_text"] = d.Text ?? string.Empty,
-						["d_x"] = d.X,
-						["d_y"] = d.Y,
-						["d_w"] = d.Width,
-						["d_h"] = d.Height,
-						["t_text"] = t.Text ?? string.Empty,
-						["t_x"] = t.X,
-						["t_y"] = t.Y,
-						["t_w"] = t.Width,
-						["t_h"] = t.Height
-					});
-				}
-				root["misjudgment_pairs"] = misPairsArr;
-				// template_match_info
+					["d_text"] = d.Text ?? string.Empty,
+					["d_x"] = d.X,
+					["d_y"] = d.Y,
+					["d_w"] = d.Width,
+					["d_h"] = d.Height,
+					["t_text"] = t.Text ?? string.Empty,
+					["t_x"] = t.X,
+					["t_y"] = t.Y,
+					["t_w"] = t.Width,
+					["t_h"] = t.Height
+				});
+			}
+			root["misjudgment_pairs"] = misPairsArr;
+			// template_match_info
 			root["template_match_info"] = new JObject
 			{
 				["template_name"] = golden.TemplateName ?? string.Empty,
@@ -900,13 +726,13 @@ namespace DlcvModules
 				["missing_components"] = missCount,
 				["misjudgments"] = misjudgeCount
 			};
-				AppendCountPrioritySummary(
-					root,
-					countPriority,
-					activeDetections.Count,
-					expectedCount);
-				return root;
-			}
+			AppendCountPrioritySummary(
+				root,
+				countPriority,
+				activeDetections.Count,
+				expectedCount);
+			return root;
+		}
 
 		private static bool HaveSameCategoryCounts(
 			IEnumerable<SimpleOcrItem> templateItems,
@@ -936,13 +762,6 @@ namespace DlcvModules
 			return string.IsNullOrWhiteSpace(category)
 				? string.Empty
 				: category.Trim();
-		}
-
-		private static string GetMatchCategoryKey(string category, bool useExactCategory, IReadOnlyList<KeyValuePair<string, string>> charMappings = null)
-		{
-			return useExactCategory
-				? NormalizeCategoryName(category)
-				: NormalizeTextPM(category, charMappings);
 		}
 
 		private static JObject BuildCountPrioritySuccess(
@@ -1083,174 +902,6 @@ namespace DlcvModules
 			return FormatReasonCounts(values);
 		}
 
-		private static List<SimpleOcrItem> ExtractOcrFromLocal(JArray results)
-		{
-			var list = new List<SimpleOcrItem>();
-			foreach (var t in results)
-			{
-				var e = t as JObject; if (e == null) continue;
-				if (!string.Equals(e["type"]?.ToString(), "local", StringComparison.OrdinalIgnoreCase)) continue;
-				var srs = e["sample_results"] as JArray; if (srs == null) continue;
-				foreach (var s in srs)
-				{
-					var so = s as JObject; if (so == null) continue;
-					var bbox = so["bbox"] as JArray; if (bbox == null || bbox.Count < 4) continue;
-					bool withAngle = so["with_angle"]?.Value<bool>() ?? false;
-					double angle = so["angle"]?.Value<double?>() ?? -100.0;
-					int x, y, w, h;
-					if (withAngle && angle != -100.0)
-					{
-						double cx = bbox[0].Value<double>();
-						double cy = bbox[1].Value<double>();
-						double ww = Math.Max(1.0, bbox[2].Value<double>());
-						double hh = Math.Max(1.0, bbox[3].Value<double>());
-						x = (int)Math.Round(cx - ww / 2.0);
-						y = (int)Math.Round(cy - hh / 2.0);
-						w = Math.Max(1, (int)Math.Round(ww));
-						h = Math.Max(1, (int)Math.Round(hh));
-					}
-					else
-					{
-						x = SimpleTemplateUtils.ClampToInt(bbox[0].Value<double>());
-						y = SimpleTemplateUtils.ClampToInt(bbox[1].Value<double>());
-						w = Math.Max(1, SimpleTemplateUtils.ClampToInt(bbox[2].Value<double>()));
-						h = Math.Max(1, SimpleTemplateUtils.ClampToInt(bbox[3].Value<double>()));
-					}
-					string text = so["category_name"]?.ToString() ?? string.Empty;
-					float conf = SimpleTemplateUtils.SafeToFloat(so["score"]);
-					list.Add(new SimpleOcrItem { Text = text, Confidence = conf, X = x, Y = y, Width = w, Height = h });
-				}
-			}
-			return list;
-		}
-
-		private static SimpleTemplateMatchDetail MatchTemplate(SimpleTemplate golden, List<SimpleOcrItem> det, double posTolXVal, double posTolYVal)
-		{
-			var detail = new SimpleTemplateMatchDetail();
-			var normalizedToTpl = new Dictionary<string, List<SimpleOcrItem>>(StringComparer.OrdinalIgnoreCase);
-			for (int i = 0; i < golden.OCRResults.Count; i++)
-			{
-				var t = golden.OCRResults[i];
-				string key = SimpleTemplateUtils.NormalizeText(t.Text);
-				if (!normalizedToTpl.ContainsKey(key)) normalizedToTpl[key] = new List<SimpleOcrItem>();
-				normalizedToTpl[key].Add(t);
-			}
-
-			var normalizedToDet = new Dictionary<string, List<SimpleOcrItem>>(StringComparer.OrdinalIgnoreCase);
-			for (int i = 0; i < det.Count; i++)
-			{
-				string key = SimpleTemplateUtils.NormalizeText(det[i].Text);
-				if (!normalizedToDet.ContainsKey(key)) normalizedToDet[key] = new List<SimpleOcrItem>();
-				normalizedToDet[key].Add(det[i]);
-			}
-
-			int xTol = (int)Math.Round(posTolXVal);
-			int yTol = (int)Math.Round(posTolYVal);
-
-			int correct = 0, deviation = 0, over = 0, miss = 0, misjudge = 0;
-			var usedDet = new HashSet<SimpleOcrItem>();
-			var usedTpl = new HashSet<SimpleOcrItem>();
-
-			var allTexts = new HashSet<string>(normalizedToTpl.Keys, StringComparer.OrdinalIgnoreCase);
-			foreach (var k in normalizedToDet.Keys) allTexts.Add(k);
-
-			foreach (var text in allTexts)
-			{
-				var tplList = normalizedToTpl.ContainsKey(text) ? normalizedToTpl[text] : new List<SimpleOcrItem>();
-				var detList = normalizedToDet.ContainsKey(text) ? normalizedToDet[text] : new List<SimpleOcrItem>();
-
-				// 第一轮：位置匹配
-				foreach (var t in tplList)
-				{
-					bool matched = false;
-					for (int i = 0; i < detList.Count; i++)
-					{
-						var d = detList[i]; if (usedDet.Contains(d)) continue;
-						int tx = t.X + t.Width / 2, ty = t.Y + t.Height / 2;
-						int dx = d.X + d.Width / 2, dy = d.Y + d.Height / 2;
-						if (Math.Abs(tx - dx) <= xTol && Math.Abs(ty - dy) <= yTol)
-						{
-							correct += 1; usedDet.Add(d); usedTpl.Add(t);
-							var jo = new JObject { ["t_text"] = t.Text, ["d_text"] = d.Text, ["status"] = "correct" };
-							detail.CorrectItems.Add(jo);
-							matched = true; break;
-						}
-					}
-					if (!matched) { /* 留给第二轮 */ }
-				}
-
-				// 第二轮：重叠匹配（仅剩余项）
-				var tplRemain = tplList.Where(x => !usedTpl.Contains(x)).ToList();
-				var detRemain = detList.Where(x => !usedDet.Contains(x)).ToList();
-				foreach (var t in tplRemain)
-				{
-					for (int i = 0; i < detRemain.Count; i++)
-					{
-						var d = detRemain[i]; if (usedDet.Contains(d)) continue;
-						if (HasOverlap(t, d))
-						{
-							deviation += 1; usedDet.Add(d); usedTpl.Add(t);
-							var jo = new JObject { ["t_text"] = t.Text, ["d_text"] = d.Text, ["status"] = "deviation" };
-							detail.DeviationItems.Add(jo);
-							break;
-						}
-					}
-				}
-			}
-
-			// 误判配对
-			var detUnused = det.Where(x => !usedDet.Contains(x)).ToList();
-			var tplUnused = golden.OCRResults.Where(x => !usedTpl.Contains(x)).ToList();
-			for (int i = 0; i < detUnused.Count; i++)
-			{
-				var d = detUnused[i];
-				bool paired = false;
-				for (int j = 0; j < tplUnused.Count; j++)
-				{
-					var t = tplUnused[j];
-					if (HasOverlap(t, d))
-					{
-						misjudge += 1; paired = true;
-						var jo = new JObject { ["t_text"] = t.Text, ["d_text"] = d.Text, ["status"] = "misjudgment" };
-						detail.MisjudgmentPairs.Add(jo);
-						usedTpl.Add(t);
-						break;
-					}
-				}
-				if (!paired) { over += 1; detail.OverDetectionItems.Add(new JObject { ["d_text"] = d.Text }); }
-			}
-
-			// 剩余未配对模版为漏检
-			foreach (var t in golden.OCRResults)
-			{
-				if (!usedTpl.Contains(t)) { miss += 1; detail.MissedTemplateItems.Add(new JObject { ["t_text"] = t.Text }); }
-			}
-
-			// 评分与结论：无漏检/过检/误判为通过；分数粗略按正确率减罚分
-			int total = Math.Max(1, golden.OCRResults.Count);
-			detail.Score = Math.Max(0.0, (double)correct / total - Math.Min(over * 0.15, 0.4) - Math.Min(miss * 0.2, 0.5) - Math.Min(misjudge * 0.5, 0.8));
-			detail.IsMatch = (miss == 0 && over == 0 && misjudge == 0);
-			return detail;
-		}
-
-		private Dictionary<string, object> BuildTemplateMatchProperties(bool checkPos)
-		{
-			var props = new Dictionary<string, object>
-			{
-				["position_tolerance_x"] = ReadDoubleOr("position_tolerance_x", 20.0),
-				["position_tolerance_y"] = ReadDoubleOr("position_tolerance_y", 20.0),
-				["min_confidence_threshold"] = ReadDoubleOr("min_confidence_threshold", 0.5),
-				["check_position"] = checkPos,
-				["count_priority"] = ReadBoolOr("count_priority", false)
-			};
-			if (Properties != null)
-			{
-				if (Properties.TryGetValue("ignore_categories", out object ignoreVal)) props["ignore_categories"] = ignoreVal;
-				if (Properties.TryGetValue("char_mappings", out object mapVal)) props["char_mappings"] = mapVal;
-			}
-			return props;
-		}
-
 		private double ReadDoubleOr(string key, double dv)
 		{
 			if (Properties != null && Properties.TryGetValue(key, out object v) && v != null)
@@ -1269,113 +920,6 @@ namespace DlcvModules
 			return dv;
 		}
 
-		private static JObject MatchByTextAndCountOnly(
-			SimpleTemplate golden,
-			List<SimpleOcrItem> validDetectionsAll,
-			List<SimpleOcrItem> activeDetections,
-			List<SimpleOcrItem> templateItems,
-			bool useExactCategory,
-			IReadOnlyList<KeyValuePair<string, string>> charMappings = null,
-			HashSet<SimpleOcrItem> ignoredDetections = null)
-		{
-			var tplTextCount = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-			var detTextCount = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-			
-			foreach (var t in templateItems)
-			{
-				string key = GetMatchCategoryKey(t.Text, useExactCategory, charMappings);
-				if (!tplTextCount.ContainsKey(key)) tplTextCount[key] = 0;
-				tplTextCount[key]++;
-			}
-			
-			foreach (var d in activeDetections)
-			{
-				string key = GetMatchCategoryKey(d.Text, useExactCategory, charMappings);
-				if (!detTextCount.ContainsKey(key)) detTextCount[key] = 0;
-				detTextCount[key]++;
-			}
-			
-			var allTexts = new HashSet<string>(tplTextCount.Keys, StringComparer.OrdinalIgnoreCase);
-			foreach (var k in detTextCount.Keys) allTexts.Add(k);
-			
-			int totalMatch = 0;
-			int overCount = 0;
-			int missCount = 0;
-			var correctList = new List<SimpleOcrItem>();
-			var overList = new List<SimpleOcrItem>();
-			var missList = new List<SimpleOcrItem>();
-			
-			foreach (var text in allTexts)
-			{
-				int tplCount = tplTextCount.ContainsKey(text) ? tplTextCount[text] : 0;
-				int detCount = detTextCount.ContainsKey(text) ? detTextCount[text] : 0;
-				int matched = Math.Min(tplCount, detCount);
-				totalMatch += matched;
-				
-				if (detCount > tplCount)
-				{
-					overCount += (detCount - tplCount);
-					var items = activeDetections.Where(d => string.Equals(GetMatchCategoryKey(d.Text, useExactCategory, charMappings), text, StringComparison.OrdinalIgnoreCase)).ToList();
-					for (int i = matched; i < items.Count; i++) overList.Add(items[i]);
-				}
-				else if (tplCount > detCount)
-				{
-					missCount += (tplCount - detCount);
-					var items = templateItems.Where(t => string.Equals(GetMatchCategoryKey(t.Text, useExactCategory, charMappings), text, StringComparison.OrdinalIgnoreCase)).ToList();
-					for (int i = matched; i < items.Count; i++) missList.Add(items[i]);
-				}
-				
-				var matchedDet = activeDetections.Where(d => string.Equals(GetMatchCategoryKey(d.Text, useExactCategory, charMappings), text, StringComparison.OrdinalIgnoreCase)).Take(matched).ToList();
-				correctList.AddRange(matchedDet);
-			}
-			
-			bool isMatch = (missCount == 0 && overCount == 0);
-			int totalTpl = Math.Max(1, templateItems.Count);
-			double score = (double)totalMatch / totalTpl;
-			
-			var root = new JObject();
-			var ocrArray = new JArray();
-			foreach (var d in validDetectionsAll)
-			{
-				string status = ((ignoredDetections != null && ignoredDetections.Contains(d)) || correctList.Any(c => ReferenceEquals(c, d)))
-					? "Correct"
-					: "OverDetection";
-				ocrArray.Add(BuildOcrResultObject(d, status));
-			}
-			root["ocr_results"] = ocrArray;
-			
-			var missingArr = new JArray();
-			foreach (var t in missList)
-			{
-				missingArr.Add(new JObject
-				{
-					["text"] = t.Text ?? string.Empty,
-					["x"] = t.X,
-					["y"] = t.Y,
-					["width"] = t.Width,
-					["height"] = t.Height,
-					["status"] = "missing"
-				});
-			}
-			root["missing_template_items"] = missingArr;
-			root["deviation_template_items"] = new JArray();
-			root["misjudgment_pairs"] = new JArray();
-			
-			root["template_match_info"] = new JObject
-			{
-				["template_name"] = golden.TemplateName ?? string.Empty,
-				["product_name"] = golden.ProductName ?? string.Empty,
-				["is_match"] = isMatch,
-				["match_score"] = score,
-				["perfect_matches"] = totalMatch,
-				["position_deviations"] = 0,
-				["over_detections"] = overCount,
-				["missing_components"] = missCount,
-				["misjudgments"] = 0
-			};
-			
-			return root;
-		}
 	}
 }
 
@@ -1632,7 +1176,7 @@ namespace DlcvModules
 				var matcherSelf = new TemplateMatch(NodeId * 10 + 5, context: this.Context, properties: BuildTemplateMatchProperties(checkPosSelf));
 				matcherSelf.MainTemplateList = new List<SimpleTemplate> { tpl };
 				matcherSelf.ExtraInputsIn.Add(new ModuleChannel(new List<ModuleImage>(), new JArray(), goldenListSelf));
-				try { matcherSelf.Process(images, results); } catch { }
+				matcherSelf.Process(images, results);
 				object okObjSelf = true; object detailObjSelf = string.Empty; // 自匹配必为 OK
 				try { if (matcherSelf.ScalarOutputsByName != null && matcherSelf.ScalarOutputsByName.ContainsKey("ok")) okObjSelf = matcherSelf.ScalarOutputsByName["ok"]; } catch { }
 				try { if (matcherSelf.ScalarOutputsByName != null && matcherSelf.ScalarOutputsByName.ContainsKey("detail")) detailObjSelf = matcherSelf.ScalarOutputsByName["detail"]; } catch { }
@@ -1656,7 +1200,7 @@ namespace DlcvModules
 			var matcher = new TemplateMatch(NodeId * 10 + 5, context: this.Context, properties: BuildTemplateMatchProperties(checkPos));
 			matcher.MainTemplateList = new List<SimpleTemplate> { tpl };
 			matcher.ExtraInputsIn.Add(new ModuleChannel(new List<ModuleImage>(), new JArray(), goldenList));
-			try { matcher.Process(images, results); } catch { }
+			matcher.Process(images, results);
 
 			object okObj = false; object detailObj = string.Empty;
 			try { if (matcher.ScalarOutputsByName != null && matcher.ScalarOutputsByName.ContainsKey("ok")) okObj = matcher.ScalarOutputsByName["ok"]; } catch { }

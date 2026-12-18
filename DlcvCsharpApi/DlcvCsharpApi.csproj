@@ -113,6 +113,7 @@
     <Compile Include="flow\modules\CategoryBlock.cs" />
     <Compile Include="flow\modules\ImageAngle.cs" />
     <Compile Include="flow\modules\StrokeToPoints.cs" />
+    <Compile Include="flow\modules\TemplateAssignment.cs" />
     <Compile Include="flow\modules\Templates.cs" />
     <Compile Include="flow\modules\Visualize.cs" />
     <Compile Include="flow\modules\MaskRleUtils.cs" />
