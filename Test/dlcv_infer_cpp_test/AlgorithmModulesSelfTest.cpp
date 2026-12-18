@@ -20,6 +20,23 @@
 #include "flow/utils/MaskRleUtils.h"
 #include <opencv2/imgproc.hpp>
 
+namespace {
+struct ScopedTempDir final {
+    std::filesystem::path path;
+    explicit ScopedTempDir(const std::string& prefix) {
+        path = std::filesystem::temp_directory_path() /
+            (prefix + std::to_string(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(path);
+    }
+    ~ScopedTempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+    ScopedTempDir(const ScopedTempDir&) = delete;
+    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+};
+} // namespace
+
 // 直接链接测试工程中编译的模块实现，无需 DLL 测试导出。
 namespace dlcv_infer::flow::ring_width_std {
 bool TryExtractOriginalBinaryMask(const Json&, const std::array<double, 9>&, bool, int, int, bool, int, int,
@@ -634,17 +651,19 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
         expect(run(false, separate, Json::array()), {"OK", "OK"}, false);
 
         // 通过公开 DLL API 执行，避免仅验证 EXE 内独立注册表。
-        for (bool distance : {false, true}) for (int alias = 0; alias < (distance ? 1 : 2); ++alias)
-        for (int reference = 0; reference < (distance ? 1 : 2); ++reference)
-        for (int sparseMerge = 0; sparseMerge < (distance ? 1 : 2); ++sparseMerge)
-        for (bool keepDetections : {false, true}) for (int outcome = 0; outcome < (distance ? 3 : 2); ++outcome) {
-            if (sparseMerge && keepDetections) continue;
-            const bool expectedOk = outcome == 1;
-            const bool invalidDistance = outcome == 2;
-            const auto path = std::filesystem::temp_directory_path() /
-                (std::string("algorithm-shared-input-") + (distance ? "offset" : "sequence") + (alias ? "-legacy" : "") + (keepDetections ? "-keep.json" : ".json"));
-            auto archivePath = path;
-            archivePath.replace_extension(".dvst");
+        {
+            ScopedTempDir sharedInputDir("openivs-algorithm-shared-input-");
+            for (bool distance : {false, true}) for (int alias = 0; alias < (distance ? 1 : 2); ++alias)
+            for (int reference = 0; reference < (distance ? 1 : 2); ++reference)
+            for (int sparseMerge = 0; sparseMerge < (distance ? 1 : 2); ++sparseMerge)
+            for (bool keepDetections : {false, true}) for (int outcome = 0; outcome < (distance ? 3 : 2); ++outcome) {
+                if (sparseMerge && keepDetections) continue;
+                const bool expectedOk = outcome == 1;
+                const bool invalidDistance = outcome == 2;
+                const auto path = sharedInputDir.path /
+                    (std::string("algorithm-shared-input-") + (distance ? "offset" : "sequence") + (alias ? "-legacy" : "") + (keepDetections ? "-keep.json" : ".json"));
+                auto archivePath = path;
+                archivePath.replace_extension(".dvst");
             const auto pipeline = BuildAlgorithmSharedInputFlow(distance, keepDetections, expectedOk, invalidDistance, alias != 0, reference != 0, sparseMerge != 0).dump(2);
             {
                 std::ofstream file(path, std::ios::binary);
@@ -709,6 +728,7 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
             std::vector<std::string> inspectionReasons;
             check(dlcv_infer::Model::GetLastInspectionStatus(inspectionOk, inspectionReasons), "public DLL inspection available");
             check(inspectionOk == expectedOk && inspectionReasons == std::vector<std::string>{reason}, "public DLL inspection matches output");
+            }
         }
         // Each output pair of a node shares one Main channel. Consuming port 0 must not
         // move that channel away from a later consumer of port 1.
@@ -719,10 +739,8 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
             auto output = [](const char* type, Json links) {
                 return Json{{"type", type}, {"links", std::move(links)}};
             };
-            const auto saveDir = std::filesystem::temp_directory_path() /
-                ("openivs-shared-main-port-" +
-                 std::to_string(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
-            std::filesystem::create_directories(saveDir);
+            ScopedTempDir saveDirGuard("openivs-shared-main-port-");
+            const auto& saveDir = saveDirGuard.path;
             const std::string suffix = "_shared_main_" + std::to_string(checks);
             const Json nodes = Json::array({
                 {{"id", 1}, {"order", 1}, {"type", "input/image"}, {"properties", Json::object()},
@@ -1088,7 +1106,8 @@ int RunAlgorithmModulesSelfTest(bool circularOnly) {
         const auto modelFilePath = std::filesystem::path(L"Y:\\测试模型\\引脚定位-目标检测_PLUS_s.dvt");
         const auto imgAPath = std::filesystem::path(L"Y:\\测试模型\\引脚定位-目标检测.jpg");
         if (std::filesystem::exists(modelFilePath) && std::filesystem::exists(imgAPath)) {
-            const auto tmpDir = std::filesystem::temp_directory_path();
+            ScopedTempDir realModelTempDir("openivs-cpp-real-model-");
+            const auto& tmpDir = realModelTempDir.path;
             const auto tmpModel = tmpDir / "openivs_cpp_test_det.dvt";
             const auto tmpA = tmpDir / "openivs_cpp_test_a.jpg";
             std::filesystem::copy_file(modelFilePath, tmpModel, std::filesystem::copy_options::overwrite_existing);
