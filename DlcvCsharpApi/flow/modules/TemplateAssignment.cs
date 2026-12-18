@@ -148,6 +148,12 @@ namespace DlcvModules
                 result.Missing.AddRange(t);
                 result.Extra.AddRange(d);
             }
+            var orderedMissing = Ordered(result.Missing).ToList();
+            result.Missing.Clear();
+            result.Missing.AddRange(orderedMissing);
+            var orderedExtra = Ordered(result.Extra).ToList();
+            result.Extra.Clear();
+            result.Extra.AddRange(orderedExtra);
             // No same-key overlap can remain after maximum-cardinality deviation matching.
             if (checkPosition)
                 Assign(result.Missing, result.Extra, result.Misjudgments, (a, b) => a.OverlapCost(b));

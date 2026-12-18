@@ -10581,11 +10581,33 @@ namespace DlcvCSharpTest
                 RequireTemplateCountPriority(
                     !categoryDistributionMismatch.Value<bool>("ok") &&
                     distributionDetail?["template_match_info"]?.Value<int>("perfect_matches") == 2 &&
-                    distributionDetail?["template_match_info"]?.Value<int>("over_detections") == 1 &&
-                    distributionDetail?["template_match_info"]?.Value<int>("missing_components") == 1 &&
-					distributionReason == "缺：A×1；多：B×1" &&
+                    distributionDetail?["template_match_info"]?.Value<int>("over_detections") == 0 &&
+                    distributionDetail?["template_match_info"]?.Value<int>("missing_components") == 0 &&
+                    distributionDetail?["template_match_info"]?.Value<int>("misjudgments") == 1 &&
+                    distributionReason == "缺：A×1；多：B×1；误判：模版 A→检测 B×1" &&
                     distributionReason.IndexOf("已执行模版匹配", StringComparison.Ordinal) < 0,
-                    "equal totals with different normalized category distributions should fall back and fail");
+                    "equal totals with different normalized category distributions should fall back and report overlap misjudgment");
+
+                var separatedDistributionMismatch = RunTemplateCountPriorityCase(
+                    golden,
+                    new List<SimpleOcrItem>
+                    {
+                        MakeTemplateSelfTestItem("A", 0, 0),
+                        MakeTemplateSelfTestItem("B", 90, 0),
+                        MakeTemplateSelfTestItem("B", 40, 0)
+                    },
+                    true);
+                var separatedDetail = separatedDistributionMismatch["detail"] as JObject;
+                var separatedReason = separatedDetail?["template_match_info"]?["error_reason"]?.ToString();
+                RequireTemplateCountPriority(
+                    !separatedDistributionMismatch.Value<bool>("ok") &&
+                    separatedDetail?["template_match_info"]?.Value<int>("perfect_matches") == 2 &&
+                    separatedDetail?["template_match_info"]?.Value<int>("over_detections") == 1 &&
+                    separatedDetail?["template_match_info"]?.Value<int>("missing_components") == 1 &&
+                    separatedDetail?["template_match_info"]?.Value<int>("misjudgments") == 0 &&
+                    separatedReason == "缺：A×1；多：B×1" &&
+                    separatedReason.IndexOf("已执行模版匹配", StringComparison.Ordinal) < 0,
+                    "equal totals with separated boxes should fall back and report over/missing detections");
 
                 var totalMismatch = RunTemplateCountPriorityCase(
                     golden,
@@ -10735,6 +10757,7 @@ namespace DlcvCSharpTest
                     "D count priority must reject OK x4 when the template is OK x3 plus NG x1");
 
                 VerifyTemplateSaveNgPolicy();
+                VerifyTemplateOptimalAssignmentSelfTest();
 
                 Console.WriteLine("template count priority selftest passed");
                 return 0;
@@ -10956,6 +10979,140 @@ namespace DlcvCSharpTest
             {
                 try { Directory.Delete(root, true); } catch { }
             }
+        }
+
+        private static void VerifyTemplateOptimalAssignmentSelfTest()
+        {
+            JObject RunAssignmentCase(
+                List<SimpleOcrItem> templateItems,
+                List<SimpleOcrItem> detectionItems,
+                double tolX,
+                double tolY)
+            {
+                var module = new TemplateMatch(
+                    9051,
+                    properties: new Dictionary<string, object>
+                    {
+                        { "position_tolerance_x", tolX },
+                        { "position_tolerance_y", tolY },
+                        { "min_confidence_threshold", 0.5 },
+                        { "check_position", true },
+                        { "count_priority", false }
+                    });
+                module.MainTemplateList = new List<SimpleTemplate>
+                {
+                    new SimpleTemplate { OCRResults = detectionItems }
+                };
+                module.ExtraInputsIn.Add(new ModuleChannel(
+                    new List<ModuleImage>(),
+                    new JArray(),
+                    new List<SimpleTemplate>
+                    {
+                        new SimpleTemplate
+                        {
+                            TemplateName = "OPTIMAL-ASSIGNMENT",
+                            ProductName = "OPTIMAL-ASSIGNMENT",
+                            OCRResults = templateItems
+                        }
+                    }));
+                module.Process(new List<ModuleImage>(), new JArray());
+                var detailText = Convert.ToString(module.ScalarOutputsByName["detail"]);
+                return JObject.Parse(detailText);
+            }
+
+            // 1. 大容差下多个同类目标全排列乱序输入，不应发生跨位抢占
+            var row = new[]
+            {
+                MakeTemplateSelfTestItem("ITEM", 0, 0),
+                MakeTemplateSelfTestItem("ITEM", 800, 0),
+                MakeTemplateSelfTestItem("ITEM", 1600, 0)
+            };
+            int[][] permutations =
+            {
+                new[] { 0, 1, 2 }, new[] { 0, 2, 1 }, new[] { 1, 0, 2 },
+                new[] { 1, 2, 0 }, new[] { 2, 0, 1 }, new[] { 2, 1, 0 }
+            };
+            foreach (var perm in permutations)
+            {
+                var shuffled = perm.Select(idx => row[idx]).ToList();
+                var res = RunAssignmentCase(row.ToList(), shuffled, 1000, 1000);
+                var info = res["template_match_info"];
+                RequireTemplateCountPriority(
+                    info?.Value<bool>("is_match") == true &&
+                    info?.Value<int>("perfect_matches") == 3 &&
+                    info?.Value<int>("over_detections") == 0 &&
+                    info?.Value<int>("missing_components") == 0,
+                    "permuted same-text items under wide tolerance must all match");
+            }
+
+            // 2. 最大基数优先反例：最近边 (4,5) 会阻塞 9 与 5 的唯一可行匹配
+            var cardinality = RunAssignmentCase(
+                new List<SimpleOcrItem> { MakeTemplateSelfTestItem("A", 4, 0), MakeTemplateSelfTestItem("A", 9, 0) },
+                new List<SimpleOcrItem> { MakeTemplateSelfTestItem("A", 5, 0), MakeTemplateSelfTestItem("A", 0, 0) },
+                4, 0);
+            RequireTemplateCountPriority(
+                cardinality["template_match_info"]?.Value<bool>("is_match") == true &&
+                cardinality["template_match_info"]?.Value<int>("perfect_matches") == 2,
+                "first round must maximize cardinality before minimizing distance");
+
+            // 3. 第二轮位置偏差最大交并比配对，以及边缘相切不算重叠
+            var devMaxIou = RunAssignmentCase(
+                new List<SimpleOcrItem> { MakeTemplateSelfTestItem("A", 9, 0) },
+                new List<SimpleOcrItem> { MakeTemplateSelfTestItem("A", 1, 0), MakeTemplateSelfTestItem("A", 10, 0) },
+                0, 0);
+            RequireTemplateCountPriority(
+                devMaxIou["ocr_results"]?[0]?["match_status"]?.ToString() == "OverDetection" &&
+                devMaxIou["ocr_results"]?[1]?["match_status"]?.ToString() == "PositionDeviation" &&
+                devMaxIou["template_match_info"]?.Value<int>("position_deviations") == 1,
+                "second round must prefer larger IoU overlap for PositionDeviation");
+
+            var touching = RunAssignmentCase(
+                new List<SimpleOcrItem> { MakeTemplateSelfTestItem("A", 9, 0) },
+                new List<SimpleOcrItem> { MakeTemplateSelfTestItem("A", 19, 0) },
+                0, 0);
+            RequireTemplateCountPriority(
+                touching["template_match_info"]?.Value<bool>("is_match") == false &&
+                touching["template_match_info"]?.Value<int>("position_deviations") == 0 &&
+                touching["template_match_info"]?.Value<int>("missing_components") == 1 &&
+                touching["template_match_info"]?.Value<int>("over_detections") == 1,
+                "touching edges without positive intersection area must not overlap");
+
+            // 4. 第三轮跨类误判最大交并比最优配对
+            var misjudgmentIou = RunAssignmentCase(
+                new List<SimpleOcrItem> { MakeTemplateSelfTestItem("A", 9, 0) },
+                new List<SimpleOcrItem> { MakeTemplateSelfTestItem("B", 1, 0), MakeTemplateSelfTestItem("C", 10, 0) },
+                0, 0);
+            RequireTemplateCountPriority(
+                misjudgmentIou["ocr_results"]?[0]?["match_status"]?.ToString() == "OverDetection" &&
+                misjudgmentIou["ocr_results"]?[1]?["match_status"]?.ToString() == "Misjudgment" &&
+                misjudgmentIou["template_match_info"]?.Value<int>("misjudgments") == 1 &&
+                misjudgmentIou["misjudgment_pairs"]?[0]?["d_text"]?.ToString() == "C",
+                "third round must choose maximum IoU for cross-category misjudgment");
+
+            // 5. 奇宽高半像素中心偏移与负容差校验
+            var oddWidth = MakeTemplateSelfTestItem("A", 9, 0);
+            oddWidth.Width = 11;
+            var halfPixel = RunAssignmentCase(
+                new List<SimpleOcrItem> { MakeTemplateSelfTestItem("A", 9, 0) },
+                new List<SimpleOcrItem> { oddWidth },
+                0, 0);
+            RequireTemplateCountPriority(
+                halfPixel["ocr_results"]?[0]?["match_status"]?.ToString() == "PositionDeviation",
+                "half-pixel center shift must not be truncated under zero tolerance");
+
+            bool rejectedNegativeTolerance = false;
+            try
+            {
+                RunAssignmentCase(
+                    new List<SimpleOcrItem> { MakeTemplateSelfTestItem("A", 0, 0) },
+                    new List<SimpleOcrItem> { MakeTemplateSelfTestItem("A", 0, 0) },
+                    -1, 0);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                rejectedNegativeTolerance = true;
+            }
+            RequireTemplateCountPriority(rejectedNegativeTolerance, "negative tolerance must throw ArgumentOutOfRangeException");
         }
 
         private static Mat BuildTiltedMaskMat(int w, int h, double cx, double cy, double rw, double rh, double angleDeg)
