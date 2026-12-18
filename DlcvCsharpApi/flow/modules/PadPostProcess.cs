@@ -232,8 +232,8 @@ namespace DlcvModules
             };
         }
 
-        private static JArray ProcessSampleResults(
-            JArray dets, string bodyCategory, string padCategory,
+        private static List<JToken> ProcessSampleResults(
+            List<JToken> dets, string bodyCategory, string padCategory,
             double heightRatio, double widthRatio, bool hasSize, int imgW, int imgH, out bool changed)
         {
             changed = false;
@@ -403,7 +403,7 @@ namespace DlcvModules
 
             if (generated.Count == 0) return dets;
             changed = true;
-            var outDets = (JArray)dets.DeepClone();
+            var outDets = new List<JToken>(dets);
             foreach (JObject g in generated) outDets.Add(g);
             return outDets;
         }
@@ -441,21 +441,13 @@ namespace DlcvModules
                     }
                 }
                 bool hasSize = item.TryGetSize(out int imgW, out int imgH);
-                var detArray = new JArray();
-                for (int di = 0; di < item.Results.Count; di++)
-                {
-                    var d = item.Results[di];
-                    if (d != null) detArray.Add(d.Parent != null ? d.DeepClone() : d);
-                }
-                JArray newDets = ProcessSampleResults(detArray, bodyCat, padCat, heightRatio, widthRatio, hasSize, imgW, imgH, out bool changed);
+                var newDets = ProcessSampleResults(item.Results, bodyCat, padCat, heightRatio, widthRatio, hasSize, imgW, imgH, out bool changed);
                 if (!changed)
                 {
                     outItems.Add(item);
                     continue;
                 }
-                var updated = new List<JToken>(newDets.Count);
-                for (int di = 0; di < newDets.Count; di++) updated.Add(newDets[di]);
-                outItems.Add(item.WithResults(updated));
+                outItems.Add(item.WithResults(newDets));
             }
             return outItems;
         }

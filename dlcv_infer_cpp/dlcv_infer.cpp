@@ -3060,12 +3060,12 @@ namespace dlcv_infer {
         const json& resultObject,
         bool preserveOriginalMask) {
         std::vector<SampleResult> sampleResults;
-        auto sampleResultsArray = resultObject["sample_results"];
+        const auto& sampleResultsArray = resultObject["sample_results"];
 
         for (const auto& sampleResult : sampleResultsArray)
         {
             std::vector<ObjectResult> results;
-            auto resultsArray = sampleResult["results"];
+            const auto& resultsArray = sampleResult["results"];
 
             for (const auto& result : resultsArray)
             {
@@ -3178,10 +3178,10 @@ namespace dlcv_infer {
                 }
             }
 
-            sampleResults.emplace_back(results);
+            sampleResults.emplace_back(std::move(results));
         }
 
-        return Result(sampleResults);
+        return Result(std::move(sampleResults));
     }
 
     Result Model::Infer(const cv::Mat& image, const json& params_json) {

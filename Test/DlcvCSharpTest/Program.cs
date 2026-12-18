@@ -206,6 +206,11 @@ namespace DlcvCSharpTest
         private static int Main(string[] args)
         {
             Console.OutputEncoding = Encoding.UTF8;
+            if (args != null && args.Length == 1 && args[0] == "flow-overhead-selftest")
+            {
+                try { return FlowOverheadSelfTest.Run(); }
+                catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+            }
             if (args != null && args.Length == 1 && args[0] == "memory-validation-selftest")
                 return MemoryValidationSelfTest.Run();
             if (args != null && args.Length >= 1 && args[0] == "trt-workspace-limit-selftest")

@@ -83,7 +83,20 @@ namespace DlcvModules
 	internal sealed class NodeExecOutput
 	{
 		public ModuleChannel Main;
+		public bool CanTransferResults;
 		public readonly List<ModuleChannel> Extra = new List<ModuleChannel>();
+
+		// 计数等模块会把同一个数组同时发布到主输出和附加输出。
+		internal bool SharesResults(int pair)
+		{
+			if (Extra.Count == 0 || pair > Extra.Count) return false;
+			var value = (pair == 0 ? Main : Extra[pair - 1])?.ResultList;
+			if (value == null) return false;
+			if (pair != 0 && ReferenceEquals(Main?.ResultList, value)) return true;
+			for (int i = 0; i < Extra.Count; i++)
+				if (i + 1 != pair && ReferenceEquals(Extra[i]?.ResultList, value)) return true;
+			return false;
+		}
 	}
 
 	internal sealed class GraphExecutionSession
@@ -132,6 +145,7 @@ namespace DlcvModules
 				if (outSlot != null)
 				{
 					outSlot.Main = null;
+					outSlot.CanTransferResults = false;
 					outSlot.Extra.Clear();
 				}
 				if (NodeScalars[i] != null)
@@ -338,6 +352,7 @@ namespace DlcvModules
 			}
 
 			// 统计每个 (srcNodeIndex, srcOutPairIdx) 的下游消费次数，支持单消费者免拷贝共享 ImageList
+			var resultConsumers = new Dictionary<long, int>();
 			var outPairConsumerCounts = new Dictionary<long, int>();
 			for (int i = 0; i < count; i++)
 			{
@@ -352,8 +367,13 @@ namespace DlcvModules
 					int linkId = inp.TryGetValue("link", out object lv) ? SafeToInt(lv, -1) : -1;
 					if (linkId < 0 || !linkToSource.TryGetValue(linkId, out Tuple<int, int> src)) continue;
 					if (src.Item1 >= i) continue;
-					if (!string.Equals(dtype, "image_chan", StringComparison.OrdinalIgnoreCase)) continue;
 					long key = ((long)src.Item1 << 32) | (uint)(src.Item2 / 2);
+					if (string.Equals(dtype, "result_chan", StringComparison.OrdinalIgnoreCase))
+					{
+						resultConsumers.TryGetValue(key, out int readers);
+						resultConsumers[key] = readers + 1;
+					}
+					if (!string.Equals(dtype, "image_chan", StringComparison.OrdinalIgnoreCase)) continue;
 					outPairConsumerCounts.TryGetValue(key, out int c);
 					outPairConsumerCounts[key] = c + 1;
 				}
@@ -416,7 +436,7 @@ namespace DlcvModules
 									Kind = CompiledChannelKind.Result,
 									SrcNodeIndex = src.Item1,
 									SrcOutPairIdx = srcOutPairIdx,
-									SrcOutPairConsumerCount = 1
+									SrcOutPairConsumerCount = resultConsumers[((long)src.Item1 << 32) | (uint)srcOutPairIdx]
 								});
 								if (pairIdx > maxPairIdx) maxPairIdx = pairIdx;
 							}
@@ -447,85 +467,28 @@ namespace DlcvModules
 			return new CompiledGraphPlan(compiledNodes);
 		}
 
-		private static bool IsMaskConsumingModule(string type, Dictionary<string, object> props)
+		private enum MaskAccess { Standard, Native, Output, PassThrough }
+
+		private static readonly HashSet<Type> MaskPassThrough = new HashSet<Type>
 		{
-			if (string.IsNullOrWhiteSpace(type)) return true;
-			string t = type.Trim().ToLowerInvariant();
-			switch (t)
-			{
-				case "post_process/mask_to_rbox":
-				case "features/mask_to_rbox":
-				case "post_process/sliding_merge":
-				case "pre_process/sliding_merge":
-				case "features/sliding_merge":
-				case "post_process/contour_smooth":
-				case "features/contour_smooth":
-				case "post_process/blob_analysis":
-				case "features/blob_analysis":
-				case "post_process/poly_filter":
-				case "features/poly_filter":
-				case "post_process/foreground_background_statistics":
-				case "features/foreground_background_statistics":
-				case "post_process/ring_width_std":
-				case "features/ring_width_std":
-				case "post_process/shape_fit":
-				case "features/shape_fit":
-				case "post_process/stroke_to_points":
-				case "features/stroke_to_points":
-				case "post_process/curve_text_affine":
-				case "features/curve_text_affine":
-				case "post_process/image_rotate_by_classification":
-				case "features/image_rotate_by_classification":
-				case "post_process/result_filter_region":
-				case "features/result_filter_region":
-				case "post_process/circular_region":
-				case "features/circular_region":
-				case "post_process/component_size_measure":
-				case "features/component_size_measure":
-				case "output/visualize":
-				case "visualize":
-				case "other/instance_crop":
-					return true;
-				case "pre_process/image_generation":
-				case "features/image_generation":
-					return ParseModuleBoolProperty(props, "mask_mode", false);
-				case "post_process/result_filter_advanced":
-				case "features/result_filter_advanced":
-					return ParseModuleBoolProperty(props, "enable_mask_area", false);
-				case "output/return_json":
-				case "output/save_image":
-				case "output/preview":
-				case "post_process/merge_results":
-				case "features/merge_results":
-				case "post_process/bbox_iou_dedup":
-				case "features/bbox_iou_dedup":
-				case "post_process/text_replacement":
-				case "features/text_replacement":
-				case "post_process/category_override":
-				case "post_process/result_filter":
-				case "features/result_filter":
-				case "post_process/multi_category_filter":
-				case "features/multi_category_filter":
-				case "post_process/pad_post_process":
-				case "features/pad_post_process":
-				case "post_process/category_count_check":
-				case "post_process/defect_check":
-				case "post_process/offset_distance":
-				case "post_process/region_category_check":
-				case "post_process/sequence_check":
-				case "pre_process/sliding_window":
-				case "features/sliding_window":
-				case "input/image":
-				case "model/det":
-				case "model/rotated_bbox":
-				case "model/instance_seg":
-				case "model/semantic_seg":
-				case "model/cls":
-				case "model/ocr":
-					return false;
-				default:
-					return true;
-			}
+			typeof(SaveImage), typeof(Preview), typeof(MergeResults), typeof(BBoxIoUDedup),
+			typeof(TextReplacement), typeof(ResultFilter), typeof(MultiCategoryFilter), typeof(PadPostProcess),
+			typeof(CategoryCountCheck), typeof(DefectCheck), typeof(OffsetDistance), typeof(RegionCategoryCheck),
+			typeof(SequenceCheck), typeof(SlidingWindow), typeof(InputImage), typeof(DetModel), typeof(RotatedBBoxModel),
+			typeof(InstanceSegModel), typeof(SemanticSegModel), typeof(ClsModel), typeof(OCRModel)
+		};
+
+		// 只信任精确的内置实现。相同注册名的替代类和派生类都需要标准掩膜。
+		private static MaskAccess GetMaskAccess(Type type, Dictionary<string, object> props)
+		{
+			if (type == typeof(ReturnJson)) return MaskAccess.Output;
+			if (type == typeof(MaskToRBox) || type == typeof(SlidingMergeResults)) return MaskAccess.Native;
+			if (MaskPassThrough.Contains(type)) return MaskAccess.PassThrough;
+			if (type == typeof(ImageGeneration) && !ParseModuleBoolProperty(props, "mask_mode", false))
+				return MaskAccess.PassThrough;
+			if (type == typeof(ResultFilterAdvanced) && !ParseModuleBoolProperty(props, "enable_mask_area", false))
+				return MaskAccess.PassThrough;
+			return MaskAccess.Standard;
 		}
 
 		private static bool ParseModuleBoolProperty(Dictionary<string, object> props, string key, bool defaultValue)
@@ -580,15 +543,9 @@ namespace DlcvModules
 
 			for (int i = 0; i < n; i++)
 			{
-				string t = nodes[i].Type != null ? nodes[i].Type.Trim().ToLowerInvariant() : string.Empty;
-				if (IsMaskConsumingModule(t, nodes[i].BaseProperties))
-				{
-					reqAlways[i] = true;
-				}
-				if (t == "output/return_json")
-				{
-					reachesOut[i] = true;
-				}
+				var access = GetMaskAccess(nodes[i].ModuleType, nodes[i].BaseProperties);
+				reqAlways[i] = access == MaskAccess.Native || access == MaskAccess.Standard;
+				reachesOut[i] = access == MaskAccess.Output;
 			}
 
 			for (int i = n - 1; i >= 0; i--)
@@ -641,6 +598,25 @@ namespace DlcvModules
 			ExecutionContext context,
 			bool buildPublicOutputs)
 		{
+			// 公开执行会保留所有中间通道，直接沿用标准掩膜格式。
+			context = context ?? new ExecutionContext();
+			using (var store = buildPublicOutputs ? null : new FlowMaskStore())
+			{
+				context.Masks = store;
+				context.DetachPublishedMasks = true;
+				try { return RunNodes(plan, session, context, buildPublicOutputs); }
+				finally
+				{
+					context.Masks = null;
+					context.OwnsResults = false;
+					context.DetachPublishedMasks = false;
+				}
+			}
+		}
+
+		private static Dictionary<int, Dictionary<string, object>> RunNodes(
+			CompiledGraphPlan plan, GraphExecutionSession session, ExecutionContext context, bool buildPublicOutputs)
+		{
 			if (plan == null) throw new ArgumentNullException(nameof(plan));
 			if (session == null) throw new ArgumentNullException(nameof(session));
 
@@ -682,6 +658,29 @@ namespace DlcvModules
 				}
 
 				var chInputs = node.ChannelInputs;
+				context.OwnsResults = !buildPublicOutputs;
+				for (int ci = 0; context.OwnsResults && ci < chInputs.Length; ci++)
+				{
+					ref readonly var binding = ref chInputs[ci];
+					if (binding.Kind == CompiledChannelKind.Result)
+						context.OwnsResults = binding.SrcOutPairConsumerCount == 1 &&
+							session.NodeOutputs[binding.SrcNodeIndex].CanTransferResults &&
+							!session.NodeOutputs[binding.SrcNodeIndex].SharesResults(binding.SrcOutPairIdx);
+				}
+
+				bool materialize = GetMaskAccess(module.GetType(), node.BaseProperties) == MaskAccess.Standard;
+				// 这些模块在共享模式下自行构造独立输出，无需先复制完整输入。
+				bool readsShared = !materialize && (module is BBoxIoUDedup || module is MaskToRBox ||
+					module is MergeResults || module is PadPostProcess || module is TextReplacement ||
+					module is ResultFilter || module is MultiCategoryFilter || module is SlidingMergeResults);
+				JArray ReadResults(JArray input)
+				{
+					if (input == null) return new JArray();
+					// 隔离共享通道，包括后续可能原样透传此数组的模块。
+					var value = context.OwnsResults || readsShared ? input : (JArray)input.DeepClone();
+					if (materialize) FlowMaskStore.Normalize(value, context.Masks);
+					return value;
+				}
 				for (int ci = 0; ci < chInputs.Length; ci++)
 				{
 					ref readonly var binding = ref chInputs[ci];
@@ -712,7 +711,7 @@ namespace DlcvModules
 						}
 						else if (binding.Kind == CompiledChannelKind.Result)
 						{
-							mainResults = picked.ResultList ?? new JArray();
+							mainResults = ReadResults(picked.ResultList);
 						}
 						else
 						{
@@ -734,7 +733,7 @@ namespace DlcvModules
 						}
 						else if (binding.Kind == CompiledChannelKind.Result)
 						{
-							curRes = picked.ResultList ?? new JArray();
+							curRes = ReadResults(picked.ResultList);
 						}
 						else
 						{
@@ -802,6 +801,9 @@ namespace DlcvModules
 				ModuleIO io = null;
 				List<ModuleChannel> extraLanes = null;
 				long nodeStart = Stopwatch.GetTimestamp();
+				// 派生模块调用基类时也只能生成标准掩膜。
+				var store = context.Masks;
+				if (materialize) context.Masks = null;
 				try
 				{
 					if (runMultiLaneModel)
@@ -841,6 +843,7 @@ namespace DlcvModules
 				}
 				finally
 				{
+					context.Masks = store;
 					InferTiming.AddFlowNodeMs(
 						node.NodeId,
 						node.Type,
@@ -850,7 +853,10 @@ namespace DlcvModules
 
 				long publishStart = Stopwatch.GetTimestamp();
 				var nodeOut = session.NodeOutputs[i];
-				nodeOut.Main = new ModuleChannel(io.ImageList, io.ResultList, io.TemplateList);
+				// 白名单外的生产者可能在图外保留主通道或附加通道的结果引用。
+				nodeOut.CanTransferResults = !materialize && !buildPublicOutputs;
+				var publishedMainResults = materialize && io.ResultList != null ? (JArray)io.ResultList.DeepClone() : io.ResultList;
+				nodeOut.Main = new ModuleChannel(io.ImageList, publishedMainResults, io.TemplateList);
 				nodeOut.Extra.Clear();
 				if (runMultiLaneModel)
 				{
@@ -864,12 +870,20 @@ namespace DlcvModules
 					nodeOut.Extra.AddRange(module.ExtraOutputs);
 				}
 
+				// 扩展模块返回的编号不可信，不能用于读取本次请求的掩膜；先复制再清理，避免修改扩展模块保留的原始对象。
+				if (materialize || buildPublicOutputs) FlowMaskStore.Normalize(nodeOut.Main.ResultList);
 				flowRelations.StampChannelOutputs(nodeOut.Main.ImageList, nodeOut.Main.ResultList, syncIndex: false);
 				for (int ei = 0; ei < nodeOut.Extra.Count; ei++)
 				{
 					var extraCh = nodeOut.Extra[ei];
 					if (extraCh != null)
 					{
+						if (materialize && extraCh.ResultList != null)
+						{
+							extraCh = new ModuleChannel(extraCh.ImageList, (JArray)extraCh.ResultList.DeepClone(), extraCh.TemplateList);
+							nodeOut.Extra[ei] = extraCh;
+						}
+						if (materialize || buildPublicOutputs) FlowMaskStore.Normalize(extraCh.ResultList);
 						flowRelations.StampChannelOutputs(extraCh.ImageList, extraCh.ResultList, syncIndex: false);
 					}
 				}
@@ -911,9 +925,9 @@ namespace DlcvModules
 				{
 					var pub = new Dictionary<string, object>
 					{
-						{ "image_list", io.ImageList ?? new List<ModuleImage>() },
-						{ "result_list", io.ResultList ?? new JArray() },
-						{ "template_list", io.TemplateList ?? new List<SimpleTemplate>() }
+						{ "image_list", nodeOut.Main.ImageList ?? new List<ModuleImage>() },
+						{ "result_list", nodeOut.Main.ResultList ?? new JArray() },
+						{ "template_list", nodeOut.Main.TemplateList ?? new List<SimpleTemplate>() }
 					};
 					if (scalarsByIdx != null && scalarsByIdx.Count > 0)
 					{

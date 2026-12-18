@@ -2291,7 +2291,7 @@ namespace dlcv_infer_csharp
                 }
 
                 // JSON 序列化
-                string jsonStr = inferRequest.ToString();
+                string jsonStr = inferRequest.ToString(Formatting.None);
 
                 // C API 调用
                 IntPtr resultPtr = _dllLoader.dlcv_infer(jsonStr);
@@ -2340,7 +2340,25 @@ namespace dlcv_infer_csharp
             return ParseToStructResultInternal(resultObject, false);
         }
 
-        internal Utils.CSharpResult ParseToStructResultInternal(JObject resultObject, bool preserveOriginalMask)
+        private static List<double> ReadBbox(JToken token)
+        {
+            if (token is JArray array)
+            {
+                var values = new List<double>(array.Count);
+                for (int i = 0; i < array.Count; i++)
+                {
+                    var value = array[i];
+                    // 非普通数值沿用 Json.NET 的转换及异常语义。
+                    if (!(value is JValue scalar) || !(scalar.Value is double || scalar.Value is long))
+                        return array.ToObject<List<double>>();
+                    values.Add(value.Value<double>());
+                }
+                return values;
+            }
+            return token?.ToObject<List<double>>() ?? new List<double>();
+        }
+
+        internal Utils.CSharpResult ParseToStructResultInternal(JObject resultObject, bool preserveOriginalMask, bool includeJsonText = true)
         {
             // 解析 json 结果
             var sampleResults = new List<Utils.CSharpSampleResult>();
@@ -2360,7 +2378,7 @@ namespace dlcv_infer_csharp
                     bool hasArea = areaToken != null && areaToken.Type != JTokenType.Null;
                     var area = hasArea ? areaToken.Value<float>() : 0.0f;
 
-                    var bbox = result["bbox"]?.ToObject<List<double>>() ?? new List<double>();
+                    var bbox = ReadBbox(result["bbox"]);
 
                     // DVP模式下bbox格式是[x1,y1,x2,y2]，需要转换为[x,y,w,h]
                     if (_isDvpMode && bbox != null && bbox.Count == 4)
@@ -2414,7 +2432,7 @@ namespace dlcv_infer_csharp
                     }
 
                     var withMask = result["with_mask"]?.Value<bool>() ?? false;
-                    Mat mask_img = new Mat();
+                    Mat mask_img = null;
 
                     if (withMask)
                     {
@@ -2461,14 +2479,15 @@ namespace dlcv_infer_csharp
                                     int mask_height = mask["height"]?.Value<int>() ?? 0;
                                     if (mask_width > 0 && mask_height > 0)
                                     {
-                                        mask_img = Mat.FromPixelData(mask_height, mask_width, MatType.CV_8UC1, mask_ptr);
-                                        mask_img = mask_img.Clone();
+                                        using (var view = Mat.FromPixelData(mask_height, mask_width, MatType.CV_8UC1, mask_ptr))
+                                            mask_img = view.Clone();
                                     }
                                 }
                             }
                         }
                     }
 
+                    if (mask_img == null) mask_img = new Mat();
                     // 流程后处理需要 DVT 的原始像素网格，普通推理仍按 bbox 尺寸缩放。
                     if (!preserveOriginalMask && !_isDvpMode && !mask_img.Empty() && bbox != null && bbox.Count >= 4)
                     {
@@ -2536,7 +2555,7 @@ namespace dlcv_infer_csharp
                 sampleResults.Add(sampleResultObj);
             }
 
-            return new Utils.CSharpResult(sampleResults, resultObject.ToString(Formatting.Indented));
+            return new Utils.CSharpResult(sampleResults, includeJsonText ? resultObject.ToString(Formatting.Indented) : null);
         }
 
         /// <summary>
@@ -2685,6 +2704,8 @@ namespace dlcv_infer_csharp
             var resultTuple = InferInternal(image_list, params_json);
             try
             {
+                if (preserveOriginalMask)
+                    return ParseToStructResultInternal(resultTuple.Item1, true, includeJsonText: false);
                 return ParseToStructResultInternal(resultTuple.Item1, preserveOriginalMask);
             }
             finally

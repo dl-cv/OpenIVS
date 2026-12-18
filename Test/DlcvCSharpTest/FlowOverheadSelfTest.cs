@@ -1,0 +1,761 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using DlcvModules;
+using dlcv_infer_csharp;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using OpenCvSharp;
+
+namespace DlcvCSharpTest
+{
+    internal static class FlowOverheadSelfTest
+    {
+        private static void Check(bool condition, string message)
+        {
+            if (!condition) throw new InvalidOperationException(message);
+        }
+
+        private static JObject Entry(JArray samples, int index = 0) => new JObject
+        {
+            ["type"] = "local", ["index"] = index, ["origin_index"] = 0,
+            ["sample_results"] = samples, ["custom"] = new JObject { ["v"] = 7 }
+        };
+
+        private static JObject Det(double x, double y, double w, double h, double score = 1) => new JObject
+        {
+            ["category_id"] = 1, ["category_name"] = "a", ["score"] = score,
+            ["bbox"] = new JArray(x, y, w, h), ["with_bbox"] = true
+        };
+
+        private static List<ModuleImage> Images(Mat mat, int count = 1)
+        {
+            var images = new List<ModuleImage>();
+            for (int i = 0; i < count; i++)
+                images.Add(new ModuleImage(mat, mat, new TransformationState(mat.Width, mat.Height), i));
+            return images;
+        }
+
+        private static void Grid(Mat mat, int count, double threshold)
+        {
+            var random = new Random(52);
+            var samples = new JArray();
+            var expected = new JArray();
+            var prior = new List<Rect>();
+            for (int i = 0; i < count; i++)
+            {
+                var b = i < 2 ? new Rect(-50000, -50000, 100000, 100000) :
+                    new Rect(random.Next(-800, 800), random.Next(-700, 700), random.Next(1, 300), random.Next(1, 300));
+                if (i == 2) b.Width = 0;
+                if (threshold > .9 && i > 2)
+                    b = new Rect(i % 100, i % 73, 2100, 2100);
+                var det = Det(b.X, b.Y, b.Width, b.Height, 1 - i / 1000.0);
+                samples.Add(det);
+                bool duplicate = false;
+                foreach (var p in prior)
+                {
+                    double inter = (double)Math.Max(0, Math.Min(b.Right, p.Right) - Math.Max(b.X, p.X))
+                        * Math.Max(0, Math.Min(b.Bottom, p.Bottom) - Math.Max(b.Y, p.Y));
+                    if (inter / ((double)b.Width * b.Height + (double)p.Width * p.Height - inter) > threshold)
+                    { duplicate = true; break; }
+                }
+                if (!duplicate) { prior.Add(b); expected.Add(det); }
+            }
+            var op = new BBoxIoUDedup(1, properties: new Dictionary<string, object> { ["keep_strategy"] = "high_confidence", ["iou_threshold"] = threshold });
+            var input = new JArray(Entry(samples));
+            var before = input.DeepClone();
+            var images = Images(mat, 2);
+            var result = op.Process(images, input).ResultList;
+            Check(JToken.DeepEquals(result[0]["sample_results"], expected) && JToken.DeepEquals(input, before), "grid");
+            op.Context.OwnsResults = true;
+            Check(JToken.DeepEquals(op.Process(images, input).ResultList, result), "owned grid");
+            Check(ReferenceEquals(op.Process(images, input).ResultList, input), "grid reuse");
+            var first = Entry(new JArray(Det(7, 9, 10, 11)));
+            var second = (JObject)first.DeepClone();
+            second["origin_index"] = 1;
+            var repeated = new JArray(first, second);
+            op.Context.OwnsResults = false;
+            Check(!op.Process(images, repeated).ResultList[1]["sample_results"].HasValues, "fingerprint reuse");
+            using (var other = new Mat(mat.Size(), mat.Type(), Scalar.Black))
+            {
+                images[1] = Images(other)[0];
+                Check(JToken.DeepEquals(op.Process(images, repeated).ResultList, repeated), "distinct original");
+            }
+        }
+
+        private static void Branches(Mat mat)
+        {
+            var images = Images(mat);
+            var props = new Dictionary<string, object>
+            {
+                ["mapping"] = new JObject { ["a"] = "new" }, ["categories"] = new JArray("a", "b"),
+                ["body_category"] = "a"
+            };
+            var samples = new JArray(Det(65, 70, 60, 20), Det(120, 80, 20, 20));
+            samples[1]["category_name"] = "b";
+            var input = new JArray(Entry(samples));
+            var original = input.DeepClone();
+            var packed = FlowIndex.PackFlowItems(images, input);
+            var only = packed.Items[0].WithResults(new[] { samples[1] }).ToLocalEntry(0);
+            Check(only["sample_results"].Count() == 1 && (int)only["custom"]["v"] == 7, "entry metadata");
+            foreach (var module in new BaseModule[] { new PadPostProcess(1, properties: props), new MergeResults(2),
+                new TextReplacement(3, properties: props), new ResultFilter(4, properties: new Dictionary<string, object> { ["categories"] = new JArray("a") }),
+                new MultiCategoryFilter(5, properties: props) })
+            {
+                var shared = module.Process(images, input).ResultList;
+                var extra = new JArray(module.ExtraOutputs.Select(p => p.ResultList.DeepClone()));
+                var ownedInput = (JArray)input.DeepClone();
+                var det = ownedInput[0]["sample_results"][0];
+                module.Context.OwnsResults = true;
+                var owned = module.Process(images, ownedInput).ResultList;
+                Check(JToken.DeepEquals(owned, shared) && JToken.DeepEquals(original, input)
+                    && JToken.DeepEquals(extra, new JArray(module.ExtraOutputs.Select(p => p.ResultList.DeepClone()))),
+                    module.GetType().Name);
+                Check(ReferenceEquals(owned[0]["sample_results"][0], det), "transfer " + module.GetType().Name);
+                owned[0]["sample_results"][0]["score"] = 0;
+                Check(JToken.DeepEquals(original, input), "sibling");
+            }
+        }
+
+        private static void Crops(Mat mat)
+        {
+            var rand = new Random(456);
+            var samples = new JArray();
+            for (int i = 0; i < 140; i++)
+            {
+                var det = Det(rand.NextDouble() * (mat.Width + 60) - 30,
+                    rand.NextDouble() * (mat.Height + 60) - 30, 57.25, 43.75);
+                det["angle"] = i == 0 ? 0 : rand.NextDouble() * 6.28 - 3.14;
+                det["with_angle"] = true;
+                samples.Add(det);
+            }
+            foreach (double x in new[] { -3000.0, 2000.0, .5, 211.5 + 0.5 / 1024, 211.5 - 0.5 / 1024 })
+            foreach (int size in new[] { 1, 63, 650 })
+                samples.Add(new JObject { ["bbox"] = new JArray(x, 120.5, size, size),
+                    ["angle"] = 0.0, ["with_angle"] = true, ["with_bbox"] = true });
+            var output = new ImageGeneration(1).Process(Images(mat), new JArray(Entry(samples)));
+            Check(output.ImageList.Count == samples.Count, "crop count");
+            for (int i = 0; i < samples.Count; i++)
+            {
+                double x = (double)samples[i]["bbox"][0], y = (double)samples[i]["bbox"][1];
+                using (var transform = Cv2.GetRotationMatrix2D(new Point2f((float)x, (float)y),
+                    (float)((double)samples[i]["angle"] * 180 / Math.PI), 1))
+                using (var expected = new Mat())
+                using (var actual = output.ImageList[i].ImageObject)
+                {
+                    double w = (double)samples[i]["bbox"][2], h = (double)samples[i]["bbox"][3];
+                    transform.Set(0, 2, transform.At<double>(0, 2) + w / 2 - x);
+                    transform.Set(1, 2, transform.At<double>(1, 2) + h / 2 - y);
+                    Cv2.WarpAffine(mat, expected, transform, new Size((int)w, (int)h));
+                    Check(Cv2.Norm(actual, expected, NormTypes.INF) == 0, "warp pixels " + i);
+                }
+            }
+        }
+
+        private sealed class DerivedCrop : ImageGeneration
+        {
+            internal DerivedCrop() : base(1) { }
+            internal int Reads;
+            protected override bool KeepInstanceMask { get { Reads++; return true; } }
+        }
+
+        private static void CropFailure(Mat mat)
+        {
+            var det = Det(1, 2, 10, 12);
+            var bad = (JObject)det.DeepClone();
+            bad["polygon"] = new JArray(1, 2); // 在裁图分配后触发多边形校验失败。
+            var badBox = (JObject)det.DeepClone();
+            badBox["bbox"] = new JArray("bad", 2, 10, 12);
+            var input = new JArray(Entry(new JArray(det)), Entry(new JArray(det, det, bad), 1));
+            var multiFault = new JArray(Entry(new JArray(det, badBox, det, det, det, det, det, det, bad)));
+            var derived = new DerivedCrop();
+            foreach (var crop in new ImageGeneration[] { derived, new InstanceCrop(1) })
+            {
+                foreach (var batch in new[] { new JArray(Entry(new JArray(bad))), input })
+                {
+                    var pending = new List<Mat[]>();
+                    try
+                    {
+                        crop.ProcessCrops(Images(mat, batch.Count), batch, pending);
+                        throw new Exception("expected crop failure");
+                    }
+                    catch (ArgumentException ex)
+                    {
+                        Check(!string.IsNullOrEmpty(ex.StackTrace), "crop stack");
+                    }
+                    Check(pending.Count == batch.Count && (batch.Count < 2 || pending[0][0] != null) &&
+                        pending.SelectMany(items => items).All(x => x == null || x.IsDisposed) && !mat.IsDisposed, "crop release");
+                }
+                var multiPending = new List<Mat[]>();
+                try
+                {
+                    crop.ProcessCrops(Images(mat, 1), multiFault, multiPending);
+                    throw new Exception("expected lowest-index failure");
+                }
+                catch (FormatException ex)
+                {
+                    Check(!string.IsNullOrEmpty(ex.StackTrace), "lowest-index stack");
+                }
+                Check(multiPending.SelectMany(items => items).All(x => x == null || x.IsDisposed) && !mat.IsDisposed, "multi fault release");
+            }
+            Check(derived.Reads == 3, "read virtual crop option once per call");
+        }
+
+        private static JArray ReferenceBox(Mat mask)
+        {
+            using (var labels = new Mat())
+            using (var stats = new Mat())
+            using (var centers = new Mat())
+            using (var kernel = Cv2.GetStructuringElement(MorphShapes.Ellipse, new Size(2, 2)))
+            using (var largest = new Mat())
+            {
+                int count = Cv2.ConnectedComponentsWithStats(mask, labels, stats, centers,
+                    PixelConnectivity.Connectivity8, MatType.CV_32S);
+                int best = Enumerable.Range(1, count - 1).OrderByDescending(k => stats.At<int>(k, 4)).First();
+                Cv2.Compare(labels, Scalar.All(best), largest, CmpType.EQ);
+                if (stats.At<int>(best, 4) > 100) Cv2.Erode(largest, largest, kernel);
+                Check(MaskRleUtils.TryComputeMinAreaRect(largest, out var rect), "stats baseline");
+                float w = rect.Size.Width, h = rect.Size.Height, angle = rect.Angle;
+                if (w < h) { float tmp = w; w = h; h = tmp; angle += 90; }
+                double rad = (angle * Math.PI / 180 + Math.PI / 2) % Math.PI - Math.PI / 2;
+                return new JArray(rect.Center.X + 10, rect.Center.Y + 12, w, h, rad);
+            }
+        }
+
+        private static void Masks(Mat image)
+        {
+            var native = new List<Mat>();
+            using (var store = new FlowMaskStore())
+            {
+                var ctx = new ExecutionContext { Masks = store };
+                var samples = new JArray();
+                var encoded = new JArray();
+                var expected = new JArray();
+                for (int i = 0; i < 20; ++i)
+                {
+                    var mask = new Mat(80, 80, MatType.CV_8UC1, Scalar.Black);
+                    native.Add(mask);
+                    var white = Scalar.All(i % 2 == 0 ? 1 : 255);
+                    Cv2.Rectangle(mask, new Rect(2, 3, 51, 45), white, -1);
+                    if (i % 4 == 1) Cv2.Rectangle(mask, new Rect(62, 10, 15, 30), white, -1);
+                    if (i % 4 >= 2) Cv2.Rectangle(mask, new Rect(4, 6, 45, 37), Scalar.Black, -1);
+                    if (i % 4 == 3) Cv2.Rectangle(mask, new Rect(8, 10, 36, 27), white, -1);
+                    var obj = new Utils.CSharpObjectResult(i, "a", 1, 0, new List<double> {10, 12, 80, 80}, true, mask, true);
+                    var sample = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> {obj});
+                    encoded.Add(DetModel.ConvertToLocalSamples(sample)[0]);
+                    var det = (JObject)DetModel.ConvertToLocalSamplesInternal(sample, true, store)[0];
+                    Check(sample.Results[0].Mask == null && ReferenceEquals(store.Read(det), mask) && det["mask_rle"] == null, "store");
+                    samples.Add(det);
+                    expected.Add(ReferenceBox(mask));
+                }
+                var original = new JArray(Entry(samples));
+                var legacy = new JArray(Entry(encoded));
+                var copy = (JArray)original.DeepClone();
+                FlowMaskStore.Normalize(copy, store);
+                Check(JToken.DeepEquals(copy, legacy), "materialize");
+                var images = Images(image);
+                var boxes = new MaskToRBox(1, context: ctx).Process(images, original).ResultList;
+                Check(JToken.DeepEquals(boxes, new MaskToRBox(1).Process(images, legacy).ResultList), "mask fallback");
+                Check(!boxes.ToString().Contains("_mask_id") && boxes[0]["sample_results"].Count() == expected.Count, "mask count");
+                for (int i = 0; i < expected.Count; ++i)
+                    Check(expected[i].ToString() == boxes[0]["sample_results"][i]["bbox"].ToString(), "stats " + i);
+                InvalidBoxes(images, (JObject)encoded[0], expected[0]);
+                var forOutput = (JArray)original.DeepClone();
+                var first = forOutput[0]["sample_results"][0];
+                forOutput[0]["sample_results"][1] = encoded[1];
+                first["area"] = 123;
+                first["extra_info"] = new JObject { ["tag"] = 9 };
+                foreach (bool include in new[] { true, false })
+                {
+                    ctx.Set("infer_params", new JObject { ["with_mask"] = include });
+                    var before = forOutput.DeepClone();
+                    var forwarded = new ReturnJson(1, context: ctx).Process(images, forOutput).ResultList;
+                    Check(JToken.DeepEquals(before, forOutput) && ReferenceEquals(forwarded, forOutput), "read-only output");
+                    var frontend = ctx.Get<Dictionary<string, object>>("frontend_json");
+                    var last = (Dictionary<string, object>)frontend["last"];
+                    var row = ((List<Dictionary<string, object>>)last["by_image"])[0];
+                    var results = (List<Dictionary<string, object>>)row["results"];
+                    if (include) Check(((JToken)results[1]["mask_rle"]).Parent == null, "detached standard mask");
+                    var published = results[0];
+                    Check(!(published["area"] is JToken) && Convert.ToInt32(published["area"]) == 123 &&
+                        published["extra_info"] is JObject extra && extra.Parent == null &&
+                        JToken.DeepEquals(extra, first["extra_info"]), "detached output fields");
+                    var payload = JObject.FromObject(frontend);
+                    Check(!payload.ToString().Contains("_mask_id") && payload.ToString().Contains("mask_rle") == include, "output");
+                }
+                var bad = Det(0, 0, 3, 3);
+                bad["bbox"][0] = "invalid";
+                bad["mask_rle"] = new JObject { ["runs"] = new JArray() };
+                var mixed = (JArray)legacy.DeepClone();
+                ((JArray)mixed[0]["sample_results"]).Insert(0, bad);
+                Check(JToken.DeepEquals(new MaskToRBox(2).Process(images, mixed).ResultList, boxes), "invalid mask and bbox");
+                var props = new Dictionary<string, object> { ["merge_mode"] = "min_area_rect" };
+                var sliding = new SlidingMergeResults(1, properties: props, context: ctx);
+                var parallel = sliding.Process(images, original).ResultList;
+                var serial = new JArray();
+                foreach (var det in encoded)
+                {
+                    var one = sliding.Process(images, new JArray(Entry(new JArray(det)))).ResultList;
+                    serial.Add(one[0]["sample_results"][0]);
+                }
+                Check(JToken.DeepEquals(parallel[0]["sample_results"], serial) && !parallel.ToString().Contains("_mask_id"), "serial");
+                images.Add(Images(image)[0]);
+                for (int i = 0; i < 2; i++) images[i].SlidingMeta = new JObject { ["grid_x"] = i, ["grid_y"] = 0 };
+                foreach (var pair in new[] { original, legacy })
+                {
+                    foreach (var item in pair[0]["sample_results"]) item["bbox"][2] = 65;
+                    var entry = (JObject)pair[0].DeepClone();
+                    entry["index"] = 1;
+                    pair.Add(entry);
+                    for (int i = 0; i < 2; i++) pair[i]["image_id"] = images[i].ImageId;
+                }
+                var merged = sliding.Process(images, original).ResultList;
+                Check(merged[0]["sample_results"].Count() == 20 &&
+                    JToken.DeepEquals(merged[0]["sample_results"], sliding.Process(images, legacy).ResultList[0]["sample_results"]), "overlap");
+                var union = new SlidingMergeResults(2, context: ctx).Process(images, original).ResultList;
+                var standard = new SlidingMergeResults(2).Process(images, legacy).ResultList;
+                FlowMaskStore.Normalize(union, store);
+                Check(JToken.DeepEquals(union[0]["sample_results"], standard[0]["sample_results"]), "mask union");
+            }
+            Check(native.All(mask => mask.IsDisposed), "dispose");
+        }
+
+        private static void InvalidBoxes(List<ModuleImage> images, JObject valid, JToken expected)
+        {
+            JArray ConvertBoxes(JArray input) => (JArray)new MaskToRBox(1)
+                .Process(images, new JArray(Entry(input))).ResultList[0]["sample_results"];
+            var invalid = new JArray();
+            foreach (var value in new JArray(double.NaN, double.PositiveInfinity, double.NegativeInfinity,
+                double.MaxValue, -double.MaxValue, "bad"))
+            {
+                var det = (JObject)valid.DeepClone();
+                det["bbox"][invalid.Count % 4] = value;
+                invalid.Add(det);
+            }
+            Check(ConvertBoxes(invalid).Count == 0, "valid mask with invalid coordinates");
+            var badMask = (JObject)valid.DeepClone();
+            badMask["mask_rle"] = new JObject { ["runs"] = new JArray() };
+            Check(ConvertBoxes(new JArray(badMask)).Count == 0, "invalid mask with valid coordinates");
+            foreach (int repeats in new[] { 1, 3 })
+            {
+                var mixed = new JArray();
+                for (int i = 0; i < repeats; i++)
+                {
+                    foreach (var bad in invalid) mixed.Add(bad);
+                    var good = (JObject)valid.DeepClone();
+                    good["category_id"] = i;
+                    mixed.Add(good);
+                    mixed.Add(badMask);
+                }
+                var kept = ConvertBoxes(mixed);
+                Check(kept.Count == repeats, "mixed masks");
+                for (int i = 0; i < repeats; i++)
+                    Check((int)kept[i]["category_id"] == i && kept[i]["bbox"].ToString() == expected.ToString(), "valid geometry");
+            }
+        }
+
+        // 两个同源窗口经内置滑窗合并后产生真实的请求内掩膜编号。
+        private sealed class Source : BaseModule
+        {
+            private readonly Mat image;
+            internal Source(Mat image) : base(0) { this.image = image; }
+
+            public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
+            {
+                Check(Context.Masks == null, "source isolation");
+                var images = Images(image);
+                images.Add(Images(image)[0]);
+                var entries = new JArray();
+                using (var mask = new Mat(8, 8, MatType.CV_8UC1, Scalar.White))
+                for (int i = 0; i < images.Count; i++)
+                {
+                    images[i].SlidingMeta = new JObject { ["grid_x"] = i, ["grid_y"] = 0 };
+                    var det = Det(0, 0, 8, 8);
+                    det["mask_rle"] = MaskRleUtils.MatToMaskInfo(mask);
+                    var entry = Entry(new JArray(det), i);
+                    entry["image_id"] = images[i].ImageId;
+                    entries.Add(entry);
+                }
+                return new ModuleIO(images, entries);
+            }
+        }
+
+        private sealed class DerivedMerge : SlidingMergeResults
+        {
+            public DerivedMerge(int id, string title, Dictionary<string, object> properties, ExecutionContext context)
+                : base(id, title, properties, context) { }
+
+            public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
+            {
+                var output = base.Process(imageList, resultList);
+                var det = output.ResultList[0]["sample_results"][0];
+                Check(Context.Masks == null && det["_mask_id"] == null &&
+                    MaskRleUtils.CalculateMaskArea(det["mask_rle"]) == 64, "derived merge isolation");
+                det["_mask_id"] = 0;
+                return output;
+            }
+        }
+
+        private sealed class CustomOutput : ReturnJson
+        {
+            internal bool Fail;
+            internal JToken RetainedMain;
+            internal JToken RetainedExtra;
+
+            public CustomOutput(int id, string title, Dictionary<string, object> properties, ExecutionContext context)
+                : base(id, title, properties, context) { }
+
+            public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
+            {
+                var sample = resultList[0]["sample_results"][0];
+                Check(sample["_mask_id"] == null && MaskRleUtils.CalculateMaskArea(sample["mask_rle"]) == 64, "extension input");
+                Check(Context.Masks == null, "output isolation");
+                if (Fail) throw new ApplicationException();
+                base.Process(imageList, resultList);
+                var frontend = Context.Get<Dictionary<string, object>>("frontend_json");
+                var last = (Dictionary<string, object>)frontend["last"];
+                var row = ((List<Dictionary<string, object>>)last["by_image"])[0];
+                var published = (JObject)((List<Dictionary<string, object>>)row["results"])[0]["mask_rle"];
+                var original = (JObject)sample["mask_rle"];
+                Check(published.Parent == null && JToken.DeepEquals(published, original), "derived output mask");
+                published["published"] = true;
+                original["original"] = true;
+                Check(original["published"] == null && published["original"] == null, "independent masks");
+                var extra = JObject.Parse("{nested:[{_mask_id:0,ok:true}]}");
+                ((JObject)sample).Remove("mask_rle");
+                sample["_mask_id"] = 0;
+                sample["extra_info"] = extra;
+                RetainedMain = sample;
+                var extraResults = (JArray)resultList.DeepClone();
+                RetainedExtra = extraResults[0]["sample_results"][0];
+                ExtraOutputs.Clear();
+                ExtraOutputs.Add(new ModuleChannel(imageList, extraResults));
+                var byImage = new List<Dictionary<string, object>>
+                {
+                    new Dictionary<string, object> { ["results"] = resultList[0]["sample_results"], ["extra_info"] = extra }
+                };
+                Context.Get<Dictionary<string, object>>("frontend_json_by_node")[NodeId.ToString()] =
+                    new Dictionary<string, object> { ["by_image"] = byImage };
+                return new ModuleIO(imageList, resultList);
+            }
+        }
+
+        private static Dictionary<string, object> Node(int id, string type, params int[] sources)
+        {
+            var inputs = new JArray();
+            foreach (int source in sources)
+            {
+                inputs.Add(new JObject { ["type"] = "image_chan", ["link"] = source * 2 + 2 });
+                inputs.Add(new JObject { ["type"] = "result_chan", ["link"] = source * 2 + 3 });
+            }
+            return new Dictionary<string, object>
+            {
+                ["id"] = id, ["type"] = type, ["inputs"] = inputs,
+                ["outputs"] = new JArray(
+                    new JObject { ["type"] = "image_chan", ["links"] = new JArray(id * 2 + 2) },
+                    new JObject { ["type"] = "result_chan", ["links"] = new JArray(id * 2 + 3) })
+            };
+        }
+
+        private static void Extension(Mat image)
+        {
+            const string name = "output/return_json";
+            const string model = "model/instance_seg";
+            var original = ModuleRegistry.Get(name);
+            var originalModel = ModuleRegistry.Get(model);
+            try
+            {
+                ModuleRegistry.Register(model, typeof(DerivedMerge));
+                foreach (var sources in new[] { new[] { 0 }, new[] { 0, 0 } })
+                {
+                    var plan = GraphExecutor.Compile(new List<Dictionary<string, object>>
+                        { Node(0, "source"), Node(1, model, sources) });
+                    var session = new GraphExecutionSession(plan);
+                    session.Modules[0] = new Source(image);
+                    GraphExecutor.RunCompiled(plan, session, new ExecutionContext(), false);
+                    var output = session.NodeOutputs[1];
+                    Check(output.Extra.Count == sources.Length - 1, "lane count");
+                    foreach (var channel in output.Extra.Concat(new[] { output.Main }))
+                    {
+                        var det = channel.ResultList[0]["sample_results"][0];
+                        Check(det["_mask_id"] == null && det["mask_rle"] != null, "lane output");
+                    }
+                }
+
+                ModuleRegistry.Register(name, typeof(CustomOutput));
+                foreach (int custom in new[] { 2, 3 })
+                {
+                    var nodes = new List<Dictionary<string, object>>
+                    {
+                        Node(0, "source"), Node(1, "post_process/sliding_merge", 0),
+                        Node(2, "post_process/text_replacement", 1), Node(3, "post_process/text_replacement", 1),
+                        Node(4, "post_process/result_filter", custom), Node(5, "features/contour_smooth", 4)
+                    };
+                    nodes[custom]["type"] = name;
+                    nodes[5 - custom]["properties"] = new JObject { ["mapping"] = new JObject { ["a"] = "b" } };
+                    var plan = GraphExecutor.Compile(nodes);
+                    Check(plan.Nodes[2].ChannelInputs[1].SrcOutPairConsumerCount == 2, "consumer count");
+                    Check(plan.Nodes[1].DownstreamNeedsMaskAlways, "extension demand");
+                    var session = new GraphExecutionSession(plan);
+                    session.Modules[0] = new Source(image);
+                    session.Modules[5] = new BaseModule(5);
+                    var ctx = new ExecutionContext();
+                    GraphExecutor.RunCompiled(plan, session, ctx, false);
+                    var sibling = session.NodeOutputs[5 - custom].Main.ResultList[0]["sample_results"][0];
+                    Check((string)sibling["category_name"] == "b" && (int)sibling["_mask_id"] == 0 && sibling["mask_rle"] == null && sibling["extra_info"] == null, "branch order");
+                    var forwarded = session.NodeOutputs[5].Main.ResultList[0]["sample_results"][0];
+                    var expected = JObject.Parse("{nested:[{_mask_id:0,ok:true}]}");
+                    var customMod = (CustomOutput)session.Modules[custom];
+                    Check((int)customMod.RetainedMain["_mask_id"] == 0 && (int)customMod.RetainedExtra["_mask_id"] == 0, "publisher retained objects intact");
+                    Check(session.NodeOutputs[custom].Extra[0].ResultList[0]["sample_results"][0]["_mask_id"] == null, "extra lane stripped");
+                    Check((string)forwarded["category_name"] == "a" && forwarded["_mask_id"] == null && forwarded["mask_rle"] == null &&
+                        JToken.DeepEquals(forwarded["extra_info"], expected), "forged id and nested data");
+                    var lists = new List<JArray> { new JArray() };
+                    var status = new List<JObject> { new JObject() };
+                    FlowGraphModel.AggregateFrontendResults(ctx, lists, status);
+                    Check(lists[0].Count == 1 && JToken.DeepEquals(lists[0][0], forwarded), "published array survives filter");
+                    Check(lists[0][0]["_mask_id"] == null &&
+                        JToken.DeepEquals(lists[0][0]["extra_info"], expected) &&
+                        JToken.DeepEquals(status[0]["extra_info"], expected), "extension output");
+                    var pubCtx = new ExecutionContext();
+                    var pubOut = GraphExecutor.RunCompiled(plan, session, pubCtx, true);
+                    var pubDet = ((JArray)pubOut[custom]["result_list"])[0]["sample_results"][0];
+                    Check(pubDet["_mask_id"] == null && (int)customMod.RetainedMain["_mask_id"] == 0, "public output stripped and detached");
+                    pubDet["mutated"] = true;
+                    Check(customMod.RetainedMain["mutated"] == null, "public output mutation isolated");
+                    ((CustomOutput)session.Modules[custom]).Fail = true;
+                    try { GraphExecutor.RunCompiled(plan, session, ctx, false); throw new Exception("missing exception"); }
+                    catch (ApplicationException) { Check(ctx.Masks == null && !ctx.OwnsResults && !ctx.DetachPublishedMasks, "exception cleanup"); }
+                }
+            }
+            finally
+            {
+                ModuleRegistry.Register(name, original);
+                ModuleRegistry.Register(model, originalModel);
+            }
+        }
+
+        private sealed class DerivedFilter : ResultFilter
+        {
+            internal DerivedFilter() : base(2) { }
+            internal int Count;
+            protected override List<FlowItem> ProcessItems(List<FlowItem> items)
+            {
+                Count = ((JArray)items.Single().RawEntry["sample_results"]).Count;
+                return base.ProcessItems(items);
+            }
+        }
+
+        private static void Graph(Mat image)
+        {
+            var outputs = new NodeExecOutput { Main = new ModuleChannel(new List<ModuleImage>(), new JArray()) };
+            outputs.Extra.Add(new ModuleChannel(new List<ModuleImage>(), outputs.Main.ResultList));
+            outputs.Extra.Add(new ModuleChannel(new List<ModuleImage>(), new JArray()));
+            Check(outputs.SharesResults(0) && outputs.SharesResults(1) && !outputs.SharesResults(2), "channel alias");
+            var nodes = new List<Dictionary<string, object>>
+            {
+                Node(0, "source"), Node(1, "post_process/sliding_merge", 0), Node(2, "output/return_json", 1),
+                Node(3, "post_process/mask_to_rbox", 2), Node(4, "output/return_json", 3)
+            };
+            var plan = GraphExecutor.Compile(nodes);
+            Check(plan.Nodes[1].DownstreamNeedsMaskAlways, "mask demand past output");
+            var session = new GraphExecutionSession(plan);
+            session.Modules[0] = new Source(image);
+            var ctx = new ExecutionContext();
+            ctx.Set("infer_params", new JObject { ["with_mask"] = false });
+            GraphExecutor.RunCompiled(plan, session, ctx, false);
+            var payload = JObject.FromObject(ctx.Get<Dictionary<string, object>>("frontend_json_by_node"));
+            Check(payload["2"]["by_image"][0]["results"][0]["bbox"].Count() == 4 &&
+                payload["4"]["by_image"][0]["results"][0]["bbox"].Count() == 5 &&
+                !payload.ToString().Contains("_mask_id") && !payload.ToString().Contains("mask_rle"), "compiled output chain");
+            Check(ctx.Masks == null, "graph cleanup");
+            var pub = GraphExecutor.RunCompiled(plan, session, ctx, true);
+            Check(!((JArray)pub[1]["result_list"]).ToString().Contains("_mask_id"), "public output");
+            foreach (bool shared in new[] { false, true })
+            {
+                var branch = new List<Dictionary<string, object>>
+                {
+                    Node(0, "source"), Node(1, "post_process/sliding_merge", 0), Node(2, "post_process/result_filter", 1)
+                };
+                if (shared) branch.Add(Node(3, "post_process/text_replacement", 1));
+                plan = GraphExecutor.Compile(branch);
+                session = new GraphExecutionSession(plan);
+                session.Modules[0] = new Source(image);
+                var filter = new DerivedFilter();
+                session.Modules[2] = filter;
+                GraphExecutor.RunCompiled(plan, session, ctx, false);
+                Check(filter.Count == 1, "derived filter raw input");
+            }
+            Extension(image);
+        }
+
+        private static void Results()
+        {
+            using (var pixels = new Mat(16, 20, MatType.CV_8UC1, Scalar.Black))
+            using (var store = new FlowMaskStore())
+            using (var parser = new Model())
+            {
+                Cv2.Rectangle(pixels, new Rect(3, 5, 7, 9), Scalar.White, -1);
+                var sample = JObject.Parse("{category_name:'a',score:0.75,with_mask:true,mask:{width:20,height:16}}");
+                sample["mask"]["mask_ptr"] = pixels.Data.ToInt64();
+                var input = new JObject { ["sample_results"] = new JArray(new JObject { ["results"] = new JArray(sample) }) };
+                var parsed = parser.ParseToStructResultInternal(input, true, false).SampleResults[0];
+                var detOnly = DetModel.ConvertToLocalSamplesInternal(parsed, false, store)[0];
+                Check((double)detOnly["area"] == 63 && detOnly["bbox"].Values<double>().SequenceEqual(new double[] {3,5,7,9})
+                    && (double)detOnly["score"] == .75 && (string)detOnly["category_name"] == "a"
+                    && detOnly["mask_rle"] == null && detOnly["_mask_id"] == null, "mask-derived fields");
+                var mask = parsed.Results[0].Mask;
+                DetModel.DisposeSampleMasks(parsed);
+                Check(mask.IsDisposed && store.Read(new JObject { ["_mask_id"] = 0 }) == null, "discard mask");
+            }
+            var det = Det(1, 2.125, 4, 8);
+            var raw = new JObject { ["sample_results"] = new JArray(new JObject { ["results"] = new JArray(det) }) };
+            using (var model = new Model())
+            {
+                var parsed = model.ParseToStructResultInternal(raw, true);
+                var fast = model.ParseToStructResultInternal(raw, true, false);
+                Check(parsed.JsonText == raw.ToString(Formatting.Indented) && fast.JsonText == null &&
+                    fast.SampleResults[0].Results[0].Bbox.SequenceEqual(det["bbox"].ToObject<List<double>>()), "parse");
+                var malformed = (JObject)raw.DeepClone();
+                var box = (JArray)malformed["sample_results"][0]["results"][0]["bbox"];
+                box[1] = new JObject();
+                Type error = null;
+                try { box.ToObject<List<double>>(); } catch (Exception ex) { error = ex.GetType(); }
+                try { model.ParseToStructResultInternal(malformed, true, false); throw new Exception("missing bbox error"); }
+                catch (Exception ex) { Check(error == ex.GetType(), "bbox error"); }
+                parsed.SampleResults[0].Results[0].Mask?.Dispose();
+                fast.SampleResults[0].Results[0].Mask?.Dispose();
+            }
+            var ctx = new ExecutionContext();
+            var byImage = new List<Dictionary<string, object>>();
+            var payload = new Dictionary<string, object> { ["by_image"] = byImage };
+            ctx.Set("frontend_json_by_node", new Dictionary<string, object> { ["1"] = payload });
+            byImage.Add(new Dictionary<string, object> { ["results"] = new JArray(det, det), ["origin_index"] = 0 });
+            for (int i = 0; i < 2; ++i)
+            {
+                var lists = new List<JArray> { new JArray() };
+                FlowGraphModel.AggregateFrontendResults(ctx, lists, null);
+                Check(lists[0].Count == 1+i && JToken.DeepEquals(lists[0][0], det), "aggregation");
+                byImage.Add(new Dictionary<string, object> { ["results"] = new JArray(det, Det(1, 2.25, 4, 8)), ["origin_index"] = 1 });
+            }
+            byImage.Clear();
+            var external = new JArray(Det(1, 2, 3, 4, .25), Det(1, 2, 3, 4, .75));
+            external[0]["_mask_id"] = 0;
+            var unchanged = external.DeepClone();
+            var detached = Det(1, 2, 3, 4, .25);
+            detached["_mask_id"] = 0;
+            var detachedExpected = detached.DeepClone();
+            foreach (var results in new object[]
+            {
+                external,
+                new JObject { ["result_list"] = external },
+                new List<object> { detached, Det(1, 2, 3, 4, .75) }
+            })
+            {
+                byImage.Clear();
+                byImage.Add(new Dictionary<string, object> { ["results"] = results });
+                var filtered = new List<JArray> { new JArray() };
+                FlowGraphModel.AggregateFrontendResults(ctx, filtered, null);
+                Check(filtered[0][0]["_mask_id"] == null, "reserved field");
+                FlowGraphModel.ApplyFinalThresholdFilter(filtered, new JObject { ["threshold"] = .5 });
+                Check(filtered[0].Count == 1 && JToken.DeepEquals(filtered[0][0], unchanged[1]) &&
+                    JToken.DeepEquals(external, unchanged) && JToken.DeepEquals(detached, detachedExpected), "external array kept intact");
+            }
+            var nestedHolder = new JObject { ["sample_results"] = (JArray)unchanged.DeepClone() };
+            var nestedExpected = nestedHolder.DeepClone();
+            foreach (var results in new object[]
+            {
+                new List<object> { nestedHolder },
+                new List<Dictionary<string, object>> { new Dictionary<string, object> { ["sample_results"] = nestedHolder["sample_results"] } }
+            })
+            {
+                byImage.Clear();
+                byImage.Add(new Dictionary<string, object> { ["results"] = results });
+                var filtered = new List<JArray> { new JArray() };
+                FlowGraphModel.AggregateFrontendResults(ctx, filtered, null);
+                FlowGraphModel.ApplyFinalThresholdFilter(filtered, new JObject { ["threshold"] = .5 });
+                Check(((JArray)filtered[0][0]["sample_results"]).Count == 1 &&
+                    JToken.DeepEquals(nestedHolder, nestedExpected), "nested external samples kept intact");
+            }
+            byImage.Clear();
+            var scored = new JArray();
+            for (int i = 0; i < 200; i++)
+            {
+                var item = Det(1, 2.125, 4, 8, i / 200.0);
+                item["extra_info"] = new JObject { ["n"] = i % 3 };
+                scored.Add(item);
+                scored.Add(item);
+                if (i % 10 == 0)
+                {
+                    var different = (JObject)item.DeepClone();
+                    different["extra_info"]["n"] = -1;
+                    scored.Add(different);
+                }
+            }
+            var singlePrecision = Det(1, 2.125, 4, 8, .1);
+            singlePrecision["score"] = new JValue(.1f);
+            scored.Add(singlePrecision);
+            scored.Add(Det(1, 2.125, 4, 8, .1));
+            scored.Add(Det(1, 2.125, 4, 8, .10000000001));
+            foreach (var value in new[] { new JValue(new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc)),
+                new JValue(double.NaN), new JValue(double.PositiveInfinity), new JValue(double.NegativeInfinity) })
+            {
+                string field = value.Type == JTokenType.Date ? "category_name" : "score";
+                var typed = Det(3, 4, 5, 6);
+                typed[field] = value;
+                var literal = (JObject)typed.DeepClone();
+                literal[field] = value.ToString(Formatting.None).Trim('"');
+                Check(typed.ToString(Formatting.None) == literal.ToString(Formatting.None), "equivalent tokens");
+                scored.Add(typed);
+                scored.Add(literal);
+            }
+            var expectedText = scored.Select(x => x.ToString(Formatting.None)).Distinct(StringComparer.Ordinal).ToList();
+            byImage.Add(new Dictionary<string, object> { ["results"] = scored });
+            ctx.Get<Dictionary<string, object>>("frontend_json_by_node")["2"] = payload;
+            var unique = new List<JArray> { new JArray() };
+            FlowGraphModel.AggregateFrontendResults(ctx, unique, null);
+            Check(unique[0].Select(x => x.ToString(Formatting.None)).SequenceEqual(expectedText), "scores and repeated nodes");
+            using (var graph = new FlowGraphModel())
+            {
+                var root = new JObject { ["result_list"] = new JArray(det) };
+                root["extra_info"] = JObject.Parse("{items:[{_mask_id:13}]}");
+                root["result_list"][0]["_mask_id"] = 42;
+                var converted = graph.ConvertFlowResultsToCSharp((JArray)root["result_list"], false, root);
+                const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Public;
+                var fields = typeof(Utils.CSharpResult).GetFields(flags);
+                Check(fields.Length == 2 && fields[0].FieldType == typeof(List<Utils.CSharpSampleResult>) &&
+                    fields[1].FieldType == typeof(string), "layout");
+                var copy = converted;
+                var expected = root.ToString(Formatting.None);
+                Check(root["result_list"][0]["_mask_id"] == null && (int)root["extra_info"]["items"][0]["_mask_id"] == 13,
+                    "conversion boundary");
+                Check(converted.Equals(copy) && converted.GetHashCode() == copy.GetHashCode(), "value");
+                copy.JsonText = "override";
+                Check(converted.JsonText == expected && copy.JsonText == "override", "setter isolation");
+                copy.JsonText = null;
+                Check(converted.JsonText == expected && copy.JsonText == null, "clear isolation");
+                converted.SampleResults[0].Results[0].Mask?.Dispose();
+            }
+        }
+
+        internal static int Run()
+        {
+            using (var mat = new Mat(317, 509, MatType.CV_8UC3))
+            {
+                Cv2.Randu(mat, Scalar.All(0), Scalar.All(255));
+                Grid(mat, 32, .2);
+                Grid(mat, 900, .2);
+                Grid(mat, 300, .9999);
+                Branches(mat);
+                Crops(mat);
+                CropFailure(mat);
+                Masks(mat);
+                Graph(mat);
+            }
+            Results();
+            Console.WriteLine("flow-overhead-selftest passed");
+            return 0;
+        }
+    }
+}

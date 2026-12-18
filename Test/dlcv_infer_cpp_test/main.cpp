@@ -53,6 +53,7 @@
 #include "RegionMaskSelfTest.h"
 #include "MaskAreaSelfTest.h"
 #include "SlidingMergeSelfTest.h"
+#include "FlowOverheadSelfTest.h"
 #include "FlowIndexSelfTest.h"
 #include "ContourSmoothSelfTest.h"
 #include "AlgorithmModulesSelfTest.h"
@@ -1551,11 +1552,11 @@ int CountBBoxDedupDetections(const json& results) {
     return count;
 }
 
-json BuildBBoxDedupFlow(bool crossModel) {
+json BuildBBoxDedupFlow(bool crossModel, bool separateFrames) {
     json dedupProps = json::object({{"iou_threshold", 0.5}, {"per_category", true}});
     if (!crossModel) dedupProps["cross_model"] = false;
 
-    return json::object({
+    auto flow = json::object({
         {"nodes", json::array({
             json::object({
                 {"id", 1},
@@ -1651,6 +1652,18 @@ json BuildBBoxDedupFlow(bool crossModel) {
             })
         })}
     });
+    if (separateFrames) {
+        // MergeResults 按图像标识合并。同尺寸裁图保留原图指纹，为第二路分配独立标识。
+        auto& nodes = flow["nodes"];
+        nodes.at(2)["inputs"].at(0)["link"] = 103;
+        nodes.push_back({
+            {"id", 7}, {"order", 2}, {"type", "pre_process/coordinate_crop"},
+            {"properties", {{"w", 320}, {"h", 320}}},
+            {"inputs", json::array({{{"type", "image_chan"}, {"link", 101}}})},
+            {"outputs", json::array({{{"type", "image_chan"}, {"links", json::array({103})}}})}
+        });
+    }
+    return flow;
 }
 
 json BuildBBoxDedupNoneVsIdentityFlow() {
@@ -1772,7 +1785,7 @@ json BuildBBoxDedupNoneVsIdentityFlow() {
     });
 }
 
-bool RunBBoxIoUDedupFlowCase(bool crossModel, int expectedCount, std::string& error) {
+bool RunBBoxIoUDedupFlowCase(bool crossModel, int expectedCount, std::string& error, bool separateFrames = true) {
     const std::string tempDir = BuildTempRectCorrectionDir();
     const std::string flowPath = JoinPathA(tempDir, crossModel ? "bbox_dedup_cross.json" : "bbox_dedup_strict.json");
     {
@@ -1781,7 +1794,7 @@ bool RunBBoxIoUDedupFlowCase(bool crossModel, int expectedCount, std::string& er
             error = "cannot write temp flow file";
             return false;
         }
-        ofs << BuildBBoxDedupFlow(crossModel).dump(2);
+        ofs << BuildBBoxDedupFlow(crossModel, separateFrames).dump(2);
     }
 
     try {
@@ -2188,6 +2201,7 @@ int RunBBoxIoUDedupSelfTest() {
     std::string error;
     if (!RunBBoxIoUDedupFlowCase(true, 1, error)) return fail(error);
     if (!RunBBoxIoUDedupFlowCase(false, 2, error)) return fail(error);
+    if (!RunBBoxIoUDedupFlowCase(false, 1, error, false)) return fail(error);
     if (!RunBBoxIoUDedupNoneVsIdentityCase(error)) return fail(error);
     if (!RunBBoxIoUDedupKeepStrategyCases(error)) return fail(error);
     if (!RunBBoxIoUDedupRotatedCases(error)) return fail(error);
@@ -7234,6 +7248,10 @@ int wmain(int argc, wchar_t* argv[]) {
     if (argc == 2 && std::wstring(argv[1]) == L"fixed-stretch-selftest") {
         try { return RunFixedStretchSelfTest(); }
         catch (const std::exception& e) { std::cerr << e.what() << std::endl; return 1; }
+    }
+    if (argc == 2 && std::wstring(argv[1]) == L"flow-overhead-selftest") {
+        try { return RunFlowOverheadSelfTest(); }
+        catch (const std::exception& ex) { std::cerr << ex.what() << std::endl; return 1; }
     }
     if (argc == 2 && std::wstring(argv[1]) == L"lean-flow-selftest") {
         try { return RunLeanFlowSelfTest(); }

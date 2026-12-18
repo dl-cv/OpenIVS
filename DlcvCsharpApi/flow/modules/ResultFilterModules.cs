@@ -551,72 +551,23 @@ namespace DlcvModules
             var mapping = _mapping;
             if (mapping == null || mapping.Count == 0)
             {
-                // 无有效映射，直接透传
-                return new ModuleIO(images, results);
+                return new ModuleIO(images, Context.OwnsResults ? results : (JArray)results.DeepClone());
             }
 
-            var outResults = new JArray();
-
-            foreach (var token in results)
+            var outResults = Context.OwnsResults ? results : (JArray)results.DeepClone();
+            foreach (var token in outResults)
             {
-                var entry = token as JObject;
-                if (entry == null)
+                if (!(token is JObject entry) ||
+                    !string.Equals(entry.Value<string>("type"), "local", StringComparison.OrdinalIgnoreCase) ||
+                    !(entry["sample_results"] is JArray dets)) continue;
+                foreach (var sample in dets)
                 {
-                    outResults.Add(token);
-                    continue;
+                    if (!(sample is JObject det) || det["category_name"]?.Type != JTokenType.String) continue;
+                    string cat = (string)det["category_name"];
+                    string updated = ApplyMapping(cat, mapping);
+                    if (!string.Equals(cat, updated, StringComparison.Ordinal)) det["category_name"] = updated;
                 }
-
-                var typeStr = entry.Value<string>("type") ?? string.Empty;
-                if (!string.Equals(typeStr, "local", StringComparison.OrdinalIgnoreCase))
-                {
-                    outResults.Add(entry);
-                    continue;
-                }
-
-                var dets = entry["sample_results"] as JArray;
-                if (dets == null)
-                {
-                    outResults.Add(entry);
-                    continue;
-                }
-
-                var newDets = new JArray();
-                foreach (var dToken in dets)
-                {
-                    var d = dToken as JObject;
-                    if (d == null)
-                    {
-                        newDets.Add(dToken);
-                        continue;
-                    }
-
-                    var catToken = d["category_name"];
-                    if (catToken != null && catToken.Type == JTokenType.String)
-                    {
-                        string cat = catToken.ToString();
-                        string newCat = ApplyMapping(cat, mapping);
-                        if (!string.Equals(cat, newCat, StringComparison.Ordinal))
-                        {
-                            var d2 = (JObject)d.DeepClone();
-                            d2["category_name"] = newCat;
-                            newDets.Add(d2);
-                        }
-                        else
-                        {
-                            newDets.Add(d);
-                        }
-                    }
-                    else
-                    {
-                        newDets.Add(d);
-                    }
-                }
-
-                var entryNew = (JObject)entry.DeepClone();
-                entryNew["sample_results"] = newDets;
-                outResults.Add(entryNew);
             }
-
             return new ModuleIO(images, outResults);
         }
 

@@ -679,7 +679,7 @@ namespace DlcvModules
 
 					var entry = MakeLocalResult(
 						wrap,
-						ConvertToLocalSamplesInternal(sampleByLocal[localIdx], preserveMask),
+						ConvertToLocalSamplesInternal(sampleByLocal[localIdx], preserveMask, Context?.Masks),
 						index: outIndex,
 						originIndex: wrap != null ? wrap.OriginalIndex : srcIdx);
 					outResults.Add(entry);
@@ -742,7 +742,7 @@ namespace DlcvModules
 			}
 		}
 
-		private static void DisposeSampleMasks(Utils.CSharpSampleResult sr)
+		internal static void DisposeSampleMasks(Utils.CSharpSampleResult sr)
 		{
 			if (sr.Results == null) return;
 			for (int i = 0; i < sr.Results.Count; i++)
@@ -760,12 +760,13 @@ namespace DlcvModules
 			return ConvertToLocalSamplesInternal(sr, preserveMask: true);
 		}
 
-		internal static JArray ConvertToLocalSamplesInternal(Utils.CSharpSampleResult sr, bool preserveMask)
+		internal static JArray ConvertToLocalSamplesInternal(Utils.CSharpSampleResult sr, bool preserveMask, FlowMaskStore store = null)
 		{
 			var list = new JArray();
 			if (sr.Results == null) return list;
-			foreach (var obj in sr.Results)
+			for (int i = 0; i < sr.Results.Count; i++)
 			{
+				var obj = sr.Results[i];
 				JArray bboxJa = null;
 				if (obj.Bbox != null)
 				{
@@ -784,16 +785,19 @@ namespace DlcvModules
 					["with_angle"] = obj.WithAngle,
 					["angle"] = obj.Angle
 				};
-				// 将 mask 以 RLE 的形式存储到 JSON（mask_rle），避免直接写入原始像素或多边形点集
 				if (preserveMask && obj.WithMask && obj.Mask != null && !obj.Mask.Empty())
 				{
-					try
+					if (store != null && obj.Mask.Type() == MatType.CV_8UC1)
 					{
-						var maskInfo = MaskRleUtils.MatToMaskInfo(obj.Mask);
-						o["mask_rle"] = maskInfo;
+						int id = store.Add(obj.Mask);
+						obj.Mask = null;
+						sr.Results[i] = obj;
+						o["_mask_id"] = id;
 					}
-					catch
+					else
 					{
+						try { o["mask_rle"] = MaskRleUtils.MatToMaskInfo(obj.Mask); }
+						catch { }
 					}
 				}
 				var extraInfo = obj.ExtraInfo;
