@@ -7240,6 +7240,17 @@ static int RunFixedStretchSelfTest() {
           fallback(ObjectResult(0, "", 1, 16, {0,0,4,4}, true, cv::Mat(4,4,CV_8U,cv::Scalar(255)), true)) &&
           fallback(badNan) && fallback(badAng) && !spec.TryRestoreSample(sPoly, wide) && !real.TryRestoreSample(rBlk, wide) && !rotSpec.TryRestoreSample(sRot5, wide) && rotSpec.TryRestoreSample(sDeg, wide) && sDeg.results[0].bbox[2] == 0 && sDeg.results[0].bbox[3] == 0, "guards");
     for (cv::Size sz : {wide, cv::Size(8,8)}) for (const auto& obj : {n90, m90}) { SampleResult sr({obj}); check(rotSpec.TryRestoreSample(sr, sz) && sr.results[0].bbox.size() == 4 && sr.results[0].angle >= -CV_PI/2 && sr.results[0].angle < CV_PI/2, "f32 pi/2"); }
+    {
+        struct ParseProbe : dlcv_infer::Model { using dlcv_infer::Model::ParseToStructResult; } probe;
+        const auto parsed = probe.ParseToStructResult(json::parse(
+            R"({"sample_results":[{"results":[
+                {"category_id":0,"category_name":"a","score":0.9,"area":10,"bbox":[1,2,3,4],"with_bbox":true,"with_angle":false,"angle":0.0},
+                {"category_id":0,"category_name":"b","score":0.9,"area":10,"bbox":[1,2,3,4],"with_bbox":true,"angle":0.25}
+            ]}]})"));
+        check(parsed.sampleResults.size() == 1 && parsed.sampleResults[0].results.size() == 2, "with_angle count");
+        check(!parsed.sampleResults[0].results[0].withAngle && parsed.sampleResults[0].results[0].angle == -100.0f, "explicit with_angle=false");
+        check(parsed.sampleResults[0].results[1].withAngle && parsed.sampleResults[0].results[1].angle == 0.25f, "implicit with_angle");
+    }
     std::cout << "fixed-stretch passed" << std::endl;
     return 0;
 }

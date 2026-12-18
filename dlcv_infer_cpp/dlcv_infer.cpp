@@ -19,6 +19,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <limits>
 #include <cerrno>
 #include <cmath>
@@ -3108,17 +3109,20 @@ namespace dlcv_infer {
                     angle = -100.0f;
                 }
 
-                // 兼容某些输出直接将 angle 放入 bbox[4]
-                if (!withAngle && bbox.size() >= 5)
+                // 兼容某些输出直接将 angle 放入 bbox[4]，并与 C# 保持一致：显式 "with_angle": false 时不提升为旋转框。
+                const bool hasExplicitWithAngle = result.contains("with_angle") && result["with_angle"].is_boolean();
+                if (!withAngle && bbox.size() == 5)
                 {
                     withAngle = true;
                     try { angle = static_cast<float>(bbox[4]); } catch (...) { angle = -100.0f; }
                 }
+                if (!withAngle && !hasExplicitWithAngle && angle > -99.0f && std::isfinite(angle))
+                {
+                    withAngle = true;
+                }
                 if (!withAngle)
                 {
-                    // 若 angle 字段存在且有效，也认为有角度信息
-                    if (angle > -99.0f) withAngle = true;
-                    else angle = -100.0f;
+                    angle = -100.0f;
                 }
 
                 cv::Mat mask_img;

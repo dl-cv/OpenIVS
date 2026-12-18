@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cctype>
+#include <climits>
 #include <set>
 
 namespace dlcv_infer { namespace flow { namespace detail {

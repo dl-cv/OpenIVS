@@ -2330,12 +2330,30 @@ namespace dlcv_infer_csharp
 
         internal Utils.CSharpResult ParseToStructResultInternal(JObject resultObject, bool preserveOriginalMask, bool includeJsonText = true)
         {
+            return ParseToStructResultInternal(resultObject, preserveOriginalMask, includeJsonText, null, out _);
+        }
+
+        internal Utils.CSharpResult ParseToStructResultInternal(
+            JObject resultObject,
+            bool preserveOriginalMask,
+            bool includeJsonText,
+            Func<JObject, bool> rawSamplePredicate,
+            out bool[] sampleFlags)
+        {
             // 解析 json 结果
             var sampleResults = new List<Utils.CSharpSampleResult>();
             var sampleResultsArray = resultObject["sample_results"] as JArray;
+            sampleFlags = rawSamplePredicate != null && sampleResultsArray != null
+                ? new bool[sampleResultsArray.Count]
+                : null;
 
-            foreach (var sampleResult in sampleResultsArray)
+            for (int sIdx = 0; sIdx < sampleResultsArray.Count; sIdx++)
             {
+                var sampleResult = sampleResultsArray[sIdx];
+                if (sampleFlags != null)
+                {
+                    sampleFlags[sIdx] = rawSamplePredicate(sampleResult as JObject);
+                }
                 var results = new List<Utils.CSharpObjectResult>();
                 var resultsArray = sampleResult["results"] as JArray;
 
@@ -2631,11 +2649,31 @@ namespace dlcv_infer_csharp
 
         internal Utils.CSharpResult InferBatchPreservingOriginalMask(List<Mat> image_list, JObject params_json)
         {
-            return InferBatchInternal(image_list, params_json, true);
+            return InferBatchInternal(image_list, params_json, true, null, out _);
+        }
+
+        internal Utils.CSharpResult InferBatchPreservingOriginalMask(
+            List<Mat> image_list,
+            JObject params_json,
+            Func<JObject, bool> rawSamplePredicate,
+            out bool[] sampleFlags)
+        {
+            return InferBatchInternal(image_list, params_json, true, rawSamplePredicate, out sampleFlags);
         }
 
         private Utils.CSharpResult InferBatchInternal(List<Mat> image_list, JObject params_json, bool preserveOriginalMask)
         {
+            return InferBatchInternal(image_list, params_json, preserveOriginalMask, null, out _);
+        }
+
+        private Utils.CSharpResult InferBatchInternal(
+            List<Mat> image_list,
+            JObject params_json,
+            bool preserveOriginalMask,
+            Func<JObject, bool> rawSamplePredicate,
+            out bool[] sampleFlags)
+        {
+            sampleFlags = null;
             EnsureExternalIndexReady();
             if (_isDvsMode)
             {
@@ -2655,8 +2693,8 @@ namespace dlcv_infer_csharp
             try
             {
                 if (preserveOriginalMask)
-                    return ParseToStructResultInternal(resultTuple.Item1, true, includeJsonText: false);
-                return ParseToStructResultInternal(resultTuple.Item1, preserveOriginalMask);
+                    return ParseToStructResultInternal(resultTuple.Item1, true, includeJsonText: false, rawSamplePredicate, out sampleFlags);
+                return ParseToStructResultInternal(resultTuple.Item1, preserveOriginalMask, includeJsonText: true, rawSamplePredicate, out sampleFlags);
             }
             finally
             {

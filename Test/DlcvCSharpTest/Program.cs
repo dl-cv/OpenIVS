@@ -199,6 +199,12 @@ namespace DlcvCSharpTest
             foreach (string raw in new[] { "{'results':[{'bbox':[1,1,2,1],'with_angle':false,'angle':0.5}]}", "{'results':[{'bbox':[1,1,2,1],'with_bbox':false}]}", "{'polygon':[[0,0]],'results':[{'bbox':[1,1,2,1]}]}", "{'results':[{'bbox':[],'with_mask':true}]}", "{'extra_info':{'poly':[]},'results':[]}" })
                 Check(FixedStretchResizeSpec.IsUnsafeRawSample(JObject.Parse(raw)), raw);
             Check(!FixedStretchResizeSpec.IsUnsafeRawSample(JObject.Parse("{'results':[{'bbox':[1,1,2,1],'with_angle':false,'angle':-100}]}")), "raw ok");
+            using (var parser = new Model())
+            {
+                var rawBatch = JObject.Parse("{'sample_results':[{'results':[{'bbox':[1,1,2,1],'with_angle':false,'angle':0.5}]},{'results':[{'bbox':[1,1,2,1],'with_angle':false,'angle':-100}]}]}");
+                var parsed = parser.ParseToStructResultInternal(rawBatch, true, false, FixedStretchResizeSpec.IsUnsafeRawSample, out bool[] rawFlags);
+                Check(parsed.JsonText == null && rawFlags != null && rawFlags.Length == 2 && rawFlags[0] && !rawFlags[1], "raw predicate without json");
+            }
             Console.WriteLine("fixed-stretch passed");
             return 0;
         }

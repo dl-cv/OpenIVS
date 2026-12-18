@@ -779,14 +779,17 @@ namespace DlcvModules
 				{
 					if (activeStretch.IsValid)
 					{
-						Utils.CSharpResult lastRes = default; bool hasLastRes = false; JArray rawSamples = null;
+						bool[] lastRawFlags = null;
 						RunBucket(activeStretch, rgbInputs, buckets[key], effectiveBatch, preserveMask, (chunkMats, retry) =>
 						{
 							inferCallCount++; maxActualBatch = Math.Max(maxActualBatch, chunkMats.Count);
 							var args = retry ? (JObject)p.DeepClone() : p;
 							if (retry) args["batch_size"] = 1;
 							var inferSw = Stopwatch.StartNew();
-							var res = _model.InferBatchPreservingOriginalMask(chunkMats, args.Count > 0 ? args : null);
+							bool[] callFlags = null;
+							var res = retry
+								? _model.InferBatchPreservingOriginalMask(chunkMats, args.Count > 0 ? args : null)
+								: _model.InferBatchPreservingOriginalMask(chunkMats, args.Count > 0 ? args : null, FixedStretchResizeSpec.IsUnsafeRawSample, out callFlags);
 							if (!inferWithMask && NeedsMaskFallback(res.SampleResults))
 							{
 								if (res.SampleResults != null) foreach (var sr in res.SampleResults) DisposeSampleMasks(sr);
@@ -794,21 +797,15 @@ namespace DlcvModules
 								args = retry ? (JObject)p.DeepClone() : p;
 								if (retry) args["batch_size"] = 1;
 								inferCallCount++;
-								res = _model.InferBatchPreservingOriginalMask(chunkMats, args.Count > 0 ? args : null);
+								res = retry
+									? _model.InferBatchPreservingOriginalMask(chunkMats, args.Count > 0 ? args : null)
+									: _model.InferBatchPreservingOriginalMask(chunkMats, args.Count > 0 ? args : null, FixedStretchResizeSpec.IsUnsafeRawSample, out callFlags);
 							}
 							inferSw.Stop();
 							InferTiming.AddDlcvInferMs(inferSw.Elapsed.TotalMilliseconds);
-							if (!retry) { lastRes = res; hasLastRes = true; rawSamples = null; }
+							if (!retry) lastRawFlags = callFlags;
 							return res.SampleResults;
-						}, sampleByLocal, k =>
-						{
-							if (rawSamples == null && hasLastRes)
-							{
-								string rawJson = lastRes.JsonText;
-								if (!string.IsNullOrEmpty(rawJson)) try { rawSamples = JObject.Parse(rawJson)["sample_results"] as JArray; } catch { rawSamples = new JArray(); }
-							}
-							return rawSamples != null && k < rawSamples.Count && FixedStretchResizeSpec.IsUnsafeRawSample(rawSamples[k] as JObject);
-						});
+						}, sampleByLocal, k => lastRawFlags != null && k < lastRawFlags.Length && lastRawFlags[k]);
 						continue;
 					}
 					var localIndices = buckets[key];
