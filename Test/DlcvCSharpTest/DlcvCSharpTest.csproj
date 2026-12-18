@@ -125,6 +125,7 @@
     <Compile Include="BlobAnalysisSelfTest.cs" />
     <Compile Include="DefectCheckSelfTest.cs" />
     <Compile Include="FlowIndexSelfTest.cs" />
+    <Compile Include="FlowOverheadSelfTest.cs" />
     <Compile Include="PadPostProcessSelfTest.cs" />
     <Compile Include="ContourSmoothSelfTest.cs" />
     <Compile Include="BarcodeReaderSelfTest.cs" />

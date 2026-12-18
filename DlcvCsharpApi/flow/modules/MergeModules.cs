@@ -106,13 +106,14 @@ namespace DlcvModules
                 var token = resultList[i];
                 if (!(token is JObject r)) continue;
 
+                if (Context.OwnsResults) resultList[i] = null;
                 if (!FlowIndex.IsLocalEntry(r))
                 {
                     mergedResults.Add(r.Parent != null ? r.DeepClone() : r);
                     continue;
                 }
 
-                var outEntry = (JObject)r.DeepClone();
+                var outEntry = Context.OwnsResults ? r : (JObject)r.DeepClone();
                 long eid = FlowIndex.ParsePositiveImageId(outEntry["image_id"]);
                 int globalIdx = -1;
                 long matchedImageId = eid;

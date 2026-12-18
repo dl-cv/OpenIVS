@@ -645,38 +645,26 @@ public:
     }
 
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
-        const std::vector<ModuleImage>& images = imageList;
-        const Json emptyResults = Json::array();
-        const Json& results = resultList.is_array() ? resultList : emptyResults;
+        return ProcessOwned(imageList, Json(resultList));
+    }
 
-        if (_mapping.empty()) {
-            return ModuleIO(images, results, Json::array());
-        }
-
-        Json outResults = Json::array();
-        for (const auto& token : results) {
-            if (!token.is_object()) { outResults.push_back(token); continue; }
-            Json entry = token;
-            if (entry.value("type", "") != "local") { outResults.push_back(entry); continue; }
-            if (!entry.contains("sample_results") || !entry.at("sample_results").is_array()) { outResults.push_back(entry); continue; }
-            Json newDets = Json::array();
-            for (const auto& dToken : entry.at("sample_results")) {
-                if (!dToken.is_object()) { newDets.push_back(dToken); continue; }
-                Json d = dToken;
+    ModuleIO ProcessOwned(const std::vector<ModuleImage>& imageList, Json&& results) override {
+        if (!results.is_array()) results = Json::array();
+        if (!_mapping.empty()) for (auto& entry : results) {
+            if (!entry.is_object() || entry.value("type", "") != "local" ||
+                !entry.contains("sample_results") || !entry.at("sample_results").is_array()) continue;
+            for (auto& d : entry.at("sample_results")) {
                 if (d.contains("category_name") && d.at("category_name").is_string()) {
                     std::string cat = d.at("category_name").get<std::string>();
                     std::string newCat = cat;
                     for (const auto& kv : _mapping) {
                         newCat = ReplaceAll(newCat, kv.first, kv.second);
                     }
-                    d["category_name"] = newCat;
+                    if (cat != newCat) d["category_name"] = std::move(newCat);
                 }
-                newDets.push_back(d);
             }
-            entry["sample_results"] = newDets;
-            outResults.push_back(entry);
         }
-        return ModuleIO(images, outResults, Json::array());
+        return ModuleIO(imageList, std::move(results), Json::array());
     }
 
 private:

@@ -310,7 +310,7 @@ namespace DlcvModules
             return true;
         }
 
-        private static List<Dictionary<string, object>> BuildByImageAligned(List<ModuleImage> images, JArray results, bool emitPoly, bool includeMask)
+        private List<Dictionary<string, object>> BuildByImageAligned(List<ModuleImage> images, JArray results, bool emitPoly, bool includeMask)
         {
             var byImage = new List<Dictionary<string, object>>(images != null ? images.Count : 0);
             if (images == null || results == null) return byImage;
@@ -470,7 +470,7 @@ namespace DlcvModules
             return item;
         }
 
-        private static List<Dictionary<string, object>> BuildOutResults(ModuleImage wrap, JArray dets, bool emitPoly, bool includeMask)
+        private List<Dictionary<string, object>> BuildOutResults(ModuleImage wrap, JArray dets, bool emitPoly, bool includeMask)
         {
             var outResults = new List<Dictionary<string, object>>(dets != null ? dets.Count : 0);
             if (wrap == null || dets == null || dets.Count == 0) return outResults;
@@ -487,7 +487,7 @@ namespace DlcvModules
             return outResults;
         }
 
-        private static List<Dictionary<string, object>> BuildOutResults(ModuleImage wrap, List<JObject> dets, bool emitPoly, bool includeMask)
+        private List<Dictionary<string, object>> BuildOutResults(ModuleImage wrap, List<JObject> dets, bool emitPoly, bool includeMask)
         {
             var outResults = new List<Dictionary<string, object>>(dets != null ? dets.Count : 0);
             if (wrap == null || dets == null || dets.Count == 0) return outResults;
@@ -503,7 +503,7 @@ namespace DlcvModules
             return outResults;
         }
 
-        private static void AppendOutResult(
+        private void AppendOutResult(
             JObject detObj,
             double[] tC2O,
             bool isAxisAlignedTransform,
@@ -511,6 +511,8 @@ namespace DlcvModules
             bool includeMask,
             List<Dictionary<string, object>> outResults)
         {
+            // 输出节点仍会透传原始检测，隐藏掩膜不能影响后续节点。
+            var nativeMask = Context?.Masks?.Read(detObj);
             var item = new Dictionary<string, object>(9)
             {
                 ["category_id"] = detObj["category_id"]?.Value<int>() ?? 0,
@@ -518,12 +520,9 @@ namespace DlcvModules
                 ["score"] = detObj["score"]?.Value<double>() ?? 0.0
             };
 
-            if (detObj["area"] != null)
-            {
-                item["area"] = detObj["area"];
-            }
+            if (detObj["area"] is JValue area) item["area"] = area.Value;
 
-            var polygon = ResultFilterRegion.HasPolygon(detObj) && !ResultFilterRegion.HasMask(detObj)
+            var polygon = nativeMask == null && ResultFilterRegion.HasPolygon(detObj) && !ResultFilterRegion.HasMask(detObj)
                 ? ResultFilterRegion.ReadPolygon(detObj["polygon"]) : null;
             var geometryTransform = tC2O;
             if (polygon != null && detObj.Parent?.Parent?.Parent is JObject entry && entry.Property("transform") != null)
@@ -563,16 +562,19 @@ namespace DlcvModules
                 }
             }
 
-            var maskInfo = detObj["mask_rle"];
+            var maskInfo = includeMask && nativeMask != null ? MaskRleUtils.MatToMaskInfo(nativeMask) : detObj["mask_rle"];
             if (includeMask && (maskInfo == null || maskInfo.Type == JTokenType.Null))
             {
                 maskInfo = MaskArrayToMaskInfo(detObj["mask_array"]);
             }
             if (includeMask && maskInfo != null && maskInfo.Type != JTokenType.Null)
             {
-                item["mask_rle"] = !isRot && item.TryGetValue("bbox", out object globalBox)
+                var mappedMask = !isRot && item.TryGetValue("bbox", out object globalBox)
                     ? MapMaskToOriginal(maskInfo, bboxLocal, tC2O, (List<int>)globalBox)
                     : maskInfo;
+                // 混合通道中，已有的标准掩膜也可能通过父节点关联到同组的内部编号。
+                item["mask_rle"] = (Context?.DetachPublishedMasks == true || Context?.Masks != null) && mappedMask.Parent != null
+                    ? mappedMask.DeepClone() : mappedMask;
                 if (emitPoly && TryBuildMaskPoly(maskInfo, bboxLocal, tC2O, out List<object> poly))
                 {
                     item["poly"] = poly;
@@ -587,20 +589,11 @@ namespace DlcvModules
             var extraInfoSource = detObj["extra_info"] as JObject;
             if (extraInfoSource != null && extraInfoSource.HasValues)
             {
-                var localPolyline = Utils.GetExtraInfoPolyline(extraInfoSource);
+                var extraInfoOut = (JObject)extraInfoSource.DeepClone();
+                var localPolyline = Utils.GetExtraInfoPolyline(extraInfoOut);
                 if (TryMapLocalPolyline(localPolyline, tC2O, out List<Point2d> polylineOut))
-                {
-                    var extraInfoOut = (JObject)extraInfoSource.DeepClone();
                     Utils.SetExtraInfoPolyline(extraInfoOut, polylineOut);
-                    if (extraInfoOut.HasValues)
-                    {
-                        item["extra_info"] = extraInfoOut;
-                    }
-                }
-                else
-                {
-                    item["extra_info"] = extraInfoSource;
-                }
+                if (extraInfoOut.HasValues) item["extra_info"] = extraInfoOut;
             }
 
             outResults.Add(item);

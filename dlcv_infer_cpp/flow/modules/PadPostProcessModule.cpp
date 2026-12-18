@@ -38,6 +38,27 @@ public:
     bool PreserveInputImages() const override { return true; }
 
     std::vector<FlowItem> ProcessItems(const std::vector<FlowItem>& items) override {
+        auto output = items;
+        ProcessInPlace(output);
+        return output;
+    }
+
+    ModuleIO ProcessOwned(const std::vector<ModuleImage>& images, Json&& results) override {
+        // 仅让索引匹配器处理元数据，检测数组按本地条目的原顺序转移。
+        std::vector<Json> samples;
+        if (results.is_array()) for (auto& entry : results) {
+            if (!entry.is_object() || entry.value("type", "") != "local") continue;
+            auto it = entry.find("sample_results");
+            samples.emplace_back(it != entry.end() && it->is_array() ? std::move(*it) : Json::array());
+        }
+        auto packed = PackItems(images, results, IncludeUnmatchedImages());
+        for (size_t i = 0; i < samples.size(); ++i) packed.Items.at(i).Results = std::move(samples[i]);
+        ProcessInPlace(packed.Items);
+        return UnpackItems(packed.Items, &packed, PreserveInputImages());
+    }
+
+private:
+    void ProcessInPlace(std::vector<FlowItem>& items) {
         const auto targetSet = ParseTargetCategories();
         const std::string bodyCat = ReadNonEmptyString("body_category", "noumenon");
         const std::string padCat = ReadNonEmptyString("pad_category", "pad");
@@ -46,26 +67,23 @@ public:
 
         const std::vector<ModuleImage> emptyClsImages;
         const std::vector<ModuleImage>& clsImages = ExtraInputsIn.empty() ? emptyClsImages : ExtraInputsIn[0].ImageList;
-        const Json clsResults = (!ExtraInputsIn.empty() && ExtraInputsIn[0].ResultList.is_array())
-            ? ExtraInputsIn[0].ResultList : Json::array();
+        const Json emptyResults = Json::array();
+        const Json& clsResults = (!ExtraInputsIn.empty() && ExtraInputsIn[0].ResultList.is_array())
+            ? ExtraInputsIn[0].ResultList : emptyResults;
         const bool hasCls = !clsResults.empty();
         std::unique_ptr<FlowResultLookup> clsLookup;
         if (hasCls) {
             clsLookup.reset(new FlowResultLookup(LookupResults(clsResults, clsImages, true, true)));
         }
 
-        std::vector<FlowItem> outItems;
-        outItems.reserve(items.size());
         for (size_t i = 0; i < items.size(); ++i) {
-            const FlowItem& item = items[i];
+            FlowItem& item = items[i];
             if (!item.HasLocalEntry || !item.Results.is_array() || item.Results.empty()) {
-                outItems.push_back(item);
                 continue;
             }
             if (!targetSet.empty() && clsLookup) {
                 const std::string labelKey = SafeNormalize(clsLookup->Top1Label(item, static_cast<int>(i)));
                 if (labelKey.empty() || targetSet.count(labelKey) == 0) {
-                    outItems.push_back(item);
                     continue;
                 }
             }
@@ -76,20 +94,16 @@ public:
                 imgW = item.Image.ImageObject.cols;
                 imgH = item.Image.ImageObject.rows;
             }
-            bool changed = false;
-            Json newDets = ProcessSampleResults(
+            ProcessSampleResults(
                 item.Results, SafeNormalize(bodyCat), SafeNormalize(padCat),
-                padCat, heightRatio, widthRatio, hasSize, imgW, imgH, changed);
-            outItems.push_back(changed ? item.WithResults(std::move(newDets)) : item);
+                padCat, heightRatio, widthRatio, hasSize, imgW, imgH);
         }
-        return outItems;
     }
 
-private:
     static constexpr double kPadPi = 3.14159265358979323846;
 
     struct PadItem {
-        Json det;
+        const Json* det;
         double cx = 0.0, cy = 0.0, w = 0.0, h = 0.0, ang = 0.0, area = 0.0, score = 0.0;
         bool isRbox = false;
     };
@@ -100,7 +114,7 @@ private:
     };
 
     struct BodyInfo {
-        Json det;
+        const Json* det;
         double cx = 0.0, cy = 0.0, len = 0.0, height = 0.0, ux = 1.0, uy = 0.0, vx = 0.0, vy = 1.0;
         bool isRbox = false;
         std::vector<PadProj> posPads, negPads;
@@ -262,11 +276,10 @@ private:
         return true;
     }
 
-    static Json ProcessSampleResults(
-        const Json& dets, const std::string& bodyKey, const std::string& padKey, const std::string& padCat,
-        double heightRatio, double widthRatio, bool hasSize, int imgW, int imgH, bool& changed
+    static void ProcessSampleResults(
+        Json& dets, const std::string& bodyKey, const std::string& padKey, const std::string& padCat,
+        double heightRatio, double widthRatio, bool hasSize, int imgW, int imgH
     ) {
-        changed = false;
         std::vector<BodyInfo> bodies;
         std::vector<PadItem> pads;
         int fallbackCid = -1;
@@ -281,14 +294,14 @@ private:
                 const double c = std::cos(ang), s = std::sin(ang);
                 double ux = (w >= h) ? c : -s, uy = (w >= h) ? s : c;
                 if (ux < -1e-6 || (std::abs(ux) <= 1e-6 && uy < 0.0)) { ux = -ux; uy = -uy; }
-                bodies.push_back(BodyInfo{det, cx, cy, std::max(w, h), std::min(w, h), ux, uy, -uy, ux, isRbox, {}, {}});
+                bodies.push_back(BodyInfo{&det, cx, cy, std::max(w, h), std::min(w, h), ux, uy, -uy, ux, isRbox, {}, {}});
             } else if (key == padKey) {
                 const int cid = det.contains("category_id") ? SafeInt(det.at("category_id"), -1) : -1;
                 if (fallbackCid < 0 && cid >= 0) fallbackCid = cid;
-                pads.push_back(PadItem{det, cx, cy, w, h, ang, w * h, SafeScore(det, 0.0), isRbox});
+                pads.push_back(PadItem{&det, cx, cy, w, h, ang, w * h, SafeScore(det, 0.0), isRbox});
             }
         }
-        if (bodies.empty()) return dets;
+        if (bodies.empty()) return;
 
         if (!pads.empty()) {
             for (auto& b : bodies) {
@@ -349,9 +362,9 @@ private:
                         ref = &refs[ri];
                 }
                 const PadItem* rp = ref->pad;
-                int cid = rp->det.contains("category_id") ? SafeInt(rp->det.at("category_id"), padCid) : padCid;
+                int cid = rp->det->contains("category_id") ? SafeInt(rp->det->at("category_id"), padCid) : padCid;
                 if (cid < 0) cid = padCid;
-                double score = SafeScore(rp->det, 1.0);
+                double score = SafeScore(*rp->det, 1.0);
                 if (score <= 0.0) score = 1.0;
                 if (b.isRbox || rp->isRbox) {
                     const double overlap = hasPos ? std::max(0.0, b.len * 0.5 - ref->uMin) : std::max(0.0, b.len * 0.5 + ref->uMax);
@@ -374,9 +387,9 @@ private:
                 }
             } else {
                 const double pw = std::max(1.0, b.len * widthRatio), ph = std::max(1.0, b.height * heightRatio);
-                int cid = (padCid == 0 && pads.empty() && b.det.contains("category_id"))
-                    ? std::max(0, SafeInt(b.det.at("category_id"), padCid)) : padCid;
-                double score = SafeScore(b.det, 1.0);
+                int cid = (padCid == 0 && pads.empty() && b.det->contains("category_id"))
+                    ? std::max(0, SafeInt(b.det->at("category_id"), padCid)) : padCid;
+                double score = SafeScore(*b.det, 1.0);
                 if (score <= 0.0) score = 1.0;
                 double baseAng = std::atan2(b.uy, b.ux);
                 for (int side = 0; side < 2; side++) {
@@ -398,11 +411,7 @@ private:
                 }
             }
         }
-        if (generated.empty()) return dets;
-        changed = true;
-        Json outDets = dets;
-        for (auto& g : generated) outDets.push_back(std::move(g));
-        return outDets;
+        for (auto& g : generated) dets.push_back(std::move(g));
     }
 };
 DLCV_FLOW_REGISTER_MODULE("post_process/pad_post_process", PadPostProcessModule);

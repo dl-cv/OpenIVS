@@ -1060,7 +1060,7 @@ namespace DlcvModules
             public Dictionary<string, object> Payload { get; set; }
         }
 
-        private static void AggregateFrontendResults(
+        internal static void AggregateFrontendResults(
             ExecutionContext ctx,
             List<JArray> perImageResults,
             List<JObject> perImageStatus)
@@ -1072,7 +1072,6 @@ namespace DlcvModules
 
             var payloads = CollectFrontendPayloads(ctx);
             var perImageSeen = new HashSet<string>[perImageResults.Count];
-            var sigBuffer = new System.Text.StringBuilder(256);
             foreach (var payload in payloads)
             {
                 if (payload == null || !payload.ContainsKey("by_image"))
@@ -1084,6 +1083,19 @@ namespace DlcvModules
                 if (byImg == null || byImg.Count == 0)
                 {
                     continue;
+                }
+
+                var direct = payloads.Count == 1;
+                if (direct)
+                {
+                    var used = new bool[perImageResults.Count];
+                    for (int i = 0; i < byImg.Count; i++)
+                    {
+                        if (byImg[i] == null) continue;
+                        int slot = ResolvePerImageTargetIndex(byImg[i], i, used.Length);
+                        if (used[slot] || perImageResults[slot].Count != 0) { direct = false; break; }
+                        used[slot] = true;
+                    }
                 }
 
                 for (int i = 0; i < byImg.Count; i++)
@@ -1100,15 +1112,28 @@ namespace DlcvModules
                         continue;
                     }
 
-                    var target = perImageResults[targetIndex];
-                    var seen = perImageSeen[targetIndex];
-                    if (seen == null)
+                    var source = ExtractResultsArray(item, out bool isOwned);
+                    // 扩展模块可能保留原数组。清理内部字段和最终阈值过滤只修改本次聚合的副本。
+                    if (!isOwned) source = (JArray)source.DeepClone();
+                    FlowMaskStore.Normalize(source);
+                    if (direct && HasDistinctScores(source))
                     {
-                        seen = BuildInitialSeenSet(target, sigBuffer);
-                        perImageSeen[targetIndex] = seen;
+                        perImageResults[targetIndex] = source;
                     }
-
-                    AppendResultsArray(target, ExtractResultsArray(item), seen, sigBuffer);
+                    else
+                    {
+                        var target = perImageResults[targetIndex];
+                        var seen = perImageSeen[targetIndex];
+                        if (seen == null)
+                        {
+                            seen = new HashSet<string>(StringComparer.Ordinal);
+                            for (int k = 0; k < target.Count; k++)
+                                seen.Add(target[k].ToString(Formatting.None));
+                            perImageSeen[targetIndex] = seen;
+                        }
+                        foreach (var token in source)
+                            if (seen.Add(token.ToString(Formatting.None))) target.Add(token);
+                    }
                     if (perImageStatus != null && targetIndex < perImageStatus.Count)
                     {
                         MergeStatusFields(perImageStatus[targetIndex], item);
@@ -1324,7 +1349,7 @@ namespace DlcvModules
         private static JToken ConvertObjectToJTokenFast(object value)
         {
             if (value == null) return JValue.CreateNull();
-            if (value is JToken token) return token;
+            if (value is JToken token) return token.DeepClone();
             if (value is string s) return new JValue(s);
             if (value is int iv) return new JValue(iv);
             if (value is double dv) return new JValue(dv);
@@ -1367,11 +1392,17 @@ namespace DlcvModules
             return JToken.FromObject(value);
         }
 
-        private static JArray ExtractResultsArray(Dictionary<string, object> item)
+        private static JArray ExtractResultsArray(Dictionary<string, object> item, out bool isOwned)
         {
+            isOwned = true;
             if (item == null || !item.ContainsKey("results")) return new JArray();
             var resultsObj = item["results"];
-            if (resultsObj is JArray ja) return ja;
+            var external = resultsObj as JArray ?? (resultsObj as JObject)?["result_list"] as JArray;
+            if (external != null)
+            {
+                isOwned = false;
+                return external;
+            }
             if (resultsObj is List<Dictionary<string, object>> ldo)
             {
                 var arr = new JArray();
@@ -1390,80 +1421,21 @@ namespace DlcvModules
                 }
                 return arr;
             }
-            if (resultsObj is JObject jo && jo["result_list"] is JArray jarr) return jarr;
             return new JArray();
         }
 
-        private static string SerializeCompactToken(JToken token, System.Text.StringBuilder buffer)
+        // 内置输出的分数为 double。分数各异时完整文本必定不同，否则仍按原有文本规则去重。
+        private static bool HasDistinctScores(JArray source)
         {
-            if (token == null) return null;
-            buffer.Clear();
-            using (var sw = new StringWriter(buffer, System.Globalization.CultureInfo.InvariantCulture))
-            using (var jw = new JsonTextWriter(sw) { Formatting = Formatting.None })
-            {
-                token.WriteTo(jw);
-            }
-            return buffer.ToString();
+            if (source.Count < 2) return true;
+            var scores = new HashSet<double>();
+            foreach (var token in source)
+                if (!(((token as JObject)?["score"] as JValue)?.Value is double score) || !scores.Add(score))
+                    return false;
+            return true;
         }
 
-        private static HashSet<string> BuildInitialSeenSet(JArray target, System.Text.StringBuilder sigBuffer)
-        {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            if (target == null || target.Count == 0) return seen;
-            for (int i = 0; i < target.Count; i++)
-            {
-                var existing = target[i];
-                if (existing == null) continue;
-                try
-                {
-                    string sig = SerializeCompactToken(existing, sigBuffer);
-                    if (sig != null) seen.Add(sig);
-                }
-                catch
-                {
-                }
-            }
-            return seen;
-        }
-
-        private static void AppendResultsArray(
-            JArray target,
-            JArray source,
-            HashSet<string> seen,
-            System.Text.StringBuilder sigBuffer)
-        {
-            if (target == null || source == null || source.Count == 0) return;
-
-            for (int i = 0; i < source.Count; i++)
-            {
-                var token = source[i];
-                if (token == null)
-                {
-                    target.Add(JValue.CreateNull());
-                    continue;
-                }
-
-                string sig = null;
-                try
-                {
-                    sig = SerializeCompactToken(token, sigBuffer);
-                }
-                catch
-                {
-                    sig = null;
-                }
-
-                // 同一张图同一次请求内，跳过重复结果，避免 batch>1 时可视化和文本翻倍
-                if (sig != null && seen != null && !seen.Add(sig))
-                {
-                    continue;
-                }
-
-                target.Add(token.Parent == null ? token : token.DeepClone());
-            }
-        }
-
-        private static void ApplyFinalThresholdFilter(List<JArray> perImageResults, JObject paramsJson)
+        internal static void ApplyFinalThresholdFilter(List<JArray> perImageResults, JObject paramsJson)
         {
             if (perImageResults == null || !TryReadFinalThreshold(paramsJson, out double threshold))
             {
@@ -1543,7 +1515,7 @@ namespace DlcvModules
             return !double.IsNaN(score) && !double.IsInfinity(score);
         }
 
-        private Utils.CSharpResult ConvertFlowResultsToCSharp(
+        internal Utils.CSharpResult ConvertFlowResultsToCSharp(
             JArray resultList,
             bool includeMask = true,
             JObject rootStatus = null)
@@ -1556,7 +1528,7 @@ namespace DlcvModules
                     ReadStatusOk(rootStatus != null ? rootStatus["ok"] : null),
                     ReadStatusReason(rootStatus != null ? rootStatus["reason"] : null),
                     rootStatus?["extra_info"] is JObject extraInfo ? (JObject)extraInfo.DeepClone() : null));
-                return new Utils.CSharpResult(samples, JsonTextFromToken(rootStatus));
+                return new Utils.CSharpResult(samples, rootStatus?.ToString(Formatting.None));
             }
 
             // 判断是否是 Batch 容器格式
@@ -1582,12 +1554,7 @@ namespace DlcvModules
                 samples.Add(ParseSingleImageResults(resultList, includeMask, rootStatus));
             }
 
-            return new Utils.CSharpResult(samples, JsonTextFromToken(rootStatus) ?? JsonTextFromToken(resultList));
-        }
-
-        private static string JsonTextFromToken(JToken token)
-        {
-            return token == null ? null : token.ToString(Formatting.None);
+            return new Utils.CSharpResult(samples, ((JToken)rootStatus ?? resultList).ToString(Formatting.None));
         }
 
         private Utils.CSharpSampleResult ParseSingleImageResults(
@@ -1595,6 +1562,7 @@ namespace DlcvModules
             bool includeMask = true,
             JObject status = null)
         {
+            FlowMaskStore.Normalize(list);
             var objects = new List<Utils.CSharpObjectResult>(list != null ? list.Count : 0);
             if (list == null)
             {
@@ -1686,7 +1654,7 @@ namespace DlcvModules
 
             bool withBbox = (bbox.Count >= 4);
 
-            Mat mask = new Mat();
+            Mat mask = null;
             bool withMask = false;
 
             if (includeMask)
@@ -1699,7 +1667,7 @@ namespace DlcvModules
                         mask = MaskRleUtils.MaskInfoToMat(maskInfo);
                         if (mask != null && !mask.Empty()) withMask = true;
                     }
-                    catch { mask = new Mat(); withMask = false; }
+                    catch { withMask = false; }
                 }
             }
 
@@ -1742,6 +1710,8 @@ namespace DlcvModules
 
                 try
                 {
+                    mask?.Dispose();
+                    mask = null;
                     mask = Mat.Zeros(h, w, MatType.CV_8UC1);
                     bool anyPolyDrawn = false;
 
@@ -1777,11 +1747,11 @@ namespace DlcvModules
                 catch { }
             }
 
-            var extraInfo = entry["extra_info"] as JObject;
+            var extraInfo = entry["extra_info"]?.DeepClone() as JObject;
 
             var obj = new Utils.CSharpObjectResult(
                 categoryId, categoryName, score, area, bbox,
-                withMask, mask, withBbox, withAngle, angle, extraInfo);
+                withMask, mask ?? new Mat(), withBbox, withAngle, angle, extraInfo);
             objects.Add(obj);
         }
 
@@ -1867,16 +1837,16 @@ namespace DlcvModules
                 }
 
                 var extraInfoSource = so["extra_info"] as JObject;
-                var extraInfo = extraInfoSource;
+                var extraInfo = extraInfoSource?.DeepClone() as JObject;
                 var polyline = Utils.GetExtraInfoPolyline(extraInfoSource);
                 if (invA23 != null && polyline.Count > 0)
                 {
                     polyline = TransformPolyline(polyline, invA23);
-                    extraInfo = extraInfoSource != null ? (JObject)extraInfoSource.DeepClone() : new JObject();
+                    if (extraInfo == null) extraInfo = new JObject();
                     Utils.SetExtraInfoPolyline(extraInfo, polyline);
                 }
 
-                Mat mask = new Mat();
+                Mat mask = null;
                 if (withMask)
                 {
                     if (maskInfo != null)
@@ -1933,7 +1903,7 @@ namespace DlcvModules
 
                 var obj = new Utils.CSharpObjectResult(
                     categoryId, categoryName, score, area, bbox,
-                    withMask, mask, withBbox, withAngle, angle, extraInfo);
+                    withMask, mask ?? new Mat(), withBbox, withAngle, angle, extraInfo);
                 objects.Add(obj);
             }
         }

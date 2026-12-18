@@ -906,7 +906,10 @@ namespace DlcvModules
 
         public JObject ToLocalEntry(int index)
         {
-            var entry = RawEntry != null ? (JObject)RawEntry.DeepClone() : new JObject();
+            var entry = new JObject();
+            if (RawEntry != null)
+                foreach (var prop in RawEntry.Properties())
+                    entry[prop.Name] = prop.Name == "sample_results" ? JValue.CreateNull() : prop.Value;
             if (Meta != null)
                 foreach (var prop in Meta.Properties()) entry[prop.Name] = prop.Value.DeepClone();
             entry["type"] = "local";
@@ -914,7 +917,7 @@ namespace DlcvModules
             {
                 var arr = new JArray();
                 for (int i = 0; i < Results.Count; i++)
-                    if (Results[i] != null) arr.Add(Results[i].Parent != null ? Results[i].DeepClone() : Results[i]);
+                    if (Results[i] != null) arr.Add(Results[i]);
                 entry["sample_results"] = arr;
             }
             entry["index"] = index;
