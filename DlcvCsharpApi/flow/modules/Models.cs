@@ -9,6 +9,239 @@ using dlcv_infer_csharp;
 
 namespace DlcvModules
 {
+	internal sealed class FixedStretchResizeSpec
+	{
+		internal static readonly FixedStretchResizeSpec Disabled = new FixedStretchResizeSpec();
+		internal Size Target;
+		internal int Channels, MaxN = int.MaxValue;
+		internal bool AllowRotated;
+		internal bool IsValid => Channels != 0;
+
+		internal int ResolveBatch(int fallback, int configured = 0) =>
+			configured > 0 ? Math.Max(1, Math.Min(Math.Min(fallback, MaxN), configured)) : Math.Max(1, Math.Min(fallback, MaxN));
+
+		internal static bool IsUnsafeRawSample(JObject sample)
+		{
+			if (sample == null) return false;
+			bool Poly(JObject e) => e != null && (e["polygon"] != null || e["poly"] != null || e["polyline"] != null);
+			if (Poly(sample) || Poly(sample["extra_info"] as JObject)) return true;
+			if (!(sample["results"] is JArray arr)) return false;
+			foreach (var tok in arr)
+			{
+				if (!(tok is JObject o) || Poly(o) || Poly(o["extra_info"] as JObject) || !(o["bbox"] is JArray b) || b.Count < 4) return true;
+				if (o["with_bbox"] != null && (o["with_bbox"].Type != JTokenType.Boolean || !o["with_bbox"].Value<bool>())) return true;
+				var ang = o["angle"];
+				if (!(o["with_angle"]?.Type == JTokenType.Boolean && o["with_angle"].Value<bool>()) && ang != null && ang.Type != JTokenType.Null &&
+					((ang.Type == JTokenType.Float || ang.Type == JTokenType.Integer) ? ang.Value<double>() > -99 :
+					 double.TryParse(ang.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double a) && a > -99)) return true;
+			}
+			return false;
+		}
+
+		internal static FixedStretchResizeSpec Parse(JObject root)
+		{
+			var spec = new FixedStretchResizeSpec();
+			if (root == null) return spec;
+			int Num(JToken t) => t?.Type == JTokenType.Integer && int.TryParse(t.ToString(), out int n) ? n : 0;
+			var layers = new List<JObject>(); var tensors = new List<JObject>();
+			JObject firstTensor = null; JToken pipeline = null, firstOpt = null;
+			bool bad = false; int tensorMaxN = int.MaxValue;
+			void RecordShape(JToken s)
+			{
+				if (!(s is JArray a) || a.Count != 4) { bad = true; spec.MaxN = 1; return; }
+				int n = Num(a[0]);
+				if (n < 1) { bad = true; spec.MaxN = 1; return; }
+				spec.MaxN = Math.Min(spec.MaxN, n); tensorMaxN = Math.Min(tensorMaxN, n);
+			}
+			for (var node = root; node != null;)
+			{
+				if (layers.Count == 64) { bad = true; break; }
+				layers.Add(node);
+				if (node["max_shape"] != null && node["max_shape"].Type != JTokenType.Null) RecordShape(node["max_shape"]);
+				if (node["pipeline"] != null && node["pipeline"].Type != JTokenType.Null)
+					if (pipeline == null) pipeline = node["pipeline"]; else if (!JToken.DeepEquals(pipeline, node["pipeline"])) bad = true;
+				var shapesTok = node["input_shapes"];
+				if (shapesTok != null && shapesTok.Type != JTokenType.Null)
+				{
+					JObject tensor = null;
+					if (shapesTok is JObject shapes && shapes["max_shape"] != null)
+					{
+						tensor = shapes; RecordShape(shapes["max_shape"]);
+						foreach (var p in shapes.Properties())
+							if (p.Name != "min_shape" && p.Name != "max_shape" && p.Name != "opt_shape" && p.Name != "in_channels" &&
+								p.Name != "input_layout" && p.Name != "max_batch_size" && p.Name != "max_batch" && p.Name != "batch_size") { bad = true; spec.MaxN = 1; }
+					}
+					else if (shapesTok is JObject map)
+					{
+						foreach (var p in map.Properties()) if (p.Value is JObject sub) { tensors.Add(sub); if (sub["max_shape"] != null) RecordShape(sub["max_shape"]); }
+						if (map.Count == 1 && map.First.First is JObject only && only["max_shape"] != null) tensor = only; else { bad = true; spec.MaxN = 1; }
+					}
+					else { bad = true; spec.MaxN = 1; }
+					if (tensor != null)
+					{
+						if (ReferenceEquals(tensor, shapesTok)) tensors.Add(tensor);
+						if (firstTensor == null) firstTensor = tensor;
+						else if (!JToken.DeepEquals(tensor["max_shape"], firstTensor["max_shape"]) || !JToken.DeepEquals(tensor["min_shape"], firstTensor["min_shape"])) bad = true;
+					}
+				}
+				var next = node["model_info"];
+				if (next == null || next.Type == JTokenType.Null) break;
+				if (!(next is JObject nextObj)) { bad = true; break; }
+				node = nextObj;
+			}
+			layers.AddRange(tensors);
+			foreach (var layer in layers)
+			{
+				var opt = layer["opt_shape"];
+				if (opt != null && opt.Type != JTokenType.Null) if (firstOpt == null) firstOpt = opt; else if (!JToken.DeepEquals(opt, firstOpt)) bad = true;
+				foreach (var key in new[] { "max_batch_size", "max_batch", "batch_size" }) if (layer[key] != null && layer[key].Type != JTokenType.Null)
+				{ int v = Num(layer[key]); if (v < 1) { bad = true; spec.MaxN = 1; } else { if (tensorMaxN < int.MaxValue && v > tensorMaxN) bad = true; spec.MaxN = Math.Min(spec.MaxN, v); } }
+			}
+			if (bad || firstTensor == null || spec.MaxN <= 1 || !(firstTensor["max_shape"] is JArray hi) || hi.Count != 4) return spec;
+			int c = Num(hi[1]), h = Num(hi[2]), w = Num(hi[3]);
+			bool ShapeOk(JToken s) => s is JArray a && a.Count == 4 && Num(a[0]) >= 1 && Num(a[0]) <= tensorMaxN && Num(a[1]) == c && Num(a[2]) == h && Num(a[3]) == w;
+			if ((c != 1 && c != 3) || h <= 0 || w <= 0 || !JToken.DeepEquals(firstTensor["min_shape"], new JArray(1, c, h, w)) || (firstOpt != null && !ShapeOk(firstOpt)) || !(pipeline is JArray ops)) return spec;
+			bool hasHoriz = false, hasRot = false;
+			foreach (var layer in layers)
+			{
+				if (layer["in_channels"] != null && layer["in_channels"].Type != JTokenType.Null && Num(layer["in_channels"]) != c ||
+					layer["input_layout"] != null && layer["input_layout"].Type != JTokenType.Null && layer["input_layout"].ToString() != "NCHW" ||
+					layer["input_shape"] != null && layer["input_shape"].Type != JTokenType.Null && !ShapeOk(layer["input_shape"]) ||
+					layer["max_shape"] != null && layer["max_shape"].Type != JTokenType.Null && !JToken.DeepEquals(layer["max_shape"], firstTensor["max_shape"]) ||
+					layer["min_shape"] != null && layer["min_shape"].Type != JTokenType.Null && !JToken.DeepEquals(layer["min_shape"], firstTensor["min_shape"])) return spec;
+				var tt = layer["task_type"];
+				if (tt != null && tt.Type != JTokenType.Null)
+				{
+					string t = tt.Type == JTokenType.String ? tt.ToString() : null;
+					if (t == "目标检测" || t == "实例分割" || t == "det" || t == "detection" || t == "instance_seg") hasHoriz = true;
+					else if (t == "旋转框检测" || t == "rotated_bbox" || t == "rotated_det") hasRot = true;
+					else return spec;
+				}
+			}
+			if (hasHoriz && hasRot) return spec;
+			spec.AllowRotated = hasRot;
+			var size = new JArray(w, h); int stage = 0, seen = 0;
+			foreach (var token in ops)
+			{
+				if (!(token is JObject op) || stage == 2) return spec;
+				string type = op["type"]?.ToString();
+				if (stage == 0 && type == "LoadImageFromFile") { if ((seen & 1) != 0) return spec; seen |= 1; continue; }
+				if (stage == 0 && type == "Resize")
+				{
+					if (!JToken.DeepEquals(op["keep_ratio"], new JValue(false)) || !JToken.DeepEquals(op["size"], size)) return spec;
+					foreach (var key in new[] { "interpolation", "interp" }) if (op[key] != null && op[key].ToString() != "linear" && op[key].ToString() != "bilinear") return spec;
+					foreach (var key in new[] { "ocr_mode", "antialias" }) if (op[key] != null && !JToken.DeepEquals(op[key], new JValue(false))) return spec;
+					foreach (var key in new[] { "scale_factor", "ratio_range", "max_size", "short_edge", "long_edge", "pad", "multiscale_mode", "img_scale", "limited_max_width", "limited_min_width" }) if (op[key] != null) return spec;
+					stage = 1;
+				}
+				else if (stage == 0) return spec;
+				else if (type == "Pad")
+				{
+					string mode = op["mode"]?.ToString() ?? "size_divisor"; int d = Num(op["size_divisor"]);
+					if ((seen & 8) != 0 || op["size"] != null || op["pad_to_square"] != null || (mode == "target" ? !JToken.DeepEquals(op["target_size"], size) : mode != "size_divisor" || d <= 0 || w % d != 0 || h % d != 0)) return spec;
+					seen |= 8;
+				}
+				else if (type == "Collect" || type == "PackInputs") stage = 2;
+				else
+				{
+					int bit = type == "Normalize" || type == "NormalizeMean" || type == "ToNHWCHalf" ? 2 : type == "ImageToTensor" ? 4 : type == "DefaultFormatBundle" ? 16 : 0;
+					if (bit == 0 || (seen & bit) != 0) return spec; seen |= bit;
+				}
+			}
+			if (stage >= 1) { spec.Target = new Size(w, h); spec.Channels = c; }
+			return spec;
+		}
+
+		internal string BucketKey(Mat mat)
+		{
+			int c = mat.Channels();
+			return IsValid && mat.Depth() == MatType.CV_8U && (c == Channels || c == 1 && Channels == 3)
+				? "fix_" + c : mat.Height + "x" + mat.Width + "x" + c;
+		}
+
+		internal bool Prepare(List<Mat> chunk)
+		{
+			if (!IsValid || chunk.Count < 2 || chunk.TrueForAll(m => m.Size() == chunk[0].Size())) return false;
+			for (int i = 0; i < chunk.Count; i++)
+			{
+				var src = chunk[i];
+				if (src.Size() == Target) continue;
+				chunk[i] = new Mat();
+				Cv2.Resize(src, chunk[i], Target, 0, 0, InterpolationFlags.Linear);
+			}
+			return true;
+		}
+
+		internal bool TryRestoreSample(Utils.CSharpSampleResult sample, Size original, bool preserveMask = true)
+		{
+			double sx = (double)original.Width / Target.Width, sy = (double)original.Height / Target.Height;
+			bool Polygon(JObject e) => e?["polygon"] != null || e?["poly"] != null || e?["polyline"] != null;
+			double Snap(double v) { double r = Math.Round(v); return Math.Abs(v - r) <= 1e-9 ? r : v; }
+			if (Polygon(sample.ExtraInfo)) return false;
+			if (sample.Results == null) return true;
+			for (int i = 0; i < sample.Results.Count; i++)
+			{
+				var o = sample.Results[i];
+				var b = o.Bbox;
+				if (!o.WithBbox || b == null || b.Count != 4 || Polygon(o.ExtraInfo) || (!o.WithAngle && o.Angle > -99) ||
+					b.Exists(v => double.IsNaN(v) || double.IsInfinity(v)) || float.IsNaN(o.Angle) || float.IsInfinity(o.Angle)) return false;
+				double x = b[0], y = b[1], w = b[2], h = b[3], angle = o.Angle;
+				bool mask = o.WithMask && o.Mask != null && !o.Mask.Empty();
+				double area = o.Area * sx * sy;
+				if (o.WithAngle)
+				{
+					if (!AllowRotated || angle <= -99 || mask) return false;
+					double nw = Math.Abs(w) * sx, nh = Math.Abs(h) * sy;
+					if ((long)original.Width * Target.Height != (long)original.Height * Target.Width)
+					{
+						// 两组平行边中，沿较长边投影得到较小的外接矩形。
+						double cos = Math.Cos(angle), sin = Math.Sin(angle);
+						double ux = nw * cos, uy = Math.Abs(w) * sy * sin, vx = -Math.Abs(h) * sx * sin, vy = nh * cos;
+						double u2 = ux * ux + uy * uy, v2 = vx * vx + vy * vy, len = Math.Sqrt(Math.Max(u2, v2));
+						angle = u2 >= v2 ? Math.Atan2(uy, ux) : Math.Atan2(vy, vx);
+						nw = len == 0 ? 0 : len + Math.Abs(ux * vx + uy * vy) / len;
+						nh = len == 0 ? 0 : Math.Abs(ux * vy - uy * vx) / len;
+						if (nw < nh) { double t = nw; nw = nh; nh = t; angle += Math.PI / 2; }
+					}
+					angle -= Math.PI * Math.Floor(angle / Math.PI + 0.5);
+					float af = (float)angle;
+					if ((double)af >= Math.PI / 2 || (double)af < -Math.PI / 2) af = -1.57079625f;
+					o.Angle = af;
+					o.Bbox = new List<double> { x * sx, y * sy, nw, nh };
+				}
+				else
+				{
+					double x1 = Snap(Math.Min(original.Width, Math.Max(0, x * sx))), y1 = Snap(Math.Min(original.Height, Math.Max(0, y * sy)));
+					double x2 = Snap(Math.Min(original.Width, Math.Max(x1, (x + w) * sx))), y2 = Snap(Math.Min(original.Height, Math.Max(y1, (y + h) * sy)));
+					o.Bbox = new List<double> { x1, y1, x2 - x1, y2 - y1 };
+					if (!mask) area *= w > 0 && h > 0 ? (x2 - x1) * (y2 - y1) / (w * sx * h * sy) : 0;
+					else
+					{
+						const double eps = 1e-4;
+						int mw = (int)Math.Ceiling(x2) - (int)Math.Floor(x1), mh = (int)Math.Ceiling(y2) - (int)Math.Floor(y1);
+						bool synthesized = x == Math.Floor(x) && y == Math.Floor(y) && w == Math.Floor(w) && h == Math.Floor(h) &&
+							x >= 0 && y >= 0 && x + w <= o.Mask.Width && y + h <= o.Mask.Height;
+						if (w <= 0 || h <= 0 || x2 <= x1 || y2 <= y1 || o.Mask.Type() != MatType.CV_8UC1 || x < -eps || y < -eps || x + w > Target.Width + eps ||
+							y + h > Target.Height + eps || mw <= 0 || mh <= 0 ||
+							(long)mw * mh > 16777216 || (long)o.Mask.Width * o.Mask.Height > 16777216 || synthesized ||
+							o.Mask.Size() == Target && (Math.Abs(x) > eps || Math.Abs(y) > eps ||
+							Math.Abs(w - Target.Width) > eps || Math.Abs(h - Target.Height) > eps)) return false;
+						using (var tmp = new Mat())
+						{
+							Cv2.MinMaxLoc(o.Mask, out _, out double max); Cv2.InRange(o.Mask, Scalar.All(1), Scalar.All(254), tmp);
+							Cv2.Resize(o.Mask, tmp, new Size(mw, mh), 0, 0, max <= 1 || Cv2.CountNonZero(tmp) == 0 ? InterpolationFlags.Nearest : InterpolationFlags.Linear);
+							Cv2.Threshold(tmp, tmp, max <= 1 ? 0 : 127, 255, ThresholdTypes.Binary);
+							area = Cv2.CountNonZero(tmp); if (preserveMask) tmp.CopyTo(o.Mask);
+						}
+					}
+				}
+				o.Area = (float)area;
+				sample.Results[i] = o;
+			}
+			return true;
+		}
+	}
+
 	/// <summary>
 	/// 模型模块最小骨架：统一从输入 images 取 ModuleImage(Mat) 调用 DlcvCsharpApi.Model。
 	/// 为兼容 .NET 4.7.2，仅用到必要 API。
@@ -23,6 +256,7 @@ namespace DlcvModules
 		protected JObject _modelInfo;
 		protected JArray _maxShape;
 		protected int _maxBatchSize = 0;
+		internal FixedStretchResizeSpec Stretch = new FixedStretchResizeSpec();
 		private bool _hasDownstreamMaskPolicy = false;
 		private bool _downstreamNeedsMaskAlways = true;
 		private bool _downstreamReachesOutput = true;
@@ -232,7 +466,16 @@ namespace DlcvModules
 			if (_model == null) return;
 			if (_maxBatchSize <= 0)
 			{
-				try { _maxBatchSize = _model.GetMaxBatchSize(); } catch { _maxBatchSize = 1; }
+				try
+				{
+					_modelInfo = _model.GetCachedModelInfo() ?? _model.GetModelInfo();
+					Stretch = FixedStretchResizeSpec.Parse(_modelInfo);
+					bool isPlain = false;
+					try { _model.GetDvsModelInfo(); } catch (InvalidOperationException ex) when (ex.Message == "GetDvsModelInfo 仅支持 DVST 或 DVSO 模型") { isPlain = true; } catch { }
+					if (!isPlain) Stretch.Channels = 0;
+					_maxBatchSize = Stretch.ResolveBatch(_model.GetMaxBatchSize());
+				}
+				catch { _maxBatchSize = 1; }
 			}
 		}
 
@@ -357,8 +600,12 @@ namespace DlcvModules
 				p = _cachedInferParams;
 			}
 
+			bool allowStretch = effectiveBatch > 1 && !(this is SemanticSegModel) && !(this is ClsModel) && !(this is OCRModel) &&
+				!(p["return_polygon"]?.Type == JTokenType.Boolean && p["return_polygon"].Value<bool>());
+			var activeStretch = allowStretch ? Stretch : FixedStretchResizeSpec.Disabled;
+			if (this is InstanceSegModel && activeStretch.IsValid) activeStretch.AllowRotated = false;
+
 			var rgbInputs = new List<Mat>();
-			var convertedRgbToDispose = new List<Mat>();
 			var wraps = new List<ModuleImage>();
 			var sourceIndices = new List<int>();
 			var buckets = new Dictionary<string, List<int>>();
@@ -385,14 +632,11 @@ namespace DlcvModules
 					wraps.Add(wrap);
 					sourceIndices.Add(i);
 
-					int h = Math.Max(0, rgbMat.Height);
-					int w = Math.Max(0, rgbMat.Width);
-					int c = Math.Max(1, rgbMat.Channels());
-					string key = h.ToString() + "x" + w.ToString() + "x" + c.ToString();
+					string key = activeStretch.BucketKey(rgbMat);
 					if (!buckets.ContainsKey(key))
 					{
 						buckets[key] = new List<int>();
-						bucketAreas[key] = h * w;
+						bucketAreas[key] = rgbMat.Height * rgbMat.Width;
 					}
 					buckets[key].Add(localIdx);
 				}
@@ -407,41 +651,22 @@ namespace DlcvModules
 				bucketKeys.Sort((a, b) => bucketAreas[b].CompareTo(bucketAreas[a]));
 				foreach (var key in bucketKeys)
 				{
-					var localIndices = buckets[key];
-					for (int start = 0; start < localIndices.Count; start += effectiveBatch)
+					string lastRawJson = null; JArray rawSamples = null;
+					RunBucket(activeStretch, rgbInputs, buckets[key], effectiveBatch, preserveMask, (chunkMats, retry) =>
 					{
-						int take = Math.Min(effectiveBatch, localIndices.Count - start);
-						var chunkLocals = localIndices.GetRange(start, take);
-						var chunkMats = new List<Mat>(chunkLocals.Count);
-						for (int k = 0; k < chunkLocals.Count; k++)
-						{
-							chunkMats.Add(rgbInputs[chunkLocals[k]]);
-						}
-						inferCallCount += 1;
-						maxActualBatch = Math.Max(maxActualBatch, chunkMats.Count);
-
-                        var inferSw = Stopwatch.StartNew();
-                        Utils.CSharpResult res = _model.InferBatchPreservingOriginalMask(chunkMats, p.Count > 0 ? p : null);
-                        inferSw.Stop();
-                        InferTiming.AddDlcvInferMs(inferSw.Elapsed.TotalMilliseconds);
-						var batchSamples = res.SampleResults ?? new List<Utils.CSharpSampleResult>();
-						for (int k = 0; k < chunkLocals.Count; k++)
-						{
-							int localIdx = chunkLocals[k];
-							if (k < batchSamples.Count)
-							{
-								sampleByLocal[localIdx] = batchSamples[k];
-							}
-							else
-							{
-								sampleByLocal[localIdx] = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>());
-							}
-						}
-						for (int k = chunkLocals.Count; k < batchSamples.Count; k++)
-						{
-							DisposeSampleMasks(batchSamples[k]);
-						}
-					}
+						inferCallCount++; maxActualBatch = Math.Max(maxActualBatch, chunkMats.Count);
+						var args = retry ? (JObject)p.DeepClone() : p;
+						if (retry) args["batch_size"] = 1;
+						var inferSw = Stopwatch.StartNew();
+						var res = _model.InferBatchPreservingOriginalMask(chunkMats, args);
+						InferTiming.AddDlcvInferMs(inferSw.Elapsed.TotalMilliseconds);
+						if (!retry) { lastRawJson = res.JsonText; rawSamples = null; }
+						return res.SampleResults;
+					}, sampleByLocal, k =>
+					{
+						if (rawSamples == null && !string.IsNullOrEmpty(lastRawJson)) try { rawSamples = JObject.Parse(lastRawJson)["sample_results"] as JArray; } catch { rawSamples = new JArray(); }
+						return rawSamples != null && k < rawSamples.Count && FixedStretchResizeSpec.IsUnsafeRawSample(rawSamples[k] as JObject);
+					});
 				}
 
 				// 3) 按原输入顺序回填结果
@@ -477,9 +702,42 @@ namespace DlcvModules
 				{
 					DisposeSampleMasks(sampleByLocal[i]);
 				}
-				for (int i = 0; i < convertedRgbToDispose.Count; i++)
+			}
+		}
+
+		internal static void RunBucket(FixedStretchResizeSpec spec, List<Mat> inputs, List<int> indices, int limit, bool preserveMask,
+			Func<List<Mat>, bool, List<Utils.CSharpSampleResult>> infer, List<Utils.CSharpSampleResult> output, Func<int, bool> rawUnsafe = null)
+		{
+			void Store(List<int> ids, List<Utils.CSharpSampleResult> samples)
+			{
+				if (samples == null) return;
+				for (int i = 0; i < samples.Count; i++)
+					if (i < ids.Count) output[ids[i]] = samples[i];
+					else DisposeSampleMasks(samples[i]);
+			}
+			for (int start = 0; start < indices.Count; start += limit)
+			{
+				var ids = indices.GetRange(start, Math.Min(limit, indices.Count - start));
+				var chunk = ids.ConvertAll(i => inputs[i]);
+				try
 				{
-					try { convertedRgbToDispose[i].Dispose(); } catch { }
+					bool mixed = spec.Prepare(chunk);
+					Store(ids, infer(chunk, false));
+					if (!mixed) continue;
+					for (int k = 0; k < ids.Count; k++)
+					{
+						int id = ids[k];
+						var original = inputs[id];
+						if (original.Size() == spec.Target || (!(rawUnsafe?.Invoke(k) ?? false) && spec.TryRestoreSample(output[id], original.Size(), preserveMask))) continue;
+						DisposeSampleMasks(output[id]);
+						output[id] = default;
+						Store(new List<int> { id }, infer(new List<Mat> { original }, true));
+					}
+				}
+				finally
+				{
+					for (int k = 0; k < chunk.Count; k++)
+						if (!ReferenceEquals(chunk[k], inputs[ids[k]])) chunk[k].Dispose();
 				}
 			}
 		}
