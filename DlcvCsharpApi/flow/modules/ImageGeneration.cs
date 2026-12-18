@@ -47,7 +47,14 @@ namespace DlcvModules
                 // OpenCV 线性插值按行将平移量量化到 1/1024。临界舍入或坐标饱和时保留整图路径。
                 bool safe = left >= 0 && top >= 0 && right > left && bottom > top &&
                     src.Cols < 32767 && src.Rows < 32767 && w < 32767 && h < 32767;
-                for (int i = 0; safe && i < size.Height; i++)
+                // 仅在单位纵轴且坐标界内使用常数阶判定，确保浮点舍入误差远小于 1e-7；其余保留逐行核验。
+                if (safe && Math.Abs(b) < 1e-12 && Math.Abs(d) == 1.0 && Math.Abs(x) < 32767 && Math.Abs(y) < 32767)
+                {
+                    bool Stable(double start, double step) => Math.Abs(start * 1024 - Math.Round(start * 1024))
+                        + Math.Abs(step * h * 1024) < 0.5 - 1e-7;
+                    safe = Stable(x, b) && Stable(y, 0);
+                }
+                else for (int i = 0; safe && i < size.Height; i++)
                     safe = Math.Round((b*i + x) * 1024) - left * 1024 == Math.Round((b*i + (x-left)) * 1024)
                         && Math.Round((d*i + y) * 1024) - top * 1024 == Math.Round((d*i + (y-top)) * 1024);
                 if (!safe)
@@ -383,7 +390,7 @@ namespace DlcvModules
                 {
                     var errors = new System.Runtime.ExceptionServices.ExceptionDispatchInfo[sampleResults.Count];
                     Parallel.For(0, sampleResults.Count,
-                        new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8) },
+                        new ParallelOptions { MaxDegreeOfParallelism = FlowParallel.Degree },
                         (i, state) =>
                         {
                             try { Generate(i); }

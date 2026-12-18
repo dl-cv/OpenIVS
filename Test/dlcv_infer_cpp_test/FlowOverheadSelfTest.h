@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SlidingMergeSelfTest.h"
+#include "flow/modules/ClsRescalePadSpec.h"
 #include <opencv2/imgproc.hpp>
 #include <random>
 #include <future>
@@ -11,6 +12,67 @@ static int RunFlowOverheadSelfTest() {
     auto require = [](bool ok, const char* message) {
         if (!ok) throw std::runtime_error(message);
     };
+    using dlcv_infer::flow::detail::ClsRescalePadSpec;
+    auto info = Json::parse(R"({"task_type":" ClS ","model_info":{
+        "input_shapes":{"input":{"min_shape":[1,3,32,32],"max_shape":[8,3,320,320]}},
+        "pipeline":[{"type":"LoadImageFromFile"},{"type":"Rescale","keep_ratio":true,
+            "min_size":[32,32],"max_size":[320,320],"interpolation":"bilinear"},
+            {"type":"Padding","size_divisor":64,"pad_value":0},{"type":"Normalize"}]}})");
+    auto spec = ClsRescalePadSpec::Parse(info);
+    cv::Mat half(65, 640, CV_8UC1, cv::Scalar::all(11));
+    auto rounded = spec.Apply(half);
+    require(rounded.size() == cv::Size(320,64) && rounded.at<uchar>(32,0) == 11 &&
+        rounded.at<uchar>(33,0) == 0, "round half away");
+    std::set<int> bins;
+    for (int w : {12,32,64,65,100,129,160,193,234,257,312,404}) {
+        cv::Mat raw(40, w, CV_8UC3, cv::Scalar::all(19));
+        auto out = spec.Apply(raw);
+        require(out.cols % 64 == 0 && out.rows % 64 == 0 && out.cols <= 320 &&
+            spec.Apply(out).data == out.data && out.at<cv::Vec3b>(0,0)[0] == 19, "cls idempotence");
+        if (w < 32) {
+            require(out.size() == cv::Size(64,128) && out.at<cv::Vec3b>(106,31)[1] == 19 &&
+                out.at<cv::Vec3b>(107,31)[1] == 0, "minimum correction");
+        } else {
+            require(out.rows == 64 && out.at<cv::Vec3b>(63,0)[2] == 0, "bottom padding");
+            bins.insert(out.cols);
+        }
+    }
+    require(bins.size() == 5, "cls buckets");
+    cv::Mat raw(60, 70, CV_8UC1), wide(60, 70, CV_16UC1), bgra(60, 70, CV_8UC4);
+    auto directInfo = Json::parse(R"({"backend":"tensorrt","input_shapes":{"min_shape":[1,3,32,32],"opt_shape":[128,3,128,128],"max_shape":[128,3,320,320]},"model_info":{"task_type":"分类"},"pipeline":[{"type":"LoadImageFromFile"},{"type":"Rescale","keep_ratio":true,"min_size":[32,32],"max_size":[320,320],"scale_factor":1},{"type":"Padding","pad_value":0,"size_divisor":64},{"type":"Normalize"},{"type":"ImageToTensor"},{"type":"Collect"}]})");
+    require(spec.Apply(wide).data == wide.data && spec.Apply(bgra).data == bgra.data &&
+        spec.Apply(raw).size() == cv::Size(128,64) && ClsRescalePadSpec::Parse(directInfo).Apply(raw).size() == cv::Size(128,64) &&
+        ClsRescalePadSpec::CanOmitInferMask(Json{{"model_info",{{"task_type","目标检测"}}}}) &&
+        !ClsRescalePadSpec::CanOmitInferMask(Json{{"model_info",{{"task_type","实例分割"}}}}) &&
+        !ClsRescalePadSpec::CanOmitInferMask(Json{{"task_type","目标检测"},{"model_info",{{"task_type","语义分割"}}}}) &&
+        !ClsRescalePadSpec::CanOmitInferMask(Json{{"model_info",{{"task_type","语义分割"}}}}), "cls type");
+    for (int k = 0; k < 24; k++) {
+        auto bad = info; auto& pipe = bad["model_info"]["pipeline"];
+        if (k == 0) pipe[3]["type"] = "CenterCrop"; else if (k == 1) pipe[1]["scale_factor"] = 0.9999991;
+        else if (k == 2) std::swap(pipe[2],pipe[3]); else if (k == 3) pipe[2]["pad_val"] = 0;
+        else if (k == 4) bad["model_info"]["input_shapes"]["input"]["max_shape"][3] = 100; else if (k == 5) bad["task_type"] = "det";
+        else if (k == 6) pipe[1]["keep_ratio"] = false; else if (k == 7) bad["model_info"]["input_shapes"]["other"] = nullptr;
+        else if (k == 8) pipe[1]["max_size"][0] = 100; else if (k == 9) pipe[1]["align_corners"] = true;
+        else if (k == 10) bad["model_info"]["input_shapes"]["input"]["opt_shape"] = Json::array({-1});
+        else if (k == 11) bad["model_info"]["input_shapes"]["input"]["extra"] = 1;
+        else if (k == 12) bad["input_shapes"] = Json::parse(R"({"min_shape":[1,1,32,32],"max_shape":[8,1,320,320]})");
+        else if (k == 13) bad["pipeline"] = "invalid"; else if (k == 14) bad["model_info"]["model_info"] = Json{{"pipeline","bad"}};
+        else if (k == 15) { bad["task_type"] = "   "; bad["model_info"]["task_type"] = "cls"; }
+        else if (k == 16) bad["input_shapes"] = Json::parse(R"({"min_shape":[1.0,3,32,32],"max_shape":[8,3,320,320]})");
+        else if (k == 17) { bad["pipeline"] = pipe; pipe[1]["min_size"][0] = 32.0; }
+        else if (k == 18) { bad["model_info"]["input_shapes"]["input"]["min_shape"] = Json::array({1, 1, 32, 32}); bad["model_info"]["input_shapes"]["input"]["max_shape"] = Json::array({2, 1, 65537, 320}); }
+        else if (k == 19) { bad["pipeline"] = pipe; bad["pipeline"][3]["tag"] = int64_t(9007199254740992LL); pipe[3]["tag"] = int64_t(9007199254740993LL); }
+        else if (k == 20) { bad["pipeline"] = pipe; bad["pipeline"][3]["tag"] = int64_t(9007199254740992LL); bad["model_info"]["model_info"] = Json{{"pipeline", pipe}}; pipe[3]["tag"] = 9007199254740992.0; bad["model_info"]["model_info"]["pipeline"][3]["tag"] = int64_t(9007199254740993LL); }
+        else if (k == 21 || k == 22) { bad["pipeline"] = pipe; bad["model_info"]["model_info"] = Json{{"pipeline", pipe}}; pipe[3]["tag"] = int64_t(-1); bad["pipeline"][3]["tag"] = k == 21 ? Json(-1.0) : Json(uint64_t(18446744073709551615ULL)); bad["model_info"]["model_info"]["pipeline"][3]["tag"] = k == 21 ? Json(uint64_t(18446744073709551615ULL)) : Json(-1.0); }
+        else { Json* tail = &bad; for (int d = 0; d < 3; ++d) { if (!tail->contains("model_info")) (*tail)["model_info"] = Json::object(); tail = &((*tail)["model_info"]); } }
+        require(ClsRescalePadSpec::Parse(bad).Apply(raw).data == raw.data, "cls fallback");
+    }
+    auto numEq = info; numEq["pipeline"] = info["model_info"]["pipeline"]; numEq["model_info"]["pipeline"][2]["pad_value"] = 0.0; int pnw = 0, pnh = 0, ppw = 0, pph = 0; int64_t pbytes = 0;
+    require(ClsRescalePadSpec::Parse(numEq).Apply(raw).size() == cv::Size(128, 64) && spec.TryPlan(raw, pnw, pnh, ppw, pph, pbytes) && ppw == 128 && pph == 64 && pbytes == 128 * 64 * 3 && ClsRescalePadSpec::ChunkLimit(128, pbytes) == 128 && ClsRescalePadSpec::ChunkLimit(128, 48LL << 20) == 5, "cls pad num eq and chunk cap");
+    struct ParseModel : dlcv_infer::Model { using Model::ParseToStructResultPreservingOriginalMask; } pm;
+    Json badCpp = Json::parse(R"({"sample_results":[{"results":[{"category_id":0,"category_name":"a","score":0.5,"area":0,"bbox":[1,2],"with_mask":null,"angle":0.5},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_bbox":null,"with_mask":true,"mask":null},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_mask":true,"mask":{"width":4,"height":4,"mask_ptr":-1}},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_mask":true,"mask":{"width":1,"height":1,"mask_ptr":9223372036854775808}},{"category_id":0,"category_name":"a","score":0.5,"area":1,"bbox":[1,2,3,4],"with_mask":true,"mask":{"width":65537,"height":65537,"mask_ptr":1}}]},{"results":[{"category_id":0,"category_name":"a","score":0.5,"area":0,"bbox":[],"with_bbox":false,"with_angle":false,"with_mask":false,"extra_info":{"polyline":[[10,20],[30,40]]}}]}]})");
+    const auto parsedBad = pm.ParseToStructResultPreservingOriginalMask(badCpp); const auto& cr = parsedBad.sampleResults.at(0).results;
+    require(cr.size() == 5 && !cr[0].withBbox && cr[0].area == 0.0f && cr[0].withAngle && !cr[1].withBbox && std::all_of(cr.begin(), cr.end(), [](const dlcv_infer::ObjectResult& o) { return !o.withMask && o.mask.empty(); }) && ClsRescalePadSpec::HasSpatialOutput(parsedBad.sampleResults.at(1)), "cpp bad masks");
     cv::Mat src(317, 509, CV_8UC3);
     cv::RNG rng(127);
     rng.fill(src, cv::RNG::UNIFORM, 0, 256);

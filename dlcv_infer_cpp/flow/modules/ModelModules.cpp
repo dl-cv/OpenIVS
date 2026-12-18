@@ -1,5 +1,6 @@
 #include "flow/modules/ModelModules.h"
 #include "flow/GraphExecutor.h"
+#include "ClsRescalePadSpec.h"
 
 #include <algorithm>
 #include <cmath>
@@ -7,6 +8,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
+#include <typeinfo>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -495,13 +497,21 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     const bool includeMask = _includeMask && need != FlowMaskPolicy::Skip;
     FlowMaskPolicy* deferred = need == FlowMaskPolicy::DedupOnly ? policy.get() : nullptr;
 
-    const int effectiveBatch = ResolveEffectiveBatchLimit();
-    if (_cachedInferParamsBatch != effectiveBatch) {
+    int effectiveBatch = ResolveEffectiveBatchLimit();
+    auto safeInfo = [&]() -> Json { try { return LoadedModel()->GetModelInfo(); } catch (...) { return Json::object(); } };
+    const auto& ti = typeid(*this);
+    const bool boxType = ti == typeid(DetModelModule) || ti == typeid(RotatedBBoxModelModule);
+    bool inferWithMask = includeMask || forceInferMask || !boxType || !detail::ClsRescalePadSpec::CanOmitInferMask(safeInfo());
+    detail::ClsRescalePadSpec spec{};
+    const bool allValid = images.size() >= 2 && std::all_of(images.begin(), images.end(), [](const ModuleImage& img) { return !img.ImageObject.empty(); });
+    if (IsClsModel() && effectiveBatch > 1 && allValid) spec = detail::ClsRescalePadSpec::Parse(safeInfo());
+    if (spec.maxBatch > 0) effectiveBatch = std::min(effectiveBatch, spec.maxBatch);
+    if (_cachedInferParamsBatch != effectiveBatch || _cachedInferParams.at("with_mask") != inferWithMask) {
         _cachedInferParams = _baseInferParams;
         _cachedInferParams["batch_size"] = effectiveBatch;
+        _cachedInferParams["with_mask"] = inferWithMask;
         _cachedInferParamsBatch = effectiveBatch;
     }
-
     const bool allowStretch = effectiveBatch > 1 &&
         !dynamic_cast<const SemanticSegModelModule*>(this) &&
         !dynamic_cast<const ClsModelModule*>(this) &&
@@ -510,74 +520,140 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
           _cachedInferParams.at("return_polygon").get<bool>());
     detail::FixedStretchResizeSpec activeStretch = allowStretch ? _stretch : detail::FixedStretchResizeSpec();
     if (dynamic_cast<const InstanceSegModelModule*>(this) && activeStretch.IsValid()) activeStretch.AllowRotated = false;
-
     std::vector<cv::Mat> rgbInputs;
     std::vector<ModuleImage> wraps;
     std::vector<int> sourceIndices;
     std::unordered_map<std::string, std::vector<int>> buckets;
-    std::unordered_map<std::string, int> bucketAreas;
+    std::unordered_map<std::string, int64_t> bucketAreas, bucketBytes;
 
-    // 1) 收集可用输入并按 shape 分桶
+    // 1) 收集可用输入并仅按目标 shape 分桶，零临时图像预分配。
     for (size_t i = 0; i < images.size(); i++) {
         const ModuleImage& wrap = images[i];
         const cv::Mat& mat = wrap.ImageObject;
         if (mat.empty()) continue;
 
-        // 调用方负责准备通道顺序；流程模型节点直接透传输入 Mat。
-        cv::Mat rgbMat = mat;
-
+        int64_t bytes = 0;
+        std::string key;
+        int64_t area = 0;
+        if (activeStretch.IsValid()) {
+            key = activeStretch.BucketKey(mat);
+            area = static_cast<int64_t>(mat.rows) * mat.cols;
+        } else {
+            int nw = 0, nh = 0, pw = 0, ph = 0;
+            const bool planned = spec.TryPlan(mat, nw, nh, pw, ph, bytes);
+            const int h = planned ? ph : std::max(0, mat.rows);
+            const int w = planned ? pw : std::max(0, mat.cols);
+            const int c = std::max(1, mat.channels());
+            key = std::to_string(h) + "x" + std::to_string(w) + "x" + std::to_string(c);
+            area = static_cast<int64_t>(h) * w;
+        }
         const int localIdx = static_cast<int>(rgbInputs.size());
-        rgbInputs.push_back(rgbMat);
+        rgbInputs.push_back(mat);
         wraps.push_back(wrap);
         sourceIndices.push_back(static_cast<int>(i));
 
-        const auto key = activeStretch.BucketKey(rgbMat);
         auto it = buckets.find(key);
         if (it == buckets.end()) {
             buckets[key] = std::vector<int>();
-            bucketAreas[key] = rgbMat.rows * rgbMat.cols;
+            bucketAreas[key] = area;
+            bucketBytes[key] = 0;
         }
+        if (bytes > bucketBytes[key]) bucketBytes[key] = bytes;
         buckets[key].push_back(localIdx);
     }
 
     std::vector<Json> sampleByLocal(rgbInputs.size(), Json::array());
+    const dlcv_infer::json& paramsToPass = _cachedInferParams;
 
     // 2) 按桶面积从大到小执行 batch，并回填到 local 下标
     std::vector<std::string> bucketKeys;
     bucketKeys.reserve(buckets.size());
     for (const auto& kv : buckets) bucketKeys.push_back(kv.first);
     std::sort(bucketKeys.begin(), bucketKeys.end(), [&bucketAreas](const std::string& a, const std::string& b) {
-        const int aa = bucketAreas.count(a) ? bucketAreas.at(a) : 0;
-        const int bb = bucketAreas.count(b) ? bucketAreas.at(b) : 0;
+        const int64_t aa = bucketAreas.count(a) ? bucketAreas.at(a) : 0;
+        const int64_t bb = bucketAreas.count(b) ? bucketAreas.at(b) : 0;
         if (aa != bb) return aa > bb;
         return a < b;
     });
 
-    for (const auto& key : bucketKeys) {
-        activeStretch.RunBucket(rgbInputs, buckets[key], effectiveBatch, includeMask, [&](const std::vector<cv::Mat>& chunkMats, bool retry) {
-            Json single;
-            if (retry) {
-                single = _cachedInferParams;
-                single["batch_size"] = 1;
+    auto addTiming = [&]() {
+        try {
+            if (Context != nullptr) {
+                double prev = Context->Get<double>("flow_dlcv_infer_ms_acc", 0.0), sdkMs = 0.0, totalMs = 0.0;
+                dlcv_infer::Model::GetLastInferTiming(sdkMs, totalMs);
+                if (sdkMs <= 0.0) sdkMs = totalMs;
+                if (sdkMs > 0.0) Context->Set<double>("flow_dlcv_infer_ms_acc", prev + sdkMs);
             }
-            const auto& paramsToPass = retry ? single : _cachedInferParams;
-            dlcv_infer::Result res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, paramsToPass);
-            try {
-                if (Context != nullptr) {
-                    double prev = Context->Get<double>("flow_dlcv_infer_ms_acc", 0.0);
-                    double sdkMs = 0.0;
-                    double totalMs = 0.0;
-                    dlcv_infer::Model::GetLastInferTiming(sdkMs, totalMs);
-                    if (sdkMs <= 0.0) sdkMs = totalMs;
-                    if (sdkMs > 0.0) {
-                        Context->Set<double>("flow_dlcv_infer_ms_acc", prev + sdkMs);
-                    }
+        } catch (...) {}
+    };
+    for (const auto& key : bucketKeys) {
+        if (activeStretch.IsValid()) {
+            activeStretch.RunBucket(rgbInputs, buckets[key], effectiveBatch, includeMask, [&](const std::vector<cv::Mat>& chunkMats, bool retry) {
+                Json single;
+                if (retry) {
+                    single = _cachedInferParams;
+                    single["batch_size"] = 1;
                 }
-            } catch (...) {}
-            return std::move(res.sampleResults);
-        }, [&](int localIdx, SampleResult& sample) {
-            sampleByLocal[localIdx] = ConvertSampleResultToLocalSamples(sample, includeMask, deferred);
-        });
+                const auto& chunkParams = retry ? single : _cachedInferParams;
+                dlcv_infer::Result res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, chunkParams);
+                addTiming();
+                if (!inferWithMask && std::any_of(res.sampleResults.begin(), res.sampleResults.end(), [](const dlcv_infer::SampleResult& sr) {
+                    return std::any_of(sr.results.begin(), sr.results.end(), [](const dlcv_infer::ObjectResult& o) { return o.area <= 0.0f || !o.withBbox || o.bbox.size() < 4 || o.bbox[2] <= 0 || o.bbox[3] <= 0; });
+                })) {
+                    res.sampleResults.clear();
+                    forceInferMask = true; inferWithMask = true; _cachedInferParams["with_mask"] = true;
+                    Json retryParams = _cachedInferParams;
+                    if (retry) retryParams["batch_size"] = 1;
+                    res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, retryParams);
+                    addTiming();
+                }
+                return std::move(res.sampleResults);
+            }, [&](int localIdx, SampleResult& sample) {
+                sampleByLocal[localIdx] = ConvertSampleResultToLocalSamples(sample, includeMask, deferred);
+            });
+            continue;
+        }
+        const auto& localIndices = buckets[key];
+        const int chunkStep = detail::ClsRescalePadSpec::ChunkLimit(effectiveBatch, bucketBytes[key]);
+        for (int start = 0; start < static_cast<int>(localIndices.size()); start += chunkStep) {
+            const int take = std::min(chunkStep, static_cast<int>(localIndices.size()) - start);
+            std::vector<int> chunkLocals;
+            std::vector<cv::Mat> chunkMats;
+            chunkLocals.reserve(static_cast<size_t>(take));
+            chunkMats.reserve(static_cast<size_t>(take));
+            for (int k = 0; k < take; k++) {
+                const int localIdx = localIndices[static_cast<size_t>(start + k)];
+                chunkLocals.push_back(localIdx);
+                chunkMats.push_back(spec.Apply(rgbInputs[static_cast<size_t>(localIdx)]));
+            }
+            dlcv_infer::Result res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, paramsToPass);
+            addTiming();
+            if (!inferWithMask && std::any_of(res.sampleResults.begin(), res.sampleResults.end(), [](const dlcv_infer::SampleResult& sr) {
+                return std::any_of(sr.results.begin(), sr.results.end(), [](const dlcv_infer::ObjectResult& o) { return o.area <= 0.0f || !o.withBbox || o.bbox.size() < 4 || o.bbox[2] <= 0 || o.bbox[3] <= 0; });
+            })) {
+                res.sampleResults.clear();
+                forceInferMask = true; inferWithMask = true; _cachedInferParams["with_mask"] = true;
+                res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, _cachedInferParams);
+                addTiming();
+            }
+            auto& batchSamples = res.sampleResults;
+            for (int k = 0; k < static_cast<int>(chunkLocals.size()); k++) {
+                const int localIdx = chunkLocals[static_cast<size_t>(k)];
+                if (k < static_cast<int>(batchSamples.size())) {
+                    auto& sr = batchSamples[static_cast<size_t>(k)];
+                    const bool spatial = chunkMats[static_cast<size_t>(k)].data != wraps[static_cast<size_t>(localIdx)].ImageObject.data &&
+                        detail::ClsRescalePadSpec::HasSpatialOutput(sr);
+                    if (spatial) {
+                        sr.results.clear();
+                        auto fb = LoadedModel()->InferBatchPreservingOriginalMask({wraps[static_cast<size_t>(localIdx)].ImageObject}, paramsToPass);
+                        addTiming();
+                        sampleByLocal[static_cast<size_t>(localIdx)] = fb.sampleResults.empty() ? Json::array() : ConvertSampleResultToLocalSamples(fb.sampleResults[0], includeMask, deferred);
+                    } else sampleByLocal[static_cast<size_t>(localIdx)] = ConvertSampleResultToLocalSamples(sr, includeMask, deferred);
+                } else {
+                    sampleByLocal[static_cast<size_t>(localIdx)] = Json::array();
+                }
+            }
+        }
     }
 
     // 3) 按原输入顺序回填结果
@@ -648,10 +724,10 @@ ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     }
     const bool useAffineImage = _useAffineImage;
     std::vector<ModuleImage> inferImages = imageList;
-    if (useAffineImage) {
-        for (auto& image : inferImages) {
-            if (!image.AffineImage.empty()) image.ImageObject = image.AffineImage;
-        }
+    std::vector<size_t> nonEmptyIdx;
+    for (size_t i = 0; i < inferImages.size(); ++i) {
+        if (useAffineImage && !inferImages[i].AffineImage.empty()) inferImages[i].ImageObject = inferImages[i].AffineImage;
+        if (useAffineImage && !inferImages[i].ImageObject.empty()) nonEmptyIdx.push_back(i);
     }
 
     ModuleIO baseIo = DetModelModule::Process(inferImages, resultList);
@@ -666,8 +742,8 @@ ModuleIO ClsModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     }
 
     if (useAffineImage) {
-        const size_t count = std::min(baseIo.ImageList.size(), imageList.size());
-        for (size_t i = 0; i < count; i++) baseIo.ImageList[i] = imageList[i];
+        const size_t count = std::min(baseIo.ImageList.size(), nonEmptyIdx.size());
+        for (size_t i = 0; i < count; i++) baseIo.ImageList[i] = imageList[nonEmptyIdx[i]];
     }
     EnsureBboxForAllSamples(baseIo.ImageList, baseIo.ResultList);
 

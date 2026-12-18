@@ -8,6 +8,19 @@ using OpenCvSharp;
 
 namespace DlcvModules
 {
+    internal static class FlowParallel
+    {
+        internal static int Degree
+        {
+            get
+            {
+                int limit = Math.Min(8, Environment.ProcessorCount), count = 0;
+                try { using (var p = System.Diagnostics.Process.GetCurrentProcess()) for (ulong b = (ulong)p.ProcessorAffinity.ToInt64(); b != 0 && count < limit; b &= b - 1) count++; } catch { return limit; }
+                return count == 0 ? limit : count;
+            }
+        }
+    }
+
     // 每次执行独占。只借出只读矩阵，所有并行消费者汇合后统一释放。
     internal sealed class FlowMaskStore : IDisposable
     {
@@ -74,6 +87,7 @@ namespace DlcvModules
         private readonly Dictionary<string, object> _map = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
 
         internal FlowMaskStore Masks { get; set; }
+        internal bool[] OwnedInputs { get; set; }
         internal bool OwnsResults { get; set; }
         internal bool DetachPublishedMasks { get; set; }
 

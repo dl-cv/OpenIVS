@@ -31,6 +31,8 @@ namespace DlcvModules
 		public int SrcNodeIndex;
 		public int SrcOutPairIdx;
 		public int SrcOutPairConsumerCount;
+		public int SrcOutPairLastConsumer;
+		public bool BlockTransfer;
 	}
 
 	internal struct ScalarInputBinding
@@ -352,7 +354,7 @@ namespace DlcvModules
 			}
 
 			// 统计每个 (srcNodeIndex, srcOutPairIdx) 的下游消费次数，支持单消费者免拷贝共享 ImageList
-			var resultConsumers = new Dictionary<long, int>();
+			var resultConsumers = new Dictionary<long, (int Count, int Last, bool Retained, bool Repeated)>();
 			var outPairConsumerCounts = new Dictionary<long, int>();
 			for (int i = 0; i < count; i++)
 			{
@@ -370,8 +372,10 @@ namespace DlcvModules
 					long key = ((long)src.Item1 << 32) | (uint)(src.Item2 / 2);
 					if (string.Equals(dtype, "result_chan", StringComparison.OrdinalIgnoreCase))
 					{
-						resultConsumers.TryGetValue(key, out int readers);
-						resultConsumers[key] = readers + 1;
+						var node = compiledNodes[i];
+						resultConsumers.TryGetValue(key, out var prior);
+						bool retained = prior.Retained || GetMaskAccess(node.ModuleType, node.BaseProperties) == MaskAccess.Standard;
+						resultConsumers[key] = (prior.Count + 1, i, retained, prior.Count > 0 && prior.Last == i);
 					}
 					if (!string.Equals(dtype, "image_chan", StringComparison.OrdinalIgnoreCase)) continue;
 					outPairConsumerCounts.TryGetValue(key, out int c);
@@ -430,13 +434,16 @@ namespace DlcvModules
 							}
 							else if (string.Equals(dtype, "result_chan", StringComparison.OrdinalIgnoreCase))
 							{
+								var readers = resultConsumers[((long)src.Item1 << 32) | (uint)srcOutPairIdx];
 								chList.Add(new ChannelInputBinding
 								{
 									InputPairIdx = pairIdx,
 									Kind = CompiledChannelKind.Result,
 									SrcNodeIndex = src.Item1,
 									SrcOutPairIdx = srcOutPairIdx,
-									SrcOutPairConsumerCount = resultConsumers[((long)src.Item1 << 32) | (uint)srcOutPairIdx]
+									SrcOutPairConsumerCount = readers.Count,
+									SrcOutPairLastConsumer = readers.Last,
+									BlockTransfer = readers.Retained || readers.Repeated
 								});
 								if (pairIdx > maxPairIdx) maxPairIdx = pairIdx;
 							}
@@ -609,6 +616,7 @@ namespace DlcvModules
 				{
 					context.Masks = null;
 					context.OwnsResults = false;
+					context.OwnedInputs = null;
 					context.DetachPublishedMasks = false;
 				}
 			}
@@ -658,14 +666,17 @@ namespace DlcvModules
 				}
 
 				var chInputs = node.ChannelInputs;
+				var owned = extraPairs == null ? null : new bool[extraPairs.Length + 1];
+				context.OwnedInputs = owned;
 				context.OwnsResults = !buildPublicOutputs;
-				for (int ci = 0; context.OwnsResults && ci < chInputs.Length; ci++)
+				foreach (var binding in chInputs)
 				{
-					ref readonly var binding = ref chInputs[ci];
-					if (binding.Kind == CompiledChannelKind.Result)
-						context.OwnsResults = binding.SrcOutPairConsumerCount == 1 &&
-							session.NodeOutputs[binding.SrcNodeIndex].CanTransferResults &&
-							!session.NodeOutputs[binding.SrcNodeIndex].SharesResults(binding.SrcOutPairIdx);
+					if (binding.Kind != CompiledChannelKind.Result) continue;
+					var srcOut = session.NodeOutputs[binding.SrcNodeIndex];
+					bool transfer = !buildPublicOutputs && !binding.BlockTransfer && binding.SrcOutPairLastConsumer == i &&
+						srcOut.CanTransferResults && !srcOut.SharesResults(binding.SrcOutPairIdx);
+					context.OwnsResults &= transfer;
+					if (owned != null) owned[binding.InputPairIdx] = transfer;
 				}
 
 				bool materialize = GetMaskAccess(module.GetType(), node.BaseProperties) == MaskAccess.Standard;
@@ -766,6 +777,7 @@ namespace DlcvModules
 					{
 						if (extraPairs[ei] != null)
 						{
+							owned[module.ExtraInputsIn.Count + 1] = owned[ei + 1];
 							module.ExtraInputsIn.Add(extraPairs[ei]);
 						}
 					}
@@ -844,6 +856,7 @@ namespace DlcvModules
 				finally
 				{
 					context.Masks = store;
+					context.OwnedInputs = null;
 					InferTiming.AddFlowNodeMs(
 						node.NodeId,
 						node.Type,

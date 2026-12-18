@@ -1517,6 +1517,8 @@ namespace dlcv_infer_csharp
                 return (ch == 1 || ch == 3) ? ch : 0;
             }
 
+            int directCh = TryInputDesc(shapes);
+            if (directCh != 0) return directCh;
             if (shapes["input"] != null)
             {
                 int ch = TryInputDesc(shapes["input"]);
@@ -2107,40 +2109,8 @@ namespace dlcv_infer_csharp
                     }
                     var resultObj = (JObject)resp["result"];
 
-                    // 如果包含mask的mmf引用，在本地转回Mat以保持一致
+                    // 统一交由 ParseToStructResultInternal 校验掩膜尺寸并按 MMF/指针读取。
                     var firstSample = resultObj["sample_results"][0]["results"] as JArray;
-                    if (firstSample != null)
-                    {
-                        foreach (JObject o in firstSample)
-                        {
-                            if ((o["with_mask"]?.Value<bool>() ?? false) && o["mask"] is JObject mj)
-                            {
-                                string mtoken = mj.Value<string>("mmf_token");
-                                int mw = mj.Value<int>("width");
-                                int mh = mj.Value<int>("height");
-                                if (!string.IsNullOrEmpty(mtoken) && mw > 0 && mh > 0)
-                                {
-                                    string mmfName2 = "DlcvModelMask_" + mtoken;
-                                    try
-                                    {
-                                        using (var mmf2 = MemoryMappedFile.OpenExisting(mmfName2, MemoryMappedFileRights.Read))
-                                        using (var acc2 = mmf2.CreateViewAccessor(0, mw * mh, MemoryMappedFileAccess.Read))
-                                        {
-                                            byte[] mBuf = new byte[mw * mh];
-                                            acc2.ReadArray(0, mBuf, 0, mBuf.Length);
-                                            using (var view = Mat.FromPixelData(mh, mw, MatType.CV_8UC1, mBuf))
-                                            {
-                                                // 为了统一，mask不在json里返回，后续 ParseToStructResult 会按DVP/DVT分支处理
-                                                // 这里先替换成占位，客户端最终不使用此字段
-                                            }
-                                        }
-                                    }
-                                    catch { }
-                                }
-                            }
-                        }
-                    }
-
                     allResults.Add(new JObject { ["results"] = firstSample ?? new JArray() });
                 }
                 if (!ReferenceEquals(mat, image)) mat.Dispose();
@@ -2421,17 +2391,11 @@ namespace dlcv_infer_csharp
                         }
                     }
 
-                    bool withBbox = false;
-                    if (result.ContainsKey("with_bbox"))
-                    {
-                        withBbox = result["with_bbox"]?.Value<bool>() ?? false;
-                    }
-                    else
-                    {
-                        withBbox = bbox.Count() > 0;
-                    }
+                    bool withBbox = result.ContainsKey("with_bbox")
+                        ? (result["with_bbox"]?.Type == JTokenType.Boolean && result["with_bbox"].Value<bool>())
+                        : bbox.Count > 0;
 
-                    var withMask = result["with_mask"]?.Value<bool>() ?? false;
+                    var withMask = result["with_mask"]?.Type == JTokenType.Boolean && result["with_mask"].Value<bool>();
                     Mat mask_img = null;
 
                     if (withMask)
@@ -2441,22 +2405,27 @@ namespace dlcv_infer_csharp
                             // DVP 模式：从 polygon 数据生成 mask，使用转换后的bbox
                             mask_img = CreateMaskFromPolygon(result["polygon"] as JArray, bbox);
                         }
-                        else if (!_isDvpMode && result["mask"] != null)
+                        else if (!_isDvpMode && result["mask"] is JObject mask)
                         {
-                            // DVT / RPC 模式：优先支持RPC的MMF传输，其次兼容指针
-                            var mask = result["mask"] as JObject;
-                            if (mask != null && mask.ContainsKey("mmf_token"))
+                            // DVT / RPC 模式：统一校验宽高整数范围与乘积上限，优先支持 MMF 传输，其次指针。
+                            bool TryDims(out int mw, out int mh)
                             {
-                                string mtoken = mask.Value<string>("mmf_token");
-                                int mask_width = mask.Value<int>("width");
-                                int mask_height = mask.Value<int>("height");
-                                if (!string.IsNullOrEmpty(mtoken) && mask_width > 0 && mask_height > 0)
+                                mw = mh = 0; var wt = mask["width"]; var ht = mask["height"];
+                                long wv = wt?.Type == JTokenType.Integer && long.TryParse(wt.ToString(), out long w) ? w : 0;
+                                long hv = ht?.Type == JTokenType.Integer && long.TryParse(ht.ToString(), out long h) ? h : 0;
+                                if (wv <= 0 || hv <= 0 || wv > int.MaxValue || hv > int.MaxValue || wv > int.MaxValue / hv) return false;
+                                mw = (int)wv; mh = (int)hv; return true;
+                            }
+                            if (mask.ContainsKey("mmf_token"))
+                            {
+                                string mtoken = mask["mmf_token"]?.Type == JTokenType.String ? mask["mmf_token"].Value<string>() : null;
+                                if (!string.IsNullOrEmpty(mtoken) && TryDims(out int mask_width, out int mask_height))
                                 {
                                     string mmfName2 = "DlcvModelMask_" + mtoken;
                                     try
                                     {
                                         using (var mmf2 = MemoryMappedFile.OpenExisting(mmfName2, MemoryMappedFileRights.Read))
-                                        using (var acc2 = mmf2.CreateViewAccessor(0, mask_width * mask_height, MemoryMappedFileAccess.Read))
+                                        using (var acc2 = mmf2.CreateViewAccessor(0, (long)mask_width * mask_height, MemoryMappedFileAccess.Read))
                                         {
                                             byte[] mBuf = new byte[mask_width * mask_height];
                                             acc2.ReadArray(0, mBuf, 0, mBuf.Length);
@@ -2469,25 +2438,20 @@ namespace dlcv_infer_csharp
                                     catch { }
                                 }
                             }
-                            else if (mask != null)
+                            else
                             {
-                                long maskPtrValue = mask["mask_ptr"]?.Value<long>() ?? 0;
-                                if (maskPtrValue != 0)
+                                var pt = mask["mask_ptr"];
+                                long ptr = pt?.Type == JTokenType.Integer && long.TryParse(pt.ToString(), out long pv) ? pv : 0;
+                                if (ptr > 0 && TryDims(out int mw, out int mh))
                                 {
-                                    IntPtr mask_ptr = new IntPtr(maskPtrValue);
-                                    int mask_width = mask["width"]?.Value<int>() ?? 0;
-                                    int mask_height = mask["height"]?.Value<int>() ?? 0;
-                                    if (mask_width > 0 && mask_height > 0)
-                                    {
-                                        using (var view = Mat.FromPixelData(mask_height, mask_width, MatType.CV_8UC1, mask_ptr))
-                                            mask_img = view.Clone();
-                                    }
+                                    using (var view = Mat.FromPixelData(mh, mw, MatType.CV_8UC1, new IntPtr(ptr)))
+                                        mask_img = view.Clone();
                                 }
                             }
                         }
                     }
 
-                    if (mask_img == null) mask_img = new Mat();
+                    if (mask_img == null || mask_img.Empty()) { if (mask_img == null) mask_img = new Mat(); withMask = false; }
                     // 流程后处理需要 DVT 的原始像素网格，普通推理仍按 bbox 尺寸缩放。
                     if (!preserveOriginalMask && !_isDvpMode && !mask_img.Empty() && bbox != null && bbox.Count >= 4)
                     {
@@ -2524,25 +2488,11 @@ namespace dlcv_infer_csharp
                         }
                     }
 
-                    bool withAngle = false;
-                    float angle = -100;
-
-                    // JSON 字段读取
-                    if (result.ContainsKey("with_angle") && (result["with_angle"]?.Value<bool>() ?? false))
-                    {
-                        withAngle = true;
-                        if (result.ContainsKey("angle"))
-                        {
-                            angle = result["angle"]?.Value<float>() ?? -100f;
-                        }
-                    }
-
-                    // DVP
-                    if (!withAngle && bbox != null && bbox.Count == 5)
-                    {
-                        withAngle = true;
-                        angle = (float)bbox[4];
-                    }
+                    bool withAngle = result["with_angle"]?.Type == JTokenType.Boolean && result["with_angle"].Value<bool>();
+                    float angle = (result["angle"]?.Type == JTokenType.Float || result["angle"]?.Type == JTokenType.Integer) ? result["angle"].Value<float>() : -100f;
+                    if (!withAngle && bbox != null && bbox.Count == 5) { withAngle = true; angle = (float)bbox[4]; }
+                    if (!withAngle && result["with_angle"]?.Type != JTokenType.Boolean && angle > -99f && !float.IsInfinity(angle)) withAngle = true;
+                    if (!withAngle) angle = -100f;
 
                     var extraInfo = result["extra_info"] as JObject;
 

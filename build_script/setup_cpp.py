@@ -3,7 +3,7 @@ import shutil
 
 from setuptools import setup
 
-version = '2026.12.17.2'
+version = '2026.12.18.0a0'
 
 package_name = "dlcvpro_infer_cpp"
 

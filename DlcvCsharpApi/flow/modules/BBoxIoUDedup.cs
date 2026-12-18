@@ -108,10 +108,12 @@ namespace DlcvModules
 
                 int idx = SafeInt(entry["index"], -1);
                 int originIdx = SafeInt(entry["origin_index"], idx);
-                string transformSig = TransformGroupKey(entry["transform"]);
+                double[] t = null;
+                if (crossModel && entry["transform"] is JObject transform && !IsIdentityTransform(transform))
+                    TryBuildCurrentToOriginal(transform, out t);
                 string entryGroupKey = crossModel
                     ? BuildCrossModelGroupKey(entry, imageGroups, singleImageGroup)
-                    : BuildStrictGroupKey(idx, originIdx, transformSig);
+                    : BuildStrictGroupKey(idx, originIdx, TransformGroupKey(entry["transform"]));
 
                 for (int detIdx = 0; detIdx < dets.Count; detIdx++)
                 {
@@ -119,11 +121,7 @@ namespace DlcvModules
                     if (det == null) continue;
 
                     if (!TryExtractBoxGeometry(det, out BoxGeometry geom)) continue;
-                    if (crossModel)
-                    {
-                        geom = TransformGeometryToGlobal(geom, entry["transform"]);
-                    }
-
+                    if (t != null) geom = TransformGeometryToGlobal(geom, t);
                     double area = geom.Area;
                     if (area <= 0.0 || double.IsNaN(area) || double.IsInfinity(area)) continue;
 
@@ -614,8 +612,9 @@ namespace DlcvModules
             }
         }
 
-        private static Point2f[] EnsureClockwise(Point2f[] pts)
+        private static Point2f[] EnsureClockwise(Point2f[] pts, out double area)
         {
+            area = 0;
             if (pts == null || pts.Length != 4) return pts;
             double signedArea2 = 0.0;
             for (int i = 0; i < 4; i++)
@@ -623,10 +622,15 @@ namespace DlcvModules
                 int j = (i + 1) % 4;
                 signedArea2 += (double)pts[i].X * pts[j].Y - (double)pts[j].X * pts[i].Y;
             }
-            if (signedArea2 < 0.0)
+            if (signedArea2 < 0.0) pts = new[] { pts[3], pts[2], pts[1], pts[0] };
+            double a00 = 0.0;
+            Point2f prev = pts[3];
+            for (int i = 0; i < 4; i++)
             {
-                return new[] { pts[3], pts[2], pts[1], pts[0] };
+                a00 += (double)prev.X * pts[i].Y - (double)prev.Y * pts[i].X;
+                prev = pts[i];
             }
+            area = Math.Abs(a00 * 0.5);
             return pts;
         }
 
@@ -643,7 +647,7 @@ namespace DlcvModules
                 new Point2f((float)(cx + hw * cosA - hh * sinA), (float)(cy + hw * sinA + hh * cosA)),
                 new Point2f((float)(cx - hw * cosA - hh * sinA), (float)(cy - hw * sinA + hh * cosA))
             };
-            return EnsureClockwise(pts);
+            return EnsureClockwise(pts, out _);
         }
 
         private static Point2f[] XyxyToPolygon(double[] xyxy)
@@ -807,13 +811,8 @@ namespace DlcvModules
             return true;
         }
 
-        private static BoxGeometry TransformGeometryToGlobal(BoxGeometry geom, JToken transformToken)
+        private static BoxGeometry TransformGeometryToGlobal(BoxGeometry geom, double[] t)
         {
-            if (geom == null) return null;
-            var transform = transformToken as JObject;
-            if (transform == null || IsIdentityTransform(transform)) return geom;
-            if (!TryBuildCurrentToOriginal(transform, out double[] t)) return geom;
-
             bool hasRotOrShear = Math.Abs(t[1]) > 1e-6 || Math.Abs(t[3]) > 1e-6;
             if (geom.IsRotated || hasRotOrShear)
             {
@@ -824,8 +823,7 @@ namespace DlcvModules
                     var p = TransformPoint(t, srcPoly[i].X, srcPoly[i].Y);
                     dstPoly[i] = new Point2f((float)p.Item1, (float)p.Item2);
                 }
-                dstPoly = EnsureClockwise(dstPoly);
-                double area = Cv2.ContourArea(dstPoly);
+                dstPoly = EnsureClockwise(dstPoly, out double area);
                 if (area <= 0.0 || !IsFinite(area)) return geom;
                 return new BoxGeometry
                 {

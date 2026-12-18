@@ -50,13 +50,14 @@ namespace DlcvModules
 
             var globalIndexByImageId = new Dictionary<long, int>();
             var globalIndexByRef = new Dictionary<ModuleImage, int>(ReferenceEqualityComparer<ModuleImage>.Instance);
-            MergeGroup(imageList, resultList, mergedImages, mergedResults, globalIndexByImageId, globalIndexByRef);
+            int lane = 0;
+            MergeGroup(imageList, resultList, lane, mergedImages, mergedResults, globalIndexByImageId, globalIndexByRef);
             if (ExtraInputsIn != null)
             {
                 foreach (var ch in ExtraInputsIn)
                 {
                     if (ch == null) continue;
-                    MergeGroup(ch.ImageList, ch.ResultList, mergedImages, mergedResults, globalIndexByImageId, globalIndexByRef);
+                    MergeGroup(ch.ImageList, ch.ResultList, ++lane, mergedImages, mergedResults, globalIndexByImageId, globalIndexByRef);
                 }
             }
 
@@ -66,12 +67,13 @@ namespace DlcvModules
 
         private void MergeGroup(
             List<ModuleImage> imageList,
-            JArray resultList,
+            JArray resultList, int lane,
             List<ModuleImage> mergedImages,
             JArray mergedResults,
             Dictionary<long, int> globalIndexByImageId,
             Dictionary<ModuleImage, int> globalIndexByRef)
         {
+            bool owned = Context.OwnedInputs?[lane] ?? Context.OwnsResults;
             int[] localToGlobal = null;
             if (imageList != null && imageList.Count > 0)
             {
@@ -106,14 +108,14 @@ namespace DlcvModules
                 var token = resultList[i];
                 if (!(token is JObject r)) continue;
 
-                if (Context.OwnsResults) resultList[i] = null;
+                if (owned) resultList[i] = null;
                 if (!FlowIndex.IsLocalEntry(r))
                 {
                     mergedResults.Add(r.Parent != null ? r.DeepClone() : r);
                     continue;
                 }
 
-                var outEntry = Context.OwnsResults ? r : (JObject)r.DeepClone();
+                var outEntry = owned ? r : (JObject)r.DeepClone();
                 long eid = FlowIndex.ParsePositiveImageId(outEntry["image_id"]);
                 int globalIdx = -1;
                 long matchedImageId = eid;

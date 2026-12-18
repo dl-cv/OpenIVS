@@ -238,6 +238,9 @@ namespace DlcvCSharpTest
                     native.Add(mask);
                     var white = Scalar.All(i % 2 == 0 ? 1 : 255);
                     Cv2.Rectangle(mask, new Rect(2, 3, 51, 45), white, -1);
+                    if (i == 4 || i == 8)
+                        for (int j = 0; j < i / 2; ++j)
+                            Cv2.Circle(mask, new Point(8 + j * 11, 19), 4, Scalar.Black, -1);
                     if (i % 4 == 1) Cv2.Rectangle(mask, new Rect(62, 10, 15, 30), white, -1);
                     if (i % 4 >= 2) Cv2.Rectangle(mask, new Rect(4, 6, 45, 37), Scalar.Black, -1);
                     if (i % 4 == 3) Cv2.Rectangle(mask, new Rect(8, 10, 36, 27), white, -1);
@@ -722,21 +725,160 @@ namespace DlcvCSharpTest
                 root["extra_info"] = JObject.Parse("{items:[{_mask_id:13}]}");
                 root["result_list"][0]["_mask_id"] = 42;
                 var converted = graph.ConvertFlowResultsToCSharp((JArray)root["result_list"], false, root);
-                const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Public;
-                var fields = typeof(Utils.CSharpResult).GetFields(flags);
-                Check(fields.Length == 2 && fields[0].FieldType == typeof(List<Utils.CSharpSampleResult>) &&
-                    fields[1].FieldType == typeof(string), "layout");
+                var fields = typeof(Utils.CSharpResult).GetFields(BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Public);
+                Check(fields.Length == 2 && fields[0].FieldType == typeof(List<Utils.CSharpSampleResult>) && fields[1].FieldType == typeof(object), "layout");
+                var lazyObj = (Lazy<string>)fields[1].GetValue(converted);
                 var copy = converted;
                 var expected = root.ToString(Formatting.None);
-                Check(root["result_list"][0]["_mask_id"] == null && (int)root["extra_info"]["items"][0]["_mask_id"] == 13,
-                    "conversion boundary");
-                Check(converted.Equals(copy) && converted.GetHashCode() == copy.GetHashCode(), "value");
-                copy.JsonText = "override";
-                Check(converted.JsonText == expected && copy.JsonText == "override", "setter isolation");
-                copy.JsonText = null;
-                Check(converted.JsonText == expected && copy.JsonText == null, "clear isolation");
+                Check(!lazyObj.IsValueCreated && root["result_list"][0]["_mask_id"] == null && (int)root["extra_info"]["items"][0]["_mask_id"] == 13, "conversion boundary");
+                var parallel = System.Threading.Tasks.Task.WhenAll(Enumerable.Range(0, 8).Select(index => System.Threading.Tasks.Task.Run(() => converted.JsonText))).GetAwaiter().GetResult();
+                var set = new HashSet<Utils.CSharpResult> { converted };
+                var eager = new Utils.CSharpResult(converted.SampleResults, expected);
+                Check(parallel.All(t => t == expected) && converted.Equals(copy) && set.Contains(converted) && converted.Equals(eager) && converted.GetHashCode() == eager.GetHashCode(), "value");
+                copy.JsonText = "override"; Check(converted.JsonText == expected && copy.JsonText == "override", "setter isolation");
+                copy.JsonText = null; Check(converted.JsonText == expected && copy.JsonText == null, "clear isolation");
+                var eqA = new Utils.CSharpResult(new CustomSampleList(converted.SampleResults), "x"); var eqB = new Utils.CSharpResult(new CustomSampleList(converted.SampleResults), "x");
+                Check(eqA.Equals(eqB) && eqA.GetHashCode() == eqB.GetHashCode(), "derived list equals");
                 converted.SampleResults[0].Results[0].Mask?.Dispose();
             }
+        }
+
+        private sealed class CustomSampleList : List<Utils.CSharpSampleResult> { internal CustomSampleList(IEnumerable<Utils.CSharpSampleResult> s) : base(s) { } public override bool Equals(object o) => o is CustomSampleList l && Count == l.Count; public override int GetHashCode() => Count; }
+
+        private static void Classification()
+        {
+            var info = JObject.Parse(@"{task_type:' 分类 ',model_info:{input_shapes:{input:{min_shape:[1,3,32,32],max_shape:[8,3,320,320]}},pipeline:[{type:'LoadImageFromFile'},{type:'Rescale',keep_ratio:true,min_size:[32,32],max_size:[320,320],interpolation:'bilinear'},{type:'Padding',size_divisor:64,pad_value:0},{type:'Normalize'}]}}");
+            var spec = ClsRescalePadSpec.Parse(info);
+            var owned = new List<Mat>();
+            try
+            {
+                using (var half = new Mat(65, 640, MatType.CV_8UC1, Scalar.All(11)))
+                {
+                    var output = spec.Apply(half, owned);
+                    Check(output.Size() == new Size(320, 64) && output.At<byte>(32, 0) == 11 && output.At<byte>(33, 0) == 0, "round half away");
+                }
+                var bins = new HashSet<Size>();
+                foreach (int w in new[] {12,32,64,65,100,129,160,193,234,257,312,404})
+                using (var raw = new Mat(40, w, MatType.CV_8UC3, Scalar.All(19)))
+                {
+                    var output = spec.Apply(raw, owned);
+                    Check(ReferenceEquals(spec.Apply(output, owned), output) && output.At<Vec3b>(0, 0).Item0 == 19, "cls idempotence");
+                    if (w < 32) { Check(output.Size() == new Size(64, 128) && output.At<Vec3b>(106, 31).Item1 == 19 && output.At<Vec3b>(107, 31).Item1 == 0, "minimum correction"); continue; }
+                    Check(output.Height == 64 && output.Width % 64 == 0 && output.Width <= 320 && output.At<Vec3b>(63, 0).Item2 == 0, "padding");
+                    bins.Add(output.Size());
+                }
+                Check(bins.Count == 5, "cls buckets");
+                using (var raw = new Mat(60, 70, MatType.CV_8UC1, Scalar.White))
+                using (var wide = new Mat(60, 70, MatType.CV_16UC1))
+                using (var bgra = new Mat(60, 70, MatType.CV_8UC4))
+                {
+                    var directInfo = JObject.Parse(@"{backend:'tensorrt',input_shapes:{min_shape:[1,3,32,32],opt_shape:[128,3,128,128],max_shape:[128,3,320,320]},model_info:{task_type:'分类'},pipeline:[{type:'LoadImageFromFile'},{type:'Rescale',keep_ratio:true,min_size:[32,32],max_size:[320,320],scale_factor:1},{type:'Padding',pad_value:0,size_divisor:64},{type:'Normalize'},{type:'ImageToTensor'},{type:'Collect'}]}");
+                    Check(ReferenceEquals(spec.Apply(wide, owned), wide) && ReferenceEquals(spec.Apply(bgra, owned), bgra)
+                        && spec.Apply(raw, owned).Size() == new Size(128,64)
+                        && ClsRescalePadSpec.Parse(directInfo).Apply(raw, owned).Size() == new Size(128,64), "cls type");
+                    Action<JObject>[] bads = {
+                        b => b["model_info"]["pipeline"][3]["type"] = "CenterCrop", b => b["model_info"]["pipeline"][1]["scale_factor"] = 0.9999991,
+                        b => ((JArray)b["model_info"]["pipeline"]).Insert(2, new JObject { ["type"] = "Normalize" }), b => b["model_info"]["pipeline"][2]["pad_to_square"] = false,
+                        b => b["model_info"]["input_shapes"]["input"]["max_shape"][3] = 100, b => b["task_type"] = "det",
+                        b => b["model_info"]["pipeline"][1]["keep_ratio"] = false, b => b["model_info"]["input_shapes"]["other"] = null,
+                        b => b["model_info"]["pipeline"][1]["max_size"][0] = 100, b => b["model_info"]["pipeline"][1]["align_corners"] = true,
+                        b => b["model_info"]["input_shapes"]["input"]["opt_shape"] = new JArray(-1), b => b["model_info"]["input_shapes"]["input"]["extra"] = 1,
+                        b => b["input_shapes"] = JObject.Parse("{min_shape:[1,1,32,32],max_shape:[8,1,320,320]}"),
+                        b => b["pipeline"] = "invalid", b => b["model_info"]["model_info"] = JObject.Parse("{pipeline:'bad'}"),
+                        b => b["model_info"]["task_type"] = "det", b => { b["task_type"] = "   "; b["model_info"]["task_type"] = "cls"; },
+                        b => { b["pipeline"] = b["model_info"]["pipeline"].DeepClone(); b["model_info"]["pipeline"][1]["min_size"][0] = 32.0; },
+                        b => { b["model_info"]["input_shapes"]["input"]["min_shape"] = new JArray(1, 1, 32, 32); b["model_info"]["input_shapes"]["input"]["max_shape"] = new JArray(2, 1, 65537, 320); },
+                        b => { b["pipeline"] = b["model_info"]["pipeline"].DeepClone(); b["pipeline"][3]["tag"] = 9007199254740992L; b["model_info"]["pipeline"][3]["tag"] = 9007199254740993L; },
+                        b => { var p = b["model_info"]["pipeline"]; b["pipeline"] = p.DeepClone(); b["pipeline"][3]["tag"] = 9007199254740992L; b["model_info"]["model_info"] = new JObject { ["pipeline"] = p.DeepClone() }; p[3]["tag"] = 9007199254740992.0; b["model_info"]["model_info"]["pipeline"][3]["tag"] = 9007199254740993L; },
+                        b => { var p = b["model_info"]["pipeline"]; b["pipeline"] = p.DeepClone(); b["pipeline"][3]["tag"] = -1.0; b["model_info"]["model_info"] = new JObject { ["pipeline"] = p.DeepClone() }; p[3]["tag"] = -1L; b["model_info"]["model_info"]["pipeline"][3]["tag"] = JToken.Parse("18446744073709551615"); },
+                        b => { var p = b["model_info"]["pipeline"]; b["pipeline"] = p.DeepClone(); b["pipeline"][3]["tag"] = JToken.Parse("18446744073709551615"); b["model_info"]["model_info"] = new JObject { ["pipeline"] = p.DeepClone() }; p[3]["tag"] = -1L; b["model_info"]["model_info"]["pipeline"][3]["tag"] = -1.0; } };
+                    for (int k = 0; k < bads.Length; k++) { var bad = (JObject)info.DeepClone(); bads[k](bad); Check(ReferenceEquals(ClsRescalePadSpec.Parse(bad).Apply(raw, owned), raw), "cls fallback " + k); }
+                    var numEq = (JObject)info.DeepClone(); numEq["pipeline"] = numEq["model_info"]["pipeline"].DeepClone(); numEq["model_info"]["pipeline"][2]["pad_value"] = 0.0;
+                    Check(spec.TryPlan(raw, out _, out _, out int pw, out int ph, out long pb) && pw == 128 && ph == 64 && pb == 128 * 64 * 3 && spec.ChunkLimit(128, pb) == 128 && spec.ChunkLimit(128, 48L << 20) == 5 && ClsRescalePadSpec.Parse(numEq).Apply(raw, owned).Size() == new Size(128, 64), "cls pad num eq and chunk cap");
+                    var deep = (JObject)info.DeepClone(); var tail = deep; for (int d = 0; d < 3; d++) { if (tail["model_info"] == null) tail["model_info"] = new JObject(); tail = (JObject)tail["model_info"]; }
+                    Check(ReferenceEquals(ClsRescalePadSpec.Parse(deep).Apply(raw, owned), raw), "cls depth");
+                }
+            }
+            finally { foreach (var mat in owned) mat.Dispose(); }
+        }
+
+        private static void Ownership(Mat mat)
+        {
+            const string merge = "post_process/merge_results";
+            foreach (int variant in new[] { 0, 1, 2 })
+            {
+                var plan = GraphExecutor.Compile(new List<Dictionary<string, object>> {
+                    Node(0, "source"), Node(1, "post_process/sliding_merge", 0),
+                    Node(2, variant == 1 ? "custom" : merge, 1), Node(3, merge, 0),
+                    Node(4, merge, 1, variant == 2 ? 1 : 3), Node(5, merge, 3) });
+                var session = new GraphExecutionSession(plan);
+                session.Modules[0] = new Source(mat);
+                if (variant == 1) session.Modules[2] = new DerivedFilter();
+                var ctx = new ExecutionContext();
+                GraphExecutor.RunCompiled(plan, session, ctx, false);
+                JArray Output(int n) => session.NodeOutputs[n].Main.ResultList;
+                Check((Output(1)[0].Type == JTokenType.Null) == (variant == 0), "last consumer " + variant);
+                Check(Output(3)[0].Type == JTokenType.Null && Output(5)[0] is JObject &&
+                    Output(4).Count == (variant == 2 ? 2 : 3) && Output(4).All(x => x is JObject), "mixed merge");
+                Check(ctx.OwnedInputs == null && !ctx.OwnsResults, "lane reset");
+            }
+        }
+
+        private static void RoundFour(Mat mat)
+        {
+            using (var model = new Model())
+            {
+                var ctx = new ExecutionContext();
+                ctx.Set("flow_loaded_models_by_node", new Dictionary<int, Model> { [1] = model });
+                var module = new DetModel(1, context: ctx);
+                var sem = new SemanticSegModel(1, context: ctx); var iseg = new InstanceSegModel(1, context: ctx);
+                var cache = typeof(DetModel).GetField("_cachedInferParams", BindingFlags.Instance | BindingFlags.NonPublic);
+                var infoField = typeof(BaseModelModule).GetField("_modelInfo", BindingFlags.Instance | BindingFlags.NonPublic);
+                infoField.SetValue(module, JObject.Parse("{model_info:{task_type:'目标检测'}}")); infoField.SetValue(iseg, JObject.Parse("{model_info:{task_type:'实例分割'}}"));
+                JObject Params(DetModel target, bool req, bool down) { ctx.Set("infer_params", new JObject { ["with_mask"] = req }); target.SetDownstreamMaskPolicy(down, true); target.Process(new List<ModuleImage> { null }); return (JObject)cache.GetValue(target); }
+                var off = Params(module, false, false); Check(!(bool)off["with_mask"] && ReferenceEquals(off, Params(module, false, false)), "mask cache");
+                var on = Params(module, false, true); Check((bool)on["with_mask"] && ReferenceEquals(on, Params(module, true, false)) && !(bool)Params(module, false, false)["with_mask"] && (bool)Params(iseg, false, false)["with_mask"] && (bool)Params(sem, false, false)["with_mask"], "mask demand");
+                Check((int)typeof(Model).GetMethod("ParseInputChFromModelInfo", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { JObject.Parse("{input_shapes:{max_shape:[4,1,32,32]}}") }) == 1, "direct ch");
+                string mmfTok = "ovf_" + Guid.NewGuid().ToString("N");
+                using (var mmf = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew("DlcvModelMask_" + mmfTok, 200000))
+                {
+                    var badMasks = JObject.Parse("{sample_results:[{results:[{category_name:'a',score:0.5,area:0,bbox:[],with_mask:null},{category_name:'a',score:0.5,area:1,bbox:[1,2,3,4],with_bbox:null,with_mask:true,mask:null},{category_name:'a',score:0.5,area:1,bbox:[1,2,3,4],with_mask:true,mask:{width:4,height:4,mask_ptr:-1}},{category_name:'a',score:0.5,area:1,bbox:[1,2,3,4],with_mask:true,mask:{width:1,height:1,mask_ptr:9223372036854775808}},{category_name:'a',score:0.5,area:1,bbox:[1,2,3,4],with_mask:true,mask:{mmf_token:'" + mmfTok + "',width:65537,height:65537}}]}]}");
+                    var bm = model.ParseToStructResultInternal(badMasks, true, false).SampleResults[0].Results;
+                    Check(bm.Count == 5 && bm.All(r => !r.WithMask && r.Mask.Empty()) && !bm[0].WithBbox && !bm[1].WithBbox && bm[0].Area == 0f, "invalid masks and null flags");
+                }
+                bool Need(float a, bool wb, List<double> b) => DetModel.NeedsMaskFallback(new List<Utils.CSharpSampleResult> { new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, a, b, false, null, wb) }) });
+                var clsPure = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, -1, new List<double> { -1, -1, -1, -1 }, false, null, false) });
+                var clsRot = model.ParseToStructResultInternal(JObject.Parse("{sample_results:[{results:[{category_name:'a',score:1,area:0,angle:0.5}]}]}"), true, false).SampleResults[0];
+                var clsArea = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { new Utils.CSharpObjectResult(0, "a", 1, 10, null, false, null, false) });
+                var clsPoly = model.ParseToStructResultInternal(JObject.Parse("{sample_results:[{results:[{category_name:'a',score:1,area:0,extra_info:{polyline:[[10,20],[30,40]]}}]}]}"), true, false).SampleResults[0];
+                Check(!Need(9, true, new List<double> { 1, 2, 3, 3 }) && Need(0, true, new List<double> { 1, 2, 3, 3 }) && Need(9, false, null) && !DetModel.HasSpatialOutput(clsPure) && clsRot.Results[0].WithAngle && DetModel.HasSpatialOutput(clsRot) && DetModel.HasSpatialOutput(clsPoly) && DetModel.HasSpatialOutput(clsArea) && ClsRescalePadSpec.ReadTaskType(JObject.Parse("{task_type:'目标检测',model_info:{task_type:'语义分割'}}")) == null, "fallbacks");
+            }
+            Check(FlowParallel.Degree >= 1 && FlowParallel.Degree <= 8, "parallel degree");
+            foreach (var p in new[] { (0.0, 1.0, -72.5 - .5 / 1024, -33.125), (1e-13, 1.0, -72.5 - .5 / 1024, -33.125), (0.0, 1048570.0, -10.0, -10.000488281357423) })
+            using (var transform = Cv2.GetRotationMatrix2D(new Point2f(100, 100), 0, 1)) using (var actual = new Mat()) using (var expected = new Mat())
+            {
+                transform.Set(0,1,p.Item1); transform.Set(1,1,p.Item2); transform.Set(0,2,p.Item3); transform.Set(1,2,p.Item4);
+                ImageGeneration.WarpCrop(mat, actual, transform, new Size(90, 180)); Cv2.WarpAffine(mat, expected, transform, new Size(90, 180));
+                Check(actual.Size() == expected.Size() && Cv2.Norm(actual, expected, NormTypes.INF) == 0, "warp interval");
+            }
+            var items = new JArray(Enumerable.Range(0, 200).Select(x => Det(x, 3, 4, 5)));
+            Check(ReferenceEquals(FlowGraphModel.DistinctResults(items), items) && items.Count == 200, "same score");
+            items.Add(items[0]);
+            items.Add(Det(0, 3, 6, 5));
+            var distinct = items.Select(o => o.ToString(Formatting.None)).Distinct().ToArray();
+            Check(FlowGraphModel.DistinctResults(items).Select(o => o.ToString(Formatting.None)).SequenceEqual(distinct), "collision");
+            var rawEq = new JArray(new JObject { ["score"] = new JRaw("1") }, new JObject { ["score"] = new JValue(1) });
+            var rawBox = new JArray(new JObject { ["bbox"] = new JArray(new JRaw("1,2")) }, new JObject { ["bbox"] = new JArray(1, 2) });
+            var rawAux = new JArray(new JObject { ["aux"] = new JRaw("0,\"score\":1") }, new JObject { ["aux"] = 0, ["score"] = 1 });
+            Check(FlowGraphModel.DistinctResults(rawEq).Count == 1 && FlowGraphModel.DistinctResults(rawBox).Count == 1 && FlowGraphModel.DistinctResults(rawAux).Count == 1, "raw json distinct");
+            var method = typeof(BBoxIoUDedup).GetMethod("EnsureClockwise", BindingFlags.Static | BindingFlags.NonPublic);
+            var quad = new RotatedRect(new Point2f(41,53), new Size2f(45,18), 31).Points();
+            foreach (var q in new[] { quad, quad.Reverse().ToArray() }) { object[] args = { q, null }; var ordered = (Point2f[])method.Invoke(null, args); Check(BitConverter.DoubleToInt64Bits((double)args[1]) == BitConverter.DoubleToInt64Bits(Cv2.ContourArea(ordered)), "shoelace exact"); }
+            var first = Entry(new JArray(Det(1,2,5,6), Det(21,2,5,6)));
+            var second = Entry(new JArray(Det(11,2,5,6), Det(31,2,5,6)));
+            second["transform"] = new JObject { ["affine_2x3"] = new JArray(1,0,10,0,1,0) };
+            Check(new BBoxIoUDedup(1).Process(Images(mat), new JArray(first,second)).ResultList.Sum(o => o["sample_results"].Count()) == 2, "shared inverse");
+            Check(new BBoxIoUDedup(1).Process(null, new JArray(first,second)).ResultList.Sum(o => o["sample_results"].Count()) == 4, "strict fallback");
         }
 
         internal static int Run()
@@ -747,6 +889,9 @@ namespace DlcvCSharpTest
                 Grid(mat, 32, .2);
                 Grid(mat, 900, .2);
                 Grid(mat, 300, .9999);
+                Classification();
+                Ownership(mat);
+                RoundFour(mat);
                 Branches(mat);
                 Crops(mat);
                 CropFailure(mat);
