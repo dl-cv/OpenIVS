@@ -773,6 +773,12 @@ namespace DlcvModules
 				}
 
 				// 2) 按桶面积从大到小执行 batch，按实际批次生成并立即释放预缩放临时图像（峰值 <= min(batch*img, 256 MiB)）。
+				void EnableMask()
+				{
+					forceInferMask = true;
+					inferWithMask = true;
+					p = GetInferParams(effectiveBatch, true);
+				}
 				var bucketKeys = new List<string>(buckets.Keys);
 				bucketKeys.Sort((a, b) => bucketAreas[b].CompareTo(bucketAreas[a]));
 				foreach (var key in bucketKeys)
@@ -780,32 +786,24 @@ namespace DlcvModules
 					if (activeStretch.IsValid)
 					{
 						bool[] lastRawFlags = null;
-						RunBucket(activeStretch, rgbInputs, buckets[key], effectiveBatch, preserveMask, (chunkMats, retry) =>
+						List<Utils.CSharpSampleResult> InferChunk(List<Mat> chunkMats, bool retry)
 						{
-							inferCallCount++; maxActualBatch = Math.Max(maxActualBatch, chunkMats.Count);
+							inferCallCount++;
+							maxActualBatch = Math.Max(maxActualBatch, chunkMats.Count);
 							var args = retry ? (JObject)p.DeepClone() : p;
 							if (retry) args["batch_size"] = 1;
 							var inferSw = Stopwatch.StartNew();
-							bool[] callFlags = null;
+							// 只让批量推理更新标记，单张原图重试不能覆盖后续样本的标记。
 							var res = retry
-								? _model.InferBatchPreservingOriginalMask(chunkMats, args.Count > 0 ? args : null)
-								: _model.InferBatchPreservingOriginalMask(chunkMats, args.Count > 0 ? args : null, FixedStretchResizeSpec.IsUnsafeRawSample, out callFlags);
-							if (!inferWithMask && NeedsMaskFallback(res.SampleResults))
-							{
-								if (res.SampleResults != null) foreach (var sr in res.SampleResults) DisposeSampleMasks(sr);
-								forceInferMask = true; inferWithMask = true; p = GetInferParams(effectiveBatch, true);
-								args = retry ? (JObject)p.DeepClone() : p;
-								if (retry) args["batch_size"] = 1;
-								inferCallCount++;
-								res = retry
-									? _model.InferBatchPreservingOriginalMask(chunkMats, args.Count > 0 ? args : null)
-									: _model.InferBatchPreservingOriginalMask(chunkMats, args.Count > 0 ? args : null, FixedStretchResizeSpec.IsUnsafeRawSample, out callFlags);
-							}
+								? _model.InferBatchPreservingOriginalMask(chunkMats, args)
+								: _model.InferBatchPreservingOriginalMask(chunkMats, args, FixedStretchResizeSpec.IsUnsafeRawSample, out lastRawFlags);
 							inferSw.Stop();
 							InferTiming.AddDlcvInferMs(inferSw.Elapsed.TotalMilliseconds);
-							if (!retry) lastRawFlags = callFlags;
 							return res.SampleResults;
-						}, sampleByLocal, k => lastRawFlags != null && k < lastRawFlags.Length && lastRawFlags[k]);
+						}
+						RunBucket(activeStretch, rgbInputs, buckets[key], effectiveBatch, preserveMask, InferChunk,
+							sampleByLocal, k => lastRawFlags != null && k < lastRawFlags.Length && lastRawFlags[k],
+							inferWithMask ? null : (Action)EnableMask);
 						continue;
 					}
 					var localIndices = buckets[key];
@@ -827,7 +825,8 @@ namespace DlcvModules
 							if (!inferWithMask && NeedsMaskFallback(res.SampleResults))
 							{
 								if (res.SampleResults != null) foreach (var sr in res.SampleResults) DisposeSampleMasks(sr);
-								forceInferMask = true; inferWithMask = true; p = GetInferParams(effectiveBatch, true); inferCallCount += 1;
+								EnableMask();
+								inferCallCount++;
 								res = _model.InferBatchPreservingOriginalMask(chunkMats, p.Count > 0 ? p : null);
 							}
 							inferSw.Stop();
@@ -889,14 +888,25 @@ namespace DlcvModules
 		}
 
 		internal static void RunBucket(FixedStretchResizeSpec spec, List<Mat> inputs, List<int> indices, int limit, bool preserveMask,
-			Func<List<Mat>, bool, List<Utils.CSharpSampleResult>> infer, List<Utils.CSharpSampleResult> output, Func<int, bool> rawUnsafe = null)
+			Func<List<Mat>, bool, List<Utils.CSharpSampleResult>> infer, List<Utils.CSharpSampleResult> output, Func<int, bool> rawUnsafe = null,
+			Action enableMask = null)
 		{
-			void Store(List<int> ids, List<Utils.CSharpSampleResult> samples)
+			List<Utils.CSharpSampleResult> InferChecked(List<Mat> chunk, bool retry)
 			{
-				if (samples == null) return;
-				for (int i = 0; i < samples.Count; i++)
-					if (i < ids.Count) output[ids[i]] = samples[i];
-					else DisposeSampleMasks(samples[i]);
+				var samples = infer(chunk, retry);
+				if (enableMask != null && NeedsMaskFallback(samples))
+				{
+					foreach (var sample in samples) DisposeSampleMasks(sample);
+					enableMask();
+					enableMask = null;
+					samples = infer(chunk, retry);
+				}
+				if (samples == null || samples.Count != chunk.Count)
+				{
+					if (samples != null) foreach (var sample in samples) DisposeSampleMasks(sample);
+					throw new InvalidDataException("固定拉伸推理返回的样本数与输入图片数不一致");
+				}
+				return samples;
 			}
 			for (int start = 0; start < indices.Count; start += limit)
 			{
@@ -905,7 +915,8 @@ namespace DlcvModules
 				try
 				{
 					bool mixed = spec.Prepare(chunk);
-					Store(ids, infer(chunk, false));
+					var samples = InferChecked(chunk, false);
+					for (int k = 0; k < ids.Count; k++) output[ids[k]] = samples[k];
 					if (!mixed) continue;
 					for (int k = 0; k < ids.Count; k++)
 					{
@@ -914,7 +925,7 @@ namespace DlcvModules
 						if (original.Size() == spec.Target || (!(rawUnsafe?.Invoke(k) ?? false) && spec.TryRestoreSample(output[id], original.Size(), preserveMask))) continue;
 						DisposeSampleMasks(output[id]);
 						output[id] = default;
-						Store(new List<int> { id }, infer(new List<Mat> { original }, true));
+						output[id] = InferChecked(new List<Mat> { original }, true)[0];
 					}
 				}
 				finally

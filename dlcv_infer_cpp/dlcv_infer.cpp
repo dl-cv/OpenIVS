@@ -3062,20 +3062,31 @@ namespace dlcv_infer {
     Result Model::ParseToStructResultInternal(
         const json& resultObject,
         bool preserveOriginalMask) {
+        return ParseToStructResultInternal(resultObject, preserveOriginalMask, nullptr);
+    }
+
+    Result Model::ParseToStructResultInternal(
+        const json& resultObject, bool preserveOriginalMask, const RawSampleCheck* check) {
+        if (!resultObject.contains("sample_results") || !resultObject.at("sample_results").is_array())
+            throw std::invalid_argument("sample_results 必须为数组");
+        const auto& sampleResultsArray = resultObject.at("sample_results");
         std::vector<SampleResult> sampleResults;
-        const auto& sampleResultsArray = resultObject["sample_results"];
+        sampleResults.reserve(sampleResultsArray.size());
+        if (check) check->flags.resize(sampleResultsArray.size());
 
-        for (const auto& sampleResult : sampleResultsArray)
+        for (size_t sIdx = 0; sIdx < sampleResultsArray.size(); ++sIdx)
         {
+            const auto& sampleResult = sampleResultsArray[sIdx];
+            if (!sampleResult.contains("results") || !sampleResult.at("results").is_array())
+                throw std::invalid_argument("sample_results[" + std::to_string(sIdx) + "].results 必须为数组");
+            if (check) check->flags[sIdx] = check->predicate(sampleResult);
             std::vector<ObjectResult> results;
-            const auto& resultsArray = sampleResult["results"];
-
-            for (const auto& result : resultsArray)
+            for (const auto& result : sampleResult.at("results"))
             {
-                int categoryId = result["category_id"].get<int>();
-                std::string categoryName = result["category_name"].get<std::string>();
-                categoryName = convertUtf8ToGbk(categoryName);
-                float score = static_cast<float>(result["score"].get<double>());
+                if (!result.is_object()) throw std::invalid_argument("results 中的元素必须为对象");
+                int categoryId = result.value("category_id", 0);
+                std::string categoryName = convertUtf8ToGbk(result.value("category_name", std::string{}));
+                float score = result.value("score", 0.0f);
                 const bool hasArea = result.contains("area") && result["area"].is_number();
                 float area = hasArea ? static_cast<float>(result["area"].get<double>()) : 0.0f;
                 std::vector<double> bbox = result.contains("bbox") && result["bbox"].is_array() ? result["bbox"].get<std::vector<double>>() : std::vector<double>();
@@ -3109,7 +3120,7 @@ namespace dlcv_infer {
                     angle = -100.0f;
                 }
 
-                // 兼容某些输出直接将 angle 放入 bbox[4]，并与 C# 保持一致：显式 "with_angle": false 时不提升为旋转框。
+                // 与 C# 一致，五项框即使显式关闭角度也使用第五项。显式 false 只阻止从独立 angle 推断旋转框。
                 const bool hasExplicitWithAngle = result.contains("with_angle") && result["with_angle"].is_boolean();
                 if (!withAngle && bbox.size() == 5)
                 {
@@ -3268,6 +3279,13 @@ namespace dlcv_infer {
         const std::vector<cv::Mat>& image_list,
         const json& params_json,
         bool preserveOriginalMask) {
+        return InferBatchInternal(image_list, params_json, preserveOriginalMask, nullptr);
+    }
+
+    Result Model::InferBatchInternal(
+        const std::vector<cv::Mat>& image_list, const json& params_json,
+        bool preserveOriginalMask, const RawSampleCheck* check) {
+        if (check) check->flags.clear();
         flow::ModelLifecycleReadGuard lifecycleGuard;
         std::shared_lock<std::shared_mutex> stateLock(_stateMutex);
         ClearLastInspectionStatuses();
@@ -3331,9 +3349,7 @@ namespace dlcv_infer {
 
         try
         {
-            Result result = preserveOriginalMask
-                ? ParseToStructResultPreservingOriginalMask(resultTuple.first)
-                : ParseToStructResult(resultTuple.first);
+            Result result = ParseToStructResultInternal(resultTuple.first, preserveOriginalMask, check);
             // 完成后释放结果
             _dllLoader->GetFreeModelResultFunc()(resultTuple.second);
             return result;

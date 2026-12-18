@@ -5,7 +5,10 @@
 #include <opencv2/imgproc.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
+#include <locale>
+#include <sstream>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -33,6 +36,41 @@ struct FixedStretchResizeSpec {
     int ResolveBatch(int fallback, int configured = 0) const {
         int n = std::max(1, std::min(fallback, MaxN));
         return configured > 0 ? std::max(1, std::min(n, configured)) : n;
+    }
+
+    static bool HasPolygon(const Json& e) {
+        return e.contains("polygon") || e.contains("poly") || e.contains("polyline");
+    }
+
+    static bool IsUnsafeRawSample(const Json& sample) {
+        auto hasGeometry = [](const Json& e) {
+            return HasPolygon(e) || (e.contains("extra_info") && HasPolygon(e.at("extra_info")));
+        };
+        if (hasGeometry(sample)) return true;
+        if (!sample.contains("results") || !sample.at("results").is_array()) return false;
+        for (const auto& obj : sample.at("results")) {
+            if (!obj.is_object() || hasGeometry(obj) || !obj.contains("bbox") ||
+                !obj.at("bbox").is_array() || obj.at("bbox").size() < 4) return true;
+            if (obj.contains("with_bbox") && obj.at("with_bbox") != true) return true;
+            if (obj.contains("with_angle") && obj.at("with_angle") == true) continue;
+            auto angle = obj.find("angle");
+            if (angle == obj.end()) continue;
+            if (angle->is_number() && angle->get<double>() > -99) return true;
+            if (angle->is_string()) {
+                std::istringstream input(angle->get_ref<const std::string&>());
+                input.imbue(std::locale::classic());
+                double value;
+                if ((input >> value) && (input >> std::ws).eof() && value > -99) return true;
+            }
+        }
+        return false;
+    }
+
+    static bool NeedsMaskFallback(const std::vector<SampleResult>& samples) {
+        for (const auto& sample : samples)
+            for (const auto& o : sample.results)
+                if (o.area <= 0 || !o.withBbox || o.bbox.size() < 4 || o.bbox[2] <= 0 || o.bbox[3] <= 0) return true;
+        return false;
     }
 
     static FixedStretchResizeSpec Parse(const Json& root) {
@@ -156,12 +194,11 @@ struct FixedStretchResizeSpec {
 
     bool TryRestoreSample(SampleResult& sample, cv::Size original, bool preserveMask = true) const {
         double sx = double(original.width) / Target.width, sy = double(original.height) / Target.height;
-        auto polygon = [](const Json& e) { return e.contains("polygon") || e.contains("poly") || e.contains("polyline"); };
         auto snap = [](double v) { double r = std::round(v); return std::abs(v - r) <= 1e-9 ? r : v; };
-        if (polygon(sample.extraInfo)) return false;
+        if (HasPolygon(sample.extraInfo)) return false;
         for (auto& o : sample.results) {
             auto& b = o.bbox;
-            if (!o.withBbox || b.size() != 4 || polygon(o.extraInfo) || (!o.withAngle && o.angle > -99) || !std::isfinite(o.angle)) return false;
+            if (!o.withBbox || b.size() != 4 || HasPolygon(o.extraInfo) || (!o.withAngle && o.angle > -99) || !std::isfinite(o.angle)) return false;
             for (double v : b) if (!std::isfinite(v)) return false;
             double x = b[0], y = b[1], w = b[2], h = b[3], angle = o.angle;
             bool mask = o.withMask && !o.mask.empty();
@@ -216,20 +253,34 @@ struct FixedStretchResizeSpec {
 
     template<class Infer, class Store>
     void RunBucket(const std::vector<cv::Mat>& inputs, const std::vector<int>& ids, int limit, bool preserveMask,
-                   Infer infer, Store store) const {
+                   Infer infer, Store store, const std::vector<bool>* rawFlags = nullptr,
+                   std::function<void()> enableMask = {}) const {
+        auto inferChunk = [&](const std::vector<cv::Mat>& chunk, bool retry) {
+            auto samples = infer(chunk, retry);
+            if (enableMask && NeedsMaskFallback(samples)) {
+                samples.clear();
+                enableMask();
+                enableMask = nullptr;
+                samples = infer(chunk, retry);
+            }
+            if (samples.size() != chunk.size())
+                throw std::runtime_error("固定拉伸推理返回的样本数与输入图片数不一致");
+            return samples;
+        };
         for (size_t start = 0; start < ids.size(); start += limit) {
             size_t count = std::min(size_t(limit), ids.size() - start);
             std::vector<cv::Mat> chunk;
             chunk.reserve(count);
             for (size_t k = 0; k < count; ++k) chunk.push_back(inputs[ids[start + k]]);
             bool mixed = Prepare(chunk);
-            auto samples = infer(chunk, false);
-            for (size_t k = 0; k < count && k < samples.size(); ++k) {
+            auto samples = inferChunk(chunk, false);
+            for (size_t k = 0; k < count; ++k) {
                 int id = ids[start + k];
                 const auto& original = inputs[id];
-                if (mixed && original.size() != Target && !TryRestoreSample(samples[k], original.size(), preserveMask)) {
-                    auto single = infer(std::vector<cv::Mat>{original}, true);
-                    if (!single.empty()) store(id, single.front());
+                const bool unsafe = rawFlags && k < rawFlags->size() && (*rawFlags)[k];
+                if (mixed && original.size() != Target && (unsafe || !TryRestoreSample(samples[k], original.size(), preserveMask))) {
+                    auto single = inferChunk({original}, true);
+                    store(id, single.front());
                 } else store(id, samples[k]);
             }
         }

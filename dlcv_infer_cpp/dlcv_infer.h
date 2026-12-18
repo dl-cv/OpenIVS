@@ -53,6 +53,7 @@ namespace dlcv_infer {
 
     namespace flow {
         class FlowGraphModel;
+        class DetModelModule;
         class ModelPool;
     }
     class Utils;
@@ -359,6 +360,13 @@ namespace dlcv_infer {
 
         Result ParseToStructResultInternal(const json& resultObject, bool preserveOriginalMask);
 
+        struct RawSampleCheck {
+            bool (*predicate)(const json&);
+            std::vector<bool>& flags;
+        };
+        Result ParseToStructResultInternal(const json& resultObject, bool preserveOriginalMask,
+                                           const RawSampleCheck* check);
+
     public:
         int modelIndex = -1;
         /// <summary>
@@ -414,6 +422,7 @@ namespace dlcv_infer {
     private:
         friend struct ::CApiModelEntry;
         friend class flow::FlowGraphModel;
+        friend class flow::DetModelModule;
 #ifdef DLCV_INFER_CPP_EXPORTS
         friend class flow::ModelPool;
         Model(std::shared_ptr<const std::vector<unsigned char>> modelData,
@@ -447,6 +456,9 @@ namespace dlcv_infer {
             const std::vector<cv::Mat>& image_list,
             const json& params_json,
             bool preserveOriginalMask);
+
+        Result InferBatchInternal(const std::vector<cv::Mat>& image_list, const json& params_json,
+                                  bool preserveOriginalMask, const RawSampleCheck* check);
 
         void freeModelLocked();
         json getModelInfoLocked();

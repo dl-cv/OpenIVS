@@ -204,6 +204,113 @@ namespace DlcvCSharpTest
                 var rawBatch = JObject.Parse("{'sample_results':[{'results':[{'bbox':[1,1,2,1],'with_angle':false,'angle':0.5}]},{'results':[{'bbox':[1,1,2,1],'with_angle':false,'angle':-100}]}]}");
                 var parsed = parser.ParseToStructResultInternal(rawBatch, true, false, FixedStretchResizeSpec.IsUnsafeRawSample, out bool[] rawFlags);
                 Check(parsed.JsonText == null && rawFlags != null && rawFlags.Length == 2 && rawFlags[0] && !rawFlags[1], "raw predicate without json");
+                foreach (var sample in parsed.SampleResults) DetModel.DisposeSampleMasks(sample);
+                var angles = parser.ParseToStructResult(JObject.Parse(@"{'sample_results':[{'results':[
+                    {'bbox':[1,2,3,4],'with_angle':false,'angle':0.0},
+                    {'bbox':[1,2,3,4],'angle':0.25},
+                    {'bbox':[1,2,3,4,0.5],'with_angle':false,'angle':0.25},
+                    {'bbox':[1,2,3,4,0.5,6],'with_angle':false},
+                    {'bbox':[1,2,3,4,0.5,6]}
+                ]}]}")).SampleResults.Single();
+                var objects = angles.Results;
+                Check(objects.Count == 5 && !objects[0].WithAngle && objects[0].Angle == -100, "explicit with_angle=false");
+                Check(objects[1].WithAngle && objects[1].Angle == 0.25f, "implicit with_angle");
+                Check(objects[2].WithAngle && objects[2].Angle == 0.5f, "five values override false");
+                Check(objects.Skip(3).All(o => !o.WithAngle && o.Angle == -100), "six values without angle");
+                DetModel.DisposeSampleMasks(angles);
+                foreach (var malformed in new[] { "{}", "{'sample_results':{}}", "{'sample_results':[{}]}", "{'sample_results':[{'results':[null]}]}" })
+                {
+                    try { parser.ParseToStructResult(JObject.Parse(malformed)); Check(false, "malformed sample accepted"); }
+                    catch (InvalidDataException) { }
+                }
+                using (var a = new Mat(1, 2, MatType.CV_8UC1, Scalar.All(0)))
+                using (var valid = new Mat(2, 8, MatType.CV_8UC1, Scalar.All(0)))
+                using (var tail = new Mat(2, 2, MatType.CV_8UC1, Scalar.All(0)))
+                using (var last = new Mat(4, 8, MatType.CV_8UC1, Scalar.All(0)))
+                {
+                    JObject Raw(bool conflict)
+                    {
+                        var sample = JObject.Parse(@"{'results':[{'bbox':[1,1,2,1],'with_bbox':true,'with_angle':false,'angle':0.5,'area':2,'with_mask':false}]}");
+                        if (!conflict)
+                        {
+                            sample["results"][0]["angle"] = -100;
+                            sample["results"][0]["category_id"] = 1;
+                        }
+                        return sample;
+                    }
+                    var inputs = new List<Mat> { tail, a, last, valid };
+                    var output = new Utils.CSharpSampleResult[4].ToList();
+                    foreach (bool supplement in new[] { false, true })
+                    {
+                        bool maskEnabled = false;
+                        int batches = 0;
+                        var retried = new List<Mat>();
+                        DetModel.RunBucket(spec, inputs, new List<int> { 1, 3, 0, 2 }, 3, true, (chunk, retry) =>
+                        {
+                            JArray samples;
+                            if (retry)
+                            {
+                                retried.Add(chunk.Single());
+                                samples = new JArray(Raw(false));
+                                samples[0]["results"][0]["category_id"] = 2;
+                            }
+                            else if (chunk.Count == 1)
+                            {
+                                Check(ReferenceEquals(chunk[0], last), "unscaled tail");
+                                samples = new JArray(Raw(false));
+                            }
+                            else
+                            {
+                                batches++;
+                                Check(chunk.Count == 3 && chunk[0].Size() == spec.Target, "mixed batch");
+                                if (supplement && !maskEnabled)
+                                {
+                                    samples = new JArray(Raw(false), Raw(true), Raw(false));
+                                    samples[1]["results"][0]["area"] = 0;
+                                }
+                                else samples = new JArray(Raw(true), Raw(false), Raw(supplement));
+                            }
+                            var root = new JObject { ["sample_results"] = samples };
+                            var resultBatch = retry ? parser.ParseToStructResultInternal(root, true, false)
+                                : parser.ParseToStructResultInternal(root, true, false, FixedStretchResizeSpec.IsUnsafeRawSample, out rawFlags);
+                            var obj = resultBatch.SampleResults[0].Results[0];
+                            Check(!obj.WithAngle && obj.Angle == -100, "normalized angle");
+                            if (!retry && chunk.Count == 1) Check(rawFlags.SequenceEqual(new[] { false }), "fresh tail flags");
+                            return resultBatch.SampleResults;
+                        }, output, k => rawFlags[k], () => maskEnabled = true);
+                        Check(maskEnabled == supplement && batches == (supplement ? 2 : 1), "mask fallback");
+                        Check(retried.SequenceEqual(supplement ? new[] { a, tail } : new[] { a }), "raw angle conflict did not retry original");
+                        Check(output[3].Results[0].Bbox[2] == 4 && output.Select(s => s.Results[0].CategoryId)
+                            .SequenceEqual(new[] { supplement ? 2 : 1, 2, 1, 1 }), "retry order");
+                        foreach (var sample in output) DetModel.DisposeSampleMasks(sample);
+                    }
+                    using (var target = new Mat(4, 4, MatType.CV_8UC1, Scalar.All(0)))
+                    {
+                        var boxes = JArray.Parse(@"[
+                            {'results':[{'bbox':[1,1,2,1,0.5],'with_angle':false}]},
+                            {'results':[{'bbox':[1,1,2,1,0.5,6],'with_angle':false}]}
+                        ]");
+                        var originals = new List<Mat>();
+                        DetModel.RunBucket(spec, new List<Mat> { a, target, valid }, new List<int> { 2, 1, 0 }, 3, true, (chunk, retry) =>
+                        {
+                            if (retry) originals.Add(chunk.Single());
+                            var samples = retry ? new JArray(boxes[originals.Count - 1]) : new JArray(boxes[0], Raw(true), boxes[1]);
+                            var root = new JObject { ["sample_results"] = samples };
+                            return (retry ? parser.ParseToStructResultInternal(root, true, false)
+                                : parser.ParseToStructResultInternal(root, true, false, FixedStretchResizeSpec.IsUnsafeRawSample, out rawFlags)).SampleResults;
+                        }, output, k => rawFlags[k]);
+                        Check(originals.SequenceEqual(new[] { valid, a }) && output.Take(3).Select(s => s.Results[0].Angle)
+                            .SequenceEqual(new[] { -100f, -100f, 0.5f }), "five and six value boxes in mixed batch");
+                        foreach (var sample in output.Take(3)) DetModel.DisposeSampleMasks(sample);
+                    }
+                    try
+                    {
+                        DetModel.RunBucket(spec, inputs, new List<int> { 1, 3 }, 2, true,
+                            (chunk, retry) => new List<Utils.CSharpSampleResult> { Sample(box) }, output);
+                        Check(false, "missing sample accepted");
+                    }
+                    catch (InvalidDataException) { }
+                }
             }
             Console.WriteLine("fixed-stretch passed");
             return 0;

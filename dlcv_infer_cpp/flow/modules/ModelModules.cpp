@@ -586,31 +586,30 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
             }
         } catch (...) {}
     };
+    const std::function<void()> enableMask = [&]() {
+        forceInferMask = true;
+        inferWithMask = true;
+        _cachedInferParams["with_mask"] = true;
+    };
     for (const auto& key : bucketKeys) {
         if (activeStretch.IsValid()) {
+            std::vector<bool> rawFlags;
+            const Model::RawSampleCheck check{detail::FixedStretchResizeSpec::IsUnsafeRawSample, rawFlags};
             activeStretch.RunBucket(rgbInputs, buckets[key], effectiveBatch, includeMask, [&](const std::vector<cv::Mat>& chunkMats, bool retry) {
                 Json single;
                 if (retry) {
                     single = _cachedInferParams;
                     single["batch_size"] = 1;
                 }
-                const auto& chunkParams = retry ? single : _cachedInferParams;
-                dlcv_infer::Result res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, chunkParams);
+                // 只让批量推理更新标记，单张原图重试不能覆盖后续样本的标记。
+                auto res = retry
+                    ? LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, single)
+                    : LoadedModel()->InferBatchInternal(chunkMats, _cachedInferParams, true, &check);
                 addTiming();
-                if (!inferWithMask && std::any_of(res.sampleResults.begin(), res.sampleResults.end(), [](const dlcv_infer::SampleResult& sr) {
-                    return std::any_of(sr.results.begin(), sr.results.end(), [](const dlcv_infer::ObjectResult& o) { return o.area <= 0.0f || !o.withBbox || o.bbox.size() < 4 || o.bbox[2] <= 0 || o.bbox[3] <= 0; });
-                })) {
-                    res.sampleResults.clear();
-                    forceInferMask = true; inferWithMask = true; _cachedInferParams["with_mask"] = true;
-                    Json retryParams = _cachedInferParams;
-                    if (retry) retryParams["batch_size"] = 1;
-                    res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, retryParams);
-                    addTiming();
-                }
                 return std::move(res.sampleResults);
             }, [&](int localIdx, SampleResult& sample) {
                 sampleByLocal[localIdx] = ConvertSampleResultToLocalSamples(sample, includeMask, deferred);
-            });
+            }, &rawFlags, inferWithMask ? nullptr : enableMask);
             continue;
         }
         const auto& localIndices = buckets[key];
@@ -628,11 +627,9 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
             }
             dlcv_infer::Result res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, paramsToPass);
             addTiming();
-            if (!inferWithMask && std::any_of(res.sampleResults.begin(), res.sampleResults.end(), [](const dlcv_infer::SampleResult& sr) {
-                return std::any_of(sr.results.begin(), sr.results.end(), [](const dlcv_infer::ObjectResult& o) { return o.area <= 0.0f || !o.withBbox || o.bbox.size() < 4 || o.bbox[2] <= 0 || o.bbox[3] <= 0; });
-            })) {
+            if (!inferWithMask && detail::FixedStretchResizeSpec::NeedsMaskFallback(res.sampleResults)) {
                 res.sampleResults.clear();
-                forceInferMask = true; inferWithMask = true; _cachedInferParams["with_mask"] = true;
+                enableMask();
                 res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, _cachedInferParams);
                 addTiming();
             }

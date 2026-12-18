@@ -2342,23 +2342,21 @@ namespace dlcv_infer_csharp
         {
             // 解析 json 结果
             var sampleResults = new List<Utils.CSharpSampleResult>();
-            var sampleResultsArray = resultObject["sample_results"] as JArray;
-            sampleFlags = rawSamplePredicate != null && sampleResultsArray != null
+            if (!(resultObject?["sample_results"] is JArray sampleResultsArray))
+                throw new InvalidDataException("sample_results 必须为数组");
+            sampleFlags = rawSamplePredicate != null
                 ? new bool[sampleResultsArray.Count]
                 : null;
 
             for (int sIdx = 0; sIdx < sampleResultsArray.Count; sIdx++)
             {
-                var sampleResult = sampleResultsArray[sIdx];
-                if (sampleFlags != null)
+                if (!(sampleResultsArray[sIdx] is JObject sampleResult) || !(sampleResult["results"] is JArray resultsArray))
+                    throw new InvalidDataException($"sample_results[{sIdx}].results 必须为数组");
+                if (sampleFlags != null) sampleFlags[sIdx] = rawSamplePredicate(sampleResult);
+                var results = new List<Utils.CSharpObjectResult>(resultsArray.Count);
+                foreach (var token in resultsArray)
                 {
-                    sampleFlags[sIdx] = rawSamplePredicate(sampleResult as JObject);
-                }
-                var results = new List<Utils.CSharpObjectResult>();
-                var resultsArray = sampleResult["results"] as JArray;
-
-                foreach (JObject result in resultsArray)
-                {
+                    if (!(token is JObject result)) throw new InvalidDataException("results 中的元素必须为对象");
                     var categoryId = result["category_id"]?.Value<int>() ?? 0;
                     var categoryName = result["category_name"]?.Value<string>() ?? "";
                     var score = result["score"]?.Value<float>() ?? 0.0f;
@@ -2649,7 +2647,7 @@ namespace dlcv_infer_csharp
 
         internal Utils.CSharpResult InferBatchPreservingOriginalMask(List<Mat> image_list, JObject params_json)
         {
-            return InferBatchInternal(image_list, params_json, true, null, out _);
+            return InferBatchInternal(image_list, params_json, true);
         }
 
         internal Utils.CSharpResult InferBatchPreservingOriginalMask(
@@ -2694,7 +2692,7 @@ namespace dlcv_infer_csharp
             {
                 if (preserveOriginalMask)
                     return ParseToStructResultInternal(resultTuple.Item1, true, includeJsonText: false, rawSamplePredicate, out sampleFlags);
-                return ParseToStructResultInternal(resultTuple.Item1, preserveOriginalMask, includeJsonText: true, rawSamplePredicate, out sampleFlags);
+                return ParseToStructResultInternal(resultTuple.Item1, preserveOriginalMask);
             }
             finally
             {

@@ -7241,15 +7241,103 @@ static int RunFixedStretchSelfTest() {
           fallback(badNan) && fallback(badAng) && !spec.TryRestoreSample(sPoly, wide) && !real.TryRestoreSample(rBlk, wide) && !rotSpec.TryRestoreSample(sRot5, wide) && rotSpec.TryRestoreSample(sDeg, wide) && sDeg.results[0].bbox[2] == 0 && sDeg.results[0].bbox[3] == 0, "guards");
     for (cv::Size sz : {wide, cv::Size(8,8)}) for (const auto& obj : {n90, m90}) { SampleResult sr({obj}); check(rotSpec.TryRestoreSample(sr, sz) && sr.results[0].bbox.size() == 4 && sr.results[0].angle >= -CV_PI/2 && sr.results[0].angle < CV_PI/2, "f32 pi/2"); }
     {
-        struct ParseProbe : dlcv_infer::Model { using dlcv_infer::Model::ParseToStructResult; } probe;
+        struct ParseProbe : dlcv_infer::Model {
+            using Model::ParseToStructResult;
+            using Model::ParseToStructResultInternal;
+            using Model::RawSampleCheck;
+        } probe;
         const auto parsed = probe.ParseToStructResult(json::parse(
             R"({"sample_results":[{"results":[
                 {"category_id":0,"category_name":"a","score":0.9,"area":10,"bbox":[1,2,3,4],"with_bbox":true,"with_angle":false,"angle":0.0},
-                {"category_id":0,"category_name":"b","score":0.9,"area":10,"bbox":[1,2,3,4],"with_bbox":true,"angle":0.25}
+                {"category_id":0,"category_name":"b","score":0.9,"area":10,"bbox":[1,2,3,4],"with_bbox":true,"angle":0.25},
+                {"category_id":0,"category_name":"c","score":1,"bbox":[1,2,3,4,0.5],"with_angle":false,"angle":0.25},
+                {"category_id":0,"category_name":"d","score":1,"bbox":[1,2,3,4,0.5,6],"with_angle":false},
+                {"category_id":0,"category_name":"e","score":1,"bbox":[1,2,3,4,0.5,6]}
             ]}]})"));
-        check(parsed.sampleResults.size() == 1 && parsed.sampleResults[0].results.size() == 2, "with_angle count");
-        check(!parsed.sampleResults[0].results[0].withAngle && parsed.sampleResults[0].results[0].angle == -100.0f, "explicit with_angle=false");
-        check(parsed.sampleResults[0].results[1].withAngle && parsed.sampleResults[0].results[1].angle == 0.25f, "implicit with_angle");
+        const auto& objects = parsed.sampleResults.at(0).results;
+        check(objects.size() == 5, "with_angle count");
+        check(!objects[0].withAngle && objects[0].angle == -100, "explicit with_angle=false");
+        check(objects[1].withAngle && objects[1].angle == 0.25f, "implicit with_angle");
+        check(objects[2].withAngle && objects[2].angle == 0.5f, "five values override false");
+        for (int i : {3,4}) check(!objects[i].withAngle && objects[i].angle == -100, "six values without angle");
+        for (const char* raw : {R"({})", R"({"sample_results":{}})", R"({"sample_results":[{}]})", R"({"sample_results":[{"results":[null]}]})"}) {
+            try { probe.ParseToStructResult(json::parse(raw)); check(false, "malformed sample accepted"); }
+            catch (const std::invalid_argument&) {}
+        }
+
+        const auto conflict = json::parse(R"({"results":[{"bbox":[1,1,2,1],"with_bbox":true,"with_angle":false,"angle":0.5,"area":2,"with_mask":false}]})");
+        auto safe = conflict;
+        safe["results"][0]["angle"] = -100;
+        safe["results"][0]["category_id"] = 1;
+        check(!Spec::IsUnsafeRawSample(safe), "safe raw sample");
+        for (const char* raw : {R"({"results":[{"bbox":[1,1,2,1],"angle":"0.5"}]})", R"({"results":[{"bbox":[1,1,2,1],"with_bbox":false}]})",
+                R"({"polygon":[],"results":[]})", R"({"results":[{"bbox":[]}]})", R"({"extra_info":{"poly":[]},"results":[]})"})
+            check(Spec::IsUnsafeRawSample(json::parse(raw)), "unsafe raw sample");
+
+        for (bool supplement : {false, true}) {
+            std::vector<bool> flags;
+            const ParseProbe::RawSampleCheck rawCheck{Spec::IsUnsafeRawSample, flags};
+            bool maskEnabled = false;
+            int batches = 0;
+            std::vector<const uchar*> retried;
+            cv::Mat last = cv::Mat::zeros(4,8,CV_8U);
+            std::vector<int> stored(4);
+            spec.RunBucket({tail,a,last,valid}, {1,3,0,2}, 3, true, [&](const std::vector<cv::Mat>& chunk, bool retry) {
+                json samples;
+                if (retry) {
+                    check(chunk.size() == 1, "single original");
+                    retried.push_back(chunk[0].data);
+                    samples = json::array({safe});
+                    samples[0]["results"][0]["category_id"] = 2;
+                } else if (chunk.size() == 1) {
+                    check(chunk[0].data == last.data, "unscaled tail");
+                    samples = json::array({safe});
+                } else {
+                    ++batches;
+                    check(chunk.size() == 3 && chunk[0].size() == spec.Target, "mixed batch");
+                    if (supplement && !maskEnabled) {
+                        samples = json::array({safe, conflict, safe});
+                        samples[1]["results"][0]["area"] = 0;
+                    } else samples = json::array({conflict, safe, supplement ? conflict : safe});
+                }
+                auto result = probe.ParseToStructResultInternal(json{{"sample_results", samples}}, true, retry ? nullptr : &rawCheck);
+                const auto& obj = result.sampleResults[0].results[0];
+                check(!obj.withAngle && obj.angle == -100, "normalized angle");
+                if (!retry && chunk.size() == 1) check(flags == std::vector<bool>{false}, "fresh tail flags");
+                return std::move(result.sampleResults);
+            }, [&](int id, SampleResult& sample) {
+                const auto& obj = sample.results[0];
+                if (id == 3) check(obj.bbox[2] == 4, "safe sample restored");
+                stored[id] = obj.categoryId;
+            }, &flags, [&] { maskEnabled = true; });
+            check(maskEnabled == supplement && batches == (supplement ? 2 : 1), "mask fallback");
+            check(retried == (supplement ? std::vector<const uchar*>{a.data,tail.data} : std::vector<const uchar*>{a.data}),
+                  "raw angle conflict did not retry original");
+            check(stored == std::vector<int>{supplement ? 2 : 1,2,1,1}, "retry order");
+        }
+        // 五项框与六项框都不能按普通四项框恢复。目标尺寸的冲突样本无需重试。
+        const auto boxes = json::parse(R"([
+            {"results":[{"bbox":[1,1,2,1,0.5],"with_angle":false}]},
+            {"results":[{"bbox":[1,1,2,1,0.5,6],"with_angle":false}]}
+        ])");
+        std::vector<bool> flags;
+        const ParseProbe::RawSampleCheck rawCheck{Spec::IsUnsafeRawSample, flags};
+        std::vector<const uchar*> originals;
+        std::vector<float> angles(3);
+        spec.RunBucket({a,t,valid}, {2,1,0}, 3, true, [&](const std::vector<cv::Mat>& chunk, bool retry) {
+            if (retry) originals.push_back(chunk.at(0).data);
+            auto samples = retry ? json::array({boxes.at(originals.size() - 1)}) : json::array({boxes[0], conflict, boxes[1]});
+            return probe.ParseToStructResultInternal(json{{"sample_results", samples}}, true, retry ? nullptr : &rawCheck).sampleResults;
+        }, [&](int id, SampleResult& sr) { angles[id] = sr.results.at(0).angle; }, &flags);
+        check(originals == std::vector<const uchar*>{valid.data,a.data} && angles == std::vector<float>{-100,-100,0.5f},
+              "five and six value boxes in mixed batch");
+        bool mismatch = false;
+        try {
+            spec.RunBucket({a,valid}, {0,1}, 2, true, [&](const std::vector<cv::Mat>&, bool) {
+                return std::vector<SampleResult>{SampleResult({box})};
+            }, [](int, SampleResult&) {});
+        } catch (const std::runtime_error&) { mismatch = true; }
+        check(mismatch, "missing sample accepted");
     }
     std::cout << "fixed-stretch passed" << std::endl;
     return 0;
