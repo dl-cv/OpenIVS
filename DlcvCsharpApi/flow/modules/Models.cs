@@ -368,6 +368,7 @@ namespace DlcvModules
 						FlowModelSource modelSource = null;
 						var sources = Context != null
 							? Context.Get<Dictionary<int, FlowModelSource>>("flow_model_sources", null) : null;
+						// 缺少键表示归档缺失该节点模型；键存在但值为 null 表示由调用方显式排除，回退按 _modelPath 加载外部文件。
 						if (sources != null && !sources.TryGetValue(NodeId, out modelSource))
 							throw new InvalidOperationException("流程模型节点缺少内存数据: " + NodeId);
 

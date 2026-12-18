@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
-using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using dlcv_infer_csharp;
 
@@ -30,16 +29,24 @@ namespace DlcvModules
             var nodesToken = _pipelineJson["nodes"] as JArray;
             if (nodesToken == null)
                 throw new InvalidOperationException("Pipeline 缺少 nodes 数组");
-            return JsonConvert.DeserializeObject<List<Dictionary<string, object>>>(nodesToken.ToString())
+            return nodesToken.ToObject<List<Dictionary<string, object>>>()
                 ?? new List<Dictionary<string, object>>();
         }
 
         public bool HasModelSource(int nodeId) => _modelSources.ContainsKey(nodeId);
 
+        /// <summary>
+        /// 将归档内的内存模型数据源写入执行上下文；每次并发执行应使用独立的节点列表与上下文实例。
+        /// 当无可用内存模型或全部节点被排除时，显式清空上下文中的 flow_model_sources。
+        /// </summary>
         public void ApplyModelSources(ExecutionContext context, IEnumerable<int> excludedNodeIds = null)
         {
             if (context == null) throw new ArgumentNullException(nameof(context));
-            if (_modelSources.Count == 0) return;
+            if (_modelSources.Count == 0)
+            {
+                context.Set("flow_model_sources", null);
+                return;
+            }
 
             var excluded = excludedNodeIds != null ? new HashSet<int>(excludedNodeIds) : null;
             var active = new Dictionary<int, FlowModelSource>(_modelSources.Count);
@@ -55,10 +62,13 @@ namespace DlcvModules
                 active[kv.Key] = kv.Value;
                 if (kv.Value != null) hasMemorySource = true;
             }
-            if (hasMemorySource)
-                context.Set("flow_model_sources", active);
+            context.Set("flow_model_sources", hasMemorySource ? active : null);
         }
 
+        /// <summary>
+        /// 释放当前归档包在指定设备上缓存的内存子模型；须在对应推理与预加载均已停止后调用。
+        /// 被外部路径覆盖的模型需另外通过 Utils.FreeAllModels() 释放。
+        /// </summary>
         public void ReleaseBinaryModels(int deviceId = 0)
         {
             BaseModelModule.ReleaseBinaryModels(_modelSources, deviceId, null);
