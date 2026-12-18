@@ -992,16 +992,35 @@ int RunDvsModelPoolSelfTest(int argc, wchar_t* argv[]) {
     }
 }
 
-std::string BuildTempRectCorrectionDir() {
+std::atomic<bool> g_tempRectCorrectionDirCreated{false};
+
+std::string GetTempRectCorrectionDirPath() {
     char tempPath[MAX_PATH] = {0};
     const DWORD n = GetTempPathA(static_cast<DWORD>(sizeof(tempPath)), tempPath);
     std::string base = (n > 0 && n < sizeof(tempPath)) ? std::string(tempPath) : std::string(".\\");
     const char last = base.empty() ? '\0' : base.back();
     if (last != '\\' && last != '/') base.push_back('\\');
-    std::string dir = base + "dlcv_rect_image_correction_" + std::to_string(GetCurrentProcessId());
+    return base + "dlcv_rect_image_correction_" + std::to_string(GetCurrentProcessId());
+}
+
+std::string BuildTempRectCorrectionDir() {
+    const std::string dir = GetTempRectCorrectionDirPath();
     CreateDirectoryA(dir.c_str(), nullptr);
+    g_tempRectCorrectionDirCreated.store(true, std::memory_order_relaxed);
     return dir;
 }
+
+void CleanupTempRectCorrectionDir() noexcept {
+    if (!g_tempRectCorrectionDirCreated.exchange(false, std::memory_order_relaxed)) return;
+    std::error_code ec;
+    std::filesystem::remove_all(std::filesystem::path(GetTempRectCorrectionDirPath()), ec);
+}
+
+struct ScopedTempRectCorrectionDirGuard final {
+    ~ScopedTempRectCorrectionDirGuard() {
+        CleanupTempRectCorrectionDir();
+    }
+};
 
 std::string JoinPathA(const std::string& dir, const std::string& name) {
     if (dir.empty()) return name;
@@ -1454,6 +1473,7 @@ int RunRectImageCorrectionSelfTest() {
     }
 
     const std::string saveDir = BuildTempRectCorrectionDir();
+    ScopedTempRectCorrectionDirGuard saveDirCleanup;
     const std::string suffix = "_rect_image_correction_test";
     DeleteFilesWithSuffix(saveDir, suffix + ".png");
 
@@ -7245,6 +7265,7 @@ static int RunFixedStretchSelfTest() {
 }
 
 int wmain(int argc, wchar_t* argv[]) {
+    ScopedTempRectCorrectionDirGuard tempRectCorrectionDirGuard;
     if (argc == 2 && std::wstring(argv[1]) == L"fixed-stretch-selftest") {
         try { return RunFixedStretchSelfTest(); }
         catch (const std::exception& e) { std::cerr << e.what() << std::endl; return 1; }

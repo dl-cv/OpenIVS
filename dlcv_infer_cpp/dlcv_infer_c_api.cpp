@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <iomanip>
@@ -614,7 +615,35 @@ static const char* InferFlowModelWithNativeJson(
     }
 }
 
+static bool IsCapiDebugLogEnabled() noexcept {
+#ifdef _WIN32
+    char buffer[32] = {0};
+    const DWORD length = GetEnvironmentVariableA(
+        "DLCV_CAPI_DEBUG",
+        buffer,
+        static_cast<DWORD>(sizeof(buffer)));
+    if (length == 0 || length >= sizeof(buffer)) return false;
+    const char* raw = buffer;
+#else
+    const char* raw = std::getenv("DLCV_CAPI_DEBUG");
+    if (!raw) return false;
+#endif
+    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) ++raw;
+    size_t len = std::strlen(raw);
+    while (len > 0 && std::isspace(static_cast<unsigned char>(raw[len - 1]))) --len;
+    auto equalsIgnoreCase = [raw, len](const char* target) {
+        const size_t targetLen = std::strlen(target);
+        if (len != targetLen) return false;
+        for (size_t i = 0; i < len; ++i) {
+            if (std::tolower(static_cast<unsigned char>(raw[i])) != target[i]) return false;
+        }
+        return true;
+    };
+    return equalsIgnoreCase("1") || equalsIgnoreCase("true") || equalsIgnoreCase("yes");
+}
+
 static void AppendCapiDebugLog(const char* format, ...) {
+    if (!IsCapiDebugLogEnabled()) return;
     std::time_t now = std::time(nullptr);
     std::tm localTime{};
 #if defined(_WIN32)
