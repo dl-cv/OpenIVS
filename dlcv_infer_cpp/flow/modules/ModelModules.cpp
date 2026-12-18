@@ -414,44 +414,21 @@ static int FindMaxBatchSizeRecursively(const Json& token, int current) {
     return std::max(1, best);
 }
 
-static int GetCachedModelBatchLimit(const std::shared_ptr<dlcv_infer::Model>& model) {
-    if (!model) return 1;
-    static std::mutex s_mu;
-    static std::unordered_map<int, int> s_modelLimit;
-
-    const int modelIndex = model->modelIndex;
-    {
-        std::lock_guard<std::mutex> lk(s_mu);
-        auto it = s_modelLimit.find(modelIndex);
-        if (it != s_modelLimit.end()) return std::max(1, it->second);
-    }
-
-    int limit = 1;
-    try {
-        const Json info = model->GetModelInfo();
-        limit = FindMaxBatchSizeRecursively(info, 1);
-    } catch (...) {
-        limit = 1;
-    }
-    limit = std::max(1, limit);
-
-    {
-        std::lock_guard<std::mutex> lk(s_mu);
-        s_modelLimit[modelIndex] = limit;
-    }
-    return limit;
-}
-
 int BaseModelModule::ResolveEffectiveBatchLimit() const {
     if (_cachedModelBatchLimit <= 0) {
         const auto model = LoadedModel();
         if (model) {
-            _cachedModelBatchLimit = GetCachedModelBatchLimit(model);
+            try {
+                const Json info = model->GetModelInfo();
+                _stretch = detail::FixedStretchResizeSpec::Parse(info);
+                bool isPlain = false;
+                try { (void)model->GetDvsModelInfo(); } catch (const std::runtime_error& ex) { isPlain = std::string(ex.what()) == "GetDvsModelInfo 仅支持流程模型"; } catch (...) {}
+                if (!isPlain) _stretch.Channels = 0;
+                _cachedModelBatchLimit = _stretch.ResolveBatch(FindMaxBatchSizeRecursively(info, 1));
+            } catch (...) { _cachedModelBatchLimit = 1; }
         }
     }
-    const int modelLimit = std::max(1, _cachedModelBatchLimit);
-    if (_configuredBatchSize <= 0) return modelLimit;
-    return std::max(1, std::min(modelLimit, _configuredBatchSize));
+    return _stretch.ResolveBatch(_cachedModelBatchLimit, _configuredBatchSize);
 }
 
 void DetModelModule::RefreshDetProperties(bool isClsModel) {
@@ -535,6 +512,14 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
         _cachedInferParams["with_mask"] = inferWithMask;
         _cachedInferParamsBatch = effectiveBatch;
     }
+    const bool allowStretch = effectiveBatch > 1 &&
+        !dynamic_cast<const SemanticSegModelModule*>(this) &&
+        !dynamic_cast<const ClsModelModule*>(this) &&
+        !dynamic_cast<const OcrModelModule*>(this) &&
+        !(_cachedInferParams.contains("return_polygon") && _cachedInferParams.at("return_polygon").is_boolean() &&
+          _cachedInferParams.at("return_polygon").get<bool>());
+    detail::FixedStretchResizeSpec activeStretch = allowStretch ? _stretch : detail::FixedStretchResizeSpec();
+    if (dynamic_cast<const InstanceSegModelModule*>(this) && activeStretch.IsValid()) activeStretch.AllowRotated = false;
     std::vector<cv::Mat> rgbInputs;
     std::vector<ModuleImage> wraps;
     std::vector<int> sourceIndices;
@@ -547,21 +532,30 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
         const cv::Mat& mat = wrap.ImageObject;
         if (mat.empty()) continue;
 
-        int nw = 0, nh = 0, pw = 0, ph = 0; int64_t bytes = 0;
-        const bool planned = spec.TryPlan(mat, nw, nh, pw, ph, bytes);
+        int64_t bytes = 0;
+        std::string key;
+        int64_t area = 0;
+        if (activeStretch.IsValid()) {
+            key = activeStretch.BucketKey(mat);
+            area = static_cast<int64_t>(mat.rows) * mat.cols;
+        } else {
+            int nw = 0, nh = 0, pw = 0, ph = 0;
+            const bool planned = spec.TryPlan(mat, nw, nh, pw, ph, bytes);
+            const int h = planned ? ph : std::max(0, mat.rows);
+            const int w = planned ? pw : std::max(0, mat.cols);
+            const int c = std::max(1, mat.channels());
+            key = std::to_string(h) + "x" + std::to_string(w) + "x" + std::to_string(c);
+            area = static_cast<int64_t>(h) * w;
+        }
         const int localIdx = static_cast<int>(rgbInputs.size());
         rgbInputs.push_back(mat);
         wraps.push_back(wrap);
         sourceIndices.push_back(static_cast<int>(i));
 
-        const int h = planned ? ph : std::max(0, mat.rows);
-        const int w = planned ? pw : std::max(0, mat.cols);
-        const int c = std::max(1, mat.channels());
-        const std::string key = std::to_string(h) + "x" + std::to_string(w) + "x" + std::to_string(c);
         auto it = buckets.find(key);
         if (it == buckets.end()) {
             buckets[key] = std::vector<int>();
-            bucketAreas[key] = static_cast<int64_t>(h) * w;
+            bucketAreas[key] = area;
             bucketBytes[key] = 0;
         }
         if (bytes > bucketBytes[key]) bucketBytes[key] = bytes;
@@ -593,6 +587,32 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
         } catch (...) {}
     };
     for (const auto& key : bucketKeys) {
+        if (activeStretch.IsValid()) {
+            activeStretch.RunBucket(rgbInputs, buckets[key], effectiveBatch, includeMask, [&](const std::vector<cv::Mat>& chunkMats, bool retry) {
+                Json single;
+                if (retry) {
+                    single = _cachedInferParams;
+                    single["batch_size"] = 1;
+                }
+                const auto& chunkParams = retry ? single : _cachedInferParams;
+                dlcv_infer::Result res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, chunkParams);
+                addTiming();
+                if (!inferWithMask && std::any_of(res.sampleResults.begin(), res.sampleResults.end(), [](const dlcv_infer::SampleResult& sr) {
+                    return std::any_of(sr.results.begin(), sr.results.end(), [](const dlcv_infer::ObjectResult& o) { return o.area <= 0.0f || !o.withBbox || o.bbox.size() < 4 || o.bbox[2] <= 0 || o.bbox[3] <= 0; });
+                })) {
+                    res.sampleResults.clear();
+                    forceInferMask = true; inferWithMask = true; _cachedInferParams["with_mask"] = true;
+                    Json retryParams = _cachedInferParams;
+                    if (retry) retryParams["batch_size"] = 1;
+                    res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, retryParams);
+                    addTiming();
+                }
+                return std::move(res.sampleResults);
+            }, [&](int localIdx, SampleResult& sample) {
+                sampleByLocal[localIdx] = ConvertSampleResultToLocalSamples(sample, includeMask, deferred);
+            });
+            continue;
+        }
         const auto& localIndices = buckets[key];
         const int chunkStep = detail::ClsRescalePadSpec::ChunkLimit(effectiveBatch, bucketBytes[key]);
         for (int start = 0; start < static_cast<int>(localIndices.size()); start += chunkStep) {
@@ -606,7 +626,6 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
                 chunkLocals.push_back(localIdx);
                 chunkMats.push_back(spec.Apply(rgbInputs[static_cast<size_t>(localIdx)]));
             }
-
             dlcv_infer::Result res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, paramsToPass);
             addTiming();
             if (!inferWithMask && std::any_of(res.sampleResults.begin(), res.sampleResults.end(), [](const dlcv_infer::SampleResult& sr) {
