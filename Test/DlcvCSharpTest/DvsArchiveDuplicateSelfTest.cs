@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Text;
@@ -20,6 +21,7 @@ namespace DlcvCSharpTest
                 VerifyIdenticalPipelineDataIsReused();
                 VerifyDifferentPipelineDataIsRejected();
                 VerifyLegacyIndexDoesNotOverrideArchiveSource();
+                VerifyReadArchivePackageSupportsCustomOverridesAndContexts();
                 Console.WriteLine("DVS 归档内容与内存来源检查通过");
                 return 0;
             }
@@ -157,6 +159,80 @@ namespace DlcvCSharpTest
                     throw ex.InnerException;
                 }
             }
+        }
+
+        private static void VerifyReadArchivePackageSupportsCustomOverridesAndContexts()
+        {
+            var pipeline = new JObject
+            {
+                ["nodes"] = new JArray
+                {
+                    new JObject { ["id"] = 1, ["type"] = "input/frontend_image", ["outputs"] = new JArray { new JObject { ["type"] = "image_chan", ["links"] = new JArray(1) } } },
+                    new JObject { ["id"] = 2, ["type"] = "input/build_results", ["properties"] = new JObject { ["category_name"] = "ok", ["score"] = 0.9, ["bbox_x"] = 1, ["bbox_y"] = 1, ["bbox_w"] = 2, ["bbox_h"] = 2 },
+                        ["inputs"] = new JArray { new JObject { ["type"] = "image_chan", ["link"] = 1 } },
+                        ["outputs"] = new JArray { new JObject { ["type"] = "image_chan", ["links"] = new JArray(2) }, new JObject { ["type"] = "result_chan", ["links"] = new JArray(3) } } },
+                    new JObject { ["id"] = 3, ["type"] = "model/det", ["properties"] = new JObject { ["model_path"] = "models/a.dvt" } },
+                    new JObject { ["id"] = 4, ["type"] = "model/det", ["properties"] = new JObject { ["model_path"] = "models/b.dvt" } },
+                    new JObject { ["id"] = 5, ["type"] = "output/return_json", ["inputs"] = new JArray { new JObject { ["type"] = "image_chan", ["link"] = 2 }, new JObject { ["type"] = "result_chan", ["link"] = 3 } } }
+                }
+            };
+            byte[] archive = BuildArchive(
+                new[] { "pipeline.json", "models/a.dvt", "models/b.dvt" },
+                new[] { Encoding.UTF8.GetBytes(pipeline.ToString(Formatting.None)), Encoding.ASCII.GetBytes("a"), Encoding.ASCII.GetBytes("b") });
+            string tempDir = Path.Combine(Path.GetTempPath(), "openivs-dvs-pkg-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string dvstPath = Path.Combine(tempDir, "sample.dvst"), dvspPath = Path.Combine(tempDir, "sample.dvsp");
+                File.WriteAllBytes(dvstPath, archive);
+                File.WriteAllBytes(dvspPath, archive);
+                bool rejectedDvsp = false;
+                try { DvsModel.ReadArchivePackage(dvspPath); } catch (NotSupportedException) { rejectedDvsp = true; }
+                if (!rejectedDvsp) throw new InvalidOperationException("ReadArchivePackage 未拒绝 .dvsp");
+
+                DvsArchivePackage pkg = DvsModel.ReadArchivePackage(dvstPath);
+                if (!pkg.HasModelSource(3) || !pkg.HasModelSource(4) || pkg.HasModelSource(99))
+                    throw new InvalidOperationException("HasModelSource 结果异常");
+                var nodes = pkg.CreateNodes();
+                var ctx = new ExecutionContext();
+                pkg.ApplyModelSources(ctx, new[] { 4 });
+                var sources = ctx.Get<IDictionary>("flow_model_sources", null);
+                if (sources == null || sources[3] == null || !sources.Contains(4) || sources[4] != null)
+                    throw new InvalidOperationException("ApplyModelSources 覆盖标记异常");
+                // 验证同一上下文复用时全部排除会清空 flow_model_sources。
+                pkg.ApplyModelSources(ctx, new[] { 3, 4 });
+                if (ctx.Get<IDictionary>("flow_model_sources", null) != null)
+                    throw new InvalidOperationException("复用上下文全部排除时未清空 flow_model_sources");
+
+                var loadCtx = new ExecutionContext();
+                pkg.ApplyModelSources(loadCtx, new[] { 4 });
+                var loadNodes = pkg.CreateNodes();
+                loadNodes.Add(new Dictionary<string, object>
+                {
+                    ["id"] = 99,
+                    ["type"] = "model/det",
+                    ["properties"] = new Dictionary<string, object> { ["model_path"] = "missing.dvt" }
+                });
+                var loadReport = new GraphExecutor(loadNodes, loadCtx).LoadModels();
+                var modelItems = loadReport["models"] as JArray;
+                if (modelItems == null || modelItems.Count != 3)
+                    throw new InvalidOperationException("LoadModels 返回模型数量异常");
+                if (modelItems[1]["status_message"]?.ToString().Contains("流程模型节点缺少内存数据") == true)
+                    throw new InvalidOperationException("显式排除节点不应报缺少内存数据");
+                if (modelItems[2]["status_message"]?.ToString().Contains("流程模型节点缺少内存数据: 99") != true)
+                    throw new InvalidOperationException("未登记归档节点应报缺少内存数据");
+
+                nodes.RemoveAll(n => Convert.ToInt32(n["id"]) == 3 || Convert.ToInt32(n["id"]) == 4);
+                using (var mat = new OpenCvSharp.Mat(8, 8, OpenCvSharp.MatType.CV_8UC3, OpenCvSharp.Scalar.Black))
+                {
+                    ctx.Set("frontend_image_mat", mat);
+                    var outputs = new GraphExecutor(nodes, ctx).Run();
+                    if (!outputs.ContainsKey(2) || !outputs[2].ContainsKey("result_list"))
+                        throw new InvalidOperationException("GraphExecutor 未返回中间节点输出");
+                }
+                pkg.ReleaseBinaryModels();
+            }
+            finally { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); }
         }
 
         private static byte[] BuildArchive(string[] fileNames, byte[][] fileData)

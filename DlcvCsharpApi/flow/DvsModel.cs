@@ -9,6 +9,73 @@ using dlcv_infer_csharp;
 namespace DlcvModules
 {
     /// <summary>
+    /// 已读取到内存中的 .dvst / .dvso 归档包，支持自定义节点属性与上下文后通过 GraphExecutor 执行而不落盘。
+    /// </summary>
+    public sealed class DvsArchivePackage
+    {
+        private readonly JObject _pipelineJson;
+        private readonly Dictionary<int, FlowModelSource> _modelSources;
+
+        internal DvsArchivePackage(JObject pipelineJson, Dictionary<int, FlowModelSource> modelSources)
+        {
+            _pipelineJson = pipelineJson ?? throw new ArgumentNullException(nameof(pipelineJson));
+            _modelSources = modelSources ?? new Dictionary<int, FlowModelSource>();
+        }
+
+        public JObject PipelineJson => (JObject)_pipelineJson.DeepClone();
+
+        public List<Dictionary<string, object>> CreateNodes()
+        {
+            var nodesToken = _pipelineJson["nodes"] as JArray;
+            if (nodesToken == null)
+                throw new InvalidOperationException("Pipeline 缺少 nodes 数组");
+            return nodesToken.ToObject<List<Dictionary<string, object>>>()
+                ?? new List<Dictionary<string, object>>();
+        }
+
+        public bool HasModelSource(int nodeId) => _modelSources.ContainsKey(nodeId);
+
+        /// <summary>
+        /// 将归档内的内存模型数据源写入执行上下文；每次并发执行应使用独立的节点列表与上下文实例。
+        /// 当无可用内存模型或全部节点被排除时，显式清空上下文中的 flow_model_sources。
+        /// </summary>
+        public void ApplyModelSources(ExecutionContext context, IEnumerable<int> excludedNodeIds = null)
+        {
+            if (context == null) throw new ArgumentNullException(nameof(context));
+            if (_modelSources.Count == 0)
+            {
+                context.Set("flow_model_sources", null);
+                return;
+            }
+
+            var excluded = excludedNodeIds != null ? new HashSet<int>(excludedNodeIds) : null;
+            var active = new Dictionary<int, FlowModelSource>(_modelSources.Count);
+            bool hasMemorySource = false;
+            foreach (KeyValuePair<int, FlowModelSource> kv in _modelSources)
+            {
+                if (excluded != null && excluded.Contains(kv.Key))
+                {
+                    // 显式排除的节点记为 null，允许 BaseModelModule 回退按覆盖后的 model_path 加载外部文件。
+                    active[kv.Key] = null;
+                    continue;
+                }
+                active[kv.Key] = kv.Value;
+                if (kv.Value != null) hasMemorySource = true;
+            }
+            context.Set("flow_model_sources", hasMemorySource ? active : null);
+        }
+
+        /// <summary>
+        /// 释放当前归档包在指定设备上缓存的内存子模型；须在对应推理与预加载均已停止后调用。
+        /// 被外部路径覆盖的模型需另外通过 Utils.FreeAllModels() 释放。
+        /// </summary>
+        public void ReleaseBinaryModels(int deviceId = 0)
+        {
+            BaseModelModule.ReleaseBinaryModels(_modelSources, deviceId, null);
+        }
+    }
+
+    /// <summary>
     /// 在内存中解析 .dvst 或 .dvso 归档，子模型数据不写入文件。
     /// </summary>
     public class DvsModel : FlowGraphModel
@@ -27,7 +94,22 @@ namespace DlcvModules
             }
         }
 
+        public static DvsArchivePackage ReadArchivePackage(string dvsPath)
+        {
+            ReadArchiveData(dvsPath, out JObject pipelineJson, out Dictionary<int, FlowModelSource> modelSources);
+            return new DvsArchivePackage(pipelineJson, modelSources);
+        }
+
         public new JObject Load(string dvsPath, int deviceId = 0)
+        {
+            ReadArchiveData(dvsPath, out JObject pipelineJson, out Dictionary<int, FlowModelSource> modelSources);
+            return LoadFromRoot(pipelineJson, deviceId, modelSources);
+        }
+
+        private static void ReadArchiveData(
+            string dvsPath,
+            out JObject pipelineJson,
+            out Dictionary<int, FlowModelSource> modelSources)
         {
             if (string.IsNullOrWhiteSpace(dvsPath))
                 throw new ArgumentException("文件路径为空", nameof(dvsPath));
@@ -40,7 +122,6 @@ namespace DlcvModules
             if (!File.Exists(dvsPath))
                 throw new FileNotFoundException("文件不存在", dvsPath);
 
-            JObject pipelineJson;
             Dictionary<string, ArchiveEntry> entries;
             using (var stream = new FileStream(dvsPath, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
@@ -48,8 +129,7 @@ namespace DlcvModules
             }
 
             string archiveCacheKey = Guid.NewGuid().ToString("N");
-            Dictionary<int, FlowModelSource> modelSources = BuildModelSources(pipelineJson, entries, archiveCacheKey);
-            return LoadFromRoot(pipelineJson, deviceId, modelSources);
+            modelSources = BuildModelSources(pipelineJson, entries, archiveCacheKey);
         }
 
         public JObject LoadFromModelBindings(
