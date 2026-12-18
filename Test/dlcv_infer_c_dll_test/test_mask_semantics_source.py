@@ -48,9 +48,15 @@ class MaskSemanticsSourceTest(unittest.TestCase):
 
     def test_cpp_flow_preserves_original_mask_before_rle_encoding(self):
         cpp = read_source(MODEL_SOURCE.parent / "flow/modules/ModelModules.cpp")
-        self.assertIn("LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, paramsToPass)", cpp)
+        mask = read_source(MODEL_SOURCE.parent / "flow/modules/ModelMaskInference.h")
+        self.assertIn("mask.Infer(*LoadedModel(), chunkMats, _cachedInferParams, false,", cpp)
+        self.assertIn("mask.Infer(*LoadedModel(), chunkMats, _cachedInferParams, retry,", cpp)
         self.assertNotIn("LoadedModel()->InferBatch(chunkMats", cpp)
-        converter = cpp.split("static Json ConvertSampleResultToLocalSamples(", 1)[1].split("return list;", 1)[0]
+        self.assertEqual(mask.count("model.InferBatchPreservingOriginalMask(images, request)"), 2)
+        self.assertNotIn("model.InferBatch(", mask)
+        converter = mask.split("Json ConvertSampleResultToLocalSamples(", 1)[1].split("return list;", 1)[0]
+        self.assertIn("const bool withMask = includeMask && obj.withMask", converter)
+        self.assertIn("if (withMask && !obj.mask.empty())", converter)
         self.assertIn('o["mask_rle"] = MatToMaskInfo(obj.mask)', converter)
 
     def test_csharp_flow_preserves_original_mask_before_rle_encoding(self):

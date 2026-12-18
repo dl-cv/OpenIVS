@@ -834,18 +834,8 @@ namespace DlcvModules
             }
         }
 
-        private static bool ReadWithMaskFlag(JObject paramsJson)
-        {
-            try
-            {
-                if (paramsJson != null && paramsJson["with_mask"] != null)
-                {
-                    return paramsJson["with_mask"].Value<bool>();
-                }
-            }
-            catch { }
-            return true;
-        }
+        internal static bool ReadWithMaskFlag(JObject paramsJson) =>
+            GraphExecutor.ParseModuleBool(paramsJson?["with_mask"], true);
 
         /// <summary>
         /// 对单张图片进行推理，返回 JSON 格式的结果

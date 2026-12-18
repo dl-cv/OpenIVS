@@ -82,14 +82,19 @@ namespace DlcvCSharpTest
         {
             string headerLine;
             using (var stream = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read))
-            using (var reader = new StreamReader(stream, new UTF8Encoding(false, true), true, 4096, false))
             {
-                string magic = reader.ReadLine();
-                headerLine = reader.ReadLine();
-                if (!string.Equals(magic, "DV", StringComparison.Ordinal) || string.IsNullOrWhiteSpace(headerLine))
-                {
+                // 小型流程的前 4096 字节可能已包含二进制模型。只对归档头做严格的 UTF-8 解码。
+                if (stream.ReadByte() != 'D' || stream.ReadByte() != 'V' || stream.ReadByte() != '\n')
                     throw new InvalidDataException("流程归档头信息不完整");
+                var headerBytes = new List<byte>();
+                int value;
+                while ((value = stream.ReadByte()) != '\n')
+                {
+                    if (value < 0 || headerBytes.Count >= 16 * 1024 * 1024)
+                        throw new InvalidDataException("流程归档头未结束或过长");
+                    headerBytes.Add((byte)value);
                 }
+                headerLine = new UTF8Encoding(false, true).GetString(headerBytes.ToArray());
             }
 
             JObject header = JObject.Parse(headerLine);

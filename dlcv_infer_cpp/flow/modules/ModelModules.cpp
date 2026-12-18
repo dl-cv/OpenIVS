@@ -1,6 +1,5 @@
 #include "flow/modules/ModelModules.h"
-#include "flow/GraphExecutor.h"
-#include "ClsRescalePadSpec.h"
+#include "ModelMaskInference.h"
 
 #include <algorithm>
 #include <cmath>
@@ -320,58 +319,13 @@ static Json ModelInferParams(const Json& properties) {
     static const std::unordered_set<std::string> reserved = {
         "model_path", "model_path_original", "model_index", "model_name", "model_buffer_key",
         "model_bytes", "model_data", "device_id", "rpc_mode", "use_affine_img", "frontend_preview",
-        "img", "ref_img_path", "image", "results", "node_id", "max_shape", "max_batch_size", "batch_size"
+        "img", "ref_img_path", "image", "results", "node_id", "max_shape", "max_batch_size", "batch_size", "with_mask"
     };
     for (auto it = properties.begin(); it != properties.end(); ++it) {
         if (it.value().is_null() || it.key().rfind("_", 0) == 0 || reserved.count(it.key())) continue;
         params[it.key()] = it.value();
     }
     return params;
-}
-
-static Json ConvertSampleResultToLocalSamples(
-    dlcv_infer::SampleResult& sr, bool includeMask, FlowMaskPolicy* deferred) {
-    Json list = Json::array();
-    list.get_ref<Json::array_t&>().reserve(sr.results.size());
-    std::unordered_map<std::string, std::string> categoryNameCache;
-    categoryNameCache.reserve(16);
-    for (auto& obj : sr.results) {
-        Json o = Json::object();
-        o["category_id"] = obj.categoryId;
-        // dlcv_infer::Model 侧把 categoryName 从 UTF-8 转为 GBK 了；FlowGraph 内统一使用 UTF-8
-        auto itCachedName = categoryNameCache.find(obj.categoryName);
-        if (itCachedName == categoryNameCache.end()) {
-            const std::string utf8Name = dlcv_infer::convertGbkToUtf8(obj.categoryName);
-            itCachedName = categoryNameCache.emplace(obj.categoryName, utf8Name).first;
-        }
-        o["category_name"] = itCachedName->second;
-        o["score"] = obj.score;
-        o["area"] = obj.area;
-        o["bbox"] = obj.bbox;
-        o["with_bbox"] = obj.withBbox;
-        const bool withMask = includeMask && obj.withMask;
-        o["with_angle"] = obj.withAngle;
-        o["angle"] = obj.withAngle ? obj.angle : -100.0;
-        if (obj.extraInfo.is_object() && !obj.extraInfo.empty()) {
-            o["extra_info"] = obj.extraInfo;
-        }
-
-        size_t deferredIndex = 0;
-        if (withMask && !obj.mask.empty()) {
-            if (deferred && deferred->TryDefer(obj.mask, deferredIndex)) {
-                o["_flow_mask_index"] = deferredIndex;
-                o["with_mask"] = false;
-            } else {
-                o["with_mask"] = withMask;
-                o["mask_rle"] = MatToMaskInfo(obj.mask);
-            }
-        } else {
-            o["with_mask"] = withMask && !deferred;
-        }
-        obj.mask.release();
-        list.push_back(std::move(o));
-    }
-    return list;
 }
 
 static int ReadIntLike(const Json& v, int dv) {
@@ -440,8 +394,7 @@ void DetModelModule::RefreshDetProperties(bool isClsModel) {
     if (p.contains("top_k") && p.at("top_k").is_string()) p["top_k"] = ReadInt("top_k", 1);
     if (p.contains("return_polygon")) p["return_polygon"] = ReadBool("return_polygon", false);
     if (isClsModel && !p.contains("threshold")) p["threshold"] = 0.0;
-    _includeMask = ReadBool("with_mask", true);
-    if (p.contains("with_mask")) p["with_mask"] = _includeMask;
+    _includeMask = FlowMaskPolicy::ShouldEmitMask(Properties);
     _baseInferParams = std::move(p);
     _cachedInferParams = Json::object();
     _cachedInferParamsBatch = -1;
@@ -488,30 +441,14 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
 
     LoadModel();
 
-    auto policy = Context ? Context->Get<std::shared_ptr<FlowMaskPolicy>>("flow_mask_policy") : nullptr;
-    auto need = FlowMaskPolicy::Preserve;
-    if (policy) {
-        const auto it = policy->Models.find(NodeId);
-        if (it != policy->Models.end()) need = it->second;
-    }
-    const bool includeMask = _includeMask && need != FlowMaskPolicy::Skip;
-    FlowMaskPolicy* deferred = need == FlowMaskPolicy::DedupOnly ? policy.get() : nullptr;
-
     int effectiveBatch = ResolveEffectiveBatchLimit();
     auto safeInfo = [&]() -> Json { try { return LoadedModel()->GetModelInfo(); } catch (...) { return Json::object(); } };
-    const auto& ti = typeid(*this);
-    const bool boxType = ti == typeid(DetModelModule) || ti == typeid(RotatedBBoxModelModule);
-    bool inferWithMask = includeMask || forceInferMask || !boxType || !detail::ClsRescalePadSpec::CanOmitInferMask(safeInfo());
+    detail::ModelMaskInference mask(typeid(*this), NodeId, Context, _includeMask, forceInferMask, safeInfo);
     detail::ClsRescalePadSpec spec{};
     const bool allValid = images.size() >= 2 && std::all_of(images.begin(), images.end(), [](const ModuleImage& img) { return !img.ImageObject.empty(); });
     if (IsClsModel() && effectiveBatch > 1 && allValid) spec = detail::ClsRescalePadSpec::Parse(safeInfo());
     if (spec.maxBatch > 0) effectiveBatch = std::min(effectiveBatch, spec.maxBatch);
-    if (_cachedInferParamsBatch != effectiveBatch || _cachedInferParams.at("with_mask") != inferWithMask) {
-        _cachedInferParams = _baseInferParams;
-        _cachedInferParams["batch_size"] = effectiveBatch;
-        _cachedInferParams["with_mask"] = inferWithMask;
-        _cachedInferParamsBatch = effectiveBatch;
-    }
+    mask.PrepareParams(_baseInferParams, effectiveBatch, _cachedInferParams, _cachedInferParamsBatch);
     const bool allowStretch = effectiveBatch > 1 &&
         !dynamic_cast<const SemanticSegModelModule*>(this) &&
         !dynamic_cast<const ClsModelModule*>(this) &&
@@ -563,7 +500,6 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     }
 
     std::vector<Json> sampleByLocal(rgbInputs.size(), Json::array());
-    const dlcv_infer::json& paramsToPass = _cachedInferParams;
 
     // 2) 按桶面积从大到小执行 batch，并回填到 local 下标
     std::vector<std::string> bucketKeys;
@@ -588,28 +524,11 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
     };
     for (const auto& key : bucketKeys) {
         if (activeStretch.IsValid()) {
-            activeStretch.RunBucket(rgbInputs, buckets[key], effectiveBatch, includeMask, [&](const std::vector<cv::Mat>& chunkMats, bool retry) {
-                Json single;
-                if (retry) {
-                    single = _cachedInferParams;
-                    single["batch_size"] = 1;
-                }
-                const auto& chunkParams = retry ? single : _cachedInferParams;
-                dlcv_infer::Result res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, chunkParams);
-                addTiming();
-                if (!inferWithMask && std::any_of(res.sampleResults.begin(), res.sampleResults.end(), [](const dlcv_infer::SampleResult& sr) {
-                    return std::any_of(sr.results.begin(), sr.results.end(), [](const dlcv_infer::ObjectResult& o) { return o.area <= 0.0f || !o.withBbox || o.bbox.size() < 4 || o.bbox[2] <= 0 || o.bbox[3] <= 0; });
-                })) {
-                    res.sampleResults.clear();
-                    forceInferMask = true; inferWithMask = true; _cachedInferParams["with_mask"] = true;
-                    Json retryParams = _cachedInferParams;
-                    if (retry) retryParams["batch_size"] = 1;
-                    res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, retryParams);
-                    addTiming();
-                }
+            activeStretch.RunBucket(rgbInputs, buckets[key], effectiveBatch, mask.includeMask, [&](const std::vector<cv::Mat>& chunkMats, bool retry) {
+                auto res = mask.Infer(*LoadedModel(), chunkMats, _cachedInferParams, retry, addTiming);
                 return std::move(res.sampleResults);
             }, [&](int localIdx, SampleResult& sample) {
-                sampleByLocal[localIdx] = ConvertSampleResultToLocalSamples(sample, includeMask, deferred);
+                sampleByLocal[localIdx] = mask.ConvertSampleResultToLocalSamples(sample);
             });
             continue;
         }
@@ -626,16 +545,7 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
                 chunkLocals.push_back(localIdx);
                 chunkMats.push_back(spec.Apply(rgbInputs[static_cast<size_t>(localIdx)]));
             }
-            dlcv_infer::Result res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, paramsToPass);
-            addTiming();
-            if (!inferWithMask && std::any_of(res.sampleResults.begin(), res.sampleResults.end(), [](const dlcv_infer::SampleResult& sr) {
-                return std::any_of(sr.results.begin(), sr.results.end(), [](const dlcv_infer::ObjectResult& o) { return o.area <= 0.0f || !o.withBbox || o.bbox.size() < 4 || o.bbox[2] <= 0 || o.bbox[3] <= 0; });
-            })) {
-                res.sampleResults.clear();
-                forceInferMask = true; inferWithMask = true; _cachedInferParams["with_mask"] = true;
-                res = LoadedModel()->InferBatchPreservingOriginalMask(chunkMats, _cachedInferParams);
-                addTiming();
-            }
+            auto res = mask.Infer(*LoadedModel(), chunkMats, _cachedInferParams, false, addTiming);
             auto& batchSamples = res.sampleResults;
             for (int k = 0; k < static_cast<int>(chunkLocals.size()); k++) {
                 const int localIdx = chunkLocals[static_cast<size_t>(k)];
@@ -645,10 +555,10 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
                         detail::ClsRescalePadSpec::HasSpatialOutput(sr);
                     if (spatial) {
                         sr.results.clear();
-                        auto fb = LoadedModel()->InferBatchPreservingOriginalMask({wraps[static_cast<size_t>(localIdx)].ImageObject}, paramsToPass);
+                        auto fb = LoadedModel()->InferBatchPreservingOriginalMask({wraps[static_cast<size_t>(localIdx)].ImageObject}, _cachedInferParams);
                         addTiming();
-                        sampleByLocal[static_cast<size_t>(localIdx)] = fb.sampleResults.empty() ? Json::array() : ConvertSampleResultToLocalSamples(fb.sampleResults[0], includeMask, deferred);
-                    } else sampleByLocal[static_cast<size_t>(localIdx)] = ConvertSampleResultToLocalSamples(sr, includeMask, deferred);
+                        sampleByLocal[static_cast<size_t>(localIdx)] = fb.sampleResults.empty() ? Json::array() : mask.ConvertSampleResultToLocalSamples(fb.sampleResults[0]);
+                    } else sampleByLocal[static_cast<size_t>(localIdx)] = mask.ConvertSampleResultToLocalSamples(sr);
                 } else {
                     sampleByLocal[static_cast<size_t>(localIdx)] = Json::array();
                 }

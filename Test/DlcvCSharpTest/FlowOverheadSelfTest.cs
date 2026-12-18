@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using DlcvModules;
 using dlcv_infer_csharp;
 using Newtonsoft.Json;
@@ -824,6 +825,139 @@ namespace DlcvCSharpTest
             }
         }
 
+        // 只替换原生调用，实际执行流程、请求序列化、掩膜解析和节点结果转换。
+        private sealed class MaskRequestModel : Model
+        {
+            internal readonly List<JObject> Calls = new List<JObject>();
+            internal JObject InvalidBox;
+
+            internal MaskRequestModel(Mat mask, string task)
+            {
+                typeof(Model).GetField("_cachedModelInfo", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .SetValue(this, new JObject { ["model_info"] = new JObject { ["task_type"] = task } });
+                _dllLoader = new DllLoader
+                {
+                    dlcv_free_model_result = Marshal.FreeHGlobal,
+                    dlcv_infer = json =>
+                    {
+                        var request = JObject.Parse(json);
+                        Calls.Add(request);
+                        var det = Det(0, 0, mask.Width, mask.Height);
+                        det["area"] = mask.Width * mask.Height;
+                        if (InvalidBox != null && !(bool)request["with_mask"])
+                        {
+                            foreach (var pair in InvalidBox) det[pair.Key] = pair.Value;
+                        }
+                        else
+                        {
+                            // 即使底层多返回掩膜，关闭输出时也不能编码。旧模型仅靠掩膜恢复框。
+                            if (InvalidBox != null) { det.Remove("area"); det.Remove("bbox"); det.Remove("with_bbox"); }
+                            det["with_mask"] = true;
+                            det["mask"] = new JObject { ["width"] = mask.Width, ["height"] = mask.Height,
+                                ["mask_ptr"] = mask.Data.ToInt64() };
+                        }
+                        var sample = new JObject { ["results"] = new JArray(det) };
+                        var root = new JObject { ["sample_results"] = new JArray(sample) };
+                        return Marshal.StringToHGlobalAnsi(root.ToString(Formatting.None));
+                    }
+                };
+            }
+        }
+
+        private static void InstanceMaskRequests(Mat image)
+        {
+            const string output = "output/return_json", rbox = "post_process/mask_to_rbox";
+            using (var mask = new Mat(8, 8, MatType.CV_8UC1, Scalar.White))
+            using (var model = new MaskRequestModel(mask, "实例分割"))
+            {
+                var ctx = new ExecutionContext();
+                ctx.Set("frontend_image_mat", image);
+                ctx.Set("flow_loaded_models_by_node", new Dictionary<int, Model> { [1] = model });
+
+                void Run(JObject props, JObject outer, bool expected, string consumer = output,
+                    JObject options = null, JObject invalid = null)
+                {
+                    var nodes = new List<Dictionary<string, object>> { Node(0, "input/image"), Node(1, "model/instance_seg", 0) };
+                    nodes[1]["properties"] = props;
+                    if (consumer != null)
+                    {
+                        nodes.Add(Node(2, consumer, 1));
+                        if (options != null) nodes[2]["properties"] = options;
+                    }
+                    var plan = GraphExecutor.Compile(nodes);
+                    var session = new GraphExecutionSession(plan);
+                    model.InvalidBox = invalid;
+                    model.Calls.Clear();
+                    ctx.Set("infer_params", outer);
+                    var pub = GraphExecutor.RunCompiled(plan, session, ctx, true);
+                    var item = ((JArray)pub[1]["result_list"])[0]["sample_results"][0];
+                    string label = "instance mask " + props + outer + consumer + invalid;
+                    Check(model.Calls.Count == (invalid == null ? 1 : 2) &&
+                        model.Calls[0]["with_mask"].Type == JTokenType.Boolean &&
+                        (bool)model.Calls[0]["with_mask"] == expected &&
+                        model.Calls.All(c => c["unrelated"] == null && c["threshold"] == null), label + " request");
+                    Check((bool)item["with_mask"] == expected && (item["mask_rle"] != null) == expected &&
+                        item["_mask_id"] == null && item["_flow_mask_index"] == null, label + " output");
+                    if (consumer == rbox)
+                        Check(((JArray)pub[2]["result_list"])[0]["sample_results"][0]["bbox"].Count() == 5, "mask to rbox");
+                    if (invalid != null)
+                    {
+                        Check((bool)model.Calls[1]["with_mask"] && (bool)item["with_bbox"] && (int)item["area"] == 64 &&
+                            JToken.DeepEquals(item["bbox"], new JArray(0d, 0d, 8d, 8d)), label + " fallback");
+                        session.Reset();
+                        GraphExecutor.RunCompiled(plan, session, ctx, false);
+                        Check(model.Calls.Count == 3 && (bool)model.Calls[2]["with_mask"], "remember old model");
+                    }
+                    session.Reset();
+                }
+
+                var empty = new JObject();
+                var off = new JObject { ["with_mask"] = false };
+                var on = new JObject { ["with_mask"] = true };
+                Run(empty, empty, true);
+                foreach (var value in new object[] { true, "true", 1, 1.0, null, false, "false", 0, 0.0 })
+                {
+                    var flag = new JObject { ["with_mask"] = value == null ? JValue.CreateNull() : JToken.FromObject(value) };
+                    bool expected = value == null || Convert.ToBoolean(value);
+                    Run(flag, on, expected);
+                    Run(on, flag, expected);
+                }
+                Run(empty, JObject.Parse("{with_mask:false,threshold:0.9,unrelated:42}"), false);
+                Run(empty, empty, false, null);
+                Run(off, empty, false, "post_process/count_results");
+                Run(off, empty, false, "post_process/category_block");
+                Run(off, off, true, "unknown");
+                Run(off, off, true, "features/contour_smooth");
+                Run(off, off, true, "features/poly_filter");
+                Run(off, on, true, rbox);
+                Run(on, off, true, rbox);
+                Run(off, off, true, rbox);
+                foreach (var name in new[] { "features/result_filter_advanced", "features/image_generation" })
+                {
+                    var key = name.EndsWith("image_generation") ? "mask_mode" : "enable_mask_area";
+                    foreach (bool enabled in new[] { false, true })
+                        Run(off, off, enabled, name, new JObject { [key] = enabled });
+                }
+                foreach (var value in new[] { "{area:0}", "{with_bbox:false}", "{bbox:[]}", "{bbox:[1,2,3]}",
+                    "{bbox:[0,0,0,1]}", "{bbox:[0,0,1,-1]}" })
+                    Run(off, empty, false, invalid: JObject.Parse(value));
+
+                foreach (DetModel module in new DetModel[] { new DetModel(1, context: ctx), new RotatedBBoxModel(1, context: ctx),
+                    new SemanticSegModel(1, context: ctx), new ClsModel(1, context: ctx), new OCRModel(1, context: ctx) })
+                {
+                    bool box = module.GetType() == typeof(DetModel) || module is RotatedBBoxModel;
+                    using (var other = new MaskRequestModel(mask, module is RotatedBBoxModel ? "旋转框检测" : "目标检测"))
+                    {
+                        ctx.Set("flow_loaded_models_by_node", new Dictionary<int, Model> { [1] = other });
+                        ctx.Set("infer_params", off);
+                        module.SetDownstreamMaskPolicy(false, true);
+                        module.Process(Images(image));
+                        Check((bool)other.Calls.Single()["with_mask"] == !box, module.GetType().Name);
+                    }
+                }
+            }
+        }
+
         private static void RoundFour(Mat mat)
         {
             using (var model = new Model())
@@ -837,7 +971,7 @@ namespace DlcvCSharpTest
                 infoField.SetValue(module, JObject.Parse("{model_info:{task_type:'目标检测'}}")); infoField.SetValue(iseg, JObject.Parse("{model_info:{task_type:'实例分割'}}"));
                 JObject Params(DetModel target, bool req, bool down) { ctx.Set("infer_params", new JObject { ["with_mask"] = req }); target.SetDownstreamMaskPolicy(down, true); target.Process(new List<ModuleImage> { null }); return (JObject)cache.GetValue(target); }
                 var off = Params(module, false, false); Check(!(bool)off["with_mask"] && ReferenceEquals(off, Params(module, false, false)), "mask cache");
-                var on = Params(module, false, true); Check((bool)on["with_mask"] && ReferenceEquals(on, Params(module, true, false)) && !(bool)Params(module, false, false)["with_mask"] && (bool)Params(iseg, false, false)["with_mask"] && (bool)Params(sem, false, false)["with_mask"], "mask demand");
+                var on = Params(module, false, true); Check((bool)on["with_mask"] && ReferenceEquals(on, Params(module, true, false)) && !(bool)Params(module, false, false)["with_mask"] && !(bool)Params(iseg, false, false)["with_mask"] && (bool)Params(sem, false, false)["with_mask"], "mask demand");
                 Check((int)typeof(Model).GetMethod("ParseInputChFromModelInfo", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { JObject.Parse("{input_shapes:{max_shape:[4,1,32,32]}}") }) == 1, "direct ch");
                 string mmfTok = "ovf_" + Guid.NewGuid().ToString("N");
                 using (var mmf = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew("DlcvModelMask_" + mmfTok, 200000))
@@ -892,6 +1026,7 @@ namespace DlcvCSharpTest
                 Classification();
                 Ownership(mat);
                 RoundFour(mat);
+                InstanceMaskRequests(mat);
                 Branches(mat);
                 Crops(mat);
                 CropFailure(mat);

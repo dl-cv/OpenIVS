@@ -271,26 +271,12 @@ namespace DlcvModules
 
 		protected bool ShouldPreserveMaskInFlow()
 		{
-			if (!_hasDownstreamMaskPolicy || _downstreamNeedsMaskAlways)
-			{
-				return true;
-			}
-			if (!_downstreamReachesOutput)
-			{
-				return false;
-			}
-			try
-			{
-				var inferParams = Context != null ? Context.Get<JObject>("infer_params", null) : null;
-				if (inferParams != null && inferParams["with_mask"] != null)
-				{
-					return inferParams["with_mask"].Value<bool>();
-				}
-			}
-			catch
-			{
-			}
-			return true;
+			// 强依赖优先于节点和入口开关。单独执行实例分割节点时，直接按输出节点处理。
+			if (_hasDownstreamMaskPolicy && _downstreamNeedsMaskAlways) return true;
+			if (!_hasDownstreamMaskPolicy && !(this is InstanceSegModel)) return true;
+			if (this is InstanceSegModel instance && !instance.IncludeMask) return false;
+			return _downstreamReachesOutput &&
+				FlowGraphModel.ReadWithMaskFlag(Context?.Get<JObject>("infer_params", null));
 		}
 
 		// 按 (modelPath|deviceId|rpcMode) 缓存 Model 实例，避免 Flow 每次推理重复加载
@@ -701,9 +687,7 @@ namespace DlcvModules
 			}
 			LoadModel();
 
-			// 入口阈值在最终结果层处理。
-			// with_mask 控制最终返回是否保留 mask；流程内部结合下游静态需求分析按需保留 mask_rle，
-			// 无掩膜消费且不输出到前端时跳过 RLE 编码，以兼顾性能与 mask_to_rbox 等后处理正确性。
+			// 回退只改变底层请求。即使旧模型必须借掩膜恢复边界框，仍按原计划决定是否输出掩膜。
 			int effectiveBatch = ResolveEffectiveBatchLimit();
 			bool preserveMask = ShouldPreserveMaskInFlow();
 			bool inferWithMask = preserveMask || forceInferMask || !CanOmitInferMask();
@@ -1047,7 +1031,13 @@ namespace DlcvModules
 		internal static bool HasSpatialOutput(Utils.CSharpSampleResult sr) => sr.Results != null &&
 			sr.Results.Any(o => o.WithMask || (o.Mask != null && !o.Mask.Empty()) || o.WithBbox || o.WithAngle || o.Area > 0f || (o.ExtraInfo?["polyline"] is JArray pl && pl.Count > 0));
 		internal static bool NeedsMaskFallback(List<Utils.CSharpSampleResult> samples) => samples != null && samples.Any(s => s.Results != null && s.Results.Any(o => o.Area <= 0f || !o.WithBbox || o.Bbox == null || o.Bbox.Count < 4 || o.Bbox[2] <= 0 || o.Bbox[3] <= 0));
-		private bool CanOmitInferMask() { var t = GetType(); return (t == typeof(DetModel) || t == typeof(RotatedBBoxModel)) && ClsRescalePadSpec.ReadTaskType(SafeModelInfo()) is string task && BoxTasks.Contains(task); }
+		private bool CanOmitInferMask()
+		{
+			var type = GetType();
+			if (type == typeof(InstanceSegModel)) return true;
+			return (type == typeof(DetModel) || type == typeof(RotatedBBoxModel)) &&
+				ClsRescalePadSpec.ReadTaskType(SafeModelInfo()) is string task && BoxTasks.Contains(task);
+		}
 
 		private JObject BuildInferParams()
 		{
@@ -1096,8 +1086,14 @@ namespace DlcvModules
 		{
 			ModuleRegistry.Register("model/instance_seg", typeof(InstanceSegModel));
 		}
+		internal bool IncludeMask { get; }
+
 		public InstanceSegModel(int nodeId, string title = null, Dictionary<string, object> properties = null, ExecutionContext context = null)
-			: base(nodeId, title, properties, context) { }
+			: base(nodeId, title, properties, context)
+		{
+			IncludeMask = Properties == null || !Properties.TryGetValue("with_mask", out object value) ||
+				GraphExecutor.ParseModuleBool(value, true);
+		}
 	}
 
 	public class SemanticSegModel : DetModel

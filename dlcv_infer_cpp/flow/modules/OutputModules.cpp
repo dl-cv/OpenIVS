@@ -552,7 +552,7 @@ private:
         const Json inferParams = Context ? Context->Get<Json>("infer_params", Json::object()) : Json::object();
         const bool includeMask = FlowMaskPolicy::ShouldEmitMask(inferParams);
         const bool keepMaskForDedup = includeMask ||
-            (Context && Context->Get<std::shared_ptr<FlowMaskPolicy>>("flow_mask_policy") != nullptr);
+            (Context && Context->Has("flow_output_payloads") && Context->Has("flow_mask_policy"));
 
         const bool consumed = HasCurrentNodeOutputConsumer(Context);
         if (CanUseAlignedFastPath(images, results)) {

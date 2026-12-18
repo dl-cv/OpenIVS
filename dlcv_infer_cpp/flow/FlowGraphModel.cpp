@@ -1004,7 +1004,6 @@ Json FlowGraphModel::InferInternal(const std::vector<cv::Mat>& images, const Jso
 
     const auto runStart = std::chrono::steady_clock::now();
     ctx.Set("flow_output_payloads", std::make_shared<std::vector<FlowFrontendByNodePayload>>());
-    ctx.Set("flow_mask_policy", std::make_shared<FlowMaskPolicy>(*plan, paramsJson));
     (void)GraphExecutor::RunCompiled(*plan, *sessionGuard.Session, &ctx);
 
     const FlowBatchResult batch = AggregateFrontendResults(ctx, static_cast<int>(images.size()));

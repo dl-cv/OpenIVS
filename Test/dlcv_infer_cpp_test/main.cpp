@@ -6953,22 +6953,22 @@ static int RunLeanFlowSelfTest() {
     connect(0, 1, 1);
     connect(1, 2, 1);
     connect(0, 3, 0);
-    check(need(off) == FlowMaskPolicy::DedupOnly, "image-only consumer");
+    check(need(off) == FlowMaskPolicy::Skip, "image-only consumer");
     check(need(Json::object()) == FlowMaskPolicy::Preserve, "default output");
-    check(need({{"with_mask", "false"}}) == FlowMaskPolicy::DedupOnly, "string output flag");
-    check(need({{"with_mask", "FALSE"}}) == FlowMaskPolicy::DedupOnly, "upper string output flag");
+    check(need({{"with_mask", "false"}}) == FlowMaskPolicy::Skip, "string output flag");
+    check(need({{"with_mask", "FALSE"}}) == FlowMaskPolicy::Skip, "upper string output flag");
     check(need({{"with_mask", "unknown"}}) == FlowMaskPolicy::Preserve, "invalid output flag");
-    check(need({{"with_mask", false}, {"enable_mask_area", "?"}}) == FlowMaskPolicy::Preserve, "invalid area flag");
-    check(need({{"with_mask", false}, {"enable_mask_area", true}}) == FlowMaskPolicy::Preserve, "area override");
+    check(need({{"with_mask", false}, {"enable_mask_area", "?"}}) == FlowMaskPolicy::Required, "invalid area flag");
+    check(need({{"with_mask", false}, {"enable_mask_area", true}}) == FlowMaskPolicy::Required, "area override");
     nodes[1].BaseProperties["enable_mask_area"] = true;
-    check(need(off) == FlowMaskPolicy::Preserve, "area property");
-    check(need({{"with_mask", false}, {"enable_mask_area", false}}) == FlowMaskPolicy::DedupOnly, "area disabled");
+    check(need(off) == FlowMaskPolicy::Required, "area property");
+    check(need({{"with_mask", false}, {"enable_mask_area", false}}) == FlowMaskPolicy::Skip, "area disabled");
     nodes[1].BaseProperties.clear();
     connect(1, 3, 1);
     for (auto type : {"post_process/mask_to_rbox", "features/contour_smooth", "features/poly_filter",
                       "post_process/mask_area", "unknown"}) {
         nodes[3].Type = type;
-        check(need(off) == FlowMaskPolicy::Preserve, type);
+        check(need(off) == FlowMaskPolicy::Required, type);
     }
     connect(0, 1, 0);
     check(need(Json::object()) == FlowMaskPolicy::Skip, "unused model results");
