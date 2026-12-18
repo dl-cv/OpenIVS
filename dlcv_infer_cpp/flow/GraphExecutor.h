@@ -142,6 +142,15 @@ struct CompiledNodePlan final {
     std::vector<CompiledScalarInBinding> ScalarInputs;
     std::vector<CompiledScalarOutMeta> ScalarOutputs;
     std::uint64_t OutputMask = 0;
+
+    Json PropertiesWithOverrides(const Json& overrides) const {
+        Json merged = RawProperties;
+        // 模型属性会透传给底层。入口只能覆盖已有的同名模型参数。
+        for (auto it = overrides.begin(); it != overrides.end(); ++it) {
+            if (!IsModelNode || merged.contains(it.key())) merged[it.key()] = it.value();
+        }
+        return merged;
+    }
 };
 
 struct CompiledGraphPlan final {
@@ -150,7 +159,8 @@ struct CompiledGraphPlan final {
 
 // 每次执行单独持有，避免会话复用时沿用上一次的属性覆盖或掩膜。
 struct FlowMaskPolicy final {
-    enum Need { Skip, DedupOnly, Preserve };
+    // Preserve 仅表示输出请求，Required 表示下游计算必须读取掩膜。
+    enum Need { Skip, DedupOnly, Preserve, Required };
     static constexpr size_t MaxDeferredBytes = 64u * 1024u * 1024u;
 
     bool EmitMask = true;
@@ -160,8 +170,7 @@ struct FlowMaskPolicy final {
 
     static bool IsDisabled(const Json& v) {
         if (v.is_boolean()) return !v.get<bool>();
-        if (v.is_number_unsigned()) return v.get<uint64_t>() == 0;
-        if (v.is_number_integer()) return v.get<int64_t>() == 0;
+        if (v.is_number()) return v == 0;
         if (!v.is_string()) return false;
         std::string s = v.get<std::string>();
         std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -182,7 +191,7 @@ struct FlowMaskPolicy final {
         return true;
     }
 
-    FlowMaskPolicy(const CompiledGraphPlan& plan, const Json& params)
+    FlowMaskPolicy(const CompiledGraphPlan& plan, const Json& params, bool publicOutputs = false)
         : EmitMask(ShouldEmitMask(params)) {
         static const std::unordered_set<std::string> passthrough = {
             "post_process/result_filter", "features/result_filter",
@@ -193,27 +202,38 @@ struct FlowMaskPolicy final {
             "post_process/count_results", "features/count_results",
             "post_process/category_block", "post_process/category_count_check",
             "post_process/region_category_check", "post_process/defect_check",
+            "post_process/sequence_check", "post_process/wire_sequence_check", "post_process/offset_distance",
+            "post_process/pad_post_process", "pre_process/sliding_window", "features/sliding_window",
+            "model/det", "model/rotated_bbox", "model/instance_seg", "model/semantic_seg", "model/cls", "model/ocr",
             "output/preview", "output/save_image"
         };
         std::vector<Need> needs(plan.Nodes.size(), Skip);
         for (size_t i = plan.Nodes.size(); i-- > 0;) {
             const auto& node = plan.Nodes[i];
             if (node.IsModelNode) {
-                if (!Models.emplace(node.NodeId, needs[i]).second) Models[node.NodeId] = Preserve;
+                Need need = needs[i];
+                if (node.Type == "model/instance_seg") {
+                    if (need == DedupOnly) need = Skip;
+                } else if (publicOutputs) {
+                    // 公开执行保留其他模型的中间结果，不使用聚合阶段的临时掩膜索引。
+                    need = Preserve;
+                }
+                if (!Models.emplace(node.NodeId, need).second) Models[node.NodeId] = Required;
             }
             const auto& type = node.Type;
             Need input = needs[i];
+            const bool imageGeneration = type == "pre_process/image_generation" || type == "features/image_generation";
             if (type == "output/return_json") {
                 input = (std::max)(input, EmitMask ? Preserve : DedupOnly);
-            } else if (type == "post_process/result_filter_advanced" || type == "features/result_filter_advanced") {
-                // 与执行器一样只覆盖基础属性。无法确定关闭时保留掩膜。
-                const char* key = "enable_mask_area";
+            } else if (imageGeneration || type == "post_process/result_filter_advanced" || type == "features/result_filter_advanced") {
+                const char* key = imageGeneration ? "mask_mode" : "enable_mask_area";
                 const auto& props = params.is_object() && params.contains(key) && params.at(key).is_primitive()
                     ? params : node.BaseProperties;
-                if (props.is_object() && props.contains(key) && !IsDisabled(props.at(key))) input = Preserve;
+                if (props.is_object() && props.contains(key) && !props.at(key).is_null() && !IsDisabled(props.at(key)))
+                    input = Required;
             } else if (!passthrough.count(type)) {
                 // mask_to_rbox、contour_smooth、poly_filter 和未知模块一律保守处理。
-                input = Preserve;
+                input = Required;
             }
             for (const auto& edge : node.ChannelInputs) {
                 if (edge.ChannelKind != 1) continue;

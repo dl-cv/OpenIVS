@@ -142,27 +142,6 @@ bool GraphExecutor::IsScalarPortType(const std::string& tLower) {
             tLower == "scalar");
 }
 
-static void ApplyInferParamOverrides(Json& props, const Json& inferParams) {
-    if (!props.is_object() || !inferParams.is_object()) return;
-    for (auto it = inferParams.begin(); it != inferParams.end(); ++it) {
-        // with_mask 只控制最终返回格式；threshold 只筛选流程最终对外结果。
-        // threshold 不能覆盖节点属性，模型节点必须使用流程文件中自身的阈值。
-        std::string keyLower = it.key();
-        std::transform(keyLower.begin(), keyLower.end(), keyLower.begin(), [](unsigned char ch) {
-            return static_cast<char>(std::tolower(ch));
-        });
-        if (keyLower == "with_mask" || keyLower == "threshold") {
-            continue;
-        }
-
-        const Json& value = it.value();
-        // 推理参数只透传基础配置，避免把复杂结构误覆盖到节点属性。
-        if (value.is_primitive() || value.is_null()) {
-            props[it.key()] = value;
-        }
-    }
-}
-
 void GraphExecutor::NormalizeBboxProperties(Json& props) {
     if (!props.is_object()) return;
     if (!(props.contains("bbox_x1") && props.contains("bbox_y1") && props.contains("bbox_x2") && props.contains("bbox_y2"))) return;
@@ -486,6 +465,7 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
     session.LastUnregisteredNodes.clear();
 
     const Json inferParams = ctx->Get<Json>("infer_params", Json::object());
+    ctx->Set("flow_mask_policy", std::make_shared<FlowMaskPolicy>(plan, inferParams, !ctx->Has("flow_output_payloads")));
     Json effectiveOverrides = ExtractEffectivePropOverrides(inferParams);
     const bool hasOverrides = !effectiveOverrides.empty();
     if (hasOverrides || session.HasCustomInferParams || session.PropertiesDirty) {
@@ -497,8 +477,7 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
                 if (!mod) continue;
                 const CompiledNodePlan& np = plan.Nodes[i];
                 if (hasOverrides) {
-                    Json merged = np.RawProperties;
-                    ApplyInferParamOverrides(merged, effectiveOverrides);
+                    Json merged = np.PropertiesWithOverrides(effectiveOverrides);
                     try { NormalizeBboxProperties(merged); } catch (...) {}
                     mod->Properties = std::move(merged);
                 } else {

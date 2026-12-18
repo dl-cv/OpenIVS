@@ -482,7 +482,7 @@ namespace DlcvCSharpTest
 
                 if (args != null && args.Length >= 1 && string.Equals(args[0], "flow-instance-seg-filter-selftest", StringComparison.OrdinalIgnoreCase))
                 {
-                    return RunFlowInstanceSegFilterSelfTest();
+                    return RunFlowInstanceSegFilterSelfTest(args);
                 }
 
                 if (args != null && args.Length >= 1 && string.Equals(args[0], "dvst-double-load-selftest", StringComparison.OrdinalIgnoreCase))
@@ -4534,18 +4534,20 @@ namespace DlcvCSharpTest
             }
         }
 
-        private static int RunFlowInstanceSegFilterSelfTest()
+        private static int RunFlowInstanceSegFilterSelfTest(string[] args)
         {
+            string modelPath = args.Length > 1 ? args[1] : FlowInstanceSegFilterModelPath;
+            string imagePath = args.Length > 2 ? args[2] : FlowInstanceSegFilterImagePath;
             Console.WriteLine("==== Flow 实例分割筛选自测 ====");
-            Console.WriteLine("model: " + FlowInstanceSegFilterModelPath);
-            Console.WriteLine("image: " + FlowInstanceSegFilterImagePath);
+            Console.WriteLine("model: " + modelPath);
+            Console.WriteLine("image: " + imagePath);
 
-            if (!File.Exists(FlowInstanceSegFilterModelPath))
+            if (!File.Exists(modelPath))
             {
                 Console.WriteLine("模型不存在");
                 return 2;
             }
-            if (!File.Exists(FlowInstanceSegFilterImagePath))
+            if (!File.Exists(imagePath))
             {
                 Console.WriteLine("图片不存在");
                 return 2;
@@ -4557,9 +4559,9 @@ namespace DlcvCSharpTest
             Utils.CSharpResult result = default(Utils.CSharpResult);
             try
             {
-                model = new Model(FlowInstanceSegFilterModelPath, GpuDeviceId, false, false);
+                model = new Model(modelPath, GpuDeviceId, false, false);
                 Console.WriteLine("provider=" + model.LoadedDogProvider + ", dll=" + model.LoadedNativeDllName);
-                bgr = Cv2.ImRead(FlowInstanceSegFilterImagePath, ImreadModes.Color);
+                bgr = Cv2.ImRead(imagePath, ImreadModes.Color);
                 if (bgr == null || bgr.Empty()) throw new Exception("图像解码失败");
                 rgb = new Mat();
                 Cv2.CvtColor(bgr, rgb, ColorConversionCodes.BGR2RGB);

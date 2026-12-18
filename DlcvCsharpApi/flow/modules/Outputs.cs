@@ -235,42 +235,12 @@ namespace DlcvModules
             return new ModuleIO(images, results);
         }
 
-        private bool ShouldIncludeMask()
-        {
-            try
-            {
-                return Context?.Get<JObject>("infer_params", null)?["with_mask"]?.Value<bool>() ?? true;
-            }
-            catch { return true; } // Same default as FlowGraphModel.ReadWithMaskFlag.
-        }
+        private bool ShouldIncludeMask() =>
+            FlowGraphModel.ReadWithMaskFlag(Context?.Get<JObject>("infer_params", null));
 
-        private bool ShouldEmitPoly()
-        {
-            // 默认关闭 poly 输出，避免在批量汇总链路中放大 JSON 体积。
-            // 仅在明确请求（节点属性或上下文开关）时输出 poly。
-            bool emitPoly = _propEmitPoly;
-            if (Context != null)
-            {
-                emitPoly = emitPoly || Context.Get<bool>("return_json_emit_poly", false);
-
-                // 即使上下文要求输出 poly，如果用户显式传了 with_mask=false，
-                // 也不应把 mask 暴露给最终 JSON（与 C++ 流程行为对齐）。
-                try
-                {
-                    var inferParams = Context.Get<JObject>("infer_params", null);
-                    if (inferParams != null && inferParams["with_mask"] != null)
-                    {
-                        bool userWithMask = inferParams["with_mask"].Value<bool>();
-                        if (!userWithMask)
-                        {
-                            emitPoly = false;
-                        }
-                    }
-                }
-                catch { }
-            }
-            return emitPoly;
-        }
+        // 调用方已检查 includeMask，关闭掩膜时也不输出轮廓。
+        private bool ShouldEmitPoly() =>
+            _propEmitPoly || (Context?.Get<bool>("return_json_emit_poly", false) ?? false);
 
         private bool ReadBoolProperty(string key, bool defaultValue)
         {

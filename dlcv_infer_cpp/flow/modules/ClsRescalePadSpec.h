@@ -30,11 +30,6 @@ struct ClsRescalePadSpec {
         return hasTask ? task : std::string();
     } catch (const Json::exception&) { return {}; }
 
-    static bool CanOmitInferMask(const Json& info) {
-        static const std::set<std::string> box = {"目标检测","旋转框检测","det","detection","rotated_bbox","rotated_det"};
-        return box.count(ReadTaskType(info)) > 0;
-    }
-
     static bool HasSpatialOutput(const dlcv_infer::SampleResult& sr) {
         return std::any_of(sr.results.begin(), sr.results.end(), [](const dlcv_infer::ObjectResult& o) {
             return o.withMask || !o.mask.empty() || o.withBbox || o.withAngle || o.area > 0.0f ||

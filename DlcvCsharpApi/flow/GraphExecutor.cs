@@ -480,7 +480,7 @@ namespace DlcvModules
 		{
 			typeof(SaveImage), typeof(Preview), typeof(MergeResults), typeof(BBoxIoUDedup),
 			typeof(TextReplacement), typeof(ResultFilter), typeof(MultiCategoryFilter), typeof(PadPostProcess),
-			typeof(CategoryCountCheck), typeof(DefectCheck), typeof(OffsetDistance), typeof(RegionCategoryCheck),
+			typeof(CountResults), typeof(CategoryBlock), typeof(CategoryCountCheck), typeof(DefectCheck), typeof(OffsetDistance), typeof(RegionCategoryCheck),
 			typeof(SequenceCheck), typeof(SlidingWindow), typeof(InputImage), typeof(DetModel), typeof(RotatedBBoxModel),
 			typeof(InstanceSegModel), typeof(SemanticSegModel), typeof(ClsModel), typeof(OCRModel)
 		};
@@ -500,7 +500,13 @@ namespace DlcvModules
 
 		private static bool ParseModuleBoolProperty(Dictionary<string, object> props, string key, bool defaultValue)
 		{
-			if (props == null || !props.TryGetValue(key, out object v) || v == null || v == DBNull.Value)
+			return props != null && props.TryGetValue(key, out object value)
+				? ParseModuleBool(value, defaultValue) : defaultValue;
+		}
+
+		internal static bool ParseModuleBool(object v, bool defaultValue)
+		{
+			if (v == null || v == DBNull.Value)
 			{
 				return defaultValue;
 			}
@@ -644,7 +650,7 @@ namespace DlcvModules
 				module.BindExecutionContext(context);
 				if (module is BaseModelModule modelModule)
 				{
-					if (buildPublicOutputs)
+					if (buildPublicOutputs && !(modelModule is InstanceSegModel))
 					{
 						modelModule.SetDownstreamMaskPolicy(true, true);
 					}

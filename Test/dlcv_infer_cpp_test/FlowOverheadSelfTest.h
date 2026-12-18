@@ -1,13 +1,146 @@
 #pragma once
 
 #include "SlidingMergeSelfTest.h"
-#include "flow/modules/ClsRescalePadSpec.h"
+#include "flow/modules/ModelMaskInference.h"
 #include <opencv2/imgproc.hpp>
 #include <random>
 #include <future>
 #include <set>
 
+// 用真实结构化解析器处理模拟模型输出，记录普通批次和单图重试收到的参数。
+struct MaskRequestModel : dlcv_infer::Model {
+    std::vector<dlcv_infer::json> calls;
+    dlcv_infer::json invalidBox;
+
+    dlcv_infer::Result InferBatchPreservingOriginalMask(
+        const std::vector<cv::Mat>& images, const dlcv_infer::json& params) {
+        using namespace dlcv_infer::flow;
+        calls.push_back(params);
+        cv::Mat mask(8, 8, CV_8UC1, cv::Scalar(255));
+        Json item{{"category_id", 1}, {"category_name", "a"}, {"score", 1.0}, {"area", 64},
+                  {"with_bbox", true}, {"bbox", {0, 0, 8, 8}}};
+        if (!invalidBox.is_null() && !params.at("with_mask").get<bool>()) {
+            item.update(invalidBox);
+        } else {
+            if (!invalidBox.is_null()) {
+                item.erase("bbox");
+                item.erase("with_bbox");
+                item.erase("area");
+            }
+            item["with_mask"] = true;
+            item["mask"] = {{"width", 8}, {"height", 8}, {"mask_ptr", reinterpret_cast<uintptr_t>(mask.data)}};
+        }
+        Json samples = Json::array();
+        for (size_t i = 0; i < images.size(); ++i) samples.push_back({{"results", Json::array({item})}});
+        return ParseToStructResultPreservingOriginalMask({{"sample_results", samples}});
+    }
+};
+
+static void CheckInstanceMaskRequests() {
+    using namespace dlcv_infer::flow;
+    using dlcv_infer::flow::detail::ModelMaskInference;
+    const Json empty = Json::object(), on{{"with_mask", true}}, off{{"with_mask", false}};
+    CompiledGraphPlan plan;
+    plan.Nodes.resize(2);
+    auto& node = plan.Nodes.front();
+    node.NodeId = 1;
+    node.IsModelNode = true;
+    node.Type = "model/instance_seg";
+    auto& consumer = plan.Nodes.back();
+    consumer.Type = "output/return_json";
+    CompiledChannelBinding link;
+    link.ChannelKind = 1;
+    link.SrcNodeIdx = 0;
+    consumer.ChannelInputs = {link};
+    ExecutionContext ctx;
+    node.RawProperties = {{"top_k", 1}, {"with_mask", false}};
+    if (node.PropertiesWithOverrides({{"top_k", 2}, {"unrelated", 42}}) != Json{{"top_k", 2}, {"with_mask", false}})
+        throw std::runtime_error("model properties polluted by flow overrides");
+    Json params;
+    int batch = -1;
+    std::vector<cv::Mat> images{cv::Mat::zeros(12, 12, CV_8UC3)};
+    auto run = [&](const Json& props, const Json& outer, bool expected, Json invalid = nullptr, bool single = false) {
+        node.BaseProperties = props;
+        auto policy = std::make_shared<FlowMaskPolicy>(plan, outer);
+        ctx.Set("flow_mask_policy", policy);
+        ctx.Set("infer_params", outer);
+        MaskRequestModel model;
+        model.invalidBox = invalid;
+        bool force = false;
+        auto infer = [&]() {
+            ModelMaskInference mask(typeid(InstanceSegModelModule), 1, &ctx, FlowMaskPolicy::ShouldEmitMask(props),
+                                    force, [] { return Json{{"task_type", "实例分割"}}; });
+            mask.PrepareParams(empty, 4, params, batch);
+            auto result = mask.Infer(model, images, params, single, [] {});
+            return mask.ConvertSampleResultToLocalSamples(result.sampleResults.at(0)).at(0);
+        };
+        const auto item = infer();
+        const std::string label = consumer.Type + " " + props.dump() + outer.dump() + invalid.dump();
+        if (model.calls.size() != (invalid.is_null() ? 1 : 2) ||
+            model.calls.front() != Json{{"batch_size", single ? 1 : 4}, {"with_mask", expected}} ||
+            item.at("with_mask") != expected || item.contains("mask_rle") != expected ||
+            item.contains("_flow_mask_index") || item.contains("_mask_id") || !policy->Deferred.empty())
+            throw std::runtime_error("instance mask request/output " + label);
+        if (!invalid.is_null()) {
+            if (!force || model.calls.back() != Json{{"batch_size", single ? 1 : 4}, {"with_mask", true}} ||
+                params.at("batch_size") != 4 || !item.at("with_bbox").get<bool>() || item.at("area") != 64 ||
+                item.at("bbox") != Json::array({0, 0, 8, 8}) || infer().contains("mask_rle") ||
+                model.calls.size() != 3 || !model.calls.back().at("with_mask").get<bool>())
+                throw std::runtime_error("instance mask fallback " + label);
+        }
+    };
+    run(empty, empty, true);
+    for (auto flag : Json::array({true, "true", 1, 1.0, nullptr})) {
+        run({{"with_mask", flag}}, on, true);
+        run(on, {{"with_mask", flag}}, true);
+    }
+    for (auto flag : Json::array({false, "false", 0, 0.0})) {
+        run({{"with_mask", flag}}, on, false);
+        run(on, {{"with_mask", flag}}, false);
+    }
+    run(empty, off, false);
+    for (const auto& bad : Json::parse(R"([{"area":0},{"with_bbox":false},{"bbox":[]},{"bbox":[0,1,2]},
+        {"bbox":[0,0,0,1]},{"bbox":[0,0,1,-1]}])")) {
+        run(off, empty, false, bad);
+        run(empty, off, false, bad, true);
+    }
+    for (auto name : {"post_process/mask_to_rbox", "features/contour_smooth", "features/poly_filter",
+                      "post_process/sliding_merge", "unknown"}) {
+        consumer.Type = name;
+        run(off, on, true);
+        run(on, off, true);
+        run(off, off, true);
+    }
+    for (auto name : {"features/result_filter_advanced", "pre_process/image_generation"}) {
+        consumer.Type = name;
+        const char* key = consumer.Type == "features/result_filter_advanced" ? "enable_mask_area" : "mask_mode";
+        consumer.BaseProperties = {{key, true}};
+        run(off, off, true);
+        run(off, {{"with_mask", false}, {key, false}}, false);
+        consumer.BaseProperties = empty;
+        run(empty, empty, false);
+    }
+    consumer.Type = "post_process/count_results";
+    run(off, empty, false);
+    consumer.ChannelInputs.clear();
+    run(empty, empty, false);
+    for (auto type : {&typeid(DetModelModule), &typeid(RotatedBBoxModelModule), &typeid(SemanticSegModelModule),
+                      &typeid(ClsModelModule), &typeid(OcrModelModule)}) {
+        const bool box = *type == typeid(DetModelModule) || *type == typeid(RotatedBBoxModelModule);
+        bool force = false;
+        ModelMaskInference mask(*type, 1, &ctx, true, force, [type] {
+            return Json{{"task_type", *type == typeid(RotatedBBoxModelModule) ? "旋转框检测" : "目标检测"}};
+        });
+        MaskRequestModel model;
+        mask.PrepareParams(empty, 4, params, batch);
+        mask.Infer(model, images, params, false, [] {});
+        if (model.calls.size() != 1 || model.calls.front().at("with_mask") != !box)
+            throw std::runtime_error("non-instance mask request");
+    }
+}
+
 static int RunFlowOverheadSelfTest() {
+    CheckInstanceMaskRequests();
     using namespace dlcv_infer::flow;
     auto require = [](bool ok, const char* message) {
         if (!ok) throw std::runtime_error(message);
@@ -42,10 +175,14 @@ static int RunFlowOverheadSelfTest() {
     auto directInfo = Json::parse(R"({"backend":"tensorrt","input_shapes":{"min_shape":[1,3,32,32],"opt_shape":[128,3,128,128],"max_shape":[128,3,320,320]},"model_info":{"task_type":"分类"},"pipeline":[{"type":"LoadImageFromFile"},{"type":"Rescale","keep_ratio":true,"min_size":[32,32],"max_size":[320,320],"scale_factor":1},{"type":"Padding","pad_value":0,"size_divisor":64},{"type":"Normalize"},{"type":"ImageToTensor"},{"type":"Collect"}]})");
     require(spec.Apply(wide).data == wide.data && spec.Apply(bgra).data == bgra.data &&
         spec.Apply(raw).size() == cv::Size(128,64) && ClsRescalePadSpec::Parse(directInfo).Apply(raw).size() == cv::Size(128,64) &&
-        ClsRescalePadSpec::CanOmitInferMask(Json{{"model_info",{{"task_type","目标检测"}}}}) &&
-        !ClsRescalePadSpec::CanOmitInferMask(Json{{"model_info",{{"task_type","实例分割"}}}}) &&
-        !ClsRescalePadSpec::CanOmitInferMask(Json{{"task_type","目标检测"},{"model_info",{{"task_type","语义分割"}}}}) &&
-        !ClsRescalePadSpec::CanOmitInferMask(Json{{"model_info",{{"task_type","语义分割"}}}}), "cls type");
+        ClsRescalePadSpec::ReadTaskType(directInfo) == "分类", "cls type");
+    auto canOmit = [](const std::type_info& type, const Json& info) {
+        return dlcv_infer::flow::detail::ModelMaskInference::CanOmitInferMask(type, [&] { return info; });
+    };
+    require(canOmit(typeid(DetModelModule), {{"model_info", {{"task_type", "目标检测"}}}}) &&
+        canOmit(typeid(InstanceSegModelModule), {{"model_info", {{"task_type", "实例分割"}}}}) &&
+        !canOmit(typeid(DetModelModule), {{"task_type", "目标检测"}, {"model_info", {{"task_type", "语义分割"}}}}) &&
+        !canOmit(typeid(SemanticSegModelModule), {{"model_info", {{"task_type", "语义分割"}}}}), "mask demand");
     for (int k = 0; k < 24; k++) {
         auto bad = info; auto& pipe = bad["model_info"]["pipeline"];
         if (k == 0) pipe[3]["type"] = "CenterCrop"; else if (k == 1) pipe[1]["scale_factor"] = 0.9999991;
