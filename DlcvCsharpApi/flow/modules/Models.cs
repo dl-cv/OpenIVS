@@ -368,7 +368,7 @@ namespace DlcvModules
 						FlowModelSource modelSource = null;
 						var sources = Context != null
 							? Context.Get<Dictionary<int, FlowModelSource>>("flow_model_sources", null) : null;
-						if (sources != null && (!sources.TryGetValue(NodeId, out modelSource) || modelSource == null))
+						if (sources != null && !sources.TryGetValue(NodeId, out modelSource))
 							throw new InvalidOperationException("流程模型节点缺少内存数据: " + NodeId);
 
 						string normalizedPath = modelSource == null ? NormalizeModelPath(_modelPath) : null;
