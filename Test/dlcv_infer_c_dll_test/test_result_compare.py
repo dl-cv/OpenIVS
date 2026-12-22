@@ -85,6 +85,22 @@ class ImageSelectionTest(unittest.TestCase):
         model = root / "AOI-旋转框检测_PLUS_s.dvt"
         self.assertEqual(root / "AOI-旋转框测试.jpg", all_models.choose_image(model, root, {}, None))
 
+    def test_big_model_mini_and_logo_models_use_matching_images(self):
+        root = Path("models")
+        self.assertEqual(
+            root / "旋转框大模型mini-测试.jpg",
+            all_models.choose_image(root / "旋转框大模型mini-无方向_PLUS_s.dvt", root, {}, None),
+        )
+        self.assertEqual(
+            root / "气球.jpg",
+            all_models.choose_image(root / "气球-大模型mini_PLUS_s.dvt", root, {}, None),
+        )
+        for name in ("logo检测_PLUS_s.dvst", "智能相机logo检测-小模型_PLUS_s.dvt"):
+            self.assertEqual(
+                root / "logo检测2.jpg",
+                all_models.choose_image(root / name, root, {}, None),
+            )
+
 
 class ResultNormalizationTest(unittest.TestCase):
     def test_json_array_and_flow_wrapper_have_same_shape(self):

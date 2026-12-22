@@ -35,6 +35,8 @@ DEFAULT_IMAGE_RULES = (
     (("aoi-旋转框检测",), "AOI-旋转框测试.jpg"),
     (("aoi-元件提取",), "AOI-1.jpg"),
     (("无监督",), "无监督-NG1.png"),
+    (("旋转框大模型mini",), "旋转框大模型mini-测试.jpg"),
+    (("logo检测",), "logo检测2.jpg"),
 )
 
 FLOAT_TOLERANCES = {
