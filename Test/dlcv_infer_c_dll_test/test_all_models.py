@@ -3,6 +3,7 @@ import ctypes
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import time
@@ -17,6 +18,12 @@ SUPPORTED_EXTENSIONS = {".dvt", ".dvo", ".dvst", ".dvso"}
 EXCLUDED_MODELS = {
     "aoi-旋转框检测_s.dvo": "尚未支持 ONNX Runtime 自定义算子 MMCVRoIAlignRotated",
 }
+DEVICE_SPECIFIC_ENGINE_PATTERN = re.compile(
+    r"_\d{2,3}_\d+_[sv]\.(?:dvt|dvst)$", re.IGNORECASE
+)
+DEVICE_SPECIFIC_ENGINE_REASON = (
+    "非通用 PLUS 的指定显卡架构与型号引擎，跨设备加载可能报错或输出异常，默认不纳入回归"
+)
 DEFAULT_MODEL_ROOT = Path(r"Y:\测试模型")
 DEFAULT_CONFIGURATION = "Debug"
 DEFAULT_DEVICE = 0
@@ -35,6 +42,9 @@ DEFAULT_IMAGE_RULES = (
     (("aoi-旋转框检测",), "AOI-旋转框测试.jpg"),
     (("aoi-元件提取",), "AOI-1.jpg"),
     (("无监督",), "无监督-NG1.png"),
+    (("旋转框大模型mini",), "旋转框大模型mini-测试.jpg"),
+    (("logo检测",), "logo检测2.jpg"),
+    (("999_测试_task_type_正样本",), "猫狗-狗.jpg"),
 )
 
 FLOAT_TOLERANCES = {
@@ -142,6 +152,16 @@ def decode_c_text(value):
         except (UnicodeDecodeError, LookupError):
             pass
     return raw.decode("utf-8", errors="replace")
+
+
+def decode_structured_category_name(value, is_windows=None):
+    if not value:
+        return ""
+    raw = value if isinstance(value, bytes) else ctypes.string_at(value)
+    if is_windows is None:
+        is_windows = os.name == "nt"
+    encoding = "mbcs" if is_windows else "utf-8"
+    return raw.decode(encoding, errors="replace")
 
 
 def repository_root():
@@ -564,7 +584,7 @@ def copy_structured_result(result):
             objects.append(
                 {
                     "category_id": int(value.category_id),
-                    "category_name": decode_c_text(value.category_name),
+                    "category_name": decode_structured_category_name(value.category_name),
                     "score": float(value.score),
                     "with_bbox": bool(value.with_bbox),
                     "area": float(value.area),
@@ -911,13 +931,18 @@ def build_parser():
         help="没有内置或 JSON 映射时使用的图片",
     )
     parser.add_argument(
+        "--include-device-specific",
+        action="store_true",
+        help="同时纳入非通用 PLUS 的指定显卡架构与型号引擎（默认排除）",
+    )
+    parser.add_argument(
         "--output",
         help="结果 JSON 路径，默认写入系统临时目录的新子目录",
     )
     return parser
 
 
-def discover_models(model_root):
+def discover_models(model_root, include_device_specific=False):
     models = []
     excluded = []
     for path in sorted(model_root.iterdir(), key=lambda path: path.name.lower()):
@@ -926,6 +951,12 @@ def discover_models(model_root):
         reason = EXCLUDED_MODELS.get(path.name.lower())
         if "1210-pcba-aoi" in path.stem.lower() or "整版大图" in path.stem:
             reason = "整板流程需要专用大图，排除在小图回归之外"
+        elif (
+            not include_device_specific
+            and "_plus_" not in path.name.lower()
+            and DEVICE_SPECIFIC_ENGINE_PATTERN.search(path.name)
+        ):
+            reason = DEVICE_SPECIFIC_ENGINE_REASON
         if reason:
             excluded.append({"模型": str(path), "原因": reason})
         else:
@@ -959,7 +990,10 @@ def main():
         print(f"初始化失败: {exc}", file=sys.stderr)
         return 2
 
-    models, excluded_models = discover_models(model_root)
+    models, excluded_models = discover_models(
+        model_root,
+        include_device_specific=args.include_device_specific,
+    )
     for excluded in excluded_models:
         print(f"不纳入测试: {excluded['模型']}；{excluded['原因']}")
     if not models:

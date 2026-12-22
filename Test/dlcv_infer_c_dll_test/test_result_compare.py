@@ -1,11 +1,12 @@
 import ctypes
 import importlib.util
 import json
+import os
 import re
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 MODULE_PATH = Path(__file__).resolve().with_name("test_all_models.py")
 MODULE_SPEC = importlib.util.spec_from_file_location("dlcv_c_all_models", MODULE_PATH)
@@ -65,6 +66,40 @@ class ModelSelectionTest(unittest.TestCase):
             self.assertEqual([], models)
             self.assertEqual(2, len(excluded))
 
+    def test_device_specific_engines_are_excluded_by_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = (
+                "猫狗-分类_75_20_s.dvt",
+                "猫狗-分类_120_50_s.dvt",
+                "AOI-无CAD检测_120_50_s.dvst",
+                "猫狗-分类_PLUS_s.dvt",
+                "猫狗-分类_s.dvo",
+            )
+            for name in names:
+                (root / name).touch()
+            models, excluded = all_models.discover_models(root)
+            self.assertEqual(
+                ["猫狗-分类_PLUS_s.dvt", "猫狗-分类_s.dvo"],
+                [path.name for path in models],
+            )
+            self.assertEqual(
+                [
+                    "AOI-无CAD检测_120_50_s.dvst",
+                    "猫狗-分类_120_50_s.dvt",
+                    "猫狗-分类_75_20_s.dvt",
+                ],
+                [Path(item["模型"]).name for item in excluded],
+            )
+            for item in excluded:
+                self.assertIn("PLUS", item["原因"])
+
+            included, included_excluded = all_models.discover_models(
+                root, include_device_specific=True
+            )
+            self.assertEqual(5, len(included))
+            self.assertEqual([], included_excluded)
+
 
 class ImageSelectionTest(unittest.TestCase):
     def test_specialized_aoi_flows_use_third_small_image(self):
@@ -84,6 +119,22 @@ class ImageSelectionTest(unittest.TestCase):
         root = Path("models")
         model = root / "AOI-旋转框检测_PLUS_s.dvt"
         self.assertEqual(root / "AOI-旋转框测试.jpg", all_models.choose_image(model, root, {}, None))
+
+    def test_big_model_mini_and_logo_models_use_matching_images(self):
+        root = Path("models")
+        self.assertEqual(
+            root / "旋转框大模型mini-测试.jpg",
+            all_models.choose_image(root / "旋转框大模型mini-无方向_PLUS_s.dvt", root, {}, None),
+        )
+        self.assertEqual(
+            root / "气球.jpg",
+            all_models.choose_image(root / "气球-大模型mini_PLUS_s.dvt", root, {}, None),
+        )
+        for name in ("logo检测_PLUS_s.dvst", "智能相机logo检测-小模型_PLUS_s.dvt"):
+            self.assertEqual(
+                root / "logo检测2.jpg",
+                all_models.choose_image(root / name, root, {}, None),
+            )
 
 
 class ResultNormalizationTest(unittest.TestCase):
@@ -109,7 +160,8 @@ class ResultNormalizationTest(unittest.TestCase):
             all_models.copy_structured_result(result)
 
     def test_structured_result_is_copied_and_normalized(self):
-        name_buffer = ctypes.create_string_buffer("目标".encode())
+        name_encoding = "mbcs" if os.name == "nt" else "utf-8"
+        name_buffer = ctypes.create_string_buffer("目标".encode(name_encoding))
         objects = (all_models.DlcvCObjectResult * 1)()
         objects[0].category_id = 2
         objects[0].category_name = ctypes.cast(name_buffer, ctypes.c_void_p).value
@@ -139,6 +191,30 @@ class ResultNormalizationTest(unittest.TestCase):
         self.assertEqual(2, copied[0][0]["category_id"])
         self.assertEqual("目标", copied[0][0]["category_name"])
         self.assertEqual(-100.0, copied[0][0]["angle"])
+
+    def test_structured_category_name_uses_mbcs_on_windows(self):
+        # GBK 下 "猫" 为 0xC3 0xA8，按 UTF-8 解码会误成 'è'
+        cat_gbk = b"\xc3\xa8"
+        name_buffer = ctypes.create_string_buffer(cat_gbk)
+        objects = (all_models.DlcvCObjectResult * 1)()
+        objects[0].category_id = 1
+        objects[0].category_name = ctypes.cast(name_buffer, ctypes.c_void_p).value
+        objects[0].score = 0.9
+        objects[0].with_bbox = False
+        objects[0].with_mask = False
+        objects[0].with_angle = False
+        objects[0].extra_info = None
+        samples = (all_models.DlcvCSampleResult * 1)()
+        samples[0].results = objects
+        samples[0].n = 1
+        result = all_models.DlcvCResult(code=0, sample_results=samples, n=1)
+
+        with patch.object(all_models.os, "name", "nt"):
+            copied = all_models.copy_structured_result(result)
+        self.assertEqual("猫", copied[0][0]["category_name"])
+        self.assertNotEqual("è", copied[0][0]["category_name"])
+        self.assertEqual("猫", all_models.decode_structured_category_name(cat_gbk, is_windows=True))
+        self.assertEqual("猫", all_models.decode_structured_category_name("猫".encode("utf-8"), is_windows=False))
 
 
 class PredictionComparisonTest(unittest.TestCase):

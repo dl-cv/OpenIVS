@@ -1,1 +1,6 @@
-{}
+{
+  "999_测试_task_type_正样本_s.dvo": {
+    "阶段": "加载",
+    "错误包含": "Unsupported task_type: 正样本"
+  }
+}
