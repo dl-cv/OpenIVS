@@ -70,6 +70,10 @@ namespace DlcvDemo
 
         private void Form1_Load(object sender, EventArgs e)
         {
+            if (uiTestOptions == null)
+            {
+                Properties.Settings.Default.UpgradeIfNeeded();
+            }
             I18n.Initialize();
             if (uiTestOptions?.Language != null)
             {
