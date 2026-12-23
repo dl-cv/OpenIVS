@@ -1,5 +1,6 @@
 """Shared cases: hand specified direction/rounding expectations, checked against Python."""
 import copy
+from decimal import Decimal, ROUND_HALF_UP
 import json
 import math
 from pathlib import Path
@@ -59,7 +60,9 @@ def main():
         (269, 3, 0, '270'), (271, 3, 0, '270'), (314, 3, 0, '315'), (316, 3, 0, '315'),
         (3, 3, 0, '0'), (357, 3, 0, '0'), (42, 3, 0, '45'), (48, 3, 0, '45'),
         (3.01, 3, 2, '3.01'), (356.99, 3, 2, '356.99'),
-        (3.2, 3, 0, '3'), (3.5, 3, 0, '4'), (2.5, 3, 0, '0'),
+        (3.2, 3, 0, '0'), (3.5, 3, 0, '4'), (2.5, 3, 0, '0'),
+        (3.49, 3, 0, '0'), (183.3665, 3, 0, '180'), (183.3665, 3, 2, '183.37'),
+        (356.6, 3, 0, '0'), (356.49, 3, 0, '356'),
         (89.2, 3, 2, '90.00'), (359.2, 3, 1, '0.0'),
         (22.5, 22.5, 0, '45'), (337.5, 22.5, 0, '0'),
         (1, 0, 0, '1'), (359, 0, 0, '359'),
@@ -69,11 +72,16 @@ def main():
         matrix = [math.cos(r), math.sin(r), 0, -math.sin(r), math.cos(r), 0]
         exp_entry = dict(base, sample_results=[{'category_name': label}])
         if threshold > 0:
-            norm_a = round(angle % 360, 12) % 360
-            sector = int((norm_a + 22.5) // 45)
-            target = sector * 45
-            if abs(norm_a - target) <= threshold and target != norm_a:
-                exp_entry['angle_snap_delta_rad'] = math.radians(target - norm_a)
+            raw_a = Decimal(str(round(angle % 360, 12))) % Decimal(360)
+            disp_a = raw_a.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP) % Decimal(360)
+            thr_dec = Decimal(str(round(float(threshold), 12)))
+            sector = int((disp_a + Decimal('22.5')) // Decimal(45))
+            target = Decimal(sector * 45)
+            if abs(disp_a - target) <= thr_dec:
+                snapped = target % Decimal(360)
+                delta_dec = ((snapped - raw_a + Decimal(540)) % Decimal(360)) - Decimal(180)
+                if float(delta_dec) != 0.0:
+                    exp_entry['angle_snap_delta_rad'] = math.radians(float(delta_dec))
         cases.append({
             'name': f'snap-{angle}-thr-{threshold}-places-{places}',
             'properties': {'decimal_places': places, 'snap_threshold': threshold},

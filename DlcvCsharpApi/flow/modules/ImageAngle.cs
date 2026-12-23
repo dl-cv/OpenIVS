@@ -112,26 +112,29 @@ namespace DlcvModules
             if (!(scale > 0) || double.IsInfinity(scale) || !(m[0] * m[4] - m[1] * m[3] > 0) ||
                 Math.Abs(xx / scale - 1) > 1e-6 || Math.Abs(yy / scale - 1) > 1e-6 || Math.Abs(xy / scale) > 1e-6)
                 throw new ArgumentException("获取图像角度仅支持旋转、平移和正等比缩放矩阵");
-            // 当前图右轴映回原图；先消除半值附近三角计算噪声，再按阈值吸附与十进制四舍五入。
+            // 当前图右轴映回原图；先消除半值附近三角计算噪声并按目标位数十进制四舍五入得到显示角度，
+            // 再用显示角度判断是否命中 8 个标准角吸附；命中时仍按精确原始角度差同步拉正 bbox。
             double angle = Math.Atan2(m[1], m[0]) * 180 / Math.PI;
             angle = (angle % 360 + 360) % 360;
-            decimal valueAngle = decimal.Parse(Math.Round(angle, 12).ToString("F12", CultureInfo.InvariantCulture), CultureInfo.InvariantCulture) % 360m;
+            decimal rawAngle = decimal.Parse(Math.Round(angle, 12).ToString("F12", CultureInfo.InvariantCulture), CultureInfo.InvariantCulture) % 360m;
+            decimal displayAngle = Math.Round(rawAngle, places, MidpointRounding.AwayFromZero) % 360m;
             double deltaRad = 0.0;
             if (snapThreshold > 0.0)
             {
                 decimal thresholdDec = decimal.Parse(Math.Round(snapThreshold, 12).ToString("F12", CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
-                int sector = (int)decimal.Floor((valueAngle + 22.5m) / 45m);
+                int sector = (int)decimal.Floor((displayAngle + 22.5m) / 45m);
                 decimal target = sector * 45m;
-                if (Math.Abs(valueAngle - target) <= thresholdDec)
+                if (Math.Abs(displayAngle - target) <= thresholdDec)
                 {
-                    double deltaDeg = (double)(target - valueAngle);
+                    decimal snapped = target % 360m;
+                    decimal deltaDec = ((snapped - rawAngle + 540m) % 360m) - 180m;
+                    double deltaDeg = (double)deltaDec;
                     if (deltaDeg != 0.0)
                         deltaRad = deltaDeg * Math.PI / 180.0;
-                    valueAngle = target % 360m;
+                    displayAngle = snapped;
                 }
             }
-            valueAngle = Math.Round(valueAngle, places, MidpointRounding.AwayFromZero) % 360m;
-            return (valueAngle.ToString("F" + places, CultureInfo.InvariantCulture), deltaRad);
+            return (displayAngle.ToString("F" + places, CultureInfo.InvariantCulture), deltaRad);
         }
 
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)

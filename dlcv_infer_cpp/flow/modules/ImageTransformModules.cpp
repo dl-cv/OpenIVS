@@ -298,32 +298,35 @@ public:
             throw std::invalid_argument("获取图像角度仅支持旋转、平移和正等比缩放矩阵");
         double angle = std::atan2(m[1], m[0]) * 180 / kPi;
         if (angle < 0) angle += 360;
-        // 用十二位十进制定点整数消除半值附近噪声，先按阈值吸附到 8 个标准角，再按目标位数半入舍入。
+        // 用十二位十进制定点整数消除半值附近噪声，先按目标位数半入舍入得到显示角度，
+        // 再用显示角度判断是否命中 8 个标准角吸附；命中时仍按精确原始角度差同步拉正 bbox。
         constexpr int64_t kScale = 1000000000000LL;
         constexpr int64_t kCircle = 360LL * kScale;
         constexpr int64_t kStep = 45LL * kScale;
         constexpr int64_t kHalfStep = 22500000000000LL;
-        int64_t ticks = static_cast<int64_t>(std::llround(angle * 1e12)) % kCircle;
-        if (ticks < 0) ticks += kCircle;
+        int64_t rawTicks = static_cast<int64_t>(std::llround(angle * 1e12)) % kCircle;
+        if (rawTicks < 0) rawTicks += kCircle;
+        const int64_t divisor = places == 0 ? 1000000000000LL : places == 1 ? 100000000000LL : 10000000000LL;
+        const int units = places == 0 ? 1 : places == 1 ? 10 : 100;
+        int64_t roundedUnits = ((rawTicks + divisor / 2) / divisor) % (360 * units);
+        const int64_t displayTicks = roundedUnits * divisor;
         double deltaRad = 0.0;
         if (snapThreshold > 0.0) {
             const int64_t thresholdTicks = static_cast<int64_t>(std::llround(snapThreshold * 1e12));
-            const int64_t sector = (ticks + kHalfStep) / kStep;
+            const int64_t sector = (displayTicks + kHalfStep) / kStep;
             const int64_t target = sector * kStep;
-            const int64_t diff = ticks >= target ? (ticks - target) : (target - ticks);
+            const int64_t diff = displayTicks >= target ? (displayTicks - target) : (target - displayTicks);
             if (diff <= thresholdTicks) {
-                const int64_t deltaTicks = target - ticks;
+                const int64_t snappedTicks = target % kCircle;
+                const int64_t deltaTicks = ((snappedTicks - rawTicks + 540LL * kScale) % kCircle) - 180LL * kScale;
                 if (deltaTicks != 0)
                     deltaRad = (static_cast<double>(deltaTicks) / 1e12) * kPi / 180.0;
-                ticks = target % kCircle;
+                roundedUnits = (snappedTicks / divisor) % (360 * units);
             }
         }
-        const int64_t divisor = places == 0 ? 1000000000000LL : places == 1 ? 100000000000LL : 10000000000LL;
-        const int units = places == 0 ? 1 : places == 1 ? 10 : 100;
-        const auto rounded = ((ticks + divisor / 2) / divisor) % (360 * units);
         std::ostringstream label;
         label.imbue(std::locale::classic());
-        label << std::fixed << std::setprecision(places) << static_cast<double>(rounded) / units;
+        label << std::fixed << std::setprecision(places) << static_cast<double>(roundedUnits) / units;
         return {label.str(), deltaRad};
     }
 
