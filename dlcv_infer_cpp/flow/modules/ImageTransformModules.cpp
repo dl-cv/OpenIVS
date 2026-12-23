@@ -283,7 +283,7 @@ class ImageAngleModule final : public BaseModule {
 public:
     using BaseModule::BaseModule;
 
-    static std::string AngleLabel(const ModuleImage& image, int places) {
+    static std::string AngleLabel(const ModuleImage& image, int places, double snapThreshold = 0.0) {
         // 本地运行时以空数组表示未发生变换的单位矩阵。
         const auto m = image.TransformState.AffineMatrix2x3.empty()
             ? std::vector<double>{1, 0, 0, 0, 1, 0} : image.TransformState.AffineMatrix2x3;
@@ -298,8 +298,20 @@ public:
             throw std::invalid_argument("获取图像角度仅支持旋转、平移和正等比缩放矩阵");
         double angle = std::atan2(m[1], m[0]) * 180 / kPi;
         if (angle < 0) angle += 360;
-        // 用十二位十进制定点整数消除半值附近噪声，再按目标位数半入舍入。
-        const int64_t ticks = static_cast<int64_t>(std::round(angle * 1e12));
+        // 用十二位十进制定点整数消除半值附近噪声，先按阈值吸附到 8 个标准角，再按目标位数半入舍入。
+        constexpr int64_t kScale = 1000000000000LL;
+        constexpr int64_t kCircle = 360LL * kScale;
+        constexpr int64_t kStep = 45LL * kScale;
+        constexpr int64_t kHalfStep = 22500000000000LL;
+        int64_t ticks = static_cast<int64_t>(std::llround(angle * 1e12)) % kCircle;
+        if (ticks < 0) ticks += kCircle;
+        if (snapThreshold > 0.0) {
+            const int64_t thresholdTicks = static_cast<int64_t>(std::llround(snapThreshold * 1e12));
+            const int64_t sector = (ticks + kHalfStep) / kStep;
+            const int64_t target = sector * kStep;
+            const int64_t diff = ticks >= target ? (ticks - target) : (target - ticks);
+            if (diff <= thresholdTicks) ticks = target % kCircle;
+        }
         const int64_t divisor = places == 0 ? 1000000000000LL : places == 1 ? 100000000000LL : 10000000000LL;
         const int units = places == 0 ? 1 : places == 1 ? 10 : 100;
         const auto rounded = ((ticks + divisor / 2) / divisor) % (360 * units);
@@ -314,6 +326,12 @@ public:
         if (!placesValue.is_number_integer() || placesValue < 0 || placesValue > 2)
             throw std::invalid_argument("小数位数必须是 0～2 的整数");
         const int places = placesValue.get<int>();
+        const Json snapValue = Properties.value("snap_threshold", Json(0.0));
+        if (!snapValue.is_number())
+            throw std::invalid_argument("角度吸附阈值必须是 0～22.5 的数字");
+        const double snapThreshold = snapValue.get<double>();
+        if (!std::isfinite(snapThreshold) || snapThreshold < 0.0 || snapThreshold > 22.5)
+            throw std::invalid_argument("角度吸附阈值必须是 0～22.5 的数字");
         Json output = resultList.is_array() ? resultList : Json::array();
         const ChannelMatcher matcher = MatchChannel(imageList);
         for (auto& entry : output) {
@@ -332,7 +350,7 @@ public:
                     throw std::invalid_argument("获取图像角度：结果 index 无法定位输入图像");
                 imgPos = entry.at("index").get<int>();
             }
-            const auto label = AngleLabel(imageList.at(static_cast<size_t>(imgPos)), places);
+            const auto label = AngleLabel(imageList.at(static_cast<size_t>(imgPos)), places, snapThreshold);
             for (auto& detection : entry["sample_results"])
                 if (detection.is_object()) detection["category_name"] = label;
             if (entry.contains("category_name")) entry["category_name"] = label;

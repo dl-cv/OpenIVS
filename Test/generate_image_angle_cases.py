@@ -52,6 +52,31 @@ def main():
     for name, matrix in [('mirror', [-1, 0, 0, 0, 1, 0]), ('shear', [1, 1, 0, 0, 1, 0]),
                          ('unequal-scale', [2, 0, 0, 0, 1, 0]), ('singular', [0, 0, 0, 0, 0, 0])]:
         cases.append({'name': name, 'properties': {}, 'matrices': [matrix], 'input': [base], 'error': True})
+    snap_cases = [
+        (1, 3, 0, '0'), (359, 3, 0, '0'), (44, 3, 0, '45'), (46, 3, 0, '45'),
+        (89, 3, 0, '90'), (91, 3, 0, '90'), (134, 3, 0, '135'), (136, 3, 0, '135'),
+        (179, 3, 0, '180'), (181, 3, 0, '180'), (224, 3, 0, '225'), (226, 3, 0, '225'),
+        (269, 3, 0, '270'), (271, 3, 0, '270'), (314, 3, 0, '315'), (316, 3, 0, '315'),
+        (3, 3, 0, '0'), (357, 3, 0, '0'), (42, 3, 0, '45'), (48, 3, 0, '45'),
+        (3.01, 3, 2, '3.01'), (356.99, 3, 2, '356.99'),
+        (3.2, 3, 0, '3'), (3.5, 3, 0, '4'), (2.5, 3, 0, '0'),
+        (89.2, 3, 2, '90.00'), (359.2, 3, 1, '0.0'),
+        (22.5, 22.5, 0, '45'), (337.5, 22.5, 0, '0'),
+        (1, 0, 0, '1'), (359, 0, 0, '359'),
+    ]
+    for angle, threshold, places, label in snap_cases:
+        r = math.radians(angle)
+        matrix = [math.cos(r), math.sin(r), 0, -math.sin(r), math.cos(r), 0]
+        cases.append({
+            'name': f'snap-{angle}-thr-{threshold}-places-{places}',
+            'properties': {'decimal_places': places, 'snap_threshold': threshold},
+            'matrices': [matrix],
+            'input': [base],
+            'expected': [dict(base, sample_results=[{'category_name': label}])],
+        })
+    for value in [-0.1, 22.6, True, None, '3']:
+        cases.append({'name': f'invalid-snap-{value}', 'properties': {'snap_threshold': value},
+                      'matrices': [], 'input': [], 'error': True})
     for case in cases:
         images = []
         for matrix in case['matrices']:
