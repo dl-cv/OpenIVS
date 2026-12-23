@@ -29,30 +29,13 @@ namespace OpenIVS2.Controls
             public BitmapSource Mask;
         }
 
-        private sealed class LabelRenderEntry
-        {
-            public Border Label;
-            public Rect BboxRect;
-            public List<Point> Polygon;
-        }
-
-        private bool _clickCandidate;
-
-        private bool WithinClickDistance(Point point)
-        {
-            var dpi = VisualTreeHelper.GetDpi(this);
-            var delta = point - _dragStart;
-            return new Vector(delta.X * dpi.DpiScaleX, delta.Y * dpi.DpiScaleY).LengthSquared <= 4 * 4;
-        }
-
         private readonly Canvas _scene;
         private readonly System.Windows.Controls.Image _image;
         private readonly Canvas _overlay;
         private readonly MatrixTransform _sceneTransform;
         private readonly List<OverlayItem> _items = new List<OverlayItem>();
-        private List<int> _lastBoxHits = new List<int>();
         private List<int> _labelDrawOrder = new List<int>();
-        private List<LabelRenderEntry> _renderedLabels = new List<LabelRenderEntry>();
+        private List<Border> _renderedLabels = new List<Border>();
         private Point _dragStart;
         private double _dragStartX;
         private double _dragStartY;
@@ -118,8 +101,6 @@ namespace OpenIVS2.Controls
         {
             _image.Source = source;
             _items.Clear();
-            _clickCandidate = false;
-            _lastBoxHits.Clear();
             _labelDrawOrder.Clear();
             _renderedLabels.Clear();
             _overlay.Children.Clear();
@@ -142,14 +123,7 @@ namespace OpenIVS2.Controls
 
         public void ClearFrame()
         {
-            _image.Source = null;
-            _items.Clear();
-            _clickCandidate = false;
-            _lastBoxHits.Clear();
-            _labelDrawOrder.Clear();
-            _renderedLabels.Clear();
-            _overlay.Children.Clear();
-            _scene.Width = _scene.Height = 0;
+            SetFrame(null, null);
             _zoom = 1.0;
             _offsetX = _offsetY = 0;
             ApplyTransform();
@@ -231,14 +205,12 @@ namespace OpenIVS2.Controls
             Focus();
             if (e.ChangedButton == MouseButton.Right)
             {
-                _clickCandidate = false;
                 FitToView();
                 e.Handled = true;
                 return;
             }
             if (e.ChangedButton != MouseButton.Left || !HasImage) return;
             _dragging = true;
-            _clickCandidate = true;
             _dragStart = e.GetPosition(this);
             _dragStartX = _offsetX;
             _dragStartY = _offsetY;
@@ -250,12 +222,6 @@ namespace OpenIVS2.Controls
         {
             if (!_dragging) return;
             var current = e.GetPosition(this);
-            if (_clickCandidate && WithinClickDistance(current))
-            {
-                e.Handled = true;
-                return;
-            }
-            _clickCandidate = false;
             _offsetX = _dragStartX + current.X - _dragStart.X;
             _offsetY = _dragStartY + current.Y - _dragStart.Y;
             ClampPosition();
@@ -268,18 +234,17 @@ namespace OpenIVS2.Controls
             if (e.ChangedButton != MouseButton.Left || !_dragging) return;
             _dragging = false;
             ReleaseMouseCapture();
-            var current = e.GetPosition(this);
-            if (_clickCandidate && _overlaysVisible && WithinClickDistance(current))
-            {
+            var delta = e.GetPosition(this) - _dragStart;
+            var dpi = VisualTreeHelper.GetDpi(this);
+            var pixels = new Vector(delta.X * dpi.DpiScaleX, delta.Y * dpi.DpiScaleY);
+            if (_overlaysVisible && pixels.LengthSquared <= 4 * 4)
                 PromoteLabelAtImagePoint(e.GetPosition(_overlay));
-            }
             e.Handled = true;
         }
 
         private void OnPreviewMouseWheel(object sender, MouseWheelEventArgs e)
         {
             if (!HasImage) return;
-            _clickCandidate = false;
             ZoomAt(e.GetPosition(this), e.Delta > 0 ? 1.1 : 1.0 / 1.1);
             e.Handled = true;
         }
@@ -336,71 +301,20 @@ namespace OpenIVS2.Controls
 
         private bool PromoteLabelAtImagePoint(Point imagePoint)
         {
-            if (_renderedLabels.Count == 0) return false;
-            foreach (int index in _labelDrawOrder)
+            for (int i = 0; i < _labelDrawOrder.Count - 1; i++)
             {
-                var entry = _renderedLabels[index];
-                if (new Rect(entry.Label.TranslatePoint(new Point(), _overlay), entry.Label.RenderSize).Contains(imagePoint))
-                {
-                    _lastBoxHits.Clear();
-                    return MoveLabelToFront(index);
-                }
+                int index = _labelDrawOrder[i];
+                var label = _renderedLabels[index];
+                var bounds = new Rect(label.TranslatePoint(new Point(), _overlay), label.RenderSize);
+                if (!bounds.Contains(imagePoint)) continue;
+
+                _labelDrawOrder.RemoveAt(i);
+                _labelDrawOrder.Add(index);
+                _overlay.Children.Remove(label);
+                _overlay.Children.Add(label);
+                return true;
             }
-
-            // 同一组框按面积从小到大循环，面积相同按原始索引排序。
-            var hits = Enumerable.Range(0, _renderedLabels.Count).Where(index =>
-            {
-                var entry = _renderedLabels[index];
-                return entry.Polygon != null
-                    ? IsPointInPolygon(imagePoint, entry.Polygon)
-                    : entry.BboxRect.Contains(imagePoint);
-            }).OrderBy(index =>
-            {
-                var entry = _renderedLabels[index];
-                return entry.Polygon != null
-                    ? ComputePolygonArea(entry.Polygon)
-                    : entry.BboxRect.Width * entry.BboxRect.Height;
-            }).ToList();
-            int previous = hits.SequenceEqual(_lastBoxHits) ? hits.IndexOf(_labelDrawOrder[_labelDrawOrder.Count - 1]) : -1;
-            _lastBoxHits = hits;
-            return hits.Count > 0 && MoveLabelToFront(hits[(previous + 1) % hits.Count]);
-        }
-
-        private bool MoveLabelToFront(int index)
-        {
-            if (_labelDrawOrder[_labelDrawOrder.Count - 1] == index) return false;
-            _labelDrawOrder.Remove(index);
-            _labelDrawOrder.Add(index);
-            var label = _renderedLabels[index].Label;
-            _overlay.Children.Remove(label);
-            _overlay.Children.Add(label);
-            return true;
-        }
-
-        private static bool IsPointInPolygon(Point point, List<Point> polygon)
-        {
-            if (polygon == null || polygon.Count < 3) return false;
-            var inside = false;
-            for (int i = 0, j = polygon.Count - 1; i < polygon.Count; j = i++)
-            {
-                var intersects = ((polygon[i].Y > point.Y) != (polygon[j].Y > point.Y)) &&
-                    (point.X < (polygon[j].X - polygon[i].X) * (point.Y - polygon[i].Y) / (polygon[j].Y - polygon[i].Y) + polygon[i].X);
-                if (intersects) inside = !inside;
-            }
-            return inside;
-        }
-
-        private static double ComputePolygonArea(List<Point> polygon)
-        {
-            if (polygon == null || polygon.Count < 3) return 0.0;
-            var sum = 0.0;
-            for (var i = 0; i < polygon.Count; i++)
-            {
-                var a = polygon[i];
-                var b = polygon[(i + 1) % polygon.Count];
-                sum += a.X * b.Y - b.X * a.Y;
-            }
-            return Math.Abs(sum) * 0.5;
+            return false;
         }
 
         private void RebuildOverlay()
@@ -422,7 +336,7 @@ namespace OpenIVS2.Controls
             var fontSize = Math.Max(8.0, screenFont / safeZoom);
             var topLeftIndex = 0;
             var okBrush = (Brush)FindResource("SuccessBrush");
-            var pendingLabels = new List<LabelRenderEntry>();
+            var labels = new List<Border>();
 
             // 第一遍绘制所有掩膜、折线和框，第二遍按顺序添加标签元素
             foreach (var item in _items)
@@ -445,10 +359,9 @@ namespace OpenIVS2.Controls
 
                 if (!item.WithBbox || item.Bbox == null || item.Bbox.Length < 4)
                 {
-                    var entry = BuildLabelEntry(item, 10.0 / safeZoom,
+                    AddLabel(labels, item, 10.0 / safeZoom,
                         10.0 / safeZoom + topLeftIndex * (fontSize + 6.0 / safeZoom),
-                        color, fontSize, Rect.Empty, null);
-                    if (entry != null) pendingLabels.Add(entry);
+                        color, fontSize);
                     topLeftIndex++;
                     continue;
                 }
@@ -463,9 +376,8 @@ namespace OpenIVS2.Controls
                         Fill = Brushes.Transparent,
                         Points = new PointCollection(points)
                     });
-                    var entry = BuildLabelEntry(item, points.Min(x => x.X), points.Min(x => x.Y) - fontSize - 2.0 / safeZoom,
-                        color, fontSize, Rect.Empty, points);
-                    if (entry != null) pendingLabels.Add(entry);
+                    AddLabel(labels, item, points.Min(x => x.X), points.Min(x => x.Y) - fontSize - 2.0 / safeZoom,
+                        color, fontSize);
                 }
                 else
                 {
@@ -500,31 +412,29 @@ namespace OpenIVS2.Controls
                     canvas.Children.Add(rectangle);
                     var labelY = y - fontSize - 2.0 / safeZoom;
                     if (labelY < 0) labelY = y + 2.0 / safeZoom;
-                    var entry = BuildLabelEntry(item, x, labelY, color, fontSize, new Rect(x, y, width, height), null);
-                    if (entry != null) pendingLabels.Add(entry);
+                    AddLabel(labels, item, x, labelY, color, fontSize);
                 }
             }
 
-            var order = _labelDrawOrder.Count == pendingLabels.Count
-                ? _labelDrawOrder : Enumerable.Range(0, pendingLabels.Count).ToList();
-            foreach (int index in order) canvas.Children.Add(pendingLabels[index].Label);
+            var order = _labelDrawOrder.Count == labels.Count
+                ? _labelDrawOrder : Enumerable.Range(0, labels.Count).ToList();
+            foreach (int index in order) canvas.Children.Add(labels[index]);
             if (canvas == _overlay)
             {
                 _labelDrawOrder = order;
-                _renderedLabels = pendingLabels;
+                _renderedLabels = labels;
             }
         }
 
-        private static LabelRenderEntry BuildLabelEntry(OverlayItem item, double x, double y,
-            Brush color, double fontSize, Rect bboxRect, List<Point> polygon)
+        private static void AddLabel(List<Border> labels, OverlayItem item, double x, double y, Brush color, double fontSize)
         {
             var text = item.Category ?? "";
             if (item.Score.HasValue)
                 text += " " + item.Score.Value.ToString("0.00", CultureInfo.InvariantCulture);
-            if (string.IsNullOrWhiteSpace(text)) return null;
+            if (string.IsNullOrWhiteSpace(text)) return;
             var label = new Border
             {
-                Background = new SolidColorBrush(Color.FromArgb(255, 0, 0, 0)),
+                Background = Brushes.Black,
                 Child = new TextBlock
                 {
                     Text = text,
@@ -537,7 +447,7 @@ namespace OpenIVS2.Controls
             };
             Canvas.SetLeft(label, Math.Max(0, x));
             Canvas.SetTop(label, Math.Max(0, y));
-            return new LabelRenderEntry { Label = label, BboxRect = bboxRect, Polygon = polygon };
+            labels.Add(label);
         }
 
         private static List<Point> RotatedPoints(double[] bbox, double angle)

@@ -115,108 +115,62 @@ namespace DlcvCSharpTest
                 }
             });
 
-            check("重叠标签依次置顶，导出顺序与屏幕一致", () =>
+            check("黑底完全不透明，后绘制的边框不会穿过标签", () =>
             {
                 using (var viewer = new TestViewer())
-                {
-                    viewer.LoadBoxes(Box("OK", 100, 120, 260), Box("NG", 116, 120, 120), Box("NG2", 116, 120, 120));
-                    viewer.ExpectOrder("0,1,2");
-                    using (var before = viewer.CreateVisualizationBitmap())
-                    {
-                        viewer.ClickAt(104, 102);
-                        viewer.ExpectOrder("1,2,0");
-                        using (var after = viewer.CreateVisualizationBitmap())
-                        using (var screen = viewer.Frame())
-                        {
-                            int changed = 0, coveredRed = 0, leakedRed = 0;
-                            for (int x = 118; x < 190; ++x)
-                            for (int y = 92; y < 116; ++y)
-                            {
-                                var pixel = after.GetPixel(x, y);
-                                var original = before.GetPixel(x, y);
-                                var displayed = screen.GetPixel(x, y);
-                                if (pixel.G > pixel.R && original.G < pixel.G && displayed.G > displayed.R) changed++;
-                                // 只取两个标签交叠区域内的红色字芯，黑底和绿色文字的红色通道均应为零。
-                                if (x < 154 && y >= 96 && original.R > 200 && original.G < 50)
-                                {
-                                    coveredRed++;
-                                    if (pixel.R != 0 || displayed.R != 0) leakedRed++;
-                                }
-                            }
-                            if (coveredRed < 10) throw new InvalidOperationException("重叠区域缺少可验证的底层红色文字");
-                            if (leakedRed != 0) throw new InvalidOperationException($"置顶标签透出底层红色文字 {leakedRed}/{coveredRed} 像素");
-                            if (changed < 10) throw new InvalidOperationException("导出和屏幕未同时显示置顶的绿色文字");
-                        }
-                    }
-                    foreach (string order in new[] { "2,0,1", "0,1,2", "1,2,0" })
-                    {
-                        viewer.ClickAt(126, 106);
-                        viewer.ExpectOrder(order);
-                    }
-                }
-            });
-
-            check("后绘制的边框位于标签背景下方", () =>
-            {
-                using (var viewer = new TestViewer())
+                using (var layer = new Bitmap(600, 400))
+                using (var graphics = Graphics.FromImage(layer))
+                using (var args = new PaintEventArgs(graphics, viewer.ClientRectangle))
                 {
                     viewer.LoadBoxes(Box("OK", 100, 120, 260), Box("NG", 80, 108, 200));
-                    using (var frame = viewer.Frame())
-                    {
-                        if (frame.GetPixel(90, 108).R < 220 || frame.GetPixel(102, 108).R > 140)
-                            throw new InvalidOperationException("边框未被标签背景覆盖");
-                    }
+                    viewer.DrawResults(args);
+                    var background = layer.GetPixel(101, 105);
+                    if (background.A != 255 || background.R != 0 || background.G != 0 || background.B != 0)
+                        throw new InvalidOperationException($"标签背景应为不透明黑色，实际为 {background}");
+                    if (layer.GetPixel(90, 108).R < 220 || layer.GetPixel(101, 108).ToArgb() != Color.Black.ToArgb())
+                        throw new InvalidOperationException("边框未被标签覆盖");
                 }
             });
 
-            check("嵌套框从小到大循环，包含旋转框", () =>
+            check("仅单击标签循环置顶，屏幕与导出顺序一致", () =>
             {
                 using (var viewer = new TestViewer())
                 {
-                    var rotated = Box("A", 250, 210, 80);
-                    rotated.WithAngle = true;
-                    rotated.Angle = (float)(Math.PI / 4);
-                    viewer.LoadBoxes(Box("B", 100, 60, 300), rotated, Box("C", 150, 110, 200));
-                    foreach (string order in new[] { "0,2,1", "0,1,2", "1,2,0", "2,0,1" })
-                    {
-                        viewer.ClickAt(250, 210);
-                        viewer.ExpectOrder(order);
-                    }
+                    viewer.LoadOverlappingLabels();
+                    viewer.ClickAt(160, 170);
+                    using (var screen = viewer.Frame()) ExpectTopColor(screen, false);
+                    viewer.ClickAt(126, 106);
+                    using (var export = viewer.CreateVisualizationBitmap()) ExpectTopColor(export, true);
+                    using (var screen = viewer.Frame()) ExpectTopColor(screen, true);
+                    viewer.ClickAt(126, 106);
+                    using (var screen = viewer.Frame()) ExpectTopColor(screen, false);
                 }
             });
 
-            check("拖动折返、阈值和换图、更新、清空结果", () =>
+            check("左键位移超过四像素不置顶，换图、更新和清空结果重置顺序", () =>
             {
                 using (var viewer = new TestViewer())
                 {
-                    viewer.LoadBoxes(Box("OK", 100, 120, 260), Box("NG", 100, 120, 120));
+                    viewer.LoadOverlappingLabels();
                     viewer.ClickAt(126, 106, 5);
-                    viewer.ExpectOrder("0,1");
+                    using (var screen = viewer.Frame()) ExpectTopColor(screen, false);
                     viewer.ClickAt(126, 106, 4);
-                    viewer.ExpectOrder("1,0");
+                    using (var screen = viewer.Frame()) ExpectTopColor(screen, true);
                     var result = viewer.currentResults;
                     viewer.UpdateResults(result.Value);
-                    viewer.ExpectOrder("");
-                    using (viewer.Frame()) viewer.ExpectOrder("0,1");
+                    using (var screen = viewer.Frame()) ExpectTopColor(screen, false);
                     viewer.ClickAt(126, 106);
-                    using (var image = new Bitmap(600, 400)) viewer.UpdateImage(image);
-                    viewer.ExpectOrder("");
-                    using (viewer.Frame()) viewer.ExpectOrder("0,1");
+                    using (var image = new Bitmap(600, 400))
+                    {
+                        using (var g = Graphics.FromImage(image)) g.Clear(Color.White);
+                        viewer.UpdateImage(image);
+                    }
+                    using (var screen = viewer.Frame()) ExpectTopColor(screen, false);
+                    viewer.ClickAt(126, 106);
                     viewer.ClearResults();
-                    viewer.ClickAt(126, 106);
-                    viewer.ExpectOrder("");
-                }
-            });
-
-            check("滚轮缩放和右键介入时松开左键不切换标签", () =>
-            {
-                using (var viewer = new TestViewer())
-                {
-                    viewer.LoadBoxes(Box("OK", 100, 120, 260), Box("NG", 100, 120, 120));
-                    viewer.InterruptClick(useWheel: false);
-                    viewer.ExpectOrder("0,1");
-                    viewer.InterruptClick(useWheel: true);
-                    viewer.ExpectOrder("0,1");
+                    using (var screen = viewer.Frame())
+                        if (screen.GetPixel(101, 105).ToArgb() == Color.Black.ToArgb())
+                            throw new InvalidOperationException("清空后仍有标签");
                 }
             });
 
@@ -224,17 +178,28 @@ namespace DlcvCSharpTest
             {
                 using (var viewer = new TestViewer { Size = new Size(300, 200) })
                 {
-                    viewer.LoadBoxes(Box("OK", 100, 120, 260), Box("NG", 100, 120, 120));
-                    using (var output = viewer.CreateVisualizationBitmap())
-                    {
-                        if (output.Width != 600 || output.Height != 400) throw new InvalidOperationException("导出尺寸错误");
-                    }
+                    viewer.LoadOverlappingLabels();
+                    using (var output = viewer.CreateVisualizationBitmap()) ExpectTopColor(output, false);
                     viewer.ClickAt(60, 35);
-                    viewer.ExpectOrder("1,0");
+                    using (var output = viewer.CreateVisualizationBitmap()) ExpectTopColor(output, true);
                 }
             });
 
             return failures == 0 ? 0 : 1;
+        }
+
+        private static void ExpectTopColor(Bitmap frame, bool green)
+        {
+            int textPixels = 0;
+            for (int y = 96; y < 116; y++)
+            for (int x = 104; x < 150; x++)
+            {
+                var pixel = frame.GetPixel(x, y);
+                if (green ? pixel.R > pixel.G : pixel.G > pixel.R)
+                    throw new InvalidOperationException("顶层文字颜色错误或透出下层文字");
+                if (pixel.R != pixel.G) textPixels++;
+            }
+            if (textPixels == 0) throw new InvalidOperationException("未找到标签文字");
         }
 
         private static Utils.CSharpObjectResult Box(string name, double x, double y, double size)
@@ -250,12 +215,16 @@ namespace DlcvCSharpTest
         {
             public TestViewer() { Size = new Size(600, 400); }
 
+            public void LoadOverlappingLabels()
+            {
+                LoadBoxes(Box("OK", 100, 120, 100), Box("NG", 100, 120, 230));
+            }
+
             public void LoadBoxes(params Utils.CSharpObjectResult[] boxes)
             {
                 var sample = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>(boxes));
                 using (var bg = new Bitmap(600, 400))
                 {
-                    bg.SetResolution(144, 144);
                     using (var g = Graphics.FromImage(bg)) g.Clear(Color.White);
                     UpdateImageAndResult(bg, new Utils.CSharpResult(new List<Utils.CSharpSampleResult> { sample }));
                 }
@@ -269,42 +238,12 @@ namespace DlcvCSharpTest
                 return frame;
             }
 
-            public void ClickAt(int x, int y, int excursion = 0)
+            public void ClickAt(int x, int y, int dx = 0)
             {
-                var click = new MouseEventArgs(MouseButtons.Left, 1, x, y, 0);
-                OnMouseDown(click);
-                if (excursion > 0)
-                {
-                    OnMouseMove(new MouseEventArgs(MouseButtons.Left, 0, x + excursion, y, 0));
-                    OnMouseMove(click);
-                }
-                OnMouseUp(click);
-            }
-
-            public void InterruptClick(bool useWheel)
-            {
-                var left = new MouseEventArgs(MouseButtons.Left, 1, 126, 106, 0);
-                OnMouseDown(left);
-                if (!useWheel)
-                {
-                    var right = new MouseEventArgs(MouseButtons.Right, 1, 126, 106, 0);
-                    OnMouseDown(right);
-                    OnMouseUp(right);
-                    OnMouseClick(right);
-                }
-                else
-                {
-                    OnMouseWheel(new MouseEventArgs(MouseButtons.None, 0, 126, 106, 120));
-                }
-                OnMouseUp(left);
-            }
-
-            public void ExpectOrder(string expected)
-            {
-                var field = typeof(ImageViewer).GetField("_labelDrawOrder",
-                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-                string actual = string.Join(",", (List<int>)field.GetValue(this));
-                if (actual != expected) throw new InvalidOperationException($"期望 {expected}，实际 {actual}");
+                OnMouseDown(new MouseEventArgs(MouseButtons.Left, 1, x, y, 0));
+                var release = new MouseEventArgs(MouseButtons.Left, 1, x + dx, y, 0);
+                if (dx != 0) OnMouseMove(release);
+                OnMouseUp(release);
             }
         }
     }

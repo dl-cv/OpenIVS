@@ -129,87 +129,25 @@ namespace DlcvTest.WPFViewer
                 typeof(OverlayRenderer),
                 new FrameworkPropertyMetadata(true, FrameworkPropertyMetadataOptions.AffectsRender));
 
-        private sealed class LabelRenderEntry
-        {
-            public Rect BgRect;
-            public Point[] Polygon;
-            public Rect BboxRect;
-        }
-
-        private List<int> _lastBoxHits = new List<int>();
         private List<int> _labelDrawOrder = new List<int>();
-        private LabelRenderEntry[] _renderedLabels = Array.Empty<LabelRenderEntry>();
+        private Rect[] _labelRects = Array.Empty<Rect>();
 
         private void ResetLabelOrder()
         {
             _labelDrawOrder.Clear();
-            _lastBoxHits.Clear();
-            _renderedLabels = Array.Empty<LabelRenderEntry>();
+            _labelRects = Array.Empty<Rect>();
         }
 
         internal bool PromoteLabelAtImagePoint(Point imagePoint)
         {
-            if (_renderedLabels.Length == 0) return false;
-            foreach (int index in _labelDrawOrder)
-            {
-                var entry = _renderedLabels[index];
-                if (entry.BgRect.Contains(imagePoint))
-                {
-                    _lastBoxHits.Clear();
-                    return MoveLabelToFront(index);
-                }
-            }
+            int position = _labelDrawOrder.FindIndex(i => _labelRects[i].Contains(imagePoint));
+            if (position < 0 || position == _labelDrawOrder.Count - 1) return false;
 
-            // 同一组框按面积从小到大循环，面积相同按原始索引排序。
-            var hits = Enumerable.Range(0, _renderedLabels.Length).Where(index =>
-            {
-                var entry = _renderedLabels[index];
-                return entry.Polygon != null
-                    ? IsPointInPolygon(imagePoint, entry.Polygon)
-                    : entry.BboxRect.Contains(imagePoint);
-            }).OrderBy(index =>
-            {
-                var entry = _renderedLabels[index];
-                return entry.Polygon != null
-                    ? ComputePolygonArea(entry.Polygon)
-                    : entry.BboxRect.Width * entry.BboxRect.Height;
-            }).ToList();
-            int previous = hits.SequenceEqual(_lastBoxHits) ? hits.IndexOf(_labelDrawOrder[_labelDrawOrder.Count - 1]) : -1;
-            _lastBoxHits = hits;
-            return hits.Count > 0 && MoveLabelToFront(hits[(previous + 1) % hits.Count]);
-        }
-
-        private bool MoveLabelToFront(int index)
-        {
-            if (_labelDrawOrder[_labelDrawOrder.Count - 1] == index) return false;
-            _labelDrawOrder.Remove(index);
+            int index = _labelDrawOrder[position];
+            _labelDrawOrder.RemoveAt(position);
             _labelDrawOrder.Add(index);
             InvalidateVisual();
             return true;
-        }
-
-        private static bool IsPointInPolygon(Point point, Point[] polygon)
-        {
-            bool inside = false;
-            for (int i = 0, j = polygon.Length - 1; i < polygon.Length; j = i++)
-            {
-                bool intersects = ((polygon[i].Y > point.Y) != (polygon[j].Y > point.Y)) &&
-                    (point.X < (polygon[j].X - polygon[i].X) * (point.Y - polygon[i].Y) / (polygon[j].Y - polygon[i].Y) + polygon[i].X);
-                if (intersects) inside = !inside;
-            }
-            return inside;
-        }
-
-        private static double ComputePolygonArea(Point[] polygon)
-        {
-            double sum = 0.0;
-            for (int i = 0; i < polygon.Length; i++)
-            {
-                var a = polygon[i];
-                var b = polygon[(i + 1) % polygon.Length];
-                sum += a.X * b.Y - b.X * a.Y;
-            }
-            return Math.Abs(sum) * 0.5;
         }
 
         protected override void OnRender(DrawingContext dc)
@@ -395,11 +333,9 @@ namespace DlcvTest.WPFViewer
             if (!hardEdge)
             {
                 _labelDrawOrder = order;
-                _renderedLabels = new LabelRenderEntry[labels.Count];
+                _labelRects = new Rect[labels.Count];
             }
             var typeface = new Typeface(new FontFamily("Microsoft YaHei"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
-            var bgBrush = new SolidColorBrush(Color.FromArgb(255, 0, 0, 0));
-            if (bgBrush.CanFreeze) bgBrush.Freeze();
             foreach (int index in order)
             {
                 var item = labels[index];
@@ -420,57 +356,30 @@ namespace DlcvTest.WPFViewer
                 double minY = item.Polygon != null && item.Polygon.Length > 0 ? item.Polygon.Min(p => p.Y) : item.BboxRect.Y;
 
                 double tx = minX;
-                double ty;
-                if (TextOutOfBbox)
-                {
-                    ty = minY - ft.Height - (2.0 / scale);
-                    if (ty < 0) ty = minY + (2.0 / scale);
-                }
-                else
-                {
-                    // 放在框内
-                    ty = minY + (2.0 / scale);
-                }
-
+                double ty = minY - ft.Height - 2.0 / scale;
+                if (!TextOutOfBbox || ty < 0) ty = minY + 2.0 / scale;
                 if (hardEdge)
                 {
                     tx = SnapScalar(tx);
                     ty = SnapScalar(ty);
                 }
 
-                var bgRect = new Rect(tx, ty, ft.Width, ft.Height);
-                if (hardEdge)
-                {
-                    // 背景也尽量对齐像素边界；宽高用 Ceiling 避免边缘被裁
-                    bgRect = new Rect(
-                        SnapScalar(bgRect.X),
-                        SnapScalar(bgRect.Y),
-                        Math.Ceiling(bgRect.Width),
-                        Math.Ceiling(bgRect.Height));
-                }
-                if (!hardEdge)
-                {
-                    _renderedLabels[index] = new LabelRenderEntry
-                    {
-                        BgRect = bgRect,
-                        Polygon = item.Polygon != null && item.Polygon.Length >= 3 ? item.Polygon : null,
-                        BboxRect = item.BboxRect
-                    };
-                }
-                dc.DrawRectangle(bgBrush, null, bgRect);
+                var bgRect = hardEdge
+                    ? new Rect(tx, ty, Math.Ceiling(ft.Width), Math.Ceiling(ft.Height))
+                    : new Rect(tx, ty, ft.Width, ft.Height);
+                if (!hardEdge) _labelRects[index] = bgRect;
+                dc.DrawRectangle(Brushes.Black, null, bgRect);
 
                 // 阴影（轻量）
                 if (ShowTextShadow)
                 {
-                    var shadowBrush = new SolidColorBrush(Colors.Black);
-                    if (shadowBrush.CanFreeze) shadowBrush.Freeze();
                     var ftShadow = new FormattedText(
                         item.LabelText,
                         CultureInfo.CurrentUICulture,
                         FlowDirection.LeftToRight,
                         typeface,
                         Math.Max(6.0, worldFont),
-                        shadowBrush,
+                        Brushes.Black,
                         pixelsPerDip);
                     dc.DrawText(ftShadow, new Point(tx + shadowOffset, ty + shadowOffset));
                 }
