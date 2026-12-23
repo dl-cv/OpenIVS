@@ -25,7 +25,6 @@ namespace DlcvDemo
         internal int PressureDurationMs { get; private set; } = 2000;
         internal int CaptureDelayMs { get; private set; }
         internal float LabelFontScale { get; private set; } = 1.0f;
-        internal bool ShowBbox { get; private set; } = true;
         internal RectangleF? ViewRegion { get; private set; }
         internal Size? WindowSize { get; private set; }
 
@@ -105,14 +104,6 @@ namespace DlcvDemo
                             return false;
                         }
                         options.LabelFontScale = labelFontScale;
-                        break;
-                    case "--show-bbox":
-                        if (!bool.TryParse(value, out bool showBbox))
-                        {
-                            error = "--show-bbox 必须是 true 或 false。";
-                            return false;
-                        }
-                        options.ShowBbox = showBbox;
                         break;
                     case "--capture-delay-ms":
                         if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int captureDelayMs)
@@ -298,7 +289,7 @@ namespace DlcvDemo
         internal static void PrintHelp()
         {
             Console.Out.WriteLine("Usage:");
-            Console.Out.WriteLine("  \"C# 测试程序.exe\" ui-test --model <path> --image <path> --output <jsonPath> [--threshold <0..1>] [--device <int>] [--interactive-dialogs <true|false>] [--screenshot <pngPath>] [--save-json <jsonPath>] [--language <zh-Hans|zh-Hant|en>] [--result-view <summary|json>] [--test-mode <infer|infer-json|model-info|pressure>] [--batch-size <1..1024>] [--thread-count <1..32>] [--pressure-duration-ms <500..60000>] [--capture-delay-ms <0..60000>] [--label-font-scale <0.3..5.0>] [--show-bbox <true|false>]");
+            Console.Out.WriteLine("  \"C# 测试程序.exe\" ui-test --model <path> --image <path> --output <jsonPath> [--threshold <0..1>] [--device <int>] [--interactive-dialogs <true|false>] [--screenshot <pngPath>] [--save-json <jsonPath>] [--language <zh-Hans|zh-Hant|en>] [--result-view <summary|json>] [--test-mode <infer|infer-json|model-info|pressure>] [--batch-size <1..1024>] [--thread-count <1..32>] [--pressure-duration-ms <500..60000>] [--capture-delay-ms <0..60000>] [--label-font-scale <0.3..5.0>]");
             Console.Out.WriteLine();
             Console.Out.WriteLine("ui-test 启动正式程序使用的 WinForms 窗口，将进度和结果写入 --output。");
             Console.Out.WriteLine("interactive-dialogs=false 不弹出文件对话框且不激活窗口；--screenshot 通过窗口绘制代码保存截图。");
@@ -312,7 +303,6 @@ namespace DlcvDemo
             Console.Out.WriteLine("--test-mode=dog-info 使用固定测试编号和 50 项特性显示加密狗结果，无需 --model/--image，不初始化设备；可配合 --capture-delay-ms 采集完整窗口。");
             Console.Out.WriteLine("--capture-delay-ms 在结果生成后保持正式窗口消息循环，供隔离桌面采集完整窗口；默认 0。");
             Console.Out.WriteLine("--view-region x,y,width,height 放大原图指定区域，仅改变显示，推理仍使用完整图片。");
-            Console.Out.WriteLine("--show-bbox true|false 控制是否绘制边界框（普通框与旋转框），默认 true。");
             Console.Out.WriteLine("--window-size width,height 指定验证窗口客户区的像素尺寸，须小于当前显示器工作区。");
             Console.Out.WriteLine("--test-mode=pressure 时运行压力测试并保存统计界面，时长默认 2000ms。");
         }

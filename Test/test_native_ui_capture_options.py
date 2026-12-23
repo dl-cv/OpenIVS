@@ -20,17 +20,6 @@ class NativeUiCaptureSourceTest(unittest.TestCase):
         self.assertIn("float.IsNaN(labelFontScale) || labelFontScale < 0.3f || labelFontScale > 5.0f", options)
         self.assertIn("imagePanel1.LabelFontScale = uiTestOptions.LabelFontScale;", read_source("DlcvDemo/MainWindow.cs"))
 
-    def test_csharp_show_bbox_reuses_live_viewer_property(self):
-        options = read_source("DlcvDemo/UiTestOptions.cs")
-        self.assertIn('case "--show-bbox":', options)
-        self.assertIn("imagePanel1.ShowBbox = uiTestOptions.ShowBbox;", read_source("DlcvDemo/MainWindow.cs"))
-
-    def test_qt_show_bbox_reuses_live_viewer_property(self):
-        for demo, source in (("dlcv_infer_c_qt_demo", "CliRunner.cpp"), ("dlcv_infer_cpp_qt_demo", "main.cpp")):
-            with self.subTest(demo=demo):
-                self.assertIn('"--show-bbox"', read_source(f"{demo}/{source}"))
-                self.assertIn("imageViewer_->setShowBbox(showBbox);", read_source(f"{demo}/MainWindow.cpp"))
-
     def test_csharp_summary_preserves_multiline_reasons(self):
         source = read_source("DlcvDemo/MainWindow.cs")
         self.assertIn('reason.Replace("\\r\\n", "\\n").Replace("\\n", Environment.NewLine)', source)

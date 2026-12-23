@@ -67,14 +67,6 @@ void ImageViewerWidget::setShowVisualization(bool enabled) {
     update();
 }
 
-void ImageViewerWidget::setShowBbox(bool enabled) {
-    if (showBbox_ == enabled) {
-        return;
-    }
-    showBbox_ = enabled;
-    update();
-}
-
 void ImageViewerWidget::setLabelDisplayMode(LabelTextMode mode) {
     if (labelDisplayMode_ == mode) {
         return;
@@ -220,12 +212,6 @@ void ImageViewerWidget::keyPressEvent(QKeyEvent* event) {
     if (event->key() == Qt::Key_V) {
         showVisualization_ = !showVisualization_;
         update();
-        event->accept();
-        return;
-    }
-    if (event->key() == Qt::Key_B &&
-        (event->modifiers() == Qt::NoModifier || event->modifiers() == Qt::ShiftModifier)) {
-        setShowBbox(!showBbox_);
         event->accept();
         return;
     }
@@ -541,9 +527,7 @@ void ImageViewerWidget::drawResults(QPainter& painter, QString& statusText, bool
                 polygon << QPointF(x, y);
             }
             drawMask(obj, QRectF(cx - w / 2.0, cy - h / 2.0, w, h), true);
-            if (showBbox_) {
-                painter.drawPolygon(polygon);
-            }
+            painter.drawPolygon(polygon);
 
             const qreal textLeftX = static_cast<qreal>(cx) - labelSize.width() / 2.0;
             const qreal textTopY = static_cast<qreal>(cy) - h / 2.0 - labelSize.height() - 2.0;
@@ -552,9 +536,7 @@ void ImageViewerWidget::drawResults(QPainter& painter, QString& statusText, bool
         }
 
         drawMask(obj, bboxRect, false);
-        if (showBbox_) {
-            painter.drawRect(bboxRect);
-        }
+        painter.drawRect(bboxRect);
 
         const qreal textTopY = static_cast<qreal>(by) - labelSize.height() - 2.0;
         paintLabelBar(static_cast<qreal>(bx), textTopY, label, color);

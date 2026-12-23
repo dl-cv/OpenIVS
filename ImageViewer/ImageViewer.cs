@@ -93,22 +93,8 @@ namespace DLCV
         // 控制是否显示可视化结果（框、Mask、文字等）
         public bool ShowVisualization { get; set; } = true;
 
-        private bool showBbox = true;
-
-        // 控制是否显示边界框（普通框和旋转框），按 B 键切换。
         [DefaultValue(true)]
-        public bool ShowBbox
-        {
-            get => showBbox;
-            set
-            {
-                if (showBbox != value)
-                {
-                    showBbox = value;
-                    Invalidate();
-                }
-            }
-        }
+        public bool ShowBbox { get; set; } = true;
 
         // 标签文字显示模式：类别+分数 / 仅类别 / 不显示
         public enum LabelTextMode
@@ -170,6 +156,7 @@ namespace DLCV
                     break;
                 case Keys.B when !e.Control && !e.Alt:
                     ShowBbox = !ShowBbox;
+                    Invalidate();
                     e.SuppressKeyPress = true;
                     break;
                 case Keys.C:
