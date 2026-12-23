@@ -38,6 +38,8 @@ struct InferOptions {
     QString screenshotPath;
     QString resultView = QStringLiteral("summary");
     bool hasResultView = false;
+    bool showBbox = true;
+    bool hasShowBbox = false;
     double threshold = 0.0;
     int device = 0;
     bool withMask = true;
@@ -230,6 +232,12 @@ bool ParseInferOptions(const QStringList& args, InferOptions& options, QString& 
             }
             options.screenshotPath = value;
             options.hasScreenshot = true;
+        } else if (args.at(1) == "ui-test" && option == "--show-bbox") {
+            if (options.hasShowBbox || !ParseBool(value, options.showBbox)) {
+                error = QStringLiteral("--show-bbox must be true or false without duplication");
+                return false;
+            }
+            options.hasShowBbox = true;
         } else if (option == QStringLiteral("--result-view")) {
             if (options.hasResultView || (value != QStringLiteral("summary") && value != QStringLiteral("json"))) {
                 error = QStringLiteral("--result-view requires summary or json without duplication");
@@ -643,7 +651,7 @@ void PrintCliHelp(const QString& programPath) {
            " [--device <int>] [--with-mask <true|false>] [--output <jsonPath>]\n"
         << "  " << program
         << " ui-test --model <path> --image <path> --threshold <0..1>"
-           " [--device <int>] [--result-view <summary|json>]\n"
+           " [--device <int>] [--show-bbox <true|false>] [--result-view <summary|json>]\n"
            "   offscreen: --screenshot <tempPngPath>; windows: --output <tempJsonPath>\n"
         << "  " << program << " --check-c-api-exports\n"
         << "  " << program << " --help\n\n"
@@ -705,7 +713,7 @@ int RunCliCommand(const QStringList& args) {
         MainWindow window(nullptr, true);
         QString runError;
         const bool passed = window.runOffscreenInference(options.modelPath, options.imagePath,
-            options.threshold, options.device, artifact.absoluteFilePath(), options.resultView, runError);
+            options.threshold, options.device, artifact.absoluteFilePath(), options.resultView, runError, options.showBbox);
         if (!passed) {
             window.close();
             std::cerr << "error: " << ToUtf8(runError) << "\n";

@@ -83,6 +83,8 @@ struct InferOptions {
     QRectF viewRegion;
     bool hasLabelFontScale = false;
     bool hasResultView = false;
+    bool showBbox = true;
+    bool hasShowBbox = false;
     QString modelPath;
     QString imagePath;
     QString outputPath;
@@ -163,7 +165,7 @@ void PrintHelp(const QString& programPath) {
            " [--device <int>] [--with-mask <true|false>]\n"
         << "  " << program
         << " ui-test --model <path> --image <path> --output <jsonPath>"
-           " [--label-font-scale <0.3..5>] [--result-view <summary|json|model|release>]"
+           " [--label-font-scale <0.3..5>] [--show-bbox <true|false>] [--result-view <summary|json|model|release>]"
            " [--view-region <x,y,width,height>]\n"
         << "  " << program << " --help\n\n"
         << "Exit codes: 0=passed, 1=runtime error, 2=invalid arguments, 3=validation failed\n";
@@ -251,6 +253,12 @@ bool ParseInferOptions(const QStringList& args, InferOptions& options, QString& 
             }
             options.labelFontScale = scale;
             options.hasLabelFontScale = true;
+        } else if (args.at(1) == "ui-test" && option == "--show-bbox") {
+            if (options.hasShowBbox || !ParseBool(value, options.showBbox)) {
+                error = QStringLiteral("--show-bbox must be true or false without duplication");
+                return false;
+            }
+            options.hasShowBbox = true;
         } else if (args.at(1) == "ui-test" && option == "--view-region") {
             const QStringList parts = value.split(',');
             double values[4] = {};
@@ -807,7 +815,7 @@ int main(int argc, char* argv[]) {
             timer.stop();
             try {
                 json report = w.runUiTest(uiOptions.modelPath, uiOptions.imagePath, uiOptions.device,
-                    uiOptions.threshold, uiOptions.labelFontScale, uiOptions.resultView, uiOptions.viewRegion);
+                    uiOptions.threshold, uiOptions.labelFontScale, uiOptions.resultView, uiOptions.viewRegion, uiOptions.showBbox);
                 report["passed"] = true;
                 report["qt_style"] = app.style()->objectName().toStdString();
                 report["qt_style_class"] = app.style()->metaObject()->className();

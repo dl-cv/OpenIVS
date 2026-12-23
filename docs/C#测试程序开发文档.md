@@ -196,6 +196,7 @@ GUI 自动验证使用同一个 WinForms 主窗口的 `ui-test` 入口，模型�
 | 快捷键 | 行为 |
 | --- | --- |
 | `V` | 切换可视化总开关（框 / Mask / polyline / 标签是否绘制） |
+| `B` | 切换边界框显示开关（仅控制普通框与旋转框边框，不影响 Mask、折线、标签与状态文本） |
 | `C` | 标签文字显示模式循环切换：类别+分数 / 仅类别 / 不显示 |
 | `+` / `=` / 小键盘 `+` | 增大标签字体倍率（步进 `1.1`，上限 `MaxLabelFontScale = 5.0`） |
 | `-` / 小键盘 `-` | 减小标签字体倍率（步进 `1.1`，下限 `MinLabelFontScale = 0.3`） |
@@ -204,6 +205,7 @@ GUI 自动验证使用同一个 WinForms 主窗口的 `ui-test` 入口，模型�
 
   - 字体倍率由控件属性 `LabelFontScale` 承载，屏幕渲染字号先按 `clamp(24 * scale, 24, 128) * LabelFontScale` 计算，再除以当前图像缩放 `scale` 换算为图像空间字号，最终不小于 `VisualizationMinFontSize = 8`。
   - 标签字体倍率**只影响类别名与分数文字**的渲染大小；**不影响**边界框线宽，也**不影响**左上角状态文本（`OK` / `NG` / `No Result`）的大小。
+  - 边界框显示由控件属性 `ShowBbox` 承载，默认 `true`。`B` 和 `Shift+B` 均可切换，`Ctrl+B` 和 `Alt+B` 不触发。隐藏框时保留原有 Mask、折线、标签与状态文本。`V` 关闭再打开可视化时保留边界框设置，流程判定标记仍按原规则显示。
   - 标签文字显示由控件属性 `LabelDisplayMode` 承载；非 OCR 模型默认 `CategoryAndScore`，OCR 模型在加载后默认 `CategoryOnly`。加载新模型时按 `model_info.task_type` 重新设置默认值，仍可用 `C` 键循环切换。`ShowLabelText` 仅作为兼容旧调用的布尔属性。关闭时仍然绘制框、Mask、polyline 与状态文本。
 
 #### 5.2 绘制规则（框/文字/Mask）

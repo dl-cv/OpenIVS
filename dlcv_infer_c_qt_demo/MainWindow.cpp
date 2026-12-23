@@ -177,7 +177,7 @@ MainWindow::MainWindow(QWidget* parent, bool offscreen) : QMainWindow(parent), o
 }
 
 bool MainWindow::runOffscreenInference(const QString& modelPath, const QString& imagePath,
-    double threshold, int device, const QString& outputPath, const QString& resultView, QString& error) {
+    double threshold, int device, const QString& outputPath, const QString& resultView, QString& error, bool showBbox) {
     if (!offscreen_ || !api_.isLoaded()) {
         error = QStringLiteral("推理库未加载");
         return false;
@@ -200,6 +200,7 @@ bool MainWindow::runOffscreenInference(const QString& modelPath, const QString& 
     modelPath_ = modelPath;
     spinThreshold_->setValue(threshold);
     imagePath_ = imagePath;
+    imageViewer_->setShowBbox(showBbox);
     resize(1280, 800);
     show();
     QApplication::processEvents();

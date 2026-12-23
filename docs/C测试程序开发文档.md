@@ -81,9 +81,11 @@
 
 窗口可通过 Qt 正式参数 `-platform windows:darkmode=0 -style windows11` 使用浅色模式，样式来自随程序部署的 `qmodernwindowsstyle` 插件；图像画布保持深灰色，标签保持半透明黑色底色，不随窗口主题改变。
 
+点击图像区取得焦点后，按 `B` 或 `Shift+B` 切换普通框和旋转框的边线，掩膜、标签和状态文本保持原样。`ImageViewerWidget::showBbox()` 默认返回 `true`，调用 `setShowBbox(bool)` 更改状态后控件自动重绘。`V` 控制可视化叠加，`C` 循环切换标签模式，两者均保留边界框设置。
+
 ### 非交互窗口验证
 
-`ui-test --model <模型> --image <图片> --threshold 0.5 --device <设备> --result-view summary|json` 使用实际模型和主窗口推理逻辑。Windows 平台传入 `--output <系统临时目录中新建的JSON>`，记录通过状态、目标数和实际结果文本，随后保持正式消息循环 15 秒供隔离桌面采集完整窗口；JSON 视图复用“推理JSON”按钮逻辑。offscreen 平台仍使用 `--screenshot <系统临时目录中新建的PNG>` 保存客户区验证图，不将该图用于完整软件窗口交付。
+`ui-test --model <模型> --image <图片> --threshold 0.5 --device <设备> --result-view summary|json [--show-bbox <true|false>]` 使用实际模型和主窗口推理逻辑。`--show-bbox` 默认 `true`，传入 `false` 时仅在本次验证中隐藏普通框和旋转框的边线。Windows 平台传入 `--output <系统临时目录中新建的JSON>`，记录通过状态、目标数和实际结果文本，随后保持正式消息循环 15 秒供隔离桌面采集完整窗口；JSON 视图复用“推理JSON”按钮逻辑。offscreen 平台仍使用 `--screenshot <系统临时目录中新建的PNG>` 保存客户区验证图，不将该图用于完整软件窗口交付。
 
 C Qt Demo 只调用正式 C ABI；C ABI 未提供流程判定读取接口，因此结果中 `inspection_supported=false`、`inspection_consistent=null`，不把该能力记为验证通过。
 

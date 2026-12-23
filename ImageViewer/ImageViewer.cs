@@ -93,6 +93,23 @@ namespace DLCV
         // 控制是否显示可视化结果（框、Mask、文字等）
         public bool ShowVisualization { get; set; } = true;
 
+        private bool showBbox = true;
+
+        // 控制是否显示边界框（普通框和旋转框），按 B 键切换。
+        [DefaultValue(true)]
+        public bool ShowBbox
+        {
+            get => showBbox;
+            set
+            {
+                if (showBbox != value)
+                {
+                    showBbox = value;
+                    Invalidate();
+                }
+            }
+        }
+
         // 标签文字显示模式：类别+分数 / 仅类别 / 不显示
         public enum LabelTextMode
         {
@@ -150,6 +167,10 @@ namespace DLCV
                 case Keys.V:
                     ShowVisualization = !ShowVisualization;
                     Invalidate();
+                    break;
+                case Keys.B when !e.Control && !e.Alt:
+                    ShowBbox = !ShowBbox;
+                    e.SuppressKeyPress = true;
                     break;
                 case Keys.C:
                     LabelDisplayMode = (LabelTextMode)(((int)LabelDisplayMode + 1) % 3);
@@ -594,12 +615,15 @@ namespace DLCV
                         }
 
                         // 绘制旋转框
-                        using (Pen pen = new Pen(color, borderWidth))
+                        if (ShowBbox)
                         {
-                            // 绘制四条边
-                            for (int i = 0; i < 4; i++)
+                            using (Pen pen = new Pen(color, borderWidth))
                             {
-                                e.Graphics.DrawLine(pen, points[i], points[(i + 1) % 4]);
+                                // 绘制四条边
+                                for (int i = 0; i < 4; i++)
+                                {
+                                    e.Graphics.DrawLine(pen, points[i], points[(i + 1) % 4]);
+                                }
                             }
                         }
 
@@ -650,9 +674,12 @@ namespace DLCV
                         }
 
                         // 绘制边界框
-                        using (Pen pen = new Pen(color, borderWidth))
+                        if (ShowBbox)
                         {
-                            e.Graphics.DrawRectangle(pen, x, y, w, h);
+                            using (Pen pen = new Pen(color, borderWidth))
+                            {
+                                e.Graphics.DrawRectangle(pen, x, y, w, h);
+                            }
                         }
 
                         // 绘制标签文本

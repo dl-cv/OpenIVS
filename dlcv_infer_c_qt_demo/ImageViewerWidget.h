@@ -43,6 +43,9 @@ public:
     void setShowVisualization(bool enabled);
     bool showVisualization() const { return showVisualization_; }
 
+    void setShowBbox(bool enabled);
+    bool showBbox() const { return showBbox_; }
+
     void setLabelDisplayMode(LabelTextMode mode);
     LabelTextMode labelDisplayMode() const { return labelDisplayMode_; }
 
@@ -91,6 +94,7 @@ private:
     bool hasInspectionStatus_ = false;
     bool inspectionOk_ = false;
     bool showVisualization_ = true;
+    bool showBbox_ = true;
     LabelTextMode labelDisplayMode_ = LabelTextMode::CategoryAndScore;
 
     float visualizationBaseFontSize_ = 24.0f;

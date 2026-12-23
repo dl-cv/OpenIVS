@@ -1152,6 +1152,25 @@ namespace DlcvCSharpTest
                         "--output 的 .tmp 中间路径与输入重合未被拒绝: " + parts[0] + "，输出: " + parts[1] + "，错误: " + outputTempResult.Error);
                 }
 
+                PropertyInfo showBboxProperty = optionsType.GetProperty("ShowBbox", BindingFlags.NonPublic | BindingFlags.Instance);
+                RequireWinFormsSelfTest(showBboxProperty != null, "未找到 UiTestOptions.ShowBbox");
+                RequireWinFormsSelfTest((bool)showBboxProperty.GetValue(noScreenshotResult.Options), "未指定 --show-bbox 时应默认为 true");
+                UiTestOptionsParseResult hideBboxResult = InvokeUiTestOptionsParse(tryParseMethod, new[]
+                {
+                    "ui-test", "--model", modelPath, "--image", imagePath, "--output", outputPath, "--show-bbox", "false"
+                });
+                RequireWinFormsSelfTest(hideBboxResult.Ok && !(bool)showBboxProperty.GetValue(hideBboxResult.Options), "--show-bbox false 解析失败: " + hideBboxResult.Error);
+                UiTestOptionsParseResult showBboxTrueResult = InvokeUiTestOptionsParse(tryParseMethod, new[]
+                {
+                    "ui-test", "--model", modelPath, "--image", imagePath, "--output", outputPath, "--show-bbox", "true"
+                });
+                RequireWinFormsSelfTest(showBboxTrueResult.Ok && (bool)showBboxProperty.GetValue(showBboxTrueResult.Options), "--show-bbox true 解析失败: " + showBboxTrueResult.Error);
+                UiTestOptionsParseResult invalidBboxResult = InvokeUiTestOptionsParse(tryParseMethod, new[]
+                {
+                    "ui-test", "--model", modelPath, "--image", imagePath, "--output", outputPath, "--show-bbox", "yes"
+                });
+                RequireWinFormsSelfTest(!invalidBboxResult.Ok && !string.IsNullOrEmpty(invalidBboxResult.Error) && invalidBboxResult.Error.IndexOf("--show-bbox", StringComparison.Ordinal) >= 0, "非法 --show-bbox 未被拒绝: " + invalidBboxResult.Error);
+
                 Console.WriteLine("ui-test 参数解析自测通过");
                 return 0;
             }
@@ -1280,6 +1299,11 @@ namespace DlcvCSharpTest
                         ((ComboBox)RequireWindowControl(window, "comboBox1")).Items.Count == 0,
                         "创建句柄后设备列表应保持为空（设备线程未启用）。");
                     RequireWindowDeviceMapEmpty(window);
+                    // 未显示窗口不会触发 Load，按正式窗口的 DPI 初始化布局，再检查最小尺寸。
+                    typeof(Form).GetMethod("OnLoad", BindingFlags.NonPublic | BindingFlags.Instance)
+                        .Invoke(window, new object[] { EventArgs.Empty });
+                    var viewer = (DLCV.ImageViewer)RequireWindowControl(window, "imagePanel1");
+                    RequireWinFormsSelfTest(viewer.ShowBbox && viewer.TabStop, "图像区应默认显示边界框并可获得键盘焦点。");
                     window.Size = window.MinimumSize;
                     window.PerformLayout();
                     RequireControlInsideParent(window, "numericUpDown_threshold");

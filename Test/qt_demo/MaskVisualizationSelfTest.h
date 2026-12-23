@@ -1,9 +1,11 @@
 #pragma once
 
 #include <QColor>
+#include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QImage>
+#include <QKeyEvent>
 #include <QPainter>
 #include <QString>
 #include <iostream>
@@ -36,11 +38,15 @@ int RunQtMaskVisualizationSelfTest(const QString& outputPath, ObjectResult objec
     viewer.setLabelDisplayMode(ImageViewerWidget::LabelTextMode::None);
     viewer.setImageAndResults(image, {object});
     viewer.ensurePolished();
-    QImage rendered(viewer.size(), QImage::Format_RGB32);
-    rendered.fill(Qt::black);
-    QPainter painter(&rendered);
-    viewer.render(&painter);
-    painter.end();
+    auto renderViewer = [&viewer]() {
+        QImage frame(viewer.size(), QImage::Format_RGB32);
+        frame.fill(Qt::black);
+        QPainter framePainter(&frame);
+        viewer.render(&framePainter);
+        framePainter.end();
+        return frame;
+    };
+    const QImage rendered = renderViewer();
     if (rendered.isNull() || !rendered.save(outputPath)) {
         std::cerr << "mask test could not save image\n";
         return 1;
@@ -55,6 +61,81 @@ int RunQtMaskVisualizationSelfTest(const QString& outputPath, ObjectResult objec
         std::cerr << "full-image mask received bbox offset\n";
         return 3;
     }
+
+    const QColor borderShown(rendered.pixel(80, 74));
+    if (!viewer.showBbox() || borderShown.red() <= 180 || borderShown.green() >= 80 || borderShown.blue() >= 80) {
+        std::cerr << "default bbox top border was not drawn\n";
+        return 3;
+    }
+
+    for (const auto modifier : {Qt::ControlModifier, Qt::AltModifier}) {
+        QKeyEvent shortcut(QEvent::KeyPress, Qt::Key_B, modifier);
+        QCoreApplication::sendEvent(&viewer, &shortcut);
+        if (!viewer.showBbox()) {
+            std::cerr << "modified B changed bbox visibility\n";
+            return 3;
+        }
+    }
+    QKeyEvent pressB(QEvent::KeyPress, Qt::Key_B, Qt::NoModifier);
+    QCoreApplication::sendEvent(&viewer, &pressB);
+    const QImage hiddenFrame = renderViewer();
+    const QColor borderHidden(hiddenFrame.pixel(80, 74));
+    const QColor maskWhileHidden(hiddenFrame.pixel(72, 92));
+    if (viewer.showBbox() || borderHidden.red() != 0 || borderHidden.green() != 0 || borderHidden.blue() != 0) {
+        std::cerr << "bbox border remained visible after pressing B\n";
+        return 3;
+    }
+    if (maskWhileHidden.green() <= maskWhileHidden.red() || maskWhileHidden.green() <= maskWhileHidden.blue()) {
+        std::cerr << "mask disappeared after hiding bbox with B\n";
+        return 3;
+    }
+
+    QKeyEvent pressBAgain(QEvent::KeyPress, Qt::Key_B, Qt::ShiftModifier);
+    QCoreApplication::sendEvent(&viewer, &pressBAgain);
+    const QImage restoredFrame = renderViewer();
+    const QColor borderRestored(restoredFrame.pixel(80, 74));
+    if (!viewer.showBbox() || borderRestored.red() <= 180 || borderRestored.green() >= 80 || borderRestored.blue() >= 80) {
+        std::cerr << "bbox border was not restored after pressing B again\n";
+        return 3;
+    }
+
+    object.withAngle = true;
+    object.angle = 1.57079633f;
+    object.bbox = {60.0, 58.0, 24.0, 12.0};
+    object.categoryName = "NG";
+    viewer.setImageAndResults(image, {object});
+    viewer.setInspectionStatus(false);
+    viewer.setLabelDisplayMode(ImageViewerWidget::LabelTextMode::CategoryOnly);
+    viewer.setLabelFontScale(0.5f);
+    const QImage rotated = renderViewer();
+    viewer.setShowBbox(false);
+    const QImage hidden = renderViewer();
+    const QRect label(175, 100, 250, 125);
+    const QRect status(12, 12, 78, 50);
+    if (rotated.pixelColor(270, 290).red() < 180 || hidden.pixelColor(270, 290) != QColor(Qt::black)
+        || hidden.copy(label) != rotated.copy(label) || hidden.copy(status) != rotated.copy(status)
+        || hidden.pixelColor(15, 15) == QColor(Qt::black)) {
+        std::cerr << "rotated box, label or status mismatch\n";
+        return 3;
+    }
+    QKeyEvent pressC(QEvent::KeyPress, Qt::Key_C, Qt::NoModifier);
+    QCoreApplication::sendEvent(&viewer, &pressC);
+    if (viewer.showBbox() || renderViewer().copy(label) == hidden.copy(label)) {
+        std::cerr << "C did not hide the remaining label independently\n";
+        return 3;
+    }
+    QKeyEvent pressV(QEvent::KeyPress, Qt::Key_V, Qt::NoModifier);
+    QCoreApplication::sendEvent(&viewer, &pressV);
+    if (renderViewer().pixelColor(72, 92) != QColor(Qt::black)) {
+        std::cerr << "V failed to hide the mask\n";
+        return 3;
+    }
+    QCoreApplication::sendEvent(&viewer, &pressV);
+    if (viewer.showBbox() || renderViewer().pixelColor(72, 92) != expected) {
+        std::cerr << "V failed to restore the mask with the box still hidden\n";
+        return 3;
+    }
+
     std::cout << "mask visualization selftest passed\n";
     return 0;
 }
