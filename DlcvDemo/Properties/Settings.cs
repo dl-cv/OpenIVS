@@ -1,62 +1,43 @@
 using System;
+using System.Configuration;
+using System.Diagnostics;
+using System.IO;
 
 namespace DlcvDemo.Properties
 {
     internal sealed partial class Settings
     {
-        internal static bool UpgradeIfNeeded(
-            Settings settings,
-            Action upgradeAction = null,
-            Action saveAction = null)
+        internal void UpgradeIfNeeded()
         {
-            if (settings == null || settings.SettingsUpgraded)
-            {
-                return false;
-            }
-
-            string currentModelPath = settings.LastModelPath;
-            string currentImagePath = settings.LastImagePath;
             try
             {
-                if (upgradeAction != null)
-                {
-                    upgradeAction();
-                }
-                else
-                {
-                    settings.Upgrade();
-                }
-            }
-            catch
-            {
-                // 旧版本配置文件损坏时忽略迁移异常，避免阻塞程序启动。
-            }
+                if (SettingsUpgraded)
+                    return;
 
-            if (!string.IsNullOrEmpty(currentModelPath))
-            {
-                settings.LastModelPath = currentModelPath;
-            }
-            if (!string.IsNullOrEmpty(currentImagePath))
-            {
-                settings.LastImagePath = currentImagePath;
-            }
+                bool needModel = string.IsNullOrEmpty(LastModelPath);
+                bool needImage = string.IsNullOrEmpty(LastImagePath);
+                try
+                {
+                    // Upgrade 会直接覆盖磁盘上的当前配置，已有路径时只读取缺失项。
+                    if (needModel && needImage)
+                        Upgrade();
+                    else if (needModel)
+                        LastModelPath = GetPreviousVersion(nameof(LastModelPath)) as string ?? "";
+                    else if (needImage)
+                        LastImagePath = GetPreviousVersion(nameof(LastImagePath)) as string ?? "";
+                }
+                catch (ConfigurationErrorsException)
+                {
+                    // 跳过损坏的旧配置，避免每次启动都重试。
+                }
 
-            settings.SettingsUpgraded = true;
-            try
-            {
-                if (saveAction != null)
-                {
-                    saveAction();
-                }
-                else
-                {
-                    settings.Save();
-                }
+                SettingsUpgraded = true;
+                Save();
             }
-            catch
+            catch (Exception ex) when (ex is ConfigurationErrorsException || ex is IOException || ex is UnauthorizedAccessException)
             {
+                Trace.TraceWarning("无法迁移用户配置: {0}", ex.GetType().Name);
             }
-            return true;
         }
     }
 }

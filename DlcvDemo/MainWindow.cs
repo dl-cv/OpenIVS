@@ -72,7 +72,7 @@ namespace DlcvDemo
         {
             if (uiTestOptions == null)
             {
-                Properties.Settings.UpgradeIfNeeded(Properties.Settings.Default);
+                Properties.Settings.Default.UpgradeIfNeeded();
             }
             I18n.Initialize();
             if (uiTestOptions?.Language != null)
