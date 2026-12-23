@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Windows.Forms;
 using DLCV;
 using dlcv_infer_csharp;
 
@@ -8,6 +9,11 @@ namespace DlcvCSharpTest
 {
     internal static class ImageViewerSelfTest
     {
+        private sealed class TestViewer : ImageViewer
+        {
+            public void Press(Keys key) => OnKeyDown(new KeyEventArgs(key));
+        }
+
         public static int Run()
         {
             int failures = 0;
@@ -111,6 +117,34 @@ namespace DlcvCSharpTest
                         throw new InvalidOperationException("LabelFontScale 未更新");
                     }
                     viewer.LabelFontScale = 1.0f;
+                }
+            });
+
+            check("B 切换边界框并保留 Mask 和标签", () =>
+            {
+                using (var bg = new Bitmap(300, 300))
+                using (var mask = new OpenCvSharp.Mat(100, 100, OpenCvSharp.MatType.CV_8UC1, OpenCvSharp.Scalar.All(255)))
+                using (var viewer = new TestViewer { Size = bg.Size })
+                {
+                    using (var g = Graphics.FromImage(bg)) g.Clear(Color.White);
+                    var obj = new Utils.CSharpObjectResult(0, "defect", 0.95f, 10000,
+                        new List<double> { 100, 100, 100, 100 }, true, mask, withBbox: true);
+                    var sample = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { obj });
+                    viewer.UpdateImageAndResult(bg, new Utils.CSharpResult(new List<Utils.CSharpSampleResult> { sample }));
+                    foreach (var (key, visible) in new[] { (Keys.None, true), (Keys.B, false),
+                        (Keys.Control | Keys.B, false), (Keys.B, true) })
+                    {
+                        if (key != Keys.None) viewer.Press(key);
+                        using (var frame = viewer.CreateVisualizationBitmap())
+                        {
+                            bool red = frame.GetPixel(150, 100).ToArgb() == Color.Red.ToArgb();
+                            if (viewer.ShowBbox != visible || red != visible)
+                                throw new InvalidOperationException($"{key} 后红框显示状态应为 {visible}");
+                            Color inner = frame.GetPixel(150, 150);
+                            if (inner.G <= inner.R || inner.G <= inner.B || frame.GetPixel(110, 90).G > 200)
+                                throw new InvalidOperationException("绿色 Mask 或标签消失");
+                        }
+                    }
                 }
             });
 
