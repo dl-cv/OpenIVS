@@ -357,9 +357,21 @@ public:
             }
 
             std::vector<std::string> suffixes;
+            bool hasSnapDelta = item.Meta.is_object() && item.Meta.contains("angle_snap_delta_rad");
+            bool foundSnapDelta = false;
+            double snapDeltaRad = 0.0;
             for (const auto& lookup : otherLookups) {
                 for (const Json* matched : lookup.MatchEntries(item, static_cast<int>(i))) {
                     if (matched == nullptr) continue;
+                    if (!hasSnapDelta && !foundSnapDelta && matched->is_object() &&
+                        matched->contains("angle_snap_delta_rad") &&
+                        IsFiniteJsonNumberStrict(matched->at("angle_snap_delta_rad"))) {
+                        const double v = matched->at("angle_snap_delta_rad").get<double>();
+                        if (v != 0.0) {
+                            snapDeltaRad = v;
+                            foundSnapDelta = true;
+                        }
+                    }
                     const std::string suffix = ExtractFirstCategoryName(*matched);
                     if (!suffix.empty()) {
                         suffixes.push_back(suffix);
@@ -367,16 +379,20 @@ public:
                     }
                 }
             }
-            if (suffixes.empty()) {
+            if (suffixes.empty() && !foundSnapDelta) {
                 outItems.push_back(item);
                 continue;
             }
 
-            const std::string mergedLabel = MergeCategoryNames(baseLabel, suffixes, fixedText);
+            const std::string mergedLabel = suffixes.empty() ? baseLabel : MergeCategoryNames(baseLabel, suffixes, fixedText);
             bool changed = false;
             Json metaUpdates = Json::object();
-            if (item.Meta.is_object() && item.Meta.contains("category_name") && item.Meta.at("category_name").is_string()) {
+            if (!suffixes.empty() && item.Meta.is_object() && item.Meta.contains("category_name") && item.Meta.at("category_name").is_string()) {
                 metaUpdates["category_name"] = mergedLabel;
+                changed = true;
+            }
+            if (foundSnapDelta) {
+                metaUpdates["angle_snap_delta_rad"] = snapDeltaRad;
                 changed = true;
             }
 
@@ -387,11 +403,23 @@ public:
                     newSampleResults.push_back(detToken);
                     continue;
                 }
-                if (detToken.contains("category_name") && detToken.at("category_name").is_string()) {
+                const bool needLabel = !suffixes.empty() && detToken.contains("category_name") && detToken.at("category_name").is_string();
+                if (needLabel || foundSnapDelta) {
                     Json det = detToken;
-                    det["category_name"] = mergedLabel;
-                    newSampleResults.push_back(std::move(det));
-                    sampleChanged = true;
+                    bool detChanged = false;
+                    if (needLabel) {
+                        det["category_name"] = mergedLabel;
+                        detChanged = true;
+                    }
+                    if (foundSnapDelta && SnapRotatedBboxInPlace(det, snapDeltaRad)) {
+                        detChanged = true;
+                    }
+                    if (detChanged) {
+                        newSampleResults.push_back(std::move(det));
+                        sampleChanged = true;
+                    } else {
+                        newSampleResults.push_back(detToken);
+                    }
                 } else {
                     newSampleResults.push_back(detToken);
                 }

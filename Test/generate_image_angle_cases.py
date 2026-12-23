@@ -67,16 +67,78 @@ def main():
     for angle, threshold, places, label in snap_cases:
         r = math.radians(angle)
         matrix = [math.cos(r), math.sin(r), 0, -math.sin(r), math.cos(r), 0]
+        exp_entry = dict(base, sample_results=[{'category_name': label}])
+        if threshold > 0:
+            norm_a = round(angle % 360, 12) % 360
+            sector = int((norm_a + 22.5) // 45)
+            target = sector * 45
+            if abs(norm_a - target) <= threshold and target != norm_a:
+                exp_entry['angle_snap_delta_rad'] = math.radians(target - norm_a)
         cases.append({
             'name': f'snap-{angle}-thr-{threshold}-places-{places}',
             'properties': {'decimal_places': places, 'snap_threshold': threshold},
             'matrices': [matrix],
             'input': [base],
-            'expected': [dict(base, sample_results=[{'category_name': label}])],
+            'expected': [exp_entry],
         })
     for value in [-0.1, 22.6, True, None, '3']:
         cases.append({'name': f'invalid-snap-{value}', 'properties': {'snap_threshold': value},
                       'matrices': [], 'input': [], 'error': True})
+    def json_close(a, b, tol=1e-9):
+        if isinstance(a, (int, float)) and not isinstance(a, bool) and isinstance(b, (int, float)) and not isinstance(b, bool):
+            return abs(float(a) - float(b)) <= tol
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, dict):
+            return a.keys() == b.keys() and all(json_close(a[k], b[k], tol) for k in a)
+        if isinstance(a, list):
+            return len(a) == len(b) and all(json_close(x, y, tol) for x, y in zip(a, b))
+        return a == b
+
+    bbox_snap_cases = [
+        (1, 0, '0'), (359, 0, '0'), (44, 45, '45'), (89, 90, '90'), (179, 180, '180'),
+    ]
+    for angle, target_deg, label in bbox_snap_cases:
+        r = math.radians(angle)
+        delta_deg = ((target_deg - angle + 180) % 360) - 180
+        delta_rad = math.radians(delta_deg)
+        c, s = math.cos(abs(delta_rad)), math.sin(abs(delta_rad))
+        w, h = 200.0, 80.0
+        nw, nh = w * c + h * s, w * s + h * c
+        nang = math.atan2(math.sin(r + delta_rad), math.cos(r + delta_rad))
+        matrix = [math.cos(r), math.sin(r), 0, -math.sin(r), math.cos(r), 0]
+        inp = [{
+            'type': 'local', 'index': 0,
+            'sample_results': [
+                {'category_name': 'old', 'bbox': [320.0, 160.0, w, h, r]},
+                {'category_name': 'old', 'bbox': [100.0, 80.0, w, h], 'with_angle': True, 'angle': r},
+                {'category_name': 'old', 'bbox': [10.0, 20.0, 50.0, 60.0]},
+            ],
+        }]
+        exp = [{
+            'type': 'local', 'index': 0,
+            'angle_snap_delta_rad': delta_rad,
+            'sample_results': [
+                {'category_name': label, 'bbox': [320.0, 160.0, nw, nh, nang]},
+                {'category_name': label, 'bbox': [100.0, 80.0, nw, nh], 'with_angle': True, 'angle': nang},
+                {'category_name': label, 'bbox': [10.0, 20.0, 50.0, 60.0]},
+            ],
+        }]
+        cases.append({
+            'name': f'snap-bbox-{angle}-to-{target_deg}',
+            'properties': {'decimal_places': 0, 'snap_threshold': 3},
+            'matrices': [matrix], 'input': inp, 'expected': exp,
+        })
+    for angle, thr in [(1, 0), (0, 3)]:
+        r = math.radians(angle)
+        matrix = [math.cos(r), math.sin(r), 0, -math.sin(r), math.cos(r), 0]
+        inp = [{'type': 'local', 'index': 0, 'sample_results': [{'category_name': 'old', 'bbox': [100.0, 50.0, 200.0, 80.0, 0.1]}]}]
+        exp = [{'type': 'local', 'index': 0, 'sample_results': [{'category_name': str(angle), 'bbox': [100.0, 50.0, 200.0, 80.0, 0.1]}]}]
+        cases.append({
+            'name': f'snap-bbox-unchanged-{angle}-thr-{thr}',
+            'properties': {'decimal_places': 0, 'snap_threshold': thr},
+            'matrices': [matrix], 'input': inp, 'expected': exp,
+        })
     for case in cases:
         images = []
         for matrix in case['matrices']:
@@ -91,7 +153,7 @@ def main():
         except ValueError:
             assert case.get('error'), case['name']
         else:
-            assert not case.get('error') and result == case['expected'], case['name']
+            assert not case.get('error') and json_close(result, case['expected']), (case['name'], result, case['expected'])
         assert original == case['input']
     path = Path(__file__).with_name('image_angle_cases.json')
     path.write_text('[\n' + ',\n'.join(json.dumps(case, ensure_ascii=True, separators=(',', ':'))

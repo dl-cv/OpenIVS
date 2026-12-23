@@ -15,7 +15,67 @@ namespace DlcvModules
         public ImageAngle(int nodeId, string title = null, Dictionary<string, object> properties = null, ExecutionContext context = null)
             : base(nodeId, title, properties, context) { }
 
-        private static string AngleLabel(ModuleImage image, int places, double snapThreshold = 0.0)
+        private static bool IsFiniteNumberToken(JToken token)
+        {
+            if (token == null || (token.Type != JTokenType.Integer && token.Type != JTokenType.Float))
+                return false;
+            double value = token.Value<double>();
+            return !double.IsNaN(value) && !double.IsInfinity(value);
+        }
+
+        private static double WrapAngleRad(double value)
+        {
+            return Math.Atan2(Math.Sin(value), Math.Cos(value));
+        }
+
+        internal static bool SnapRotatedBbox(JObject detection, double deltaRad)
+        {
+            if (detection == null || double.IsNaN(deltaRad) || double.IsInfinity(deltaRad) || deltaRad == 0.0)
+                return false;
+            var bbox = detection["bbox"] as JArray;
+            if (bbox == null) return false;
+            double c = Math.Cos(Math.Abs(deltaRad));
+            double s = Math.Sin(Math.Abs(deltaRad));
+
+            if (bbox.Count == 5)
+            {
+                for (int i = 0; i < 5; i++)
+                    if (!IsFiniteNumberToken(bbox[i])) return false;
+                double cx = bbox[0].Value<double>();
+                double cy = bbox[1].Value<double>();
+                double w = bbox[2].Value<double>();
+                double h = bbox[3].Value<double>();
+                double ang = bbox[4].Value<double>();
+                if (w <= 0.0 || h <= 0.0) return false;
+                detection["bbox"] = new JArray(cx, cy, w * c + h * s, w * s + h * c, WrapAngleRad(ang + deltaRad));
+                var extraAng = detection["angle"];
+                if (IsFiniteNumberToken(extraAng) && extraAng.Value<double>() != -100.0)
+                    detection["angle"] = WrapAngleRad(extraAng.Value<double>() + deltaRad);
+                return true;
+            }
+
+            if (bbox.Count == 4 && detection["with_angle"]?.Type == JTokenType.Boolean && detection["with_angle"].Value<bool>())
+            {
+                var rawAng = detection["angle"];
+                if (!IsFiniteNumberToken(rawAng)) return false;
+                double ang = rawAng.Value<double>();
+                if (ang == -100.0) return false;
+                for (int i = 0; i < 4; i++)
+                    if (!IsFiniteNumberToken(bbox[i])) return false;
+                double cx = bbox[0].Value<double>();
+                double cy = bbox[1].Value<double>();
+                double w = bbox[2].Value<double>();
+                double h = bbox[3].Value<double>();
+                if (w <= 0.0 || h <= 0.0) return false;
+                detection["bbox"] = new JArray(cx, cy, w * c + h * s, w * s + h * c);
+                detection["angle"] = WrapAngleRad(ang + deltaRad);
+                return true;
+            }
+
+            return false;
+        }
+
+        private static (string label, double deltaRad) AngleLabelAndDelta(ModuleImage image, int places, double snapThreshold = 0.0)
         {
             if (image?.TransformState == null)
                 throw new ArgumentException("获取图像角度需要携带变换状态的图像");
@@ -36,16 +96,22 @@ namespace DlcvModules
             double angle = Math.Atan2(m[1], m[0]) * 180 / Math.PI;
             angle = (angle % 360 + 360) % 360;
             decimal valueAngle = decimal.Parse(Math.Round(angle, 12).ToString("F12", CultureInfo.InvariantCulture), CultureInfo.InvariantCulture) % 360m;
+            double deltaRad = 0.0;
             if (snapThreshold > 0.0)
             {
                 decimal thresholdDec = decimal.Parse(Math.Round(snapThreshold, 12).ToString("F12", CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
                 int sector = (int)decimal.Floor((valueAngle + 22.5m) / 45m);
                 decimal target = sector * 45m;
                 if (Math.Abs(valueAngle - target) <= thresholdDec)
+                {
+                    double deltaDeg = (double)(target - valueAngle);
+                    if (deltaDeg != 0.0)
+                        deltaRad = deltaDeg * Math.PI / 180.0;
                     valueAngle = target % 360m;
+                }
             }
             valueAngle = Math.Round(valueAngle, places, MidpointRounding.AwayFromZero) % 360m;
-            return valueAngle.ToString("F" + places, CultureInfo.InvariantCulture);
+            return (valueAngle.ToString("F" + places, CultureInfo.InvariantCulture), deltaRad);
         }
 
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
@@ -83,11 +149,18 @@ namespace DlcvModules
                 var index = entry["index"];
                 if (index?.Type != JTokenType.Integer || index.Value<long>() < 0 || index.Value<long>() >= images.Count)
                     throw new ArgumentException("获取图像角度：结果 index 无法定位输入图像");
-                string label = AngleLabel(images[index.Value<int>()], places, snapThreshold);
+                var (label, deltaRad) = AngleLabelAndDelta(images[index.Value<int>()], places, snapThreshold);
                 var copy = (JObject)entry.DeepClone();
                 foreach (var detection in (JArray)copy["sample_results"])
-                    if (detection is JObject obj) obj["category_name"] = label;
+                {
+                    if (detection is JObject obj)
+                    {
+                        if (deltaRad != 0.0) SnapRotatedBbox(obj, deltaRad);
+                        obj["category_name"] = label;
+                    }
+                }
                 if (copy.Property("category_name") != null) copy["category_name"] = label;
+                if (deltaRad != 0.0) copy["angle_snap_delta_rad"] = deltaRad;
                 output.Add(copy);
             }
             return new ModuleIO(images, output);

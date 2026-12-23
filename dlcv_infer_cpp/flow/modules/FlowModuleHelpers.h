@@ -294,5 +294,62 @@ inline std::vector<cv::Point2f> ReadExtraInfoPolyline(const Json& detection) {
     return points;
 }
 
+inline bool IsFiniteJsonNumberStrict(const Json& token) {
+    if (!token.is_number() || token.is_boolean()) return false;
+    const double value = token.get<double>();
+    return std::isfinite(value);
+}
+
+inline double WrapAngleRad(double value) {
+    return std::atan2(std::sin(value), std::cos(value));
+}
+
+inline bool SnapRotatedBboxInPlace(Json& detection, double deltaRad) {
+    if (!detection.is_object() || !std::isfinite(deltaRad) || deltaRad == 0.0) return false;
+    if (!detection.contains("bbox") || !detection.at("bbox").is_array()) return false;
+    auto& bbox = detection.at("bbox");
+    const double c = std::cos(std::abs(deltaRad));
+    const double s = std::sin(std::abs(deltaRad));
+
+    if (bbox.size() == 5) {
+        for (size_t i = 0; i < 5; ++i) {
+            if (!IsFiniteJsonNumberStrict(bbox.at(i))) return false;
+        }
+        const double cx = bbox.at(0).get<double>();
+        const double cy = bbox.at(1).get<double>();
+        const double w = bbox.at(2).get<double>();
+        const double h = bbox.at(3).get<double>();
+        const double ang = bbox.at(4).get<double>();
+        if (!(w > 0.0) || !(h > 0.0)) return false;
+        bbox = Json::array({cx, cy, w * c + h * s, w * s + h * c, WrapAngleRad(ang + deltaRad)});
+        if (detection.contains("angle") && IsFiniteJsonNumberStrict(detection.at("angle"))) {
+            const double extraAng = detection.at("angle").get<double>();
+            if (extraAng != -100.0) detection["angle"] = WrapAngleRad(extraAng + deltaRad);
+        }
+        return true;
+    }
+
+    if (bbox.size() == 4 &&
+        detection.contains("with_angle") && detection.at("with_angle").is_boolean() &&
+        detection.at("with_angle").get<bool>() &&
+        detection.contains("angle") && IsFiniteJsonNumberStrict(detection.at("angle"))) {
+        const double ang = detection.at("angle").get<double>();
+        if (ang == -100.0) return false;
+        for (size_t i = 0; i < 4; ++i) {
+            if (!IsFiniteJsonNumberStrict(bbox.at(i))) return false;
+        }
+        const double cx = bbox.at(0).get<double>();
+        const double cy = bbox.at(1).get<double>();
+        const double w = bbox.at(2).get<double>();
+        const double h = bbox.at(3).get<double>();
+        if (!(w > 0.0) || !(h > 0.0)) return false;
+        bbox = Json::array({cx, cy, w * c + h * s, w * s + h * c});
+        detection["angle"] = WrapAngleRad(ang + deltaRad);
+        return true;
+    }
+
+    return false;
+}
+
 } // namespace flow
 } // namespace dlcv_infer
