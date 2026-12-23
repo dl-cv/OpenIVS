@@ -15,6 +15,7 @@ namespace DlcvTest.WPFViewer
     {
         private bool _isDragging;
         private Point _lastMouse;
+        private Point _leftDownMouse;
 
         private ImageViewState _viewState;
         private bool _isApplyingViewState;
@@ -500,7 +501,7 @@ namespace DlcvTest.WPFViewer
             if (Img.Source == null) return;
             Focus();
             _isDragging = true;
-            _lastMouse = e.GetPosition(this);
+            _leftDownMouse = _lastMouse = e.GetPosition(this);
             CaptureMouse();
             e.Handled = true;
         }
@@ -522,6 +523,11 @@ namespace DlcvTest.WPFViewer
             if (!_isDragging) return;
             _isDragging = false;
             ReleaseMouseCapture();
+            var delta = e.GetPosition(this) - _leftDownMouse;
+            var dpi = VisualTreeHelper.GetDpi(this);
+            var pixels = new Vector(delta.X * dpi.DpiScaleX, delta.Y * dpi.DpiScaleY);
+            if (ShowVisualization && pixels.LengthSquared <= 4 * 4)
+                Overlay.PromoteLabelAtImagePoint(e.GetPosition(Overlay));
             e.Handled = true;
         }
 

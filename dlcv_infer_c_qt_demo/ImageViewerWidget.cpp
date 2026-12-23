@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 
+#include <QBackingStore>
 #include <QColor>
 #include <QFont>
 #include <QFontMetricsF>
@@ -32,18 +34,37 @@ void ImageViewerWidget::setImageAndResults(const cv::Mat& bgrImage, const std::v
 
 void ImageViewerWidget::setImage(const cv::Mat& bgrImage) {
     image_ = bgrToQImage(bgrImage);
+    resetLabelOrder();
     fitToPanel();
     update();
 }
 
 void ImageViewerWidget::setResults(const std::vector<DisplayObjectResult>& results) {
     results_ = results;
+    resetLabelOrder();
     update();
 }
 
 void ImageViewerWidget::clearResults() {
     results_.clear();
+    resetLabelOrder();
     update();
+}
+
+void ImageViewerWidget::resetLabelOrder() {
+    labelDrawOrder_.clear();
+    labelRects_.clear();
+}
+
+bool ImageViewerWidget::promoteLabelAtImagePoint(const QPointF& imagePoint) {
+    for (auto it = labelDrawOrder_.begin(); it != labelDrawOrder_.end(); ++it) {
+        if (labelRects_[*it].contains(imagePoint)) {
+            if (it + 1 == labelDrawOrder_.end()) return false;
+            std::rotate(it, it + 1, labelDrawOrder_.end());
+            return true;
+        }
+    }
+    return false;
 }
 
 void ImageViewerWidget::setShowStatusText(bool enabled) {
@@ -181,11 +202,19 @@ void ImageViewerWidget::wheelEvent(QWheelEvent* event) {
     event->accept();
 }
 
+static QPointF mousePosition(const QMouseEvent* event) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    return event->position();
+#else
+    return event->localPos();
+#endif
+}
+
 void ImageViewerWidget::mousePressEvent(QMouseEvent* event) {
     setFocus();
     if (event->button() == Qt::LeftButton) {
         isDragging_ = true;
-        lastMousePosition_ = event->pos();
+        lastMousePosition_ = leftMouseDownPosition_ = mousePosition(event);
     } else if (event->button() == Qt::RightButton && !image_.isNull()) {
         fitToPanel();
         update();
@@ -195,10 +224,9 @@ void ImageViewerWidget::mousePressEvent(QMouseEvent* event) {
 
 void ImageViewerWidget::mouseMoveEvent(QMouseEvent* event) {
     if (isDragging_) {
-        const QPoint delta = event->pos() - lastMousePosition_;
-        imagePosition_.setX(imagePosition_.x() + delta.x());
-        imagePosition_.setY(imagePosition_.y() + delta.y());
-        lastMousePosition_ = event->pos();
+        const QPointF point = mousePosition(event);
+        imagePosition_ += point - lastMousePosition_;
+        lastMousePosition_ = point;
         adjustImagePosition();
         update();
     }
@@ -206,8 +234,15 @@ void ImageViewerWidget::mouseMoveEvent(QMouseEvent* event) {
 }
 
 void ImageViewerWidget::mouseReleaseEvent(QMouseEvent* event) {
-    if (event->button() == Qt::LeftButton) {
+    if (event->button() == Qt::LeftButton && isDragging_) {
         isDragging_ = false;
+        const QPointF point = mousePosition(event);
+        const QPointF delta = (point - leftMouseDownPosition_) * devicePixelRatioF();
+        if (QPointF::dotProduct(delta, delta) <= 4.0 * 4.0 && showVisualization_ &&
+            showLabelText() && !image_.isNull() && scale_ > 0.0f &&
+            promoteLabelAtImagePoint((point - imagePosition_) / scale_)) {
+            update();
+        }
     }
     QWidget::mouseReleaseEvent(event);
 }
@@ -403,7 +438,7 @@ qreal ImageViewerWidget::labelFontSizeInImageSpace() const {
     return std::max(static_cast<qreal>(visualizationMinFontSize_), screenFontSize / safeScale);
 }
 
-void ImageViewerWidget::drawResults(QPainter& painter, QString& statusText, bool& shouldDrawStatus) const {
+void ImageViewerWidget::drawResults(QPainter& painter, QString& statusText, bool& shouldDrawStatus) {
     statusText = "OK";
     if (results_.empty()) {
         statusText = "No Result";
@@ -438,18 +473,6 @@ void ImageViewerWidget::drawResults(QPainter& painter, QString& statusText, bool
         return QString("%1 %2").arg(categoryName, scoreText);
     };
 
-    auto paintLabelBar = [&](qreal textLeftX, qreal textTopY, const QString& label, const QColor& color) {
-        if (label.isEmpty()) {
-            return;
-        }
-
-        const QSizeF textSize = metrics.size(Qt::TextSingleLine, label);
-        const QRectF textRect(textLeftX, textTopY, textSize.width(), textSize.height());
-        painter.fillRect(textRect, QColor(0, 0, 0, 160));
-        painter.setPen(color);
-        painter.drawText(textRect, Qt::AlignLeft | Qt::AlignTop, label);
-    };
-
     auto drawMask = [&](const DisplayObjectResult& obj, const QRectF& targetRect, bool rotateWithBbox) {
         if (!obj.withMask || obj.mask.empty()) {
             return;
@@ -482,7 +505,14 @@ void ImageViewerWidget::drawResults(QPainter& painter, QString& statusText, bool
     int topLeftLabelIndex = 0;
     const qreal safeScale = std::max<qreal>(static_cast<qreal>(scale_), 1e-6);
     const qreal topLeftPadding = std::max<qreal>(2.0, 10.0 / safeScale);
+    struct Label {
+        QString text;
+        QRectF rect;
+        QColor color;
+    };
+    std::vector<Label> labels;
 
+    // 先画掩膜和边框，最后统一绘制标签。
     for (const DisplayObjectResult& obj : results_) {
         const QString categoryName = QString::fromLocal8Bit(obj.categoryName.c_str());
         const QString categoryLower = categoryName.toLower();
@@ -505,7 +535,7 @@ void ImageViewerWidget::drawResults(QPainter& painter, QString& statusText, bool
             if (!label.isEmpty()) {
                 const QSizeF labelSize = metrics.size(Qt::TextSingleLine, label);
                 const qreal textTopY = topLeftPadding + topLeftLabelIndex * (labelSize.height() + topLeftPadding / 2.0);
-                paintLabelBar(topLeftPadding, textTopY, label, color);
+                labels.push_back({ label, QRectF(QPointF(topLeftPadding, textTopY), labelSize), color });
                 ++topLeftLabelIndex;
             }
             continue;
@@ -545,9 +575,11 @@ void ImageViewerWidget::drawResults(QPainter& painter, QString& statusText, bool
                 painter.drawPolygon(polygon);
             }
 
-            const qreal textLeftX = static_cast<qreal>(cx) - labelSize.width() / 2.0;
-            const qreal textTopY = static_cast<qreal>(cy) - h / 2.0 - labelSize.height() - 2.0;
-            paintLabelBar(textLeftX, textTopY, label, color);
+            if (!label.isEmpty()) {
+                const qreal textLeftX = cx - labelSize.width() / 2.0;
+                const qreal textTopY = polygon.boundingRect().top() - labelSize.height() - 2.0;
+                labels.push_back({ label, QRectF(QPointF(textLeftX, textTopY), labelSize), color });
+            }
             continue;
         }
 
@@ -556,8 +588,28 @@ void ImageViewerWidget::drawResults(QPainter& painter, QString& statusText, bool
             painter.drawRect(bboxRect);
         }
 
-        const qreal textTopY = static_cast<qreal>(by) - labelSize.height() - 2.0;
-        paintLabelBar(static_cast<qreal>(bx), textTopY, label, color);
+        if (!label.isEmpty()) {
+            const qreal textTopY = static_cast<qreal>(by) - labelSize.height() - 2.0;
+            labels.push_back({ label, QRectF(QPointF(bx, textTopY), labelSize), color });
+        }
+    }
+
+    // 只有绘制到窗口缓冲区时才更新命中矩形，离屏抓图只读取顺序。
+    QPoint offset;
+    const bool onScreen = backingStore() && redirected(&offset) == backingStore()->paintDevice();
+    if (onScreen) {
+        labelRects_.resize(labels.size());
+        if (labelDrawOrder_.size() != labels.size()) {
+            labelDrawOrder_.resize(labels.size());
+            std::iota(labelDrawOrder_.begin(), labelDrawOrder_.end(), 0);
+        }
+    }
+    for (size_t i = 0; i < labels.size(); ++i) {
+        const size_t index = labelDrawOrder_.size() == labels.size() ? labelDrawOrder_[i] : i;
+        const auto& label = labels[index];
+        if (onScreen) labelRects_[index] = label.rect;
+        painter.fillRect(label.rect, QColor(0, 0, 0, 255));
+        painter.setPen(label.color);
+        painter.drawText(label.rect, Qt::AlignLeft | Qt::AlignTop, label.text);
     }
 }
-

@@ -9,11 +9,6 @@ namespace DlcvCSharpTest
 {
     internal static class ImageViewerSelfTest
     {
-        private sealed class TestViewer : ImageViewer
-        {
-            public void Press(Keys key) => OnKeyDown(new KeyEventArgs(key));
-        }
-
         public static int Run()
         {
             int failures = 0;
@@ -120,6 +115,76 @@ namespace DlcvCSharpTest
                 }
             });
 
+            check("黑底完全不透明，后绘制的边框不会穿过标签", () =>
+            {
+                using (var viewer = new TestViewer())
+                using (var layer = new Bitmap(600, 400))
+                using (var graphics = Graphics.FromImage(layer))
+                using (var args = new PaintEventArgs(graphics, viewer.ClientRectangle))
+                {
+                    viewer.LoadBoxes(Box("OK", 100, 120, 260), Box("NG", 80, 108, 200));
+                    viewer.DrawResults(args);
+                    var background = layer.GetPixel(101, 105);
+                    if (background.A != 255 || background.R != 0 || background.G != 0 || background.B != 0)
+                        throw new InvalidOperationException($"标签背景应为不透明黑色，实际为 {background}");
+                    if (layer.GetPixel(90, 108).R < 220 || layer.GetPixel(101, 108).ToArgb() != Color.Black.ToArgb())
+                        throw new InvalidOperationException("边框未被标签覆盖");
+                }
+            });
+
+            check("仅单击标签循环置顶，屏幕与导出顺序一致", () =>
+            {
+                using (var viewer = new TestViewer())
+                {
+                    viewer.LoadOverlappingLabels();
+                    viewer.ClickAt(160, 170);
+                    using (var screen = viewer.Frame()) ExpectTopColor(screen, false);
+                    viewer.ClickAt(126, 106);
+                    using (var export = viewer.CreateVisualizationBitmap()) ExpectTopColor(export, true);
+                    using (var screen = viewer.Frame()) ExpectTopColor(screen, true);
+                    viewer.ClickAt(126, 106);
+                    using (var screen = viewer.Frame()) ExpectTopColor(screen, false);
+                }
+            });
+
+            check("左键位移超过四像素不置顶，换图、更新和清空结果重置顺序", () =>
+            {
+                using (var viewer = new TestViewer())
+                {
+                    viewer.LoadOverlappingLabels();
+                    viewer.ClickAt(126, 106, 5);
+                    using (var screen = viewer.Frame()) ExpectTopColor(screen, false);
+                    viewer.ClickAt(126, 106, 4);
+                    using (var screen = viewer.Frame()) ExpectTopColor(screen, true);
+                    var result = viewer.currentResults;
+                    viewer.UpdateResults(result.Value);
+                    using (var screen = viewer.Frame()) ExpectTopColor(screen, false);
+                    viewer.ClickAt(126, 106);
+                    using (var image = new Bitmap(600, 400))
+                    {
+                        using (var g = Graphics.FromImage(image)) g.Clear(Color.White);
+                        viewer.UpdateImage(image);
+                    }
+                    using (var screen = viewer.Frame()) ExpectTopColor(screen, false);
+                    viewer.ClickAt(126, 106);
+                    viewer.ClearResults();
+                    using (var screen = viewer.Frame())
+                        if (screen.GetPixel(101, 105).ToArgb() == Color.Black.ToArgb())
+                            throw new InvalidOperationException("清空后仍有标签");
+                }
+            });
+
+            check("缩小显示时导出不改变屏幕命中区域", () =>
+            {
+                using (var viewer = new TestViewer { Size = new Size(300, 200) })
+                {
+                    viewer.LoadOverlappingLabels();
+                    using (var output = viewer.CreateVisualizationBitmap()) ExpectTopColor(output, false);
+                    viewer.ClickAt(60, 35);
+                    using (var output = viewer.CreateVisualizationBitmap()) ExpectTopColor(output, true);
+                }
+            });
+
             check("B 切换边界框并保留 Mask 和标签", () =>
             {
                 using (var bg = new Bitmap(300, 300))
@@ -149,6 +214,67 @@ namespace DlcvCSharpTest
             });
 
             return failures == 0 ? 0 : 1;
+        }
+
+        private static void ExpectTopColor(Bitmap frame, bool green)
+        {
+            int textPixels = 0;
+            for (int y = 96; y < 116; y++)
+            for (int x = 104; x < 150; x++)
+            {
+                var pixel = frame.GetPixel(x, y);
+                if (green ? pixel.R > pixel.G : pixel.G > pixel.R)
+                    throw new InvalidOperationException("顶层文字颜色错误或透出下层文字");
+                if (pixel.R != pixel.G) textPixels++;
+            }
+            if (textPixels == 0) throw new InvalidOperationException("未找到标签文字");
+        }
+
+        private static Utils.CSharpObjectResult Box(string name, double x, double y, double size)
+        {
+            return new Utils.CSharpObjectResult
+            {
+                CategoryName = name, Score = 0.95f, WithBbox = true,
+                Bbox = new List<double> { x, y, size, size }
+            };
+        }
+
+        private sealed class TestViewer : ImageViewer
+        {
+            public TestViewer() { Size = new Size(600, 400); }
+
+            public void Press(Keys key) => OnKeyDown(new KeyEventArgs(key));
+
+            public void LoadOverlappingLabels()
+            {
+                LoadBoxes(Box("OK", 100, 120, 100), Box("NG", 100, 120, 230));
+            }
+
+            public void LoadBoxes(params Utils.CSharpObjectResult[] boxes)
+            {
+                var sample = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult>(boxes));
+                using (var bg = new Bitmap(600, 400))
+                {
+                    using (var g = Graphics.FromImage(bg)) g.Clear(Color.White);
+                    UpdateImageAndResult(bg, new Utils.CSharpResult(new List<Utils.CSharpSampleResult> { sample }));
+                }
+                using (Frame()) { }
+            }
+
+            public Bitmap Frame()
+            {
+                var frame = new Bitmap(Width, Height);
+                DrawToBitmap(frame, ClientRectangle);
+                return frame;
+            }
+
+            public void ClickAt(int x, int y, int dx = 0)
+            {
+                OnMouseDown(new MouseEventArgs(MouseButtons.Left, 1, x, y, 0));
+                var release = new MouseEventArgs(MouseButtons.Left, 1, x + dx, y, 0);
+                if (dx != 0) OnMouseMove(release);
+                OnMouseUp(release);
+            }
         }
     }
 }

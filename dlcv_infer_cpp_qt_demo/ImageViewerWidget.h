@@ -6,6 +6,7 @@
 #include <QString>
 #include <QtGlobal>
 #include <QWidget>
+#include <vector>
 
 #include <opencv2/core.hpp>
 
@@ -79,7 +80,9 @@ private:
     void calculateMinScale();
     void adjustImagePosition();
     qreal labelFontSizeInImageSpace() const;
-    void drawResults(QPainter& painter, QString& statusText, bool& shouldDrawStatus) const;
+    void drawResults(QPainter& painter, QString& statusText, bool& shouldDrawStatus);
+    void resetLabelOrder();
+    bool promoteLabelAtImagePoint(const QPointF& imagePoint);
 
     QImage image_;
     std::vector<dlcv_infer::ObjectResult> results_;
@@ -90,7 +93,10 @@ private:
     QPointF imagePosition_ = QPointF(0.0, 0.0);
 
     bool isDragging_ = false;
-    QPoint lastMousePosition_;
+    QPointF lastMousePosition_;
+    QPointF leftMouseDownPosition_;
+    std::vector<int> labelDrawOrder_;
+    std::vector<QRectF> labelRects_;
 
     bool showStatusText_ = false;
     bool hasInspectionStatus_ = false;

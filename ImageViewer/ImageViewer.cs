@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -18,11 +19,16 @@ namespace DLCV
     public class ImageViewer : Panel
     {
         private const float NormalizedDpi = 96.0f;
+        private const float LabelClickMaxMovePx = 4.0f;
         private Image _image;
         private float _scale = 1.0f;
         private System.Drawing.PointF _imagePosition = new PointF(0, 0);
         private System.Drawing.Point _lastMousePosition;
+        private System.Drawing.Point _leftMouseDownPosition;
         private bool _isDragging = false;
+
+        private List<int> _labelDrawOrder = new List<int>();
+        private RectangleF[] _labelRects = Array.Empty<RectangleF>();
 
         public Image image
         {
@@ -57,6 +63,7 @@ namespace DLCV
                         _imagePosition = new PointF(0, 0);
                     }
 
+                    ResetLabelOrderUnsafe();
                     oldImage?.Dispose();
                 }
             }
@@ -229,7 +236,7 @@ namespace DLCV
 
                 if (currentResults != null)
                 {
-                    DrawResults(e);
+                    DrawResultsInternal(e, recordHitItems: true);
                 }
             }
         }
@@ -303,7 +310,7 @@ namespace DLCV
                 if (e.Button == MouseButtons.Left)
                 {
                     _isDragging = true;
-                    _lastMousePosition = e.Location;
+                    _leftMouseDownPosition = _lastMousePosition = e.Location;
                 }
             }
         }
@@ -336,13 +343,20 @@ namespace DLCV
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            if (e.Button != MouseButtons.Left) return;
             lock (_Lock)
             {
-                if (e.Button == MouseButtons.Left)
-                {
-                    _isDragging = false;
-                }
+                if (!_isDragging) return;
+                _isDragging = false;
+                float dx = e.X - _leftMouseDownPosition.X;
+                float dy = e.Y - _leftMouseDownPosition.Y;
+                if (dx * dx + dy * dy > LabelClickMaxMovePx * LabelClickMaxMovePx ||
+                    !ShowVisualization || !ShowLabelText || _image == null || _scale <= 0f) return;
+
+                var point = new PointF((e.X - _imagePosition.X) / _scale, (e.Y - _imagePosition.Y) / _scale);
+                if (!PromoteLabelAtImagePointUnsafe(point)) return;
             }
+            Invalidate();
         }
 
         private void AdjustImagePosition()
@@ -440,6 +454,7 @@ namespace DLCV
             lock (_Lock)
             {
                 currentResults = result;
+                ResetLabelOrderUnsafe();
             }
         }
 
@@ -450,31 +465,58 @@ namespace DLCV
             lock (_Lock)
             {
                 currentResults = null;
+                ResetLabelOrderUnsafe();
             }
+        }
+
+        private void ResetLabelOrderUnsafe()
+        {
+            _labelDrawOrder.Clear();
+            _labelRects = Array.Empty<RectangleF>();
+        }
+
+        private bool PromoteLabelAtImagePointUnsafe(PointF imagePoint)
+        {
+            if (_labelRects.Length == 0) return false;
+            int position = _labelDrawOrder.FindIndex(i => _labelRects[i].Contains(imagePoint));
+            if (position < 0 || position == _labelDrawOrder.Count - 1) return false;
+
+            int index = _labelDrawOrder[position];
+            _labelDrawOrder.RemoveAt(position);
+            _labelDrawOrder.Add(index);
+            return true;
         }
 
         public void DrawResults(PaintEventArgs e)
         {
+            lock (_Lock)
+            {
+                DrawResultsInternal(e, recordHitItems: false);
+            }
+        }
+
+        private void DrawResultsInternal(PaintEventArgs e, bool recordHitItems)
+        {
             if (currentResults == null) return;
 
             var sampleResults = currentResults.Value.SampleResults;
-            bool? statusOk = sampleResults != null && sampleResults.Count > 0
-                ? sampleResults[0].Ok
-                : null;
-            string legacyStatusText = "OK";
-            bool drawLegacyStatus = ShowStatusText;
-            if (!statusOk.HasValue && (sampleResults == null || sampleResults.Count == 0))
+            if (sampleResults == null || sampleResults.Count == 0)
             {
-                legacyStatusText = "No Result";
-                drawLegacyStatus = true;
+                if (recordHitItems) ResetLabelOrderUnsafe();
+                if (ShowVisualization) DrawLegacyStatusText(e.Graphics, "No Result");
+                return;
             }
 
+            var sampleResult = sampleResults[0];
+            bool? statusOk = sampleResult.Ok;
             if (!ShowVisualization)
             {
+                if (recordHitItems) _labelRects = Array.Empty<RectangleF>();
                 if (statusOk.HasValue) DrawStatusBadge(e.Graphics, statusOk.Value);
                 return;
             }
 
+            string legacyStatusText = "OK";
             float borderWidth = Math.Max(1, 2 / _scale); // 更细的边框
 
             // 屏幕渲染字号按 clamp(baseFont * scale, baseFont, 128) * labelFontScale 计算
@@ -483,70 +525,34 @@ namespace DLCV
             float screenFontPx = Math.Min(Math.Max(baseFontPx * _scale, baseFontPx), MaxFontPx) * _labelFontScale;
             float fontSize = Math.Max(VisualizationMinFontSize, screenFontPx / _scale);
 
-            // 遍历结构体的嵌套结构
-            if (sampleResults != null && sampleResults.Count > 0)
+            using (Font font = CreateLabelFont(fontSize))
             {
-                var sampleResult = sampleResults[0];
                 int topLeftLabelIndex = 0;
                 float safeScale = Math.Max(_scale, 1e-6f);
                 float topLeftPadding = Math.Max(2f, 10f / safeScale);
+                var labels = new List<(string Text, RectangleF Rect, Color Color)>();
 
                 foreach (var objResult in sampleResult.Results)
                 {
-                    // 获取对象属性
-                    string categoryName = objResult.CategoryName;
+                    string categoryName = objResult.CategoryName ?? string.Empty;
                     float score = objResult.Score;
                     var bbox = objResult.Bbox;
                     bool hasBbox = objResult.WithBbox && bbox != null && bbox.Count >= 4;
+                    bool ok = categoryName.ToLower().Contains("ok");
+                    Color color = ok ? Color.Green : Color.Red;
+                    if (!statusOk.HasValue && !ok) legacyStatusText = "NG";
 
-                    // 颜色处理（根据结果内容设置颜色）
-                    Color color = Color.Red; // 默认红色
-
-                    // 判断categoryName内容（忽略大小写）
-                    string categoryNameLower = categoryName.ToLower();
-                    if (categoryNameLower.Contains("ok"))
-                    {
-                        color = Color.Green;
-                    }
-                    else if (categoryNameLower.Contains("ng"))
-                    {
-                        color = Color.Red;
-                    }
-                    // 其他情况保持默认红色
-
-                    if (!statusOk.HasValue && !categoryNameLower.Contains("ok"))
-                    {
-                        legacyStatusText = "NG";
-                    }
-
+                    string label = LabelDisplayMode == LabelTextMode.CategoryAndScore
+                        ? $"{categoryName} {score:F2}" : categoryName;
+                    bool showLabel = ShowLabelText && !string.IsNullOrEmpty(label);
+                    SizeF textSize = showLabel ? e.Graphics.MeasureString(label, font) : SizeF.Empty;
                     if (!hasBbox)
                     {
-                        // 无框结果（分类、OCR 等）：标签画在图像内部（左上角），与 C++ 测试程序一致
-                        if (LabelDisplayMode != LabelTextMode.None)
+                        if (showLabel)
                         {
-                            string label = LabelDisplayMode == LabelTextMode.CategoryAndScore
-                                ? $"{categoryName} {score:F2}"
-                                : $"{categoryName}";
-                            if (!string.IsNullOrEmpty(label))
-                            {
-                                using (Font font = CreateLabelFont(fontSize))
-                                {
-                                    SizeF textSize = e.Graphics.MeasureString(label, font);
-                                    float textTopY = topLeftPadding + topLeftLabelIndex * (textSize.Height + topLeftPadding / 2f);
-
-                                    using (SolidBrush backgroundBrush = new SolidBrush(Color.FromArgb(160, 0, 0, 0)))
-                                    {
-                                        e.Graphics.FillRectangle(backgroundBrush, topLeftPadding, textTopY, textSize.Width, textSize.Height);
-                                    }
-
-                                    // 绘制文字
-                                    using (SolidBrush textBrush = new SolidBrush(color))
-                                    {
-                                        e.Graphics.DrawString(label, font, textBrush, topLeftPadding, textTopY);
-                                    }
-                                }
-                                topLeftLabelIndex++;
-                            }
+                            float textTopY = topLeftPadding + topLeftLabelIndex * (textSize.Height + topLeftPadding / 2f);
+                            labels.Add((label, new RectangleF(new PointF(topLeftPadding, textTopY), textSize), color));
+                            topLeftLabelIndex++;
                         }
                         continue;
                     }
@@ -614,32 +620,8 @@ namespace DLCV
                             }
                         }
 
-                        // 绘制标签文本
-                        if (LabelDisplayMode != LabelTextMode.None)
-                        {
-                            string label = LabelDisplayMode == LabelTextMode.CategoryAndScore
-                                ? $"{categoryName} {score:F2}"
-                                : $"{categoryName}";
-                            using (Font font = CreateLabelFont(fontSize))
-                            {
-                                SizeF textSize = e.Graphics.MeasureString(label, font);
-                                // 将文本位置放在旋转框外接矩形上方
-                                PointF textLoc = ComputeRotatedLabelLocation(points, textSize);
-                                float textX = textLoc.X;
-                                float textY = textLoc.Y;
-
-                                using (SolidBrush backgroundBrush = new SolidBrush(Color.FromArgb(160, 0, 0, 0)))
-                                {
-                                    e.Graphics.FillRectangle(backgroundBrush, textX, textY, textSize.Width, textSize.Height);
-                                }
-
-                                // 绘制文字
-                                using (SolidBrush textBrush = new SolidBrush(color))
-                                {
-                                    e.Graphics.DrawString(label, font, textBrush, textX, textY);
-                                }
-                            }
-                        }
+                        if (showLabel)
+                            labels.Add((label, new RectangleF(ComputeRotatedLabelLocation(points, textSize), textSize), color));
                     }
                     else
                     {
@@ -669,39 +651,33 @@ namespace DLCV
                             }
                         }
 
-                        // 绘制标签文本
-                        if (LabelDisplayMode != LabelTextMode.None)
-                        {
-                            string label = LabelDisplayMode == LabelTextMode.CategoryAndScore
-                                ? $"{categoryName} {score:F2}"
-                                : $"{categoryName}";
-                            using (Font font = CreateLabelFont(fontSize))
-                            {
-                                SizeF textSize = e.Graphics.MeasureString(label, font);
-                                float textY = y - textSize.Height - 2;
-
-                                using (SolidBrush backgroundBrush = new SolidBrush(Color.FromArgb(160, 0, 0, 0)))
-                                {
-                                    e.Graphics.FillRectangle(backgroundBrush, x, textY, textSize.Width, textSize.Height);
-                                }
-
-                                // 绘制文字
-                                using (SolidBrush textBrush = new SolidBrush(color))
-                                {
-                                    e.Graphics.DrawString(label, font, textBrush, x, textY);
-                                }
-                            }
-                        }
+                        if (showLabel)
+                            labels.Add((label, new RectangleF(x, y - textSize.Height - 2, textSize.Width, textSize.Height), color));
                     }
                 }
 
+                // 标签最后绘制，离屏导出只读取当前顺序。
+                var order = _labelDrawOrder.Count == labels.Count
+                    ? _labelDrawOrder : Enumerable.Range(0, labels.Count).ToList();
+                if (recordHitItems)
+                {
+                    _labelDrawOrder = order;
+                    _labelRects = labels.Select(item => item.Rect).ToArray();
+                }
+                foreach (int index in order)
+                {
+                    var item = labels[index];
+                    e.Graphics.FillRectangle(Brushes.Black, item.Rect);
+                    using (var brush = new SolidBrush(item.Color))
+                        e.Graphics.DrawString(item.Text, font, brush, item.Rect.Location);
+                }
             }
 
             if (statusOk.HasValue)
             {
                 DrawStatusBadge(e.Graphics, statusOk.Value);
             }
-            else if (drawLegacyStatus)
+            else if (ShowStatusText)
             {
                 DrawLegacyStatusText(e.Graphics, legacyStatusText);
             }
@@ -798,7 +774,7 @@ namespace DLCV
                         DrawBaseImage(graphics);
                         using (PaintEventArgs paintArgs = new PaintEventArgs(graphics, new Rectangle(0, 0, output.Width, output.Height)))
                         {
-                            DrawResults(paintArgs);
+                            DrawResultsInternal(paintArgs, recordHitItems: false);
                         }
                     }
                     finally

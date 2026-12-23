@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Windows;
@@ -39,7 +40,8 @@ namespace DlcvTest.WPFViewer
                 nameof(VisualizeResult),
                 typeof(WpfVisualize.VisualizeResult),
                 typeof(OverlayRenderer),
-                new FrameworkPropertyMetadata(null, FrameworkPropertyMetadataOptions.AffectsRender));
+                new FrameworkPropertyMetadata(null, FrameworkPropertyMetadataOptions.AffectsRender,
+                    (sender, args) => ((OverlayRenderer)sender).ResetLabelOrder()));
 
         public double ViewScale
         {
@@ -127,6 +129,27 @@ namespace DlcvTest.WPFViewer
                 typeof(OverlayRenderer),
                 new FrameworkPropertyMetadata(true, FrameworkPropertyMetadataOptions.AffectsRender));
 
+        private List<int> _labelDrawOrder = new List<int>();
+        private Rect[] _labelRects = Array.Empty<Rect>();
+
+        private void ResetLabelOrder()
+        {
+            _labelDrawOrder.Clear();
+            _labelRects = Array.Empty<Rect>();
+        }
+
+        internal bool PromoteLabelAtImagePoint(Point imagePoint)
+        {
+            int position = _labelDrawOrder.FindIndex(i => _labelRects[i].Contains(imagePoint));
+            if (position < 0 || position == _labelDrawOrder.Count - 1) return false;
+
+            int index = _labelDrawOrder[position];
+            _labelDrawOrder.RemoveAt(position);
+            _labelDrawOrder.Add(index);
+            InvalidateVisual();
+            return true;
+        }
+
         protected override void OnRender(DrawingContext dc)
         {
             base.OnRender(dc);
@@ -166,7 +189,7 @@ namespace DlcvTest.WPFViewer
                 catch { pixelsPerDip = 1.0; }
             }
 
-            // 1) 绘制每个目标
+            var labels = new List<WpfVisualize.VisualItem>();
             if (vr.Items != null)
             {
                 foreach (var item in vr.Items)
@@ -278,90 +301,18 @@ namespace DlcvTest.WPFViewer
                         }
                     }
 
-                    // 文本
-                    if (!string.IsNullOrEmpty(item.LabelText))
-                    {
-                        var fontBrush = new SolidColorBrush(item.FontColor);
-                        if (fontBrush.CanFreeze) fontBrush.Freeze();
-                        
-                        var typeface = new Typeface(new FontFamily("Microsoft YaHei"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
-                        var ft = new FormattedText(
-                            item.LabelText,
-                            CultureInfo.CurrentUICulture,
-                            FlowDirection.LeftToRight,
-                            typeface,
-                            Math.Max(6.0, worldFont),
-                            fontBrush,
-                            pixelsPerDip);
+                    if (!string.IsNullOrEmpty(item.LabelText)) labels.Add(item);
 
-                        // 文本位置：与 Visualize.cs 类似，默认放在 bbox 左上（或外侧）
-                        double minX = item.Polygon != null && item.Polygon.Length > 0 ? item.Polygon.Min(p => p.X) : item.BboxRect.X;
-                        double minY = item.Polygon != null && item.Polygon.Length > 0 ? item.Polygon.Min(p => p.Y) : item.BboxRect.Y;
-
-                        double tx = minX;
-                        double ty;
-                        if (TextOutOfBbox)
-                        {
-                            ty = minY - ft.Height - (2.0 / scale);
-                            if (ty < 0) ty = minY + (2.0 / scale);
-                        }
-                        else
-                        {
-                            // 放在框内
-                            ty = minY + (2.0 / scale);
-                        }
-
-                        if (hardEdge)
-                        {
-                            tx = SnapScalar(tx);
-                            ty = SnapScalar(ty);
-                        }
-
-                        // 背景
-                        var bgBrush = new SolidColorBrush(Color.FromArgb(160, 0, 0, 0));
-                        if (bgBrush.CanFreeze) bgBrush.Freeze();
-                        var bgRect = new Rect(tx, ty, ft.Width, ft.Height);
-                        if (hardEdge)
-                        {
-                            // 背景也尽量对齐像素边界；宽高用 Ceiling 避免边缘被裁
-                            bgRect = new Rect(
-                                SnapScalar(bgRect.X),
-                                SnapScalar(bgRect.Y),
-                                Math.Ceiling(bgRect.Width),
-                                Math.Ceiling(bgRect.Height));
-                        }
-                        dc.DrawRectangle(bgBrush, null, bgRect);
-
-                        // 阴影（轻量）
-                        if (ShowTextShadow)
-                        {
-                            var shadowBrush = new SolidColorBrush(Colors.Black);
-                            if (shadowBrush.CanFreeze) shadowBrush.Freeze();
-                            var ftShadow = new FormattedText(
-                                item.LabelText,
-                                CultureInfo.CurrentUICulture,
-                                FlowDirection.LeftToRight,
-                                typeface,
-                                Math.Max(6.0, worldFont),
-                                shadowBrush,
-                                pixelsPerDip);
-                            dc.DrawText(ftShadow, new Point(tx + shadowOffset, ty + shadowOffset));
-                        }
-
-                        dc.DrawText(ft, new Point(tx, ty));
-                    }
-
-                    // 中心点十字
                     if (item.CenterPoint.HasValue)
                     {
                         var cp = item.CenterPoint.Value;
                         double crossSize = Math.Min(item.BboxRect.Width, item.BboxRect.Height) * 0.2;
-                        
+
                         // 水平线
-                        dc.DrawLine(pen, 
+                        dc.DrawLine(pen,
                             new System.Windows.Point(cp.X - crossSize, cp.Y),
                             new System.Windows.Point(cp.X + crossSize, cp.Y));
-                        
+
                         // 垂直线
                         dc.DrawLine(pen,
                             new System.Windows.Point(cp.X, cp.Y - crossSize),
@@ -376,6 +327,66 @@ namespace DlcvTest.WPFViewer
                 }
             }
 
+            // 所有几何图形完成后，用同一个文本对象确定命中范围并绘制。
+            var order = _labelDrawOrder.Count == labels.Count
+                ? _labelDrawOrder : Enumerable.Range(0, labels.Count).ToList();
+            if (!hardEdge)
+            {
+                _labelDrawOrder = order;
+                _labelRects = new Rect[labels.Count];
+            }
+            var typeface = new Typeface(new FontFamily("Microsoft YaHei"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
+            foreach (int index in order)
+            {
+                var item = labels[index];
+                var fontBrush = new SolidColorBrush(item.FontColor);
+                if (fontBrush.CanFreeze) fontBrush.Freeze();
+
+                var ft = new FormattedText(
+                    item.LabelText,
+                    CultureInfo.CurrentUICulture,
+                    FlowDirection.LeftToRight,
+                    typeface,
+                    Math.Max(6.0, worldFont),
+                    fontBrush,
+                    pixelsPerDip);
+
+                // 文本位置：与 Visualize.cs 类似，默认放在 bbox 左上（或外侧）
+                double minX = item.Polygon != null && item.Polygon.Length > 0 ? item.Polygon.Min(p => p.X) : item.BboxRect.X;
+                double minY = item.Polygon != null && item.Polygon.Length > 0 ? item.Polygon.Min(p => p.Y) : item.BboxRect.Y;
+
+                double tx = minX;
+                double ty = minY - ft.Height - 2.0 / scale;
+                if (!TextOutOfBbox || ty < 0) ty = minY + 2.0 / scale;
+                if (hardEdge)
+                {
+                    tx = SnapScalar(tx);
+                    ty = SnapScalar(ty);
+                }
+
+                var bgRect = hardEdge
+                    ? new Rect(tx, ty, Math.Ceiling(ft.Width), Math.Ceiling(ft.Height))
+                    : new Rect(tx, ty, ft.Width, ft.Height);
+                if (!hardEdge) _labelRects[index] = bgRect;
+                dc.DrawRectangle(Brushes.Black, null, bgRect);
+
+                // 阴影（轻量）
+                if (ShowTextShadow)
+                {
+                    var ftShadow = new FormattedText(
+                        item.LabelText,
+                        CultureInfo.CurrentUICulture,
+                        FlowDirection.LeftToRight,
+                        typeface,
+                        Math.Max(6.0, worldFont),
+                        Brushes.Black,
+                        pixelsPerDip);
+                    dc.DrawText(ftShadow, new Point(tx + shadowOffset, ty + shadowOffset));
+                }
+
+                dc.DrawText(ft, new Point(tx, ty));
+            }
+
             // 2) 状态文本（在图像坐标里画时会随缩放平移；推荐用外部 HUD 画）
             if (DrawHudInThisLayer && ShowStatusText)
             {
@@ -383,7 +394,6 @@ namespace DlcvTest.WPFViewer
                 var brush = new SolidColorBrush(vr.StatusIsOk ? Colors.LimeGreen : Colors.Red);
                 if (brush.CanFreeze) brush.Freeze();
 
-                var typeface = new Typeface(new FontFamily("Microsoft YaHei"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
                 var ft = new FormattedText(
                     txt,
                     CultureInfo.CurrentUICulture,
