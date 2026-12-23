@@ -283,7 +283,7 @@ class ImageAngleModule final : public BaseModule {
 public:
     using BaseModule::BaseModule;
 
-    static std::string AngleLabel(const ModuleImage& image, int places, double snapThreshold = 0.0) {
+    static std::pair<std::string, double> AngleLabelAndDelta(const ModuleImage& image, int places, double snapThreshold = 0.0) {
         // 本地运行时以空数组表示未发生变换的单位矩阵。
         const auto m = image.TransformState.AffineMatrix2x3.empty()
             ? std::vector<double>{1, 0, 0, 0, 1, 0} : image.TransformState.AffineMatrix2x3;
@@ -305,12 +305,18 @@ public:
         constexpr int64_t kHalfStep = 22500000000000LL;
         int64_t ticks = static_cast<int64_t>(std::llround(angle * 1e12)) % kCircle;
         if (ticks < 0) ticks += kCircle;
+        double deltaRad = 0.0;
         if (snapThreshold > 0.0) {
             const int64_t thresholdTicks = static_cast<int64_t>(std::llround(snapThreshold * 1e12));
             const int64_t sector = (ticks + kHalfStep) / kStep;
             const int64_t target = sector * kStep;
             const int64_t diff = ticks >= target ? (ticks - target) : (target - ticks);
-            if (diff <= thresholdTicks) ticks = target % kCircle;
+            if (diff <= thresholdTicks) {
+                const int64_t deltaTicks = target - ticks;
+                if (deltaTicks != 0)
+                    deltaRad = (static_cast<double>(deltaTicks) / 1e12) * kPi / 180.0;
+                ticks = target % kCircle;
+            }
         }
         const int64_t divisor = places == 0 ? 1000000000000LL : places == 1 ? 100000000000LL : 10000000000LL;
         const int units = places == 0 ? 1 : places == 1 ? 10 : 100;
@@ -318,7 +324,7 @@ public:
         std::ostringstream label;
         label.imbue(std::locale::classic());
         label << std::fixed << std::setprecision(places) << static_cast<double>(rounded) / units;
-        return label.str();
+        return {label.str(), deltaRad};
     }
 
     ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
@@ -350,10 +356,17 @@ public:
                     throw std::invalid_argument("获取图像角度：结果 index 无法定位输入图像");
                 imgPos = entry.at("index").get<int>();
             }
-            const auto label = AngleLabel(imageList.at(static_cast<size_t>(imgPos)), places, snapThreshold);
-            for (auto& detection : entry["sample_results"])
-                if (detection.is_object()) detection["category_name"] = label;
+            const auto resultPair = AngleLabelAndDelta(imageList.at(static_cast<size_t>(imgPos)), places, snapThreshold);
+            const auto& label = resultPair.first;
+            const double deltaRad = resultPair.second;
+            for (auto& detection : entry["sample_results"]) {
+                if (detection.is_object()) {
+                    if (deltaRad != 0.0) SnapRotatedBboxInPlace(detection, deltaRad);
+                    detection["category_name"] = label;
+                }
+            }
             if (entry.contains("category_name")) entry["category_name"] = label;
+            if (deltaRad != 0.0) entry["angle_snap_delta_rad"] = deltaRad;
         }
         return ModuleIO(imageList, std::move(output));
     }

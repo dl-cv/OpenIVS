@@ -446,11 +446,23 @@ namespace DlcvModules
                 }
 
                 var suffixes = new List<string>();
+                double? snapDeltaRad = null;
+                bool hasSnapDelta = item.RawEntry != null && item.RawEntry.Property("angle_snap_delta_rad") != null;
                 for (int i = 0; i < otherLookups.Count; i++)
                 {
                     var matched = otherLookups[i].MatchEntries(item);
                     for (int mi = 0; mi < matched.Count; mi++)
                     {
+                        if (!hasSnapDelta && !snapDeltaRad.HasValue)
+                        {
+                            var deltaTok = matched[mi]?["angle_snap_delta_rad"];
+                            if (deltaTok != null && (deltaTok.Type == JTokenType.Integer || deltaTok.Type == JTokenType.Float))
+                            {
+                                double v = deltaTok.Value<double>();
+                                if (!double.IsNaN(v) && !double.IsInfinity(v) && v != 0.0)
+                                    snapDeltaRad = v;
+                            }
+                        }
                         string suffix = ExtractFirstCategoryName(matched[mi]);
                         if (!string.IsNullOrEmpty(suffix))
                         {
@@ -460,19 +472,25 @@ namespace DlcvModules
                     }
                 }
 
-                if (suffixes.Count == 0)
+                if (suffixes.Count == 0 && !snapDeltaRad.HasValue)
                 {
                     outItems.Add(item);
                     continue;
                 }
 
-                string mergedLabel = MergeCategoryNames(baseLabel, suffixes, fixedText);
+                string mergedLabel = suffixes.Count > 0 ? MergeCategoryNames(baseLabel, suffixes, fixedText) : baseLabel;
                 bool changed = false;
                 JObject metaUpdates = null;
-                if (item.RawEntry != null && item.RawEntry["category_name"] != null &&
+                if (suffixes.Count > 0 && item.RawEntry != null && item.RawEntry["category_name"] != null &&
                     item.RawEntry["category_name"].Type == JTokenType.String)
                 {
                     metaUpdates = new JObject { ["category_name"] = mergedLabel };
+                    changed = true;
+                }
+                if (snapDeltaRad.HasValue)
+                {
+                    if (metaUpdates == null) metaUpdates = new JObject();
+                    metaUpdates["angle_snap_delta_rad"] = snapDeltaRad.Value;
                     changed = true;
                 }
 
@@ -480,12 +498,34 @@ namespace DlcvModules
                 for (int di = 0; di < item.Results.Count; di++)
                 {
                     var det = item.Results[di] as JObject;
-                    if (det != null && det["category_name"] != null && det["category_name"].Type == JTokenType.String)
+                    if (det != null)
                     {
-                        var detCopy = (JObject)det.DeepClone();
-                        detCopy["category_name"] = mergedLabel;
-                        newDets.Add(detCopy);
-                        changed = true;
+                        bool needLabel = suffixes.Count > 0 && det["category_name"] != null && det["category_name"].Type == JTokenType.String;
+                        if (needLabel || snapDeltaRad.HasValue)
+                        {
+                            var detCopy = (JObject)det.DeepClone();
+                            bool detChanged = false;
+                            if (needLabel)
+                            {
+                                detCopy["category_name"] = mergedLabel;
+                                detChanged = true;
+                            }
+                            if (snapDeltaRad.HasValue && ImageAngle.SnapRotatedBbox(detCopy, snapDeltaRad.Value))
+                                detChanged = true;
+                            if (detChanged)
+                            {
+                                newDets.Add(detCopy);
+                                changed = true;
+                            }
+                            else
+                            {
+                                newDets.Add(item.Results[di]);
+                            }
+                        }
+                        else
+                        {
+                            newDets.Add(item.Results[di]);
+                        }
                     }
                     else
                     {
