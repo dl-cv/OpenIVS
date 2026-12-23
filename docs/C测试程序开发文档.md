@@ -77,13 +77,13 @@
 
 主界面与命令行共用 `ImageFileReader::Decode`：JPEG 应用 EXIF 方向；PNG/WebP 保留通道和位深后处理方向 1–8；TIFF 沿用解码器已有方向处理，避免重复旋转；BMP 按像素读取。GIF 使用 Qt GIF 插件读取首帧，并将完全透明像素的颜色置零，避免去掉 alpha 后显示隐藏的调色板颜色。显示和推理共用方向处理后的图像。三通道 BGR 与四通道 BGRA 在调用 C 接口前转换为连续 RGB 数据；单通道图片保持单通道。输入内存在接口返回前保持有效。
 
-结构化结果在释放前复制为显示数据。类别、分数、普通框、旋转框、mask、面积和角度直接使用本次结构化结果显示；`extra_info` 的 UTF-8 JSON 对象解析为程序内部的通用扩展对象，同时展示均值、中值及空侧 `null`，有效零值仍为数值。不为显示统计再次执行 JSON 推理。mask 在调用结果释放函数前复制到程序内部的 `cv::Mat`，扩展信息解析后不再持有 C 借用指针。节点语义见 `模块、流程与模型推理标准文档.md` 6.4.1，公开 C 结果及释放要求见 `C API文档.md` 3。
+结构化结果在释放前复制为显示数据。类别、分数、普通框、旋转框、mask、面积和角度直接使用本次结构化结果显示；图像区支持按 `B` 键（排除 `Ctrl` / `Alt` 组合键）切换边界框显示与隐藏，保留 Mask 与标签。`extra_info` 的 UTF-8 JSON 对象解析为程序内部的通用扩展对象，同时展示均值、中值及空侧 `null`，有效零值仍为数值。不为显示统计再次执行 JSON 推理。mask 在调用结果释放函数前复制到程序内部的 `cv::Mat`，扩展信息解析后不再持有 C 借用指针。节点语义见 `模块、流程与模型推理标准文档.md` 6.4.1，公开 C 结果及释放要求见 `C API文档.md` 3。
 
 窗口可通过 Qt 正式参数 `-platform windows:darkmode=0 -style windows11` 使用浅色模式，样式来自随程序部署的 `qmodernwindowsstyle` 插件；图像画布保持深灰色，标签保持半透明黑色底色，不随窗口主题改变。
 
 ### 非交互窗口验证
 
-`ui-test --model <模型> --image <图片> --threshold 0.5 --device <设备> --result-view summary|json` 使用实际模型和主窗口推理逻辑。Windows 平台传入 `--output <系统临时目录中新建的JSON>`，记录通过状态、目标数和实际结果文本，随后保持正式消息循环 15 秒供隔离桌面采集完整窗口；JSON 视图复用“推理JSON”按钮逻辑。offscreen 平台仍使用 `--screenshot <系统临时目录中新建的PNG>` 保存客户区验证图，不将该图用于完整软件窗口交付。
+`ui-test --model <模型> --image <图片> --threshold 0.5 --device <设备> [--show-bbox true|false] --result-view summary|json` 使用实际模型和主窗口推理逻辑。Windows 平台传入 `--output <系统临时目录中新建的JSON>`，记录通过状态、目标数和实际结果文本，随后保持正式消息循环 15 秒供隔离桌面采集完整窗口；JSON 视图复用“推理JSON”按钮逻辑。offscreen 平台仍使用 `--screenshot <系统临时目录中新建的PNG>` 保存客户区验证图，不将该图用于完整软件窗口交付。
 
 C Qt Demo 只调用正式 C ABI；C ABI 未提供流程判定读取接口，因此结果中 `inspection_supported=false`、`inspection_consistent=null`，不把该能力记为验证通过。
 

@@ -1,9 +1,11 @@
 #pragma once
 
 #include <QColor>
+#include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QImage>
+#include <QKeyEvent>
 #include <QPainter>
 #include <QString>
 #include <iostream>
@@ -54,6 +56,34 @@ int RunQtMaskVisualizationSelfTest(const QString& outputPath, ObjectResult objec
     if (doubleOffset.green() != 0 || doubleOffset.red() != 0 || doubleOffset.blue() != 0) {
         std::cerr << "full-image mask received bbox offset\n";
         return 3;
+    }
+
+    auto renderFrame = [&viewer]() {
+        QImage frame(viewer.size(), QImage::Format_RGB32);
+        frame.fill(Qt::black);
+        QPainter p(&frame);
+        viewer.render(&p);
+        return frame;
+    };
+    struct Step { Qt::KeyboardModifiers mod; bool expected; };
+    const Step steps[] = {{Qt::NoModifier, true}, {Qt::NoModifier, false}, {Qt::ControlModifier, false}, {Qt::NoModifier, true}};
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+        if (i > 0) {
+            QKeyEvent press(QEvent::KeyPress, Qt::Key_B, steps[i].mod);
+            QCoreApplication::sendEvent(&viewer, &press);
+        }
+        const QImage frame = i == 0 ? rendered : renderFrame();
+        const QColor border(frame.pixel(80, 74));
+        const QColor maskPx(frame.pixel(72, 92));
+        const bool isRed = border.red() > 180 && border.green() < 80 && border.blue() < 80;
+        if (viewer.showBbox() != steps[i].expected || isRed != steps[i].expected) {
+            std::cerr << "bbox toggle state mismatch at step " << i << "\n";
+            return 3;
+        }
+        if (maskPx.green() <= maskPx.red() || maskPx.green() <= maskPx.blue()) {
+            std::cerr << "mask disappeared while toggling bbox\n";
+            return 3;
+        }
     }
     std::cout << "mask visualization selftest passed\n";
     return 0;
