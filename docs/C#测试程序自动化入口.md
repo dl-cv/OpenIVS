@@ -22,6 +22,7 @@
   [--pressure-duration-ms <500..60000>]
   [--capture-delay-ms <0..60000>]
   [--label-font-scale <0.3..5.0>]
+  [--show-bbox <true|false>]
   [--view-region <x,y,width,height>]
   [--window-size <width,height>]
 ```
@@ -34,6 +35,7 @@
 - `--test-mode dog-info --output <JSON> --interactive-dialogs false --language zh-Hans --capture-delay-ms 15000` 在正式主窗口显示 10 个测试编号及 50 项 Sentinel 特性，无需 `--model` 和 `--image`，跳过设备初始化。测试实现位于 `Test/desktop_projects/DemoDogInfoTests.cs`；输出状态 `displayed` 和实际文本，采集后按预期编号、数量与排序核验结果。
 - `--screenshot` 可选，必须使用 `.png`；通过 `Form.DrawToBitmap` 保存目标窗口，不操作鼠标键盘、不采集桌面。
 - `--label-font-scale` 默认 1.0，设置正式图像控件已有的标签字号倍率，只影响本次验证。
+- `--show-bbox` 默认 `true`，设置正式图像控件的边界框显示开关（`true` 显示、`false` 隐藏普通框与旋转框边框），只影响本次验证。
 - `--view-region x,y,width,height` 按原图坐标放大指定区域，仅改变显示范围，推理仍使用完整图片；区域须位于原图范围内。
 - `--window-size width,height` 指定客户区像素尺寸，窗口须完整位于显示器工作区。
 - `--capture-delay-ms` 默认 0；成功结果生成后保持正式窗口消息循环指定时长，供隔离桌面采集完整标题栏、边框和客户区。采集时不传 `--screenshot`，以完整窗口 PNG 与 `--output` 的结果共同检查。完整窗口图可用 `python Test/verify_csharp_demo_button_center.py <PNG> --output <JSON>` 检查首行两个蓝色按钮的实际文字中心，水平、垂直偏差均不得超过 2 像素。

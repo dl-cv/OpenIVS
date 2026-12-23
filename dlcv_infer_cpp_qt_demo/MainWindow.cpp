@@ -535,7 +535,7 @@ bool MainWindow::loadModelFromPath(const QString& selectedModelPath) {
 
 dlcv_infer::json MainWindow::runUiTest(const QString& modelPath, const QString& imagePath,
     int deviceId, double threshold, float labelFontScale, const QString& resultView,
-    const QRectF& viewRegion) {
+    const QRectF& viewRegion, bool showBbox) {
     if (!uiTestMode_) throw std::runtime_error("仅在 ui-test 模式下执行界面验证");
     int deviceIndex = -1;
     for (int i = 0; i < comboDevice_->count(); ++i) {
@@ -552,6 +552,7 @@ dlcv_infer::json MainWindow::runUiTest(const QString& modelPath, const QString& 
     }
     imagePath_ = imagePath;
     imageViewer_->setLabelFontScale(labelFontScale);
+    imageViewer_->setShowBbox(showBbox);
     onInfer();
     if (!lastInferSucceeded_) {
         throw std::runtime_error(outputText_->toPlainText().toUtf8().constData());

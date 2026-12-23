@@ -34,7 +34,7 @@ public:
     bool devicesReadyForUiTest() const { return devicesReady_; }
     dlcv_infer::json runUiTest(const QString& modelPath, const QString& imagePath,
         int deviceId, double threshold, float labelFontScale, const QString& resultView,
-        const QRectF& viewRegion = QRectF());
+        const QRectF& viewRegion = QRectF(), bool showBbox = true);
     ~MainWindow() override = default;
 
 protected:

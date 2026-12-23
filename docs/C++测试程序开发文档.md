@@ -81,11 +81,11 @@ dlcv_infer_cpp_qt_demo.exe --help
 ### 真实窗口 ui-test 验证
 
 ```text
-dlcv_infer_cpp_qt_demo.exe ui-test --model <模型> --image <图片> --output <临时JSON> [--label-font-scale <0.3..5>] [--result-view <summary|json|model|release>] [--view-region <x,y,width,height>] [-qwindowgeometry <WxH+X+Y>]
+dlcv_infer_cpp_qt_demo.exe ui-test --model <模型> --image <图片> --output <临时JSON> [--label-font-scale <0.3..5>] [--show-bbox <true|false>] [--result-view <summary|json|model|release>] [--view-region <x,y,width,height>] [-qwindowgeometry <WxH+X+Y>]
 ```
 
 - 默认使用窗口的阈值初始值，也可通过原推理参数指定；程序等待设备初始化，复用实际按钮逻辑和绘制组件，成功后保存 UTF-8 JSON 并自动关闭。
-- `--label-font-scale` 接受 `0.3` 到 `5`；`--result-view` 接受 `summary`、`json`、`model`、`release`（`release` 在完成推理后执行“释放模型”，输出 `model_loaded=false` 与释放提示）。
+- `--label-font-scale` 接受 `0.3` 到 `5`；`--show-bbox` 接受 `true` 或 `false`（默认 `true`，仅控制普通框与旋转框边框）；`--result-view` 接受 `summary`、`json`、`model`、`release`（`release` 在完成推理后执行“释放模型”，输出 `model_loaded=false` 与释放提示）。
 - `--view-region x,y,width,height` 按原图坐标放大指定区域，仅改变显示范围，推理仍使用完整图片；区域须位于原图范围内。窗口尺寸和位置使用 Qt 原有 `-qwindowgeometry` 参数设置。
 - 设置只写输出目录内的 INI，不读取或修改正常窗口的注册表配置，不启用显卡锁频。截图时由不可见 Desktop 采集正式完整窗口，不用控件导出替代。
 - 退出码：`0` 通过、`1` 运行或验证失败、`2` 参数错误。
@@ -167,7 +167,7 @@ python Test/run_qt_demo_regression.py --c-exe <C_Demo.exe> --cpp-exe <CPP_Demo.e
 2. 图像经过 `prepareImageForInference` 转换为 RGB。
 3. 调用 `model->InferBatch()` 执行推理。
 4. 结果在文本区显示（数量、每个目标的类别、score、bbox、area、angle，以及 `extra_info` 内可用的前景与背景均值、中值）；流程失败原因存在时显示在预测结果下方。
-5. 图像区显示可视化结果（bbox 框 + mask 叠加）；流程判定存在时左上角显示带阴影方块的绿色 `OK` 或红色 `NG`。
+5. 图像区显示可视化结果（bbox 框 + mask 叠加），支持按 `B` 键（排除 `Ctrl` / `Alt` 组合键）切换边界框显示与隐藏，保留 Mask 与标签；流程判定存在时左上角显示带阴影方块的绿色 `OK` 或红色 `NG`。
 
 **代码路径**：`MainWindow::onInfer()`
 - `prepareImageForInference`：将 OpenCV 读到的 BGR/BGRA 转换为 RGB。

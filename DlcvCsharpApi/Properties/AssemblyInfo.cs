@@ -31,6 +31,6 @@ using System.Runtime.InteropServices;
 //      生成号
 //      修订号
 //
-[assembly: AssemblyVersion("2026.12.23.1")]
-[assembly: AssemblyFileVersion("2026.12.23.1")]
-[assembly: AssemblyInformationalVersion("2026.12.23.1a0")]
+[assembly: AssemblyVersion("2026.12.23.5")]
+[assembly: AssemblyFileVersion("2026.12.23.5")]
+[assembly: AssemblyInformationalVersion("2026.12.23.5a0")]

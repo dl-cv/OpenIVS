@@ -878,6 +878,7 @@ namespace DlcvDemo
                     }
                 }
                 imagePanel1.LabelFontScale = uiTestOptions.LabelFontScale;
+                imagePanel1.ShowBbox = uiTestOptions.ShowBbox;
                 numericUpDown_batch_size.Value = uiTestOptions.BatchSize;
                 numericUpDown_num_thread.Value = uiTestOptions.ThreadCount;
                 buttonLayoutCheck = RunButtonLayoutUiChecks();

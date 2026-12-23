@@ -1152,6 +1152,15 @@ namespace DlcvCSharpTest
                         "--output 的 .tmp 中间路径与输入重合未被拒绝: " + parts[0] + "，输出: " + parts[1] + "，错误: " + outputTempResult.Error);
                 }
 
+                PropertyInfo showBbox = optionsType.GetProperty("ShowBbox", BindingFlags.NonPublic | BindingFlags.Instance);
+                RequireWinFormsSelfTest(showBbox != null && (bool)showBbox.GetValue(noScreenshotResult.Options), "默认 --show-bbox 应为 true");
+                var hideBbox = InvokeUiTestOptionsParse(tryParseMethod, new[] { "ui-test", "--model", modelPath, "--image", imagePath, "--output", outputPath, "--show-bbox", "false" });
+                var showBboxTrue = InvokeUiTestOptionsParse(tryParseMethod, new[] { "ui-test", "--model", modelPath, "--image", imagePath, "--output", outputPath, "--show-bbox", "true" });
+                var badBbox = InvokeUiTestOptionsParse(tryParseMethod, new[] { "ui-test", "--model", modelPath, "--image", imagePath, "--output", outputPath, "--show-bbox", "yes" });
+                RequireWinFormsSelfTest(hideBbox.Ok && !(bool)showBbox.GetValue(hideBbox.Options)
+                    && showBboxTrue.Ok && (bool)showBbox.GetValue(showBboxTrue.Options)
+                    && !badBbox.Ok && badBbox.Error.Contains("--show-bbox"), "--show-bbox 参数校验失败");
+
                 Console.WriteLine("ui-test 参数解析自测通过");
                 return 0;
             }

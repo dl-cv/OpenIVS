@@ -107,12 +107,15 @@ def main():
         nw, nh = w * c + h * s, w * s + h * c
         nang = math.atan2(math.sin(r + delta_rad), math.cos(r + delta_rad))
         matrix = [math.cos(r), math.sin(r), 0, -math.sin(r), math.cos(r), 0]
+        hw, hh = 50.0, 60.0
+        hnw, hnh = hw * c + hh * s, hw * s + hh * c
+        hang = math.atan2(math.sin(delta_rad), math.cos(delta_rad))
         inp = [{
             'type': 'local', 'index': 0,
             'sample_results': [
                 {'category_name': 'old', 'bbox': [320.0, 160.0, w, h, r]},
                 {'category_name': 'old', 'bbox': [100.0, 80.0, w, h], 'with_angle': True, 'angle': r},
-                {'category_name': 'old', 'bbox': [10.0, 20.0, 50.0, 60.0]},
+                {'category_name': 'old', 'bbox': [0.0, 0.0, hw, hh]},
             ],
         }]
         exp = [{
@@ -121,7 +124,7 @@ def main():
             'sample_results': [
                 {'category_name': label, 'bbox': [320.0, 160.0, nw, nh, nang]},
                 {'category_name': label, 'bbox': [100.0, 80.0, nw, nh], 'with_angle': True, 'angle': nang},
-                {'category_name': label, 'bbox': [10.0, 20.0, 50.0, 60.0]},
+                {'category_name': label, 'bbox': [hw / 2.0, hh / 2.0, hnw, hnh, hang]},
             ],
         }]
         cases.append({
@@ -132,8 +135,14 @@ def main():
     for angle, thr in [(1, 0), (0, 3)]:
         r = math.radians(angle)
         matrix = [math.cos(r), math.sin(r), 0, -math.sin(r), math.cos(r), 0]
-        inp = [{'type': 'local', 'index': 0, 'sample_results': [{'category_name': 'old', 'bbox': [100.0, 50.0, 200.0, 80.0, 0.1]}]}]
-        exp = [{'type': 'local', 'index': 0, 'sample_results': [{'category_name': str(angle), 'bbox': [100.0, 50.0, 200.0, 80.0, 0.1]}]}]
+        inp = [{'type': 'local', 'index': 0, 'sample_results': [
+            {'category_name': 'old', 'bbox': [100.0, 50.0, 200.0, 80.0, 0.1]},
+            {'category_name': 'old', 'bbox': [10.0, 20.0, 50.0, 60.0]},
+        ]}]
+        exp = [{'type': 'local', 'index': 0, 'sample_results': [
+            {'category_name': str(angle), 'bbox': [100.0, 50.0, 200.0, 80.0, 0.1]},
+            {'category_name': str(angle), 'bbox': [10.0, 20.0, 50.0, 60.0]},
+        ]}]
         cases.append({
             'name': f'snap-bbox-unchanged-{angle}-thr-{thr}',
             'properties': {'decimal_places': 0, 'snap_threshold': thr},
