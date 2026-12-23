@@ -98,6 +98,24 @@ namespace DlcvCSharpTest
                     if (!JsonClose(det["bbox"], det2["bbox"]))
                         throw new Exception("cross-model merge double-snapped bbox");
                     Console.WriteLine("PASS cross-model-merge-snap-bbox");
+
+                    // Verify non-zero-origin 4-element local [x, y, w, h] promotes to 5-element rotated bbox through merge.
+                    var kind4 = new JArray { FlowIndex.MakeLocalResult(img, new JArray { new JObject { ["category_name"] = "B", ["bbox"] = new JArray(10.0, 20.0, 50.0, 60.0), ["with_angle"] = false, ["angle"] = -100.0 } }, index: 0) };
+                    var merged4 = merger.Process(new List<ModuleImage> { img }, kind4);
+                    var det4 = (JObject)((JArray)((JObject)merged4.ResultList[0])["sample_results"])[0];
+                    double expW4 = 50.0 * Math.Cos(r1) + 60.0 * Math.Sin(r1);
+                    double expH4 = 50.0 * Math.Sin(r1) + 60.0 * Math.Cos(r1);
+                    if ((string)det4["category_name"] != "B0" ||
+                        ((JArray)det4["bbox"]).Count != 5 ||
+                        Math.Abs(det4["bbox"][0].Value<double>() - 35.0) > 1e-9 ||
+                        Math.Abs(det4["bbox"][1].Value<double>() - 50.0) > 1e-9 ||
+                        Math.Abs(det4["bbox"][2].Value<double>() - expW4) > 1e-9 ||
+                        Math.Abs(det4["bbox"][3].Value<double>() - expH4) > 1e-9 ||
+                        Math.Abs(det4["bbox"][4].Value<double>() - (-r1)) > 1e-9 ||
+                        det4["with_angle"]?.Value<bool>() != true ||
+                        Math.Abs(det4["angle"].Value<double>() - (-r1)) > 1e-9)
+                        throw new Exception("cross-model merge snap 4-elem bbox mismatch: " + det4);
+                    Console.WriteLine("PASS cross-model-merge-snap-xywh");
                 }
                 catch (Exception ex)
                 {

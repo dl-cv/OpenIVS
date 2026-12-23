@@ -72,6 +72,26 @@ namespace DlcvModules
                 return true;
             }
 
+            if (bbox.Count == 4)
+            {
+                for (int i = 0; i < 4; i++)
+                    if (!IsFiniteNumberToken(bbox[i])) return false;
+                double x = bbox[0].Value<double>();
+                double y = bbox[1].Value<double>();
+                double w = bbox[2].Value<double>();
+                double h = bbox[3].Value<double>();
+                if (w <= 0.0 || h <= 0.0) return false;
+                double cx = x + w * 0.5;
+                double cy = y + h * 0.5;
+                double ang = WrapAngleRad(deltaRad);
+                detection["bbox"] = new JArray(cx, cy, w * c + h * s, w * s + h * c, ang);
+                if (detection.ContainsKey("with_angle"))
+                    detection["with_angle"] = true;
+                if (detection.ContainsKey("angle"))
+                    detection["angle"] = ang;
+                return true;
+            }
+
             return false;
         }
 

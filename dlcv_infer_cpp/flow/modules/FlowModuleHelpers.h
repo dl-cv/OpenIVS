@@ -348,6 +348,28 @@ inline bool SnapRotatedBboxInPlace(Json& detection, double deltaRad) {
         return true;
     }
 
+    if (bbox.size() == 4) {
+        for (size_t i = 0; i < 4; ++i) {
+            if (!IsFiniteJsonNumberStrict(bbox.at(i))) return false;
+        }
+        const double x = bbox.at(0).get<double>();
+        const double y = bbox.at(1).get<double>();
+        const double w = bbox.at(2).get<double>();
+        const double h = bbox.at(3).get<double>();
+        if (!(w > 0.0) || !(h > 0.0)) return false;
+        const double cx = x + w * 0.5;
+        const double cy = y + h * 0.5;
+        const double ang = WrapAngleRad(deltaRad);
+        bbox = Json::array({cx, cy, w * c + h * s, w * s + h * c, ang});
+        if (detection.contains("with_angle")) {
+            detection["with_angle"] = true;
+        }
+        if (detection.contains("angle")) {
+            detection["angle"] = ang;
+        }
+        return true;
+    }
+
     return false;
 }
 
