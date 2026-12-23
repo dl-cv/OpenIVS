@@ -105,6 +105,7 @@
     <Compile Include="BackendReuseSelfTest.cs" />
     <Compile Include="TrtWorkspaceLimitSelfTest.cs" />
     <Compile Include="Demo2UiSelfTest.cs" />
+    <Compile Include="DemoUserSettingsSelfTest.cs" />
     <Compile Include="GpuProcessMemorySample.cs" />
     <Compile Include="MemoryValidationSelfTest.cs" />
     <Compile Include="CategoryBlockSelfTest.cs" />
