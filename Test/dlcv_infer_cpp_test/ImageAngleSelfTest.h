@@ -87,6 +87,24 @@ static int RunImageAngleSelfTest(int argc, wchar_t** argv) {
         if (!JsonClose(det.at("bbox"), merged2.ResultList.at(0).at("sample_results").at(0).at("bbox")))
             throw std::runtime_error("cross-model merge double-snapped bbox");
         std::cout << "PASS cross-model-merge-snap-bbox" << std::endl;
+
+        // Verify non-zero-origin 4-element local [x, y, w, h] promotes to 5-element rotated bbox through merge.
+        Json kind4 = Json::array({MakeLocalResult(0, &img, Json::array({Json{{"category_name", "B"}, {"bbox", Json::array({10.0, 20.0, 50.0, 60.0})}, {"with_angle", false}, {"angle", -100.0}}}))});
+        auto merged4 = merger->Process(imgs, kind4);
+        const auto& det4 = merged4.ResultList.at(0).at("sample_results").at(0);
+        const double expW4 = 50.0 * std::cos(r1) + 60.0 * std::sin(r1);
+        const double expH4 = 50.0 * std::sin(r1) + 60.0 * std::cos(r1);
+        if (det4.at("category_name") != "B0" ||
+            det4.at("bbox").size() != 5 ||
+            std::abs(det4.at("bbox").at(0).get<double>() - 35.0) > 1e-9 ||
+            std::abs(det4.at("bbox").at(1).get<double>() - 50.0) > 1e-9 ||
+            std::abs(det4.at("bbox").at(2).get<double>() - expW4) > 1e-9 ||
+            std::abs(det4.at("bbox").at(3).get<double>() - expH4) > 1e-9 ||
+            std::abs(det4.at("bbox").at(4).get<double>() - (-r1)) > 1e-9 ||
+            det4.at("with_angle").get<bool>() != true ||
+            std::abs(det4.at("angle").get<double>() - (-r1)) > 1e-9)
+            throw std::runtime_error("cross-model merge snap 4-elem bbox mismatch: " + det4.dump());
+        std::cout << "PASS cross-model-merge-snap-xywh" << std::endl;
     } catch (const std::exception& ex) {
         std::cerr << "FAIL cross-model-merge-snap-bbox: " << ex.what() << std::endl;
         return 1;
