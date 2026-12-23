@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Linq;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Threading;
@@ -18,11 +19,27 @@ namespace DLCV
     public class ImageViewer : Panel
     {
         private const float NormalizedDpi = 96.0f;
+        private const float LabelClickMaxMovePx = 4.0f;
         private Image _image;
         private float _scale = 1.0f;
         private System.Drawing.PointF _imagePosition = new PointF(0, 0);
         private System.Drawing.Point _lastMousePosition;
+        private System.Drawing.Point _leftMouseDownPosition;
+        private bool _clickCandidate = false;
         private bool _isDragging = false;
+
+        private sealed class LabelRenderItem
+        {
+            public string Text;
+            public RectangleF TextRect;
+            public Color Color;
+            public RectangleF BboxRect;
+            public PointF[] Polygon;
+        }
+
+        private List<int> _lastBoxHits = new List<int>();
+        private List<int> _labelDrawOrder = new List<int>();
+        private List<LabelRenderItem> _renderedLabels = new List<LabelRenderItem>();
 
         public Image image
         {
@@ -57,6 +74,7 @@ namespace DLCV
                         _imagePosition = new PointF(0, 0);
                     }
 
+                    ResetLabelOrderUnsafe();
                     oldImage?.Dispose();
                 }
             }
@@ -221,7 +239,7 @@ namespace DLCV
 
                 if (currentResults != null)
                 {
-                    DrawResults(e);
+                    DrawResultsInternal(e, recordHitItems: true);
                 }
             }
         }
@@ -239,7 +257,11 @@ namespace DLCV
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             base.OnMouseWheel(e);
-            if (_image == null) return;
+            lock (_Lock)
+            {
+                _clickCandidate = false;
+                if (_image == null) return;
+            }
 
             // Ctrl + 滚轮：调整标签字体大小，不缩放图像
             if ((Control.ModifierKeys & Keys.Control) == Keys.Control)
@@ -292,12 +314,21 @@ namespace DLCV
             base.OnMouseDown(e);
             lock (_Lock)
             {
-                if (e.Button == MouseButtons.Left)
+                _clickCandidate = e.Button == MouseButtons.Left;
+                if (_clickCandidate)
                 {
                     _isDragging = true;
                     _lastMousePosition = e.Location;
+                    _leftMouseDownPosition = e.Location;
                 }
             }
+        }
+
+        private bool WithinClickDistance(System.Drawing.Point point)
+        {
+            float dx = point.X - _leftMouseDownPosition.X;
+            float dy = point.Y - _leftMouseDownPosition.Y;
+            return dx * dx + dy * dy <= LabelClickMaxMovePx * LabelClickMaxMovePx;
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -308,6 +339,8 @@ namespace DLCV
             {
                 if (_isDragging)
                 {
+                    if (_clickCandidate && WithinClickDistance(e.Location)) return;
+                    _clickCandidate = false;
                     float dx = e.X - _lastMousePosition.X;
                     float dy = e.Y - _lastMousePosition.Y;
                     _imagePosition.X += dx;
@@ -328,12 +361,26 @@ namespace DLCV
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            bool shouldInvalidate = false;
             lock (_Lock)
             {
                 if (e.Button == MouseButtons.Left)
                 {
                     _isDragging = false;
+                    if (_clickCandidate && WithinClickDistance(e.Location) && ShowVisualization &&
+                        LabelDisplayMode != LabelTextMode.None && _image != null && _scale > 0f)
+                    {
+                        var imagePoint = new PointF(
+                            (e.X - _imagePosition.X) / _scale,
+                            (e.Y - _imagePosition.Y) / _scale);
+                        shouldInvalidate = PromoteLabelAtImagePointUnsafe(imagePoint);
+                    }
+                    _clickCandidate = false;
                 }
+            }
+            if (shouldInvalidate)
+            {
+                Invalidate();
             }
         }
 
@@ -432,6 +479,7 @@ namespace DLCV
             lock (_Lock)
             {
                 currentResults = result;
+                ResetLabelOrderUnsafe();
             }
         }
 
@@ -442,10 +490,93 @@ namespace DLCV
             lock (_Lock)
             {
                 currentResults = null;
+                ResetLabelOrderUnsafe();
             }
         }
 
+        private void ResetLabelOrderUnsafe()
+        {
+            _labelDrawOrder.Clear();
+            _lastBoxHits.Clear();
+            _renderedLabels.Clear();
+            _clickCandidate = false;
+        }
+
+        private bool PromoteLabelAtImagePointUnsafe(PointF imagePoint)
+        {
+            if (_renderedLabels.Count == 0) return false;
+            foreach (int index in _labelDrawOrder)
+            {
+                var entry = _renderedLabels[index];
+                if (entry.TextRect.Contains(imagePoint))
+                {
+                    _lastBoxHits.Clear();
+                    return MoveLabelToFront(index);
+                }
+            }
+
+            // 同一组框按面积从小到大循环，面积相同按原始索引排序。
+            var hits = Enumerable.Range(0, _renderedLabels.Count).Where(index =>
+            {
+                var entry = _renderedLabels[index];
+                return entry.Polygon != null
+                    ? IsPointInPolygon(imagePoint, entry.Polygon)
+                    : entry.BboxRect.Contains(imagePoint);
+            }).OrderBy(index =>
+            {
+                var entry = _renderedLabels[index];
+                return entry.Polygon != null
+                    ? ComputePolygonArea(entry.Polygon)
+                    : entry.BboxRect.Width * entry.BboxRect.Height;
+            }).ToList();
+            int previous = hits.SequenceEqual(_lastBoxHits) ? hits.IndexOf(_labelDrawOrder[_labelDrawOrder.Count - 1]) : -1;
+            _lastBoxHits = hits;
+            return hits.Count > 0 && MoveLabelToFront(hits[(previous + 1) % hits.Count]);
+        }
+
+        private bool MoveLabelToFront(int index)
+        {
+            if (_labelDrawOrder[_labelDrawOrder.Count - 1] == index) return false;
+            _labelDrawOrder.Remove(index);
+            _labelDrawOrder.Add(index);
+            return true;
+        }
+
+        private static bool IsPointInPolygon(PointF point, PointF[] polygon)
+        {
+            if (polygon == null || polygon.Length < 3) return false;
+            bool inside = false;
+            for (int i = 0, j = polygon.Length - 1; i < polygon.Length; j = i++)
+            {
+                bool intersects = ((polygon[i].Y > point.Y) != (polygon[j].Y > point.Y)) &&
+                    (point.X < (polygon[j].X - polygon[i].X) * (point.Y - polygon[i].Y) / (polygon[j].Y - polygon[i].Y) + polygon[i].X);
+                if (intersects) inside = !inside;
+            }
+            return inside;
+        }
+
+        private static float ComputePolygonArea(PointF[] polygon)
+        {
+            if (polygon == null || polygon.Length < 3) return 0f;
+            float sum = 0f;
+            for (int i = 0; i < polygon.Length; i++)
+            {
+                PointF a = polygon[i];
+                PointF b = polygon[(i + 1) % polygon.Length];
+                sum += a.X * b.Y - b.X * a.Y;
+            }
+            return Math.Abs(sum) * 0.5f;
+        }
+
         public void DrawResults(PaintEventArgs e)
+        {
+            lock (_Lock)
+            {
+                DrawResultsInternal(e, recordHitItems: false);
+            }
+        }
+
+        private void DrawResultsInternal(PaintEventArgs e, bool recordHitItems)
         {
             if (currentResults == null) return;
 
@@ -463,6 +594,7 @@ namespace DLCV
 
             if (!ShowVisualization)
             {
+                if (recordHitItems) _renderedLabels.Clear();
                 if (statusOk.HasValue) DrawStatusBadge(e.Graphics, statusOk.Value);
                 return;
             }
@@ -475,7 +607,9 @@ namespace DLCV
             float screenFontPx = Math.Min(Math.Max(baseFontPx * _scale, baseFontPx), MaxFontPx) * _labelFontScale;
             float fontSize = Math.Max(VisualizationMinFontSize, screenFontPx / _scale);
 
-            // 遍历结构体的嵌套结构
+            var pendingLabels = new List<LabelRenderItem>();
+
+            // 第一遍绘制所有掩膜、折线和边框，第二遍按顺序绘制全部标签，避免框/掩膜遮挡文字
             if (sampleResults != null && sampleResults.Count > 0)
             {
                 var sampleResult = sampleResults[0];
@@ -483,204 +617,162 @@ namespace DLCV
                 float safeScale = Math.Max(_scale, 1e-6f);
                 float topLeftPadding = Math.Max(2f, 10f / safeScale);
 
-                foreach (var objResult in sampleResult.Results)
+                using (Font font = CreateLabelFont(fontSize))
                 {
-                    // 获取对象属性
-                    string categoryName = objResult.CategoryName;
-                    float score = objResult.Score;
-                    var bbox = objResult.Bbox;
-                    bool hasBbox = objResult.WithBbox && bbox != null && bbox.Count >= 4;
-
-                    // 颜色处理（根据结果内容设置颜色）
-                    Color color = Color.Red; // 默认红色
-
-                    // 判断categoryName内容（忽略大小写）
-                    string categoryNameLower = categoryName.ToLower();
-                    if (categoryNameLower.Contains("ok"))
+                    foreach (var objResult in sampleResult.Results)
                     {
-                        color = Color.Green;
-                    }
-                    else if (categoryNameLower.Contains("ng"))
-                    {
-                        color = Color.Red;
-                    }
-                    // 其他情况保持默认红色
+                        string categoryName = objResult.CategoryName ?? string.Empty;
+                        float score = objResult.Score;
+                        var bbox = objResult.Bbox;
+                        bool hasBbox = objResult.WithBbox && bbox != null && bbox.Count >= 4;
 
-                    if (!statusOk.HasValue && !categoryNameLower.Contains("ok"))
-                    {
-                        legacyStatusText = "NG";
-                    }
+                        string categoryNameLower = categoryName.ToLower();
+                        Color color = categoryNameLower.Contains("ok") ? Color.Green : Color.Red;
+                        string label = LabelDisplayMode == LabelTextMode.None ? null
+                            : LabelDisplayMode == LabelTextMode.CategoryAndScore ? $"{categoryName} {score:F2}" : categoryName;
+                        SizeF textSize = string.IsNullOrEmpty(label) ? SizeF.Empty : e.Graphics.MeasureString(label, font);
 
-                    if (!hasBbox)
-                    {
-                        // 无框结果（分类、OCR 等）：标签画在图像内部（左上角），与 C++ 测试程序一致
-                        if (LabelDisplayMode != LabelTextMode.None)
+                        if (!statusOk.HasValue && !categoryNameLower.Contains("ok"))
                         {
-                            string label = LabelDisplayMode == LabelTextMode.CategoryAndScore
-                                ? $"{categoryName} {score:F2}"
-                                : $"{categoryName}";
+                            legacyStatusText = "NG";
+                        }
+
+                        if (!hasBbox)
+                        {
                             if (!string.IsNullOrEmpty(label))
                             {
-                                using (Font font = CreateLabelFont(fontSize))
+                                float textTopY = topLeftPadding + topLeftLabelIndex * (textSize.Height + topLeftPadding / 2f);
+                                pendingLabels.Add(new LabelRenderItem
                                 {
-                                    SizeF textSize = e.Graphics.MeasureString(label, font);
-                                    float textTopY = topLeftPadding + topLeftLabelIndex * (textSize.Height + topLeftPadding / 2f);
-
-                                    using (SolidBrush backgroundBrush = new SolidBrush(Color.FromArgb(160, 0, 0, 0)))
-                                    {
-                                        e.Graphics.FillRectangle(backgroundBrush, topLeftPadding, textTopY, textSize.Width, textSize.Height);
-                                    }
-
-                                    // 绘制文字
-                                    using (SolidBrush textBrush = new SolidBrush(color))
-                                    {
-                                        e.Graphics.DrawString(label, font, textBrush, topLeftPadding, textTopY);
-                                    }
-                                }
+                                    Text = label,
+                                    TextRect = new RectangleF(topLeftPadding, textTopY, textSize.Width, textSize.Height),
+                                    Color = color,
+                                });
                                 topLeftLabelIndex++;
                             }
-                        }
-                        continue;
-                    }
-
-                    // 若 extra_info 中存在 polyline，优先叠加绘制开放折线（不闭合）。
-                    var polyline = GetExtraInfoPolyline(objResult.ExtraInfo);
-                    if (polyline != null && polyline.Count >= 2)
-                    {
-                        var linePoints = new PointF[polyline.Count];
-                        for (int pi = 0; pi < polyline.Count; pi++)
-                        {
-                            var p = polyline[pi];
-                            linePoints[pi] = new PointF((float)p.X, (float)p.Y);
-                        }
-                        using (Pen linePen = new Pen(color, borderWidth))
-                        {
-                            e.Graphics.DrawLines(linePen, linePoints);
-                        }
-                    }
-
-                    // 处理旋转框检测
-                    if (objResult.WithAngle)
-                    {
-                        // 旋转框检测：[cx, cy, w, h]
-                        float cx = (float)bbox[0];
-                        float cy = (float)bbox[1];
-                        float w = (float)bbox[2];
-                        float h = (float)bbox[3];
-                        float angle = objResult.Angle;
-
-                        // 计算旋转框的四个角点
-                        PointF[] points = new PointF[4];
-                        float cos = (float)Math.Cos(angle);
-                        float sin = (float)Math.Sin(angle);
-
-                        // 计算相对于中心点的偏移
-                        float[] offsets = new float[] {
-                        -w/2, -h/2,  // 左上
-                        w/2, -h/2,   // 右上
-                        w/2, h/2,    // 右下
-                        -w/2, h/2    // 左下
-                    };
-
-                        // 计算旋转后的四个角点
-                        for (int i = 0; i < 4; i++)
-                        {
-                            float x = offsets[i * 2];
-                            float y = offsets[i * 2 + 1];
-                            points[i] = new PointF(
-                                cx + x * cos - y * sin,
-                                cy + x * sin + y * cos
-                            );
+                            continue;
                         }
 
-                        // 绘制旋转框
-                        using (Pen pen = new Pen(color, borderWidth))
+                        var polyline = GetExtraInfoPolyline(objResult.ExtraInfo);
+                        if (polyline != null && polyline.Count >= 2)
                         {
-                            // 绘制四条边
+                            var linePoints = new PointF[polyline.Count];
+                            for (int pi = 0; pi < polyline.Count; pi++)
+                            {
+                                var p = polyline[pi];
+                                linePoints[pi] = new PointF((float)p.X, (float)p.Y);
+                            }
+                            using (Pen linePen = new Pen(color, borderWidth))
+                            {
+                                e.Graphics.DrawLines(linePen, linePoints);
+                            }
+                        }
+
+                        if (objResult.WithAngle)
+                        {
+                            float cx = (float)bbox[0];
+                            float cy = (float)bbox[1];
+                            float w = (float)bbox[2];
+                            float h = (float)bbox[3];
+                            float angle = objResult.Angle;
+
+                            PointF[] points = new PointF[4];
+                            float cos = (float)Math.Cos(angle);
+                            float sin = (float)Math.Sin(angle);
+                            float[] offsets = new float[] {
+                                -w / 2, -h / 2,
+                                w / 2, -h / 2,
+                                w / 2, h / 2,
+                                -w / 2, h / 2
+                            };
                             for (int i = 0; i < 4; i++)
                             {
-                                e.Graphics.DrawLine(pen, points[i], points[(i + 1) % 4]);
+                                float ox = offsets[i * 2];
+                                float oy = offsets[i * 2 + 1];
+                                points[i] = new PointF(cx + ox * cos - oy * sin, cy + ox * sin + oy * cos);
+                            }
+
+                            using (Pen pen = new Pen(color, borderWidth))
+                            {
+                                for (int i = 0; i < 4; i++)
+                                {
+                                    e.Graphics.DrawLine(pen, points[i], points[(i + 1) % 4]);
+                                }
+                            }
+
+                            if (!string.IsNullOrEmpty(label))
+                            {
+                                PointF textLoc = ComputeRotatedLabelLocation(points, textSize);
+                                pendingLabels.Add(new LabelRenderItem
+                                {
+                                    Text = label,
+                                    TextRect = new RectangleF(textLoc.X, textLoc.Y, textSize.Width, textSize.Height),
+                                    Color = color,
+                                    Polygon = points,
+                                });
                             }
                         }
-
-                        // 绘制标签文本
-                        if (LabelDisplayMode != LabelTextMode.None)
+                        else
                         {
-                            string label = LabelDisplayMode == LabelTextMode.CategoryAndScore
-                                ? $"{categoryName} {score:F2}"
-                                : $"{categoryName}";
-                            using (Font font = CreateLabelFont(fontSize))
+                            float x = (float)bbox[0];
+                            float y = (float)bbox[1];
+                            float w = (float)bbox[2];
+                            float h = (float)bbox[3];
+
+                            // 完整原图尺寸的掩膜沿用原图坐标，局部掩膜映射到检测框。
+                            if (objResult.WithMask && objResult.Mask != null && !objResult.Mask.Empty())
                             {
-                                SizeF textSize = e.Graphics.MeasureString(label, font);
-                                // 将文本位置放在旋转框外接矩形上方
-                                PointF textLoc = ComputeRotatedLabelLocation(points, textSize);
-                                float textX = textLoc.X;
-                                float textY = textLoc.Y;
+                                bool fullImageMask = _image != null
+                                    && objResult.Mask.Width == _image.Width
+                                    && objResult.Mask.Height == _image.Height;
+                                DrawVisiblePixels(e.Graphics, objResult.Mask, fullImageMask
+                                    ? new RectangleF(0, 0, _image.Width, _image.Height)
+                                    : new RectangleF(x, y, w, h), null);
+                            }
 
-                                using (SolidBrush backgroundBrush = new SolidBrush(Color.FromArgb(160, 0, 0, 0)))
-                                {
-                                    e.Graphics.FillRectangle(backgroundBrush, textX, textY, textSize.Width, textSize.Height);
-                                }
+                            using (Pen pen = new Pen(color, borderWidth))
+                            {
+                                e.Graphics.DrawRectangle(pen, x, y, w, h);
+                            }
 
-                                // 绘制文字
-                                using (SolidBrush textBrush = new SolidBrush(color))
+                            if (!string.IsNullOrEmpty(label))
+                            {
+                                float textY = y - textSize.Height - 2;
+                                pendingLabels.Add(new LabelRenderItem
                                 {
-                                    e.Graphics.DrawString(label, font, textBrush, textX, textY);
-                                }
+                                    Text = label,
+                                    TextRect = new RectangleF(x, textY, textSize.Width, textSize.Height),
+                                    Color = color,
+                                    BboxRect = new RectangleF(x, y, w, h),
+                                });
                             }
                         }
                     }
-                    else
+
+                    if (pendingLabels.Count > 0)
                     {
-                        // 普通检测框：[x, y, w, h]
-                        float x = (float)bbox[0];
-                        float y = (float)bbox[1];
-                        float w = (float)bbox[2];
-                        float h = (float)bbox[3];
-
-                        // 完整原图尺寸 Mask 已在原图坐标系；只有 ROI Mask 才映射到 bbox。
-                        if (objResult.WithMask && objResult.Mask != null && !objResult.Mask.Empty())
+                        var order = _labelDrawOrder.Count == pendingLabels.Count
+                            ? _labelDrawOrder : Enumerable.Range(0, pendingLabels.Count).ToList();
+                        if (recordHitItems) _labelDrawOrder = order;
+                        using (SolidBrush backgroundBrush = new SolidBrush(Color.FromArgb(255, 0, 0, 0)))
                         {
-                            bool fullImageMask = _image != null
-                                && objResult.Mask.Width == _image.Width
-                                && objResult.Mask.Height == _image.Height;
-                            DrawVisiblePixels(e.Graphics, objResult.Mask, fullImageMask
-                                ? new RectangleF(0, 0, _image.Width, _image.Height)
-                                : new RectangleF(x, y, w, h), null);
-                        }
-
-                        // 绘制边界框
-                        using (Pen pen = new Pen(color, borderWidth))
-                        {
-                            e.Graphics.DrawRectangle(pen, x, y, w, h);
-                        }
-
-                        // 绘制标签文本
-                        if (LabelDisplayMode != LabelTextMode.None)
-                        {
-                            string label = LabelDisplayMode == LabelTextMode.CategoryAndScore
-                                ? $"{categoryName} {score:F2}"
-                                : $"{categoryName}";
-                            using (Font font = CreateLabelFont(fontSize))
+                            for (int i = 0; i < order.Count; i++)
                             {
-                                SizeF textSize = e.Graphics.MeasureString(label, font);
-                                float textY = y - textSize.Height - 2;
-
-                                using (SolidBrush backgroundBrush = new SolidBrush(Color.FromArgb(160, 0, 0, 0)))
+                                var item = pendingLabels[order[i]];
+                                e.Graphics.FillRectangle(backgroundBrush, item.TextRect);
+                                using (SolidBrush textBrush = new SolidBrush(item.Color))
                                 {
-                                    e.Graphics.FillRectangle(backgroundBrush, x, textY, textSize.Width, textSize.Height);
-                                }
-
-                                // 绘制文字
-                                using (SolidBrush textBrush = new SolidBrush(color))
-                                {
-                                    e.Graphics.DrawString(label, font, textBrush, x, textY);
+                                    e.Graphics.DrawString(item.Text, font, textBrush, item.TextRect.X, item.TextRect.Y);
                                 }
                             }
                         }
                     }
                 }
+            }
 
+            if (recordHitItems)
+            {
+                _renderedLabels = pendingLabels;
             }
 
             if (statusOk.HasValue)
@@ -784,7 +876,7 @@ namespace DLCV
                         DrawBaseImage(graphics);
                         using (PaintEventArgs paintArgs = new PaintEventArgs(graphics, new Rectangle(0, 0, output.Width, output.Height)))
                         {
-                            DrawResults(paintArgs);
+                            DrawResultsInternal(paintArgs, recordHitItems: false);
                         }
                     }
                     finally

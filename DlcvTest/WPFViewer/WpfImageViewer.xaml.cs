@@ -13,8 +13,18 @@ namespace DlcvTest.WPFViewer
     /// </summary>
     public partial class WpfImageViewer : UserControl
     {
+        private bool _clickCandidate;
+
+        private bool WithinClickDistance(Point point)
+        {
+            var dpi = VisualTreeHelper.GetDpi(this);
+            var delta = point - _leftDownMouse;
+            return new Vector(delta.X * dpi.DpiScaleX, delta.Y * dpi.DpiScaleY).LengthSquared <= 4 * 4;
+        }
+
         private bool _isDragging;
         private Point _lastMouse;
+        private Point _leftDownMouse;
 
         private ImageViewState _viewState;
         private bool _isApplyingViewState;
@@ -372,6 +382,7 @@ namespace DlcvTest.WPFViewer
 
         private void RebuildOverlay()
         {
+            _clickCandidate = false;
             if (!ShowVisualization)
             {
                 if (Overlay != null) Overlay.Visibility = Visibility.Collapsed;
@@ -444,6 +455,7 @@ namespace DlcvTest.WPFViewer
 
         private void WpfImageViewer_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
         {
+            _clickCandidate = false;
             if (Img.Source == null) return;
             if (ViewState == null) return;
 
@@ -500,7 +512,9 @@ namespace DlcvTest.WPFViewer
             if (Img.Source == null) return;
             Focus();
             _isDragging = true;
+            _clickCandidate = true;
             _lastMouse = e.GetPosition(this);
+            _leftDownMouse = _lastMouse;
             CaptureMouse();
             e.Handled = true;
         }
@@ -509,6 +523,12 @@ namespace DlcvTest.WPFViewer
         {
             if (!_isDragging) return;
             Point cur = e.GetPosition(this);
+            if (_clickCandidate && WithinClickDistance(cur))
+            {
+                e.Handled = true;
+                return;
+            }
+            _clickCandidate = false;
             double dx = cur.X - _lastMouse.X;
             double dy = cur.Y - _lastMouse.Y;
             _lastMouse = cur;
@@ -522,11 +542,17 @@ namespace DlcvTest.WPFViewer
             if (!_isDragging) return;
             _isDragging = false;
             ReleaseMouseCapture();
+            Point cur = e.GetPosition(this);
+            if (_clickCandidate && ShowVisualization && WithinClickDistance(cur))
+            {
+                Overlay.PromoteLabelAtImagePoint(e.GetPosition(Overlay));
+            }
             e.Handled = true;
         }
 
         private void WpfImageViewer_PreviewMouseRightButtonUp(object sender, MouseButtonEventArgs e)
         {
+            _clickCandidate = false;
             // 右键：重置视图（基础铺满，Viewbox(Uniform) 保证）
             ResetViewToFit();
             e.Handled = true;

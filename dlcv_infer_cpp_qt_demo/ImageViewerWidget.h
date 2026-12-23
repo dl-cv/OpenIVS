@@ -1,11 +1,14 @@
 #pragma once
 
+#include <QColor>
 #include <QPoint>
 #include <QPointF>
+#include <QPolygonF>
 #include <QRectF>
 #include <QString>
 #include <QtGlobal>
 #include <QWidget>
+#include <vector>
 
 #include <opencv2/core.hpp>
 
@@ -17,7 +20,6 @@ class QPaintEvent;
 class QPainter;
 class QResizeEvent;
 class QWheelEvent;
-class QColor;
 class QImage;
 
 class ImageViewerWidget : public QWidget {
@@ -72,11 +74,23 @@ private:
     static QImage createMaskOverlayImage(const cv::Mat& mask);
     static QColor categoryColor(const QString& categoryName);
 
+    struct LabelRenderItem {
+        QString text;
+        QRectF textRect;
+        QColor color;
+        QRectF bboxRect;
+        QPolygonF polygon;
+    };
+
     void fitToPanel();
     void calculateMinScale();
     void adjustImagePosition();
     qreal labelFontSizeInImageSpace() const;
-    void drawResults(QPainter& painter, QString& statusText, bool& shouldDrawStatus) const;
+    void drawResults(QPainter& painter, QString& statusText, bool& shouldDrawStatus);
+    void resetLabelOrder();
+    bool withinClickDistance(const QPointF& point) const;
+    bool promoteLabelAtImagePoint(const QPointF& imagePoint);
+    bool moveLabelToFront(int targetIndex);
 
     QImage image_;
     std::vector<dlcv_infer::ObjectResult> results_;
@@ -87,7 +101,12 @@ private:
     QPointF imagePosition_ = QPointF(0.0, 0.0);
 
     bool isDragging_ = false;
-    QPoint lastMousePosition_;
+    bool clickCandidate_ = false;
+    QPointF lastMousePosition_;
+    QPointF leftMouseDownPosition_;
+    std::vector<int> labelDrawOrder_;
+    std::vector<int> lastBoxHits_;
+    std::vector<LabelRenderItem> renderedLabels_;
 
     bool showStatusText_ = false;
     bool hasInspectionStatus_ = false;
