@@ -22,12 +22,11 @@ namespace DlcvModules
         {
             bool mean = ReadOption("mean", true), median = ReadOption("median", false);
             var images = imageList ?? new List<ModuleImage>();
-            var results = new JArray();
-            foreach (JToken token in resultList ?? new JArray())
+            var results = resultList == null ? new JArray() :
+                Context?.OwnsResults == true ? resultList : (JArray)resultList.DeepClone();
+            foreach (JToken token in results)
             {
-                if (!(token is JObject original)) throw new ArgumentException("结果必须为对象");
-                var entry = (JObject)original.DeepClone();
-                results.Add(entry);
+                if (!(token is JObject entry)) throw new ArgumentException("结果必须为对象");
                 if (entry.Value<string>("type") != "local") continue;
                 JToken detections = entry["sample_results"];
                 if (detections == null) detections = entry["sample_results"] = new JArray();
@@ -50,8 +49,11 @@ namespace DlcvModules
                     bool sampled = false;
                     if (mean || median)
                     {
-                        using (Mat mask = DecodeMask(det))
+                        // 与先调用 FlowMaskStore.Normalize 再解码的顺序一致，显式数组优先于内存掩码和旧的游程编码。
+                        var borrowed = det["mask_array"] == null ? Context?.Masks?.Read(det) : null;
+                        using (Mat decoded = borrowed == null ? DecodeMask(det) : null)
                         {
+                            var mask = borrowed ?? decoded;
                             if (!mask.Empty())
                             {
                                 if (selected == null) selected = SelectImage(images, entry);

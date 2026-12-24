@@ -489,7 +489,7 @@ namespace DlcvModules
 		private static MaskAccess GetMaskAccess(Type type, Dictionary<string, object> props)
 		{
 			if (type == typeof(ReturnJson)) return MaskAccess.Output;
-			if (type == typeof(MaskToRBox) || type == typeof(SlidingMergeResults)) return MaskAccess.Native;
+			if (type == typeof(MaskToRBox) || type == typeof(SlidingMergeResults) || type == typeof(ForegroundBackgroundStatistics)) return MaskAccess.Native;
 			if (MaskPassThrough.Contains(type)) return MaskAccess.PassThrough;
 			if (type == typeof(ImageGeneration) && !ParseModuleBoolProperty(props, "mask_mode", false))
 				return MaskAccess.PassThrough;
@@ -689,7 +689,8 @@ namespace DlcvModules
 				// 这些模块在共享模式下自行构造独立输出，无需先复制完整输入。
 				bool readsShared = !materialize && (module is BBoxIoUDedup || module is MaskToRBox ||
 					module is MergeResults || module is PadPostProcess || module is TextReplacement ||
-					module is ResultFilter || module is MultiCategoryFilter || module is SlidingMergeResults);
+					module is ResultFilter || module is MultiCategoryFilter || module is SlidingMergeResults ||
+					module is ForegroundBackgroundStatistics);
 				JArray ReadResults(JArray input)
 				{
 					if (input == null) return new JArray();

@@ -53,6 +53,7 @@ namespace DlcvCSharpTest
             check("弧度旋转框域", TestRotatedDomain);
             check("四个直角旋转半开域及 mask 边缘", TestCardinalRotatedDomains);
             check("重复运行清理旧字段与非 local 透传", TestRepeatedCleanup);
+            check("内存掩码阈值、读取顺序与结果隔离", TestNativeMask);
             Console.WriteLine(failures == 0 ? "前景背景统计节点自测通过" : "前景背景统计节点自测失败: " + failures);
             return failures == 0 ? 0 : 1;
         }
@@ -781,6 +782,50 @@ namespace DlcvCSharpTest
                 var unavailable = Target(Execute(images, Entries(det), Options(true, true)));
                 Statistics(unavailable, "mean", true, false, null, null);
                 Statistics(unavailable, "median", true, false, null, null);
+            }
+        }
+
+        private static void TestNativeMask()
+        {
+            using (var image = Gray(new byte[,] { { 1, 3, 9 }, { 5, 7, 31 } }))
+            using (var store = new FlowMaskStore())
+            {
+                var images = Images(image);
+                var module = new ForegroundBackgroundStatistics(2, properties: Options(true, true));
+                module.Context.Masks = store;
+                var box = new JArray(0, 0, 3, 2);
+                foreach (byte fg in new byte[] { 1, 255, 128 })
+                {
+                    byte bg = fg == 128 ? (byte)127 : (byte)0;
+                    var mask = Gray(new byte[,] { { fg, fg, bg }, { 0, 0, 0 } });
+                    var det = Detection(box, null);
+                    det["_mask_id"] = store.Add(mask);
+                    var input = Entries(det);
+                    var snapshot = input.DeepClone();
+                    var shared = module.Process(images, input).ResultList;
+                    Require(JToken.DeepEquals(snapshot, input), "共享模式修改了输入结果");
+                    Statistics(Target(shared), "mean", true, true, 2, 13);
+                    Statistics(Target(shared), "median", true, true, 2, 8);
+
+                    module.Context.OwnsResults = true;
+                    var owned = module.Process(images, input).ResultList;
+                    Require(ReferenceEquals(owned, input) && JToken.DeepEquals(owned, shared), "独占模式未正确复用输入");
+                    Require(!mask.IsDisposed && !mask.Empty(), "统计节点释放了借用的掩码");
+                    module.Context.OwnsResults = false;
+                }
+
+                var mixed = Detection(box, null);
+                mixed["_mask_id"] = store.Add(Gray(new byte[,] { { 1, 1, 0 }, { 0, 0, 0 } }));
+                mixed["mask_rle"] = new JObject { ["width"] = 3, ["height"] = 2, ["runs"] = new JArray(6) };
+                var results = Entries(mixed);
+                Statistics(Target(module.Process(images, results).ResultList), "mean", true, true, 2, 13);
+                var invalid = (JArray)results.DeepClone();
+                ((JArray)invalid[0]["sample_results"]).Add(new JObject { ["extra_info"] = 1 });
+                var before = invalid.DeepClone();
+                Reject(() => module.Process(images, invalid), "未拒绝后续错误目标");
+                Require(JToken.DeepEquals(before, invalid), "异常时修改了共享输入");
+                mixed["mask_array"] = new JArray();
+                Statistics(Target(module.Process(images, results).ResultList), "mean", true, false, null, null);
             }
         }
 
