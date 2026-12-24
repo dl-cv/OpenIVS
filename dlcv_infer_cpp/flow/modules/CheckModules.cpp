@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <iomanip>
 #include <limits>
+#include <map>
+#include <tuple>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -19,7 +21,7 @@
 #include <vector>
 
 #include "opencv2/imgproc.hpp"
-#include "flow/utils/MaskRleUtils.h"
+#include "flow/utils/CategoryBlockText.h"
 #include "flow/utils/ResultPolygon.h"
 #if defined(_MSC_VER) && defined(_DEBUG)
 #pragma optimize("gt", on)
@@ -490,6 +492,12 @@ private:
 };
 DLCV_FLOW_REGISTER_MODULE("post_process/category_count_check", CategoryCountCheckModule);
 
+static void AddUnique(std::vector<std::string>& items, const std::string& value) {
+    if (!value.empty() && std::find(items.begin(), items.end(), value) == items.end()) {
+        items.push_back(value);
+    }
+}
+
 /// post_process/defect_check
 class DefectCheckModule final : public BaseModule {
 public:
@@ -525,12 +533,6 @@ private:
         return index >= 0 ? index : -1;
     }
 
-    static void AddUnique(std::vector<std::string>& items, const std::string& value) {
-        if (!value.empty() && std::find(items.begin(), items.end(), value) == items.end()) {
-            items.push_back(value);
-        }
-    }
-
     static int CountDetections(const Json& results, const std::vector<size_t>& indices) {
         int total = 0;
         for (size_t idx : indices) {
@@ -545,6 +547,7 @@ private:
         return total;
     }
 
+public:
     static std::vector<std::string> CollectExistingReasons(
         const Json& results,
         const std::vector<size_t>& indices,
@@ -570,6 +573,7 @@ private:
         return reasons;
     }
 
+private:
     ModuleIO ProcessCore(const std::vector<ModuleImage>& imageList, Json&& results) {
         std::unordered_map<int, std::vector<size_t>> groups;
         std::vector<int> groupOrder;
@@ -655,7 +659,7 @@ DLCV_FLOW_REGISTER_MODULE("post_process/defect_check", DefectCheckModule);
 class CategoryAreaModule final : public BaseModule {
     static std::string FormatNumber(double value) {
         if (value == 0) return "0";
-        std::string text = Json(value).dump();
+        std::string text = category_block::PythonFloat(value);
         if (text.size() > 2 && text.compare(text.size() - 2, 2, ".0") == 0) text.resize(text.size() - 2);
         return text;
     }
@@ -663,8 +667,8 @@ class CategoryAreaModule final : public BaseModule {
     static std::string Category(const Json& obj) {
         const auto it = obj.find("category_name");
         if (it == obj.end() || it->is_null()) return {};
-        if (it->is_string()) return TrimCopy(it->get_ref<const std::string&>());
-        return it->is_number_float() ? FormatNumber(it->get<double>()) : it->dump();
+        if (it->is_string()) return category_block::Normalize(it->get_ref<const std::string&>(), false);
+        return it->is_number_float() ? FormatNumber(it->get<double>()) : category_block::PythonString(*it);
     }
 
     static double Number(const Json& token, double fallback = 0) {
@@ -679,11 +683,34 @@ class CategoryAreaModule final : public BaseModule {
 
     bool Threshold(const char* name, double& value) const {
         const auto it = Properties.find(name);
-        if (it == Properties.end() || it->is_null() ||
-            (it->is_string() && TrimCopy(it->get_ref<const std::string&>()).empty())) return false;
-        value = Number(*it, -1);
+        if (it == Properties.end() || it->is_null()) return false;
+        if (it->is_string()) {
+            const auto text = category_block::Normalize(it->get_ref<const std::string&>(), false);
+            if (text.empty()) return false;
+            value = Number(text, -1);
+        } else value = Number(*it, -1);
         if (value < 0) throw std::invalid_argument(std::string(name) + " 必须为非负有限数值或留空");
         return true;
+    }
+
+    static double BoxArea(const Json& det) {
+        const auto box = det.find("bbox");
+        if (box == det.end()) return 0;
+        double w, h;
+        if (box->is_array() && (box->size() == 4 || box->size() == 5)) {
+            w = Number((*box)[2]);
+            h = Number((*box)[3]);
+        } else if (box->is_object()) {
+            if (box->contains("x1") && box->contains("y1") && box->contains("x2") && box->contains("y2")) {
+                const double missing = std::numeric_limits<double>::quiet_NaN();
+                w = Number(box->at("x2"), missing) - Number(box->at("x1"), missing);
+                h = Number(box->at("y2"), missing) - Number(box->at("y1"), missing);
+            } else {
+                w = Number(box->value("w", Json()));
+                h = Number(box->value("h", Json()));
+            }
+        } else return 0;
+        return w > 0 && h > 0 && std::isfinite(w * h) ? w * h : 0;
     }
 
     static double DetectionArea(const Json& det) {
@@ -691,57 +718,100 @@ class CategoryAreaModule final : public BaseModule {
         if (area > 0) return area;
         const double mask = Number(det.value("mask_area", Json()));
         if (mask > 0) return mask;
-        const auto rle = det.find("mask_rle");
-        if (rle != det.end() && rle->is_object()) {
-            const double pixels = CalculateMaskArea(*rle);
-            if (std::isfinite(pixels) && pixels > 0) return pixels;
+        const auto fallback = [&]() { return area == 0 ? 0.0 : BoxArea(det); };
+        const auto rows = det.find("mask_array");
+        if (rows != det.end() && !rows->is_null()) {
+            if (!rows->is_array() || rows->empty() || !rows->front().is_array() || rows->front().empty()) return fallback();
+            const size_t width = rows->front().size();
+            size_t pixels = 0;
+            for (const auto& row : *rows) {
+                if (!row.is_array() || row.size() != width) return fallback();
+                for (const auto& pixel : row) {
+                    if (!pixel.is_number_integer() || pixel < 0 || pixel > 255) return fallback();
+                    if (pixel > 127) ++pixels;
+                }
+            }
+            const double box = BoxArea(det);
+            return box > 0 ? pixels * (box / (rows->size() * width)) : static_cast<double>(pixels);
         }
-        if (area == 0 || !det.contains("bbox")) return 0;
 
-        const auto& box = det.at("bbox");
-        auto rectangle = [](double w, double h) { return std::max(0.0, w) * std::max(0.0, h); };
-        if (box.is_array() && (box.size() == 4 || box.size() == 5))
-            return rectangle(Number(box[2]), Number(box[3]));
-        if (!box.is_object()) return 0;
-        const double missing = std::numeric_limits<double>::quiet_NaN();
-        const double x1 = Number(box.value("x1", Json()), missing), y1 = Number(box.value("y1", Json()), missing);
-        const double x2 = Number(box.value("x2", Json()), missing), y2 = Number(box.value("y2", Json()), missing);
-        if (std::isfinite(x1) && std::isfinite(y1) && std::isfinite(x2) && std::isfinite(y2))
-            return rectangle(x2 - x1, y2 - y1);
-        return rectangle(Number(box.value("w", Json())), Number(box.value("h", Json())));
+        // 只累加合法游程，不分配位图；全背景的合法掩膜面积为 0。
+        const auto rle = det.find("mask_rle");
+        if (rle == det.end() || !rle->is_object()) return fallback();
+        const auto w = rle->find("width"), h = rle->find("height"), runs = rle->find("runs");
+        if (w == rle->end() || h == rle->end() || runs == rle->end() || !runs->is_array() ||
+            !w->is_number_integer() || !h->is_number_integer() || *w <= 0 || *w > 32766 || *h <= 0 || *h > 32766)
+            return fallback();
+        int remaining = w->get<int>() * h->get<int>(), pixels = 0;
+        if (remaining > 16 * 1024 * 1024) return fallback();
+        for (size_t i = 0; i < runs->size(); ++i) {
+            const auto& run = (*runs)[i];
+            if (!run.is_number_integer() || run < 0 || run > remaining || (i && run == 0)) return fallback();
+            remaining -= run.get<int>();
+            if (i % 2) pixels += run.get<int>();
+        }
+        return remaining == 0 ? pixels : fallback();
     }
 
-    static std::vector<std::vector<size_t>> GroupByOrigin(const std::vector<ModuleImage>& images, Json& results) {
-        std::unordered_map<int, size_t> positions;
-        std::vector<std::vector<size_t>> groups;
-        auto origin = [&](int i) { return images[i].OriginalIndex >= 0 ? images[i].OriginalIndex : i; };
-        auto add = [&](int key, size_t index) {
-            const auto pos = positions.emplace(key, groups.size());
-            if (pos.second) groups.emplace_back();
-            groups[pos.first->second].push_back(index);
+    static int BindOriginalPosition(const ChannelMatcher& matcher, Json& entry) {
+        const auto id = ParseEntryImageId(entry);
+        if (id > 0 || entry.contains("unique_id")) {
+            ChannelMatchOptions strict;
+            strict.StrictId = true;
+            int pos = id > 0 ? matcher.MatchPos(entry, strict) : matcher.MatchPos({{"unique_id", entry.at("unique_id")}});
+            if (pos >= 0) return pos;
+        }
+        int pos = matcher.MatchPos(entry);
+        if (pos < 0) return pos;
+        // 仅在原图编号命中时优先匹配窗口，变换相同的窗口再按旧位置区分。
+        const int origin = ParseEntryOriginIndex(entry);
+        if (origin >= 0 && matcher.Wrappers()[pos].OriginalIndex == origin && entry.contains("transform")) {
+            ChannelMatchOptions opts;
+            opts.PreferTransform = true;
+            const auto windows = matcher.MatchPositions(entry, opts);
+            if (!windows.empty() && std::find(windows.begin(), windows.end(), pos) == windows.end()) pos = windows.front();
+        }
+        entry["index"] = pos;
+        return pos;
+    }
+
+    std::vector<std::vector<size_t>> GroupByOrigin(const std::vector<ModuleImage>& images, Json& results) const {
+        const auto matcher = MatchChannel(images);
+        // Mat 的浅拷贝保持底图身份。无像素时使用包装器，不把所有空指针并成一图。
+        using Source = std::tuple<std::uint64_t, int, int, int, size_t>;
+        auto source = [&](int pos) {
+            const auto& image = images[pos];
+            const auto& mat = image.OriginalImage.empty() ? image.ImageObject : image.OriginalImage;
+            if (mat.empty()) return Source{image.InstanceId, 0, 0, 0, 0};
+            return Source{reinterpret_cast<std::uintptr_t>(mat.data), mat.rows, mat.cols, mat.type(), mat.step[0]};
         };
+        std::map<Source, size_t> sources;
+        std::map<std::pair<bool, std::int64_t>, size_t> unbound;
+        std::vector<std::vector<size_t>> groups;
         for (size_t i = 0; i < results.size(); ++i) {
-            const auto& entry = results[i];
-            if (!entry.is_object() || entry.value("type", "") != "local") continue;
-            int key = ParseEntryOriginIndex(entry);
-            if (key < 0) {
-                key = ParseEntryIndex(entry);
-                if ((!entry.contains("origin_index") || entry.at("origin_index").is_null()) &&
-                    key >= 0 && static_cast<size_t>(key) < images.size()) key = origin(key);
+            auto& entry = results[i];
+            if (!entry.contains("type") || entry.at("type") != "local") continue;
+            const int pos = BindOriginalPosition(matcher, entry);
+            size_t group;
+            if (pos >= 0) {
+                group = sources.emplace(source(pos), groups.size()).first->second;
+            } else {
+                const int origin = ParseEntryOriginIndex(entry);
+                const auto id = ParseEntryImageId(entry);
+                const bool byId = origin < 0 && id > 0;
+                const auto key = byId ? id : origin >= 0 ? origin : std::max(-1, ParseEntryIndex(entry));
+                group = unbound.emplace(std::make_pair(byId, key), groups.size()).first->second;
             }
-            add(key, i);
+            if (group == groups.size()) groups.emplace_back();
+            groups[group].push_back(i);
         }
         for (int i = 0; i < static_cast<int>(images.size()); ++i) {
-            const int key = origin(i);
-            if (positions.count(key)) continue;
-            add(key, results.size());
-            results.push_back(MakeLocalResult(i, &images[i], Json::array(), nullptr, key));
+            if (!sources.emplace(source(i), groups.size()).second) continue;
+            const int origin = images[i].OriginalIndex;
+            groups.push_back({results.size()});
+            results.push_back(MakeLocalResult(i, &images[i], Json::array(), nullptr, origin >= 0 ? origin : i));
         }
         return groups;
-    }
-
-    static void AddUnique(std::vector<std::string>& items, const std::string& value) {
-        if (!value.empty() && std::find(items.begin(), items.end(), value) == items.end()) items.push_back(value);
     }
 
 public:
@@ -752,6 +822,7 @@ public:
     }
 
     ModuleIO ProcessOwned(const std::vector<ModuleImage>& images, Json&& results) override {
+        ScalarOutputsByName.clear();
         const auto category = Category(Properties);
         double minArea = 0, maxArea = 0;
         const bool hasMin = Threshold("min_area", minArea), hasMax = Threshold("max_area", maxArea);
@@ -760,7 +831,6 @@ public:
         const std::string label = category.empty() ? "全部类别" : "类别" + category;
         bool allOk = true;
         std::vector<std::string> allReasons;
-        ScalarOutputsByName.clear();
         if (!results.is_array()) results = Json::array();
 
         for (const auto& group : GroupByOrigin(images, results)) {
@@ -774,10 +844,21 @@ public:
                 if (previous != extra.end() && previous->is_object()) areas.update(*previous);
                 const auto samples = results[i].find("sample_results");
                 if (samples == results[i].end() || !samples->is_array()) continue;
-                for (const auto& det : *samples)
-                    if (det.is_object() && (category.empty() || Category(det) == category)) total += DetectionArea(det);
+                auto& detections = samples->get_ref<Json::array_t&>();
+                detections.erase(std::remove_if(detections.begin(), detections.end(),
+                    [](const Json& det) { return !det.is_object(); }), detections.end());
+                auto nonFinite = [](const Json& value) { return value.is_number_float() && !std::isfinite(value.get<double>()); };
+                for (auto& det : detections) {
+                    const auto area = det.find("area");
+                    if (area != det.end() && nonFinite(*area)) det.erase(area);
+                    const auto box = det.find("bbox");
+                    if (box != det.end() && (box->is_array() || box->is_object()) &&
+                        std::any_of(box->begin(), box->end(), nonFinite)) det.erase(box);
+                    if (category.empty() || Category(det) == category) total += DetectionArea(det);
+                }
             }
 
+            if (!std::isfinite(total)) throw std::invalid_argument("类别总面积超出有限数值范围");
             areas[category.empty() ? "*" : category] = total;
             for (size_t i : group) {
                 auto& extra = results[i]["extra_info"];
@@ -786,27 +867,20 @@ public:
             }
             if (!check) continue;
 
-            bool ok = true;
-            std::vector<std::string> reasons;
-            for (size_t i : group) {
-                const auto& entry = results[i];
-                if (entry.contains("ok") && entry.at("ok") == false) ok = false;
-                if (!entry.contains("reason")) continue;
-                for (const auto& reason : entry.at("reason"))
-                    if (!reason.is_null()) AddUnique(reasons, reason.is_string() ? reason.get<std::string>() : reason.dump());
-            }
+            bool failed;
+            auto reasons = DefectCheckModule::CollectExistingReasons(results, group, failed);
             const bool below = hasMin && total < minArea;
             if (below || (hasMax && total > maxArea)) {
-                ok = false;
+                failed = true;
                 const auto limit = below ? " < 最小阈值 " + FormatNumber(minArea) : " > 最大阈值 " + FormatNumber(maxArea);
                 AddUnique(reasons, label + "总面积为 " + FormatNumber(total) + limit);
             }
             const Json reason = reasons.empty() ? Json() : Json(reasons);
             for (size_t i : group) {
-                results[i]["ok"] = ok;
+                results[i]["ok"] = !failed;
                 results[i]["reason"] = reason;
             }
-            allOk &= ok;
+            allOk &= !failed;
             for (const auto& item : reasons) AddUnique(allReasons, item);
         }
 

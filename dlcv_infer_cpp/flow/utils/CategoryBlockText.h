@@ -35,7 +35,7 @@ inline bool CasedAt(const std::u32string& text, int index, int step) {
     return false;
 }
 
-inline std::string Normalize(const std::string& value) {
+inline std::string Normalize(const std::string& value, bool lowercase = true) {
     if (value.empty()) return value;
 #ifdef _WIN32
     int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0);
@@ -68,6 +68,7 @@ inline std::string Normalize(const std::string& value) {
     const auto& lower = UnicodeData().at("lower");
     for (size_t i = start; i < end; ++i) {
         char32_t cp = text[i];
+        if (!lowercase) { output += cp; continue; }
         if (cp == 0x3a3 && CasedAt(text, static_cast<int>(i) - 1, -1) && !CasedAt(text, static_cast<int>(i) + 1, 1)) cp = 0x3c2;
         const auto found = lower.find(std::to_string(cp));
         if (found != lower.end()) for (const auto& mapped : *found) output += mapped.get<char32_t>();

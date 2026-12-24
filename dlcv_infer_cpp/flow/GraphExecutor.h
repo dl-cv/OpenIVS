@@ -202,7 +202,6 @@ struct FlowMaskPolicy final {
             "post_process/count_results", "features/count_results",
             "post_process/category_block", "post_process/category_count_check",
             "post_process/region_category_check", "post_process/defect_check",
-            "post_process/category_area",
             "post_process/sequence_check", "post_process/wire_sequence_check", "post_process/offset_distance",
             "post_process/pad_post_process", "pre_process/sliding_window", "features/sliding_window",
             "model/det", "model/rotated_bbox", "model/instance_seg", "model/semantic_seg", "model/cls", "model/ocr",

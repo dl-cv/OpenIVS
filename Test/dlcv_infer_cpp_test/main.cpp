@@ -3147,9 +3147,10 @@ int RunCategoryAreaSelfTest() {
     if (!factory) return fail("module not registered");
     auto node = [&](const json& props) { return factory(1, "", props, nullptr); };
     cv::Mat image(64, 64, CV_8UC3, cv::Scalar::all(0));
+    const cv::Mat second = image.clone();
     const std::vector<ModuleImage> images{
         ModuleImage(image, image, TransformationState(64, 64), 1),
-        ModuleImage(image, image, TransformationState(64, 64), 2)
+        ModuleImage(second, {}, TransformationState(64, 64), 2)
     };
 
     // 原图编号 1 与第二张图的位置重合，缺省编号的条目仍属于第一张图。
@@ -3182,7 +3183,53 @@ int RunCategoryAreaSelfTest() {
     rows = node({{"category_name", 1}})->Process(images, input).ResultList;
     if (rows[0].at("extra_info").at("category_areas").at("1") != 40) return fail("numeric category area");
 
-    auto minimum = node({{"min_area", "1e-7"}});
+    ModuleImage first(image, {}, TransformationState(64, 64)), other(second, {}, TransformationState(64, 64));
+    auto state = first.TransformState;
+    state.CropBox = {1, 2, 10, 10};
+    const auto crop = first.DeriveCrop(image, state);
+    const std::vector<ModuleImage> windows{first, other, crop};
+    json mixed = json::parse(R"([
+        {"type":"local","index":0,"origin_index":0,"sample_results":[{"area":7}]},
+        {"type":"global"}, {"type":"local","sample_results":[{"area":3}]},
+        {"type":"local","index":1,"origin_index":0,"sample_results":[{"area":2}]}])");
+    mixed[0]["image_id"] = other.ImageId;
+    mixed[2]["image_id"] = first.ImageId;
+    mixed[3]["transform"] = state.ToJson();
+    rows = pure->Process(windows, mixed).ResultList;
+    if (rows.size() != 4 || rows[0]["extra_info"]["category_area"] != 7 || rows[1] != mixed[1] ||
+        rows[2]["extra_info"]["category_area"] != 5 || rows[3]["extra_info"]["category_area"] != 5 ||
+        rows[3]["index"] != 2 || mixed[3]["index"] != 1) return fail("source binding: " + rows.dump());
+    rows = pure->Process(windows, json::array({mixed[2]})).ResultList;
+    if (rows.size() != 2 || rows[1]["image_id"] != other.ImageId) return fail("image id only");
+    mixed[3]["origin_index"] = 1;
+    rows = pure->Process(images, json::array({mixed[3]})).ResultList;
+    if (rows.size() != 2 || rows[0]["index"] != 0 || rows[1]["index"] != 1) return fail("stale index");
+
+    // 同一地址的不同矩阵视图不能仅凭数据指针归组。
+    const cv::Mat roi = image(cv::Rect(0, 0, 16, 16));
+    const cv::Mat packed(16, 16, CV_8UC3, image.data);
+    rows = pure->Process({first, ModuleImage(roi, {}, state), ModuleImage(packed, {}, state)}, json::array()).ResultList;
+    if (rows.size() != 3) return fail("different source geometry or stride");
+    const json detached = json::parse(R"([
+        {"type":"local","image_id":4000000000,"sample_results":[{"category_name":0,"area":2},{"area":9}]},
+        {"type":"local","image_id":2,"sample_results":[{"category_name":"0","area":3}]},
+        {"type":"local","image_id":"4000000000","sample_results":[{"category_name":0.0,"area":5}]}])");
+    for (const auto& category : json::array({0, " 0 "})) {
+        rows = node({{"category_name", category}})->Process({}, detached).ResultList;
+        if (rows[0]["extra_info"]["category_areas"]["0"] != 7 || rows[1]["extra_info"]["category_area"] != 3)
+            return fail("detached image ids or zero category");
+    }
+    rows = node({{"max_area", 50}})->Process(images, input).ResultList;
+    rows[0]["reason"][0] = "修改";
+    if (rows[1]["reason"][0] != "全部类别总面积为 100 > 最大阈值 50" || input[0].contains("reason"))
+        return fail("shared reasons");
+    auto prior = input;
+    prior[0]["reason"] = "上游";
+    prior[1]["reason"] = json::array({"上游", nullptr, "", "另一原因"});
+    rows = node({{"min_area", 0}})->Process(images, prior).ResultList;
+    if (rows[0]["reason"] != json::array({"上游", "另一原因"})) return fail("upstream reason order");
+
+    auto minimum = node({{"min_area", " 1e-7 "}});
     rows = minimum->Process(images, input).ResultList;
     if (rows[0].at("ok") != true || rows[2].at("ok") != false || minimum->ScalarOutputsByName.at("ok") != false ||
         rows[2].at("reason") != json::array({"全部类别总面积为 0 < 最小阈值 1e-07"}))
@@ -3193,9 +3240,19 @@ int RunCategoryAreaSelfTest() {
     if (rows[0].at("ok") != true || !rows[0].at("reason").is_null() ||
         range->ScalarOutputsByName.at("ok") != true || range->ScalarOutputsByName.at("reason") != "")
         return fail("inclusive thresholds");
-    rows = node({{"max_area", 0}})->Process({}, tiny).ResultList;
+    range->Properties.clear();
+    rows = range->Process({}, tiny).ResultList;
+    if (rows[0].contains("ok") || !range->ScalarOutputsByName.empty()) return fail("stale scalar outputs");
+    rows = node({{"max_area", "-0.0"}})->Process({}, tiny).ResultList;
     if (rows[0].at("ok") != false || rows[0].at("reason") != json::array({"全部类别总面积为 1e-07 > 最大阈值 0"}))
         return fail("small area: " + rows.dump());
+    auto large = tiny;
+    large[0]["sample_results"][0] = {{"category_name", "Ab"}, {"area", 1e15}};
+    rows = node({{"category_name", "　Ab　"}, {"max_area", -0.0}})->Process({}, large).ResultList;
+    if (rows[0]["reason"][0] != "类别Ab总面积为 1000000000000000 > 最大阈值 0") return fail("large area or signed zero");
+    rows = node({{"min_area", (std::numeric_limits<double>::max)()}})->Process({}, large).ResultList;
+    if (rows[0]["reason"][0] != "全部类别总面积为 1000000000000000 < 最小阈值 1.7976931348623157e+308")
+        return fail("maximum finite threshold");
 
     const json upstream = json::parse(R"([{"type":"local","index":0,"ok":false,"reason":["上游缺陷"],
         "sample_results":[{"category_name":"划痕","area":80},{"category_name":"污渍","area":150.25}]}])");
@@ -3216,9 +3273,15 @@ int RunCategoryAreaSelfTest() {
         {"area":12.5,"mask_area":99}, {"area":0,"mask_area":15,"mask_rle":{"width":10,"height":10,"runs":[0,20,80]}},
         {"area":0,"mask_rle":{"width":10,"height":10,"runs":[0,20,80]}}, {"area":0,"bbox":[0,0,10,10]},
         {"bbox":[10,20,30,40]}, {"bbox":[50,50,10,8,0.5]}, {"bbox":{"x1":1,"y1":2,"x2":6,"y2":8}},
-        {"area":"NaN","bbox":{"w":3,"h":7}}
+        {"area":"NaN","bbox":{"w":3,"h":7}},
+        {"bbox":[0,0,4,4],"mask_rle":{"width":2,"height":2,"runs":[4]}},
+        {"bbox":[0,0,4,4],"mask_rle":{"width":2,"height":2,"runs":[0,1]}},
+        {"area":0,"bbox":[0,0,4,4],"mask_rle":{"width":2,"height":2,"runs":[4]}},
+        {"bbox":[0,0,4,4],"mask_array":[[127,128],[255,0]]},
+        {"area":0,"bbox":[0,0,4,4],"mask_array":[[0]]},
+        {"bbox":[0,0,1e308,10]}, {"bbox":{"x1":"x","y1":1,"x2":3,"y2":5,"w":3,"h":4}}
     ])");
-    const json expected = {12.5, 15, 20, 0, 1200, 80, 30, 21};
+    const json expected = {12.5, 15, 20, 0, 1200, 80, 30, 21, 0, 16, 0, 8, 0, 0, 0};
     json samples = json::array();
     for (size_t i = 0; i < detections.size(); ++i)
         samples.push_back({{"type", "local"}, {"index", i}, {"sample_results", json::array({detections[i]})}});
@@ -3226,11 +3289,30 @@ int RunCategoryAreaSelfTest() {
     for (size_t i = 0; i < expected.size(); ++i)
         if (rows.at(i).at("extra_info").at("category_area") != expected[i]) return fail("area source: " + detections[i].dump());
 
-    for (const auto& value : json::array({-1, true, "NaN", "Inf", "1_0", "abc", json::array(), 51})) {
-        try { node({{"min_area", value}, {"max_area", 50}})->Process({}, json::array()); }
+    const auto inf = std::numeric_limits<double>::infinity();
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+    const json dirty = json::array({{{"type","local"}, {"sample_results", json::array({nullptr,3,"bad",
+        {{"area",nan},{"bbox",{0,0,2,3}}}, {{"area",4},{"bbox",{{"w",inf},{"h",2}}}},
+        {{"bbox",{0,-inf,2,2}}}})}}});
+    rows = pure->Process({}, dirty).ResultList;
+    const auto& clean = rows[0].at("sample_results");
+    if (clean.size() != 3 || clean[0].contains("area") || clean[1].contains("bbox") || clean[2].contains("bbox") ||
+        rows[0]["extra_info"]["category_area"] != 10 || !dirty[0]["sample_results"][3].contains("area") ||
+        json::parse(rows.dump()) != rows) return fail("invalid detection cleanup");
+    for (const auto& bad : json::array({json::parse(R"([{"type":"local","sample_results":[{"area":1e308},{"area":1e308}]}])"),
+                                        json::parse(R"([{"type":"local","extra_info":"bad"}])")})) {
+        try { pure->Process({}, bad); }
         catch (const std::invalid_argument&) { continue; }
-        return fail("invalid threshold accepted: " + value.dump());
+        return fail("accepted invalid results");
     }
+    auto rejects = [&](const json& props) {
+        try { node(props)->Process({}, json::array()); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    for (const auto& value : json::array({-1, true, "NaN", "Inf", "1e309", "1_000", "１２", "abc", nan, inf, json::array()}))
+        if (!rejects({{"min_area", value}})) return fail("invalid threshold accepted: " + value.dump());
+    if (!rejects({{"min_area", 51}, {"max_area", 50}})) return fail("inverted thresholds");
 
     // 复用已有单目标流程，输入框为 20 × 20，只替换判定节点。
     auto flow = BuildDefectCheckFlow(1);
@@ -7084,7 +7166,7 @@ static int RunLeanFlowSelfTest() {
     nodes[1].BaseProperties.clear();
     connect(1, 3, 1);
     for (auto type : {"post_process/mask_to_rbox", "features/contour_smooth", "features/poly_filter",
-                      "post_process/mask_area", "unknown"}) {
+                      "post_process/mask_area", "post_process/category_area", "unknown"}) {
         nodes[3].Type = type;
         check(need(off) == FlowMaskPolicy::Required, type);
     }

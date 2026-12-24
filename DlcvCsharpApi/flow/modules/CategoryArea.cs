@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
 using Newtonsoft.Json.Linq;
 
@@ -20,16 +19,26 @@ namespace DlcvModules
         private double? Threshold(string name)
         {
             var token = OriginalImageClassification.Property(Properties, name, null);
-            if (token == null || token.Type == JTokenType.Null ||
-                (token.Type == JTokenType.String && string.IsNullOrWhiteSpace((string)token))) return null;
-            if (!OriginalImageClassification.TryNumber(token, out double value) || value < 0)
-                throw new ArgumentException(name + " 必须为非负有限数值或留空");
+            if (token == null || token.Type == JTokenType.Null) return null;
+            if (token.Type == JTokenType.String)
+            {
+                string text = ((string)token).Trim();
+                if (text.Length == 0) return null;
+                // .NET Framework 的浮点解析允许末尾空字符。
+                if (text.Any(c => c == '\0' || c > 127 || c == '_'))
+                    throw new ArgumentException(name + " 必须为非负有限数值或留空");
+                token = text;
+            }
+            double value = FlowIndex.ParseDouble(token, -1);
+            if (value < 0) throw new ArgumentException(name + " 必须为非负有限数值或留空");
             return value;
         }
 
         private static string FormatNumber(double value)
         {
-            return value == 0 ? "0" : value.ToString("R", CultureInfo.InvariantCulture).Replace('E', 'e');
+            if (value == 0) return "0";
+            string text = CategoryBlock.PythonFloat(value);
+            return text.EndsWith(".0", StringComparison.Ordinal) ? text.Substring(0, text.Length - 2) : text;
         }
 
         private static string Category(JToken token)
@@ -38,63 +47,125 @@ namespace DlcvModules
             return token.Type == JTokenType.Float ? FormatNumber((double)token) : token.ToString().Trim();
         }
 
+        private static double BoxArea(JToken box)
+        {
+            double width, height;
+            if (box is JArray array && (array.Count == 4 || array.Count == 5))
+            {
+                // OpenIVS 普通框和旋转框的第 3、4 个分量均为宽高。
+                width = FlowIndex.ParseDouble(array[2]);
+                height = FlowIndex.ParseDouble(array[3]);
+            }
+            else if (box is JObject obj)
+            {
+                if (obj["x1"] != null && obj["y1"] != null && obj["x2"] != null && obj["y2"] != null)
+                {
+                    width = FlowIndex.ParseDouble(obj["x2"], double.NaN) - FlowIndex.ParseDouble(obj["x1"], double.NaN);
+                    height = FlowIndex.ParseDouble(obj["y2"], double.NaN) - FlowIndex.ParseDouble(obj["y1"], double.NaN);
+                }
+                else
+                {
+                    width = FlowIndex.ParseDouble(obj["w"]);
+                    height = FlowIndex.ParseDouble(obj["h"]);
+                }
+            }
+            else return 0;
+            return width > 0 && height > 0 && OriginalImageClassification.Finite(width * height) ? width * height : 0;
+        }
+
+        // 无效掩膜和合法的全背景掩膜必须区分，后者直接贡献 0。
+        private static double? MaskArea(JObject det)
+        {
+            if (det["mask_array"] is JToken mask && mask.Type != JTokenType.Null)
+            {
+                if (!(mask is JArray rows) || !(rows.First is JArray first) || first.Count == 0) return null;
+                long pixels = 0;
+                foreach (var item in rows)
+                {
+                    if (!(item is JArray row) || row.Count != first.Count) return null;
+                    foreach (var pixel in row)
+                    {
+                        if (pixel.Type != JTokenType.Integer) return null;
+                        int value = FlowIndex.ParseInt(pixel);
+                        if (value < 0 || value > 255) return null;
+                        if (value > 127) pixels++;
+                    }
+                }
+                double box = BoxArea(det["bbox"]);
+                return box > 0 ? pixels * (box / ((long)rows.Count * first.Count)) : pixels;
+            }
+
+            if (!(det["mask_rle"] is JObject rle) || !(rle["runs"] is JArray runs) ||
+                rle["width"]?.Type != JTokenType.Integer || rle["height"]?.Type != JTokenType.Integer) return null;
+            int w = FlowIndex.ParseInt(rle["width"]), h = FlowIndex.ParseInt(rle["height"]);
+            if (w <= 0 || h <= 0 || w > 32766 || h > 32766 || w * h > 16 * 1024 * 1024) return null;
+            int remaining = w * h, area = 0;
+            for (int i = 0; i < runs.Count; i++)
+            {
+                if (runs[i].Type != JTokenType.Integer) return null;
+                int n = FlowIndex.ParseInt(runs[i]);
+                if (n < 0 || n > remaining || (i > 0 && n == 0)) return null;
+                remaining -= n;
+                if (i % 2 == 1) area += n;
+            }
+            return remaining == 0 ? (double?)area : null;
+        }
+
         private static double DetectionArea(JObject det)
         {
             double area = FlowIndex.ParseDouble(det["area"], -1);
             if (area > 0) return area;
             double mask = FlowIndex.ParseDouble(det["mask_area"]);
             if (mask > 0) return mask;
-            if (det["mask_rle"] is JObject rle)
-            {
-                mask = MaskRleUtils.CalculateMaskArea(rle);
-                if (mask > 0 && OriginalImageClassification.Finite(mask)) return mask;
-            }
-            if (area == 0) return 0;
-
-            var box = det["bbox"];
-            if (box is JArray array && (array.Count == 4 || array.Count == 5))
-                return Math.Max(0, FlowIndex.ParseDouble(array[2])) * Math.Max(0, FlowIndex.ParseDouble(array[3]));
-            if (!(box is JObject obj)) return 0;
-            if (OriginalImageClassification.TryNumber(obj["x1"], out double x1) &&
-                OriginalImageClassification.TryNumber(obj["y1"], out double y1) &&
-                OriginalImageClassification.TryNumber(obj["x2"], out double x2) &&
-                OriginalImageClassification.TryNumber(obj["y2"], out double y2))
-                return Math.Max(0, x2 - x1) * Math.Max(0, y2 - y1);
-            return Math.Max(0, FlowIndex.ParseDouble(obj["w"])) * Math.Max(0, FlowIndex.ParseDouble(obj["h"]));
+            return MaskArea(det) ?? (area == 0 ? 0 : BoxArea(det["bbox"]));
         }
 
-        private static IEnumerable<List<JObject>> GroupByOrigin(List<ModuleImage> images, JArray results)
+        private static bool NonFinite(JToken value)
         {
-            var groups = new Dictionary<int, List<JObject>>();
-            var ordered = new List<List<JObject>>();
-            int Origin(int i) => images[i]?.OriginalIndex >= 0 ? images[i].OriginalIndex : i;
+            return value?.Type == JTokenType.Float && !OriginalImageClassification.Finite((double)value);
+        }
 
-            foreach (var entry in results.OfType<JObject>().Where(FlowIndex.IsLocalEntry))
+        private List<List<JObject>> GroupByOrigin(List<ModuleImage> images, JArray results)
+        {
+            var matcher = MatchChannel(images);
+            var sources = new Dictionary<object, List<JObject>>(ReferenceEqualityComparer<object>.Instance);
+            var unbound = new Dictionary<(bool byId, long key), List<JObject>>();
+            var ordered = new List<List<JObject>>();
+            object Source(ModuleImage image) => (object)image.OriginalImage ?? image;
+
+            foreach (var entry in results.OfType<JObject>())
             {
-                var origin = entry["origin_index"];
-                int key = FlowIndex.ParseInt(origin);
-                if (key < 0)
+                if (entry["type"]?.Type != JTokenType.String || (string)entry["type"] != "local") continue;
+                int pos = matcher.BindOriginalPosition(entry);
+                List<JObject> group;
+                if (pos >= 0)
                 {
-                    key = FlowIndex.ParseInt(entry["index"]);
-                    if ((origin == null || origin.Type == JTokenType.Null) && key >= 0 && key < images.Count)
-                        key = Origin(key);
+                    var source = Source(matcher.Wrappers[pos]);
+                    if (!sources.TryGetValue(source, out group)) sources[source] = group = new List<JObject>();
                 }
-                if (!groups.TryGetValue(key, out var group))
+                else
                 {
-                    groups[key] = group = new List<JObject>();
-                    ordered.Add(group);
+                    int origin = FlowIndex.ParseInt(entry["origin_index"]);
+                    long id = FlowIndex.ParsePositiveImageId(entry["image_id"]);
+                    bool byId = origin < 0 && id > 0;
+                    var key = (byId, byId ? id : origin >= 0 ? origin : Math.Max(-1, FlowIndex.ParseInt(entry["index"])));
+                    if (!unbound.TryGetValue(key, out group)) unbound[key] = group = new List<JObject>();
                 }
+                if (group.Count == 0) ordered.Add(group);
                 group.Add(entry);
             }
 
-            for (int i = 0; i < images.Count; i++)
+            for (int pos = 0; pos < matcher.Wrappers.Count; pos++)
             {
-                int key = Origin(i);
-                if (groups.ContainsKey(key)) continue;
-                var empty = FlowIndex.MakeLocalResult(images[i], new JArray(), i, originIndex: key);
+                var image = matcher.Wrappers[pos];
+                var source = Source(image);
+                if (sources.ContainsKey(source)) continue;
+                int index = matcher.SourcePositions[pos];
+                var empty = FlowIndex.MakeLocalResult(image, new JArray(), index,
+                    originIndex: image.OriginalIndex >= 0 ? image.OriginalIndex : index);
                 results.Add(empty);
-                groups[key] = new List<JObject> { empty };
-                ordered.Add(groups[key]);
+                sources[source] = new List<JObject> { empty };
+                ordered.Add(sources[source]);
             }
             return ordered;
         }
@@ -102,7 +173,7 @@ namespace DlcvModules
         public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
         {
             var images = imageList ?? new List<ModuleImage>();
-            var results = (JArray)resultList?.DeepClone() ?? new JArray();
+            ScalarOutputsByName.Clear();
             string category = Category(OriginalImageClassification.Property(Properties, "category_name", null));
             double? min = Threshold("min_area"), max = Threshold("max_area");
             if (min > max) throw new ArgumentException("min_area 必须小于等于 max_area");
@@ -110,7 +181,8 @@ namespace DlcvModules
             string label = category == "" ? "全部类别" : "类别" + category;
             bool allOk = true;
             var allReasons = new List<string>();
-            ScalarOutputsByName.Clear();
+            var results = resultList ?? new JArray();
+            if (resultList != null && Context?.OwnsResults != true) results = (JArray)resultList.DeepClone();
 
             foreach (var group in GroupByOrigin(images, results))
             {
@@ -125,11 +197,19 @@ namespace DlcvModules
                         foreach (var item in previous.Properties()) areas[item.Name] = item.Value;
 
                     if (!(entry["sample_results"] is JArray samples)) continue;
-                    foreach (var det in samples.OfType<JObject>())
-                        if (category == "" || Category(det["category_name"]) == category)
-                            total += DetectionArea(det);
+                    for (int i = 0; i < samples.Count;)
+                    {
+                        if (!(samples[i] is JObject det)) { samples.RemoveAt(i); continue; }
+                        i++;
+                        if (NonFinite(det["area"])) det.Remove("area");
+                        var box = det["bbox"];
+                        if ((box is JArray coords && coords.Any(NonFinite)) ||
+                            (box is JObject rect && rect.Properties().Any(p => NonFinite(p.Value)))) det.Remove("bbox");
+                        if (category == "" || Category(det["category_name"]) == category) total += DetectionArea(det);
+                    }
                 }
 
+                if (!OriginalImageClassification.Finite(total)) throw new ArgumentException("类别总面积超出有限数值范围");
                 areas[category == "" ? "*" : category] = total;
                 foreach (var entry in group)
                 {

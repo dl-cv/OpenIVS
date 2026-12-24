@@ -19,6 +19,10 @@ namespace DlcvCSharpTest
 
             GraphExecutor.EnsureModulesRegistered();
             Check(TestGrouping);
+            Check(TestBinding);
+            Check(TestWithoutImages);
+            Check(TestInvalidDetections);
+            Check(TestOverflow);
             Check(TestExtraInfo);
             Check(TestThresholds);
             Check(TestChainedNodes);
@@ -45,11 +49,12 @@ namespace DlcvCSharpTest
         private static void TestGrouping()
         {
             using (var image = new Mat(40, 40, MatType.CV_8UC3, Scalar.Black))
+            using (var second = image.Clone())
             {
                 var images = new List<ModuleImage>
                 {
                     new ModuleImage(image, image, new TransformationState(40, 40), 1),
-                    new ModuleImage(image, image, new TransformationState(40, 40), 2)
+                    new ModuleImage(second, null, new TransformationState(40, 40), 2)
                 };
                 var input = JArray.Parse(@"[
                     {'type':'local','index':0,'origin_index':1,'sample_results':[{'area':40}]},
@@ -71,6 +76,73 @@ namespace DlcvCSharpTest
             }
         }
 
+        private static void TestBinding()
+        {
+            using (var image = new Mat(40, 40, MatType.CV_8UC1, Scalar.Black))
+            using (var second = image.Clone())
+            {
+                var first = new ModuleImage(image, null, new TransformationState(40, 40));
+                var other = new ModuleImage(second, null, new TransformationState(40, 40));
+                var crop = first.DeriveCrop(image, new TransformationState(40, 40, new[] { 1, 2, 10, 10 }));
+                var images = new List<ModuleImage> { first, other, crop };
+                var input = JArray.Parse(@"[
+                    {'type':'local','index':0,'origin_index':0,'sample_results':[{'area':7}]},
+                    {'type':'global'}, {'type':'local','sample_results':[{'area':3}]},
+                    {'type':'local','index':1,'origin_index':0,'sample_results':[{'area':2}]}]");
+                input[0]["image_id"] = other.ImageId;
+                input[2]["image_id"] = first.ImageId;
+                input[3]["transform"] = FlowIndex.TransformStateToJObject(crop.TransformState);
+                var rows = Node().Process(images, input).ResultList;
+                Require(rows.Count == 4 && (double)rows[0]["extra_info"]["category_area"] == 7 &&
+                    JToken.DeepEquals(rows[1], input[1]) && (double)rows[2]["extra_info"]["category_area"] == 5 &&
+                    (double)rows[3]["extra_info"]["category_area"] == 5 && (int)rows[3]["index"] == 2 &&
+                    (int)input[3]["index"] == 1, "同编号独立原图、共享裁图或旧位置绑定错误 " + rows);
+                rows = Node().Process(images, new JArray(input[2])).ResultList;
+                Require(rows.Count == 2 && (long)rows[1]["image_id"] == other.ImageId, "仅有 image_id 时误补空图");
+                images.Insert(0, null);
+                rows = Node().Process(images, null).ResultList;
+                Require(rows.Count == 2 && (int)rows[0]["index"] == 1 && (int)rows[1]["index"] == 2, "空引用导致位置偏移");
+                images.RemoveAt(0);
+                images[0] = new ModuleImage(image, null, first.TransformState, 8);
+                input[3]["origin_index"] = 8;
+                rows = Node().Process(images, new JArray(input[3])).ResultList;
+                Require(rows.Count == 2 && (int)rows[0]["index"] == 0 && (int)rows[1]["index"] == 1, "原图编号应优先于旧位置");
+            }
+        }
+
+        private static void TestWithoutImages()
+        {
+            var input = JArray.Parse(@"[
+                {'type':'local','image_id':4000000000,'sample_results':[{'category_name':0,'area':2},{'area':9}]},
+                {'type':'local','image_id':2,'sample_results':[{'category_name':'0','area':3}]},
+                {'type':'local','image_id':'4000000000','sample_results':[{'category_name':0.0,'area':5}]}]");
+            foreach (var category in new object[] { 0, " 0 " })
+            {
+                var rows = Node(category).Process(null, input).ResultList;
+                Require((double)rows[0]["extra_info"]["category_areas"]["0"] == 7 &&
+                    (double)rows[1]["extra_info"]["category_area"] == 3, "无图输入串算或数字类别 0 丢失");
+            }
+        }
+
+        private static void TestInvalidDetections()
+        {
+            var input = JArray.Parse(@"[{'type':'local','sample_results':[null,3,'bad',
+                {'area':NaN,'bbox':[0,0,2,3]}, {'area':4,'bbox':{'w':Infinity,'h':2}},
+                {'category_name':'B','bbox':[0,-Infinity,2,2]}]}]");
+            var row = Node().Process(null, input).ResultList[0];
+            var samples = (JArray)row["sample_results"];
+            Require(samples.Count == 3 && samples[0]["area"] == null && samples[1]["bbox"] == null &&
+                samples[2]["bbox"] == null && (double)row["extra_info"]["category_area"] == 10 &&
+                input[0]["sample_results"][3]["area"] != null && !row.ToString().Contains("Infinity"), "无效检测未清洗");
+        }
+
+        private static void TestOverflow()
+        {
+            try { Node().Process(null, JArray.Parse("[{'type':'local','sample_results':[{'area':1e308},{'area':1e308}]}]")); }
+            catch (ArgumentException ex) when (ex.Message.Contains("总面积")) { return; }
+            throw new Exception("总面积溢出未报错");
+        }
+
         private static void TestExtraInfo()
         {
             var input = JArray.Parse(@"[
@@ -86,6 +158,14 @@ namespace DlcvCSharpTest
             Require((double)first["category_area"] == 100 && (double)second["category_area"] == 100 &&
                 (double)first["category_areas"]["B"] == 4 && (double)second["category_areas"]["A"] == 2 &&
                 (double)second["category_areas"]["*"] == 100, "组内类别面积未合并");
+            var failed = Node(max: 50).Process(null, input).ResultList;
+            failed[0]["reason"][0] = "修改";
+            Require((string)failed[1]["reason"][0] == "全部类别总面积为 100 > 最大阈值 50" &&
+                input[0]["reason"] == null, "判定原因共享或覆盖输入");
+            input[0]["reason"] = "上游";
+            input[1]["reason"] = new JArray("上游", null, "", "另一原因");
+            Require(JToken.DeepEquals(Node(min: 0).Process(null, input).ResultList[0]["reason"],
+                new JArray("上游", "另一原因")), "上游原因顺序或去重错误");
             var numeric = Node(1).Process(null, input).ResultList;
             Require((double)numeric[0]["extra_info"]["category_areas"]["1"] == 40, "数字类别面积错误");
             first["category_areas"]["A"] = 9;
@@ -95,12 +175,21 @@ namespace DlcvCSharpTest
         private static void TestThresholds()
         {
             var input = JArray.Parse(@"[{'type':'local','index':0,'sample_results':[{'area':1e-7}]}]");
-            var node = Node(min: "1e-7", max: 1e-7);
+            var node = Node(min: " 1e-7 ", max: 1e-7);
             var row = node.Process(null, input).ResultList[0];
             Require((bool)row["ok"] && row["reason"].Type == JTokenType.Null &&
                 (bool)node.ScalarOutputsByName["ok"] && (string)node.ScalarOutputsByName["reason"] == "", "闭区间端点应通过");
-            row = Node(max: 0).Process(null, input).ResultList[0];
+            node.Properties.Clear();
+            row = node.Process(null, input).ResultList[0];
+            Require(row["ok"] == null && node.ScalarOutputsByName.Count == 0, "重复执行残留上次判定");
+            row = Node(max: "-0.0").Process(null, input).ResultList[0];
             Require(!(bool)row["ok"] && (string)row["reason"][0] == "全部类别总面积为 1e-07 > 最大阈值 0", "极小面积显示错误");
+            input[0]["sample_results"][0]["category_name"] = "Ab";
+            input[0]["sample_results"][0]["area"] = 1e15;
+            row = Node("　Ab　", max: -0.0).Process(null, input).ResultList[0];
+            Require((string)row["reason"][0] == "类别Ab总面积为 1000000000000000 > 最大阈值 0", "大数或负零格式错误");
+            row = Node(min: double.MaxValue).Process(null, input).ResultList[0];
+            Require(((string)row["reason"][0]).EndsWith("1.7976931348623157e+308"), "最大有限阈值格式错误");
         }
 
         private static void TestChainedNodes()
@@ -128,8 +217,14 @@ namespace DlcvCSharpTest
                 {'area':12.5,'mask_area':99}, {'area':0,'mask_area':15,'mask_rle':{'width':10,'height':10,'runs':[0,20,80]}},
                 {'area':0,'mask_rle':{'width':10,'height':10,'runs':[0,20,80]}}, {'area':0,'bbox':[0,0,10,10]},
                 {'bbox':[10,20,30,40]}, {'bbox':[50,50,10,8,0.5]}, {'bbox':{'x1':1,'y1':2,'x2':6,'y2':8}},
-                {'area':'NaN','bbox':{'w':3,'h':7}}]");
-            double[] expected = { 12.5, 15, 20, 0, 1200, 80, 30, 21 };
+                {'area':'NaN','bbox':{'w':3,'h':7}},
+                {'bbox':[0,0,4,4],'mask_rle':{'width':2,'height':2,'runs':[4]}},
+                {'bbox':[0,0,4,4],'mask_rle':{'width':2,'height':2,'runs':[0,1]}},
+                {'area':0,'bbox':[0,0,4,4],'mask_rle':{'width':2,'height':2,'runs':[4]}},
+                {'bbox':[0,0,4,4],'mask_array':[[127,128],[255,0]]},
+                {'area':0,'bbox':[0,0,4,4],'mask_array':[[0]]},
+                {'bbox':[0,0,1e308,10]}, {'bbox':{'x1':'x','y1':1,'x2':3,'y2':5,'w':3,'h':4}}]");
+            double[] expected = { 12.5, 15, 20, 0, 1200, 80, 30, 21, 0, 16, 0, 8, 0, 0, 0 };
             var input = new JArray();
             for (int i = 0; i < detections.Count; i++)
                 input.Add(FlowIndex.MakeLocalResult(null, new JArray(detections[i]), i));
@@ -140,12 +235,15 @@ namespace DlcvCSharpTest
 
         private static void TestInvalidProperties()
         {
-            foreach (var value in new object[] { -1, true, "NaN", "Inf", "1_0", "abc", double.PositiveInfinity, new JArray(), 51 })
+            foreach (var value in new object[] { -1, true, "NaN", "Inf", "1e309", "1_000", "１２", "1\0", "abc",
+                double.NaN, double.PositiveInfinity, new JArray() })
             {
-                try { Node(min: value, max: 50).Process(); }
+                try { Node(min: value).Process(); }
                 catch (ArgumentException) { continue; }
                 throw new Exception("未拒绝非法阈值 " + value);
             }
+            try { Node(min: 51, max: 50).Process(); throw new Exception("未拒绝倒置的上下限"); }
+            catch (ArgumentException) { }
             try { Node().Process(null, JArray.Parse("[{'type':'local','extra_info':'bad'}]")); }
             catch (ArgumentException) { return; }
             throw new Exception("未拒绝非法 extra_info");
@@ -163,6 +261,8 @@ namespace DlcvCSharpTest
                  'inputs':[{'type':'image_chan','link':3},{'type':'result_chan','link':4}],
                  'outputs':[{'type':'image_chan','links':[5]},{'type':'result_chan','links':[6]}]},
                 {'id':4,'order':4,'type':'output/return_json','inputs':[{'type':'image_chan','link':5},{'type':'result_chan','link':6}]}]");
+            Require(GraphExecutor.Compile(nodes.ToObject<List<Dictionary<string, object>>>()).Nodes[2].DownstreamNeedsMaskAlways,
+                "流程跳过了类别面积所需的掩膜");
             using (var image = new Mat(40, 40, MatType.CV_8UC3, Scalar.Black))
             foreach (var limit in new[] { "", "50", "40" })
             {

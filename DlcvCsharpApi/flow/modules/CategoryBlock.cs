@@ -99,7 +99,7 @@ namespace DlcvModules
             return value.ToString(Formatting.None);
         }
 
-        private static string PythonFloat(double value)
+        internal static string PythonFloat(double value)
         {
             if (double.IsNaN(value)) return "nan";
             if (double.IsInfinity(value)) return value < 0 ? "-inf" : "inf";
@@ -110,7 +110,7 @@ namespace DlcvModules
             for (int precision = 1; precision <= 17; precision++)
             {
                 text = value.ToString("G" + precision, CultureInfo.InvariantCulture);
-                if (double.Parse(text, CultureInfo.InvariantCulture) == value) break;
+                if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed) && parsed == value) break;
             }
             var parts = text.ToLowerInvariant().Split('e');
             int exponent = parts.Length == 2 ? int.Parse(parts[1], CultureInfo.InvariantCulture) : 0;
