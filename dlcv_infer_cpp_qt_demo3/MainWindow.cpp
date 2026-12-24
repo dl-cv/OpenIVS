@@ -8,6 +8,7 @@
 #include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDialog>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -31,6 +32,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "../dlcv_infer_cpp_qt_demo/ImageViewerWidget.h"
+#include "../dlcv_infer_cpp_qt_demo/QtTextEncoding.h"
 
 namespace {
 using json = nlohmann::json;
@@ -274,7 +276,7 @@ void MainWindow::initializeDevicesAsync() {
                 warning = QString::fromUtf8(gpuInfo.dump(2).c_str());
             }
         } catch (const std::exception& e) {
-            warning = QString::fromLocal8Bit(e.what());
+            warning = dlcv_qt_encoding::decodeUtf8OrLocal8Bit(e.what());
         }
 
         QMetaObject::invokeMethod(
@@ -326,7 +328,18 @@ bool MainWindow::ensureImageSelected() const {
 }
 
 bool MainWindow::loadCurrentImage(cv::Mat& bgrImage, cv::Mat& rgbImage) const {
-    bgrImage = cv::imread(imagePath_.toLocal8Bit().toStdString(), cv::IMREAD_UNCHANGED);
+    if (imagePath_.isEmpty()) {
+        return false;
+    }
+    QFile file(imagePath_);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QByteArray bytes = file.readAll();
+    if (bytes.isEmpty()) {
+        return false;
+    }
+    bgrImage = cv::imdecode(std::vector<uchar>(bytes.begin(), bytes.end()), cv::IMREAD_UNCHANGED);
     if (bgrImage.empty()) {
         return false;
     }
@@ -419,7 +432,7 @@ void MainWindow::onLoadModel1() {
         onGetModelInfo();
     } catch (const std::exception& e) {
         model1_.reset();
-        reportError("模型1加载失败", QString::fromLocal8Bit(e.what()));
+        reportError("模型1加载失败", dlcv_qt_encoding::decodeUtf8OrLocal8Bit(e.what()));
     }
 }
 
@@ -441,7 +454,7 @@ void MainWindow::onLoadModel2() {
         onGetModelInfo();
     } catch (const std::exception& e) {
         model2_.reset();
-        reportError("模型2加载失败", QString::fromLocal8Bit(e.what()));
+        reportError("模型2加载失败", dlcv_qt_encoding::decodeUtf8OrLocal8Bit(e.what()));
     }
 }
 
@@ -460,7 +473,7 @@ void MainWindow::onGetModelInfo() {
             sections.push_back(buildModelInfoText("模型2信息:", model2_->GetModelInfo()));
         }
     } catch (const std::exception& e) {
-        reportError("获取模型信息失败", QString::fromLocal8Bit(e.what()));
+        reportError("获取模型信息失败", dlcv_qt_encoding::decodeUtf8OrLocal8Bit(e.what()));
         return;
     }
 
@@ -525,7 +538,7 @@ void MainWindow::onInfer() {
             elapsedMs = std::chrono::duration<double, std::milli>(end - start).count();
         } catch (const std::exception& e) {
             errorTitle = "推理失败";
-            errorDetail = QString::fromLocal8Bit(e.what());
+            errorDetail = dlcv_qt_encoding::decodeUtf8OrLocal8Bit(e.what());
         }
 
         QMetaObject::invokeMethod(
@@ -585,7 +598,7 @@ void MainWindow::onInfer() {
                         const auto& obj = runResult.finalObjects[i];
                         text += QString("[%1] %2  score=%3  %4\n")
                                     .arg(i + 1)
-                                    .arg(QString::fromLocal8Bit(obj.categoryName.c_str()))
+                                    .arg(dlcv_qt_encoding::decodeCategoryName(obj.categoryName))
                                     .arg(obj.score, 0, 'f', 2)
                                     .arg(buildObjectLocationText(obj));
                     }
@@ -700,7 +713,7 @@ void MainWindow::startPressureTest() {
             } catch (const std::exception& e) {
                 {
                     std::lock_guard<std::mutex> lock(pressureErrorMutex_);
-                    pressureErrorDetail_ = QString::fromLocal8Bit(e.what());
+                    pressureErrorDetail_ = dlcv_qt_encoding::decodeUtf8OrLocal8Bit(e.what());
                 }
                 pressureStopRequested_.store(true);
                 QMetaObject::invokeMethod(
@@ -991,7 +1004,7 @@ MainWindow::PipelineRunResult MainWindow::runPipeline(
             cropContexts.push_back(std::move(ctx));
         } else {
             runResult.logs.push_back(QString("跳过目标[%1]: %2")
-                                         .arg(QString::fromLocal8Bit(obj.categoryName.c_str()))
+                                         .arg(dlcv_qt_encoding::decodeCategoryName(obj.categoryName))
                                          .arg(ctx.invalidReason));
         }
     }
@@ -1058,7 +1071,7 @@ MainWindow::PipelineRunResult MainWindow::runPipeline(
                 QString("模型2 batch 推理失败(从第 %1 张开始，共 %2 张): %3")
                     .arg(begin)
                     .arg(static_cast<int>(chunk.size()))
-                    .arg(QString::fromLocal8Bit(e.what())));
+                    .arg(dlcv_qt_encoding::decodeUtf8OrLocal8Bit(e.what())));
         }
 
         const int done = processed.fetch_add(static_cast<int>(chunk.size())) + static_cast<int>(chunk.size());

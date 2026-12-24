@@ -14,6 +14,7 @@
 #include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDialog>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGridLayout>
@@ -36,6 +37,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "../dlcv_infer_cpp_qt_demo/ImageViewerWidget.h"
+#include "../dlcv_infer_cpp_qt_demo/QtTextEncoding.h"
 
 namespace {
 using json = nlohmann::json;
@@ -72,12 +74,11 @@ cv::Mat prepareImageForInference(const cv::Mat& decodedImage) {
 }
 
 QString categoryToQString(const std::string& name) {
-    return QString::fromLocal8Bit(name.c_str());
+    return dlcv_qt_encoding::decodeCategoryName(name);
 }
 
 std::string qStringToCategory(const QString& name) {
-    const QByteArray bytes = name.toLocal8Bit();
-    return std::string(bytes.constData(), static_cast<size_t>(bytes.size()));
+    return dlcv_qt_encoding::encodeCategoryName(name);
 }
 
 int clampProgressPercent(int percent) {
@@ -981,7 +982,18 @@ bool MainWindow::ensureImageSelected() const {
 }
 
 bool MainWindow::loadCurrentImage(cv::Mat& bgrImage, cv::Mat& rgbImage) const {
-    bgrImage = cv::imread(imagePath_.toLocal8Bit().toStdString(), cv::IMREAD_UNCHANGED);
+    if (imagePath_.isEmpty()) {
+        return false;
+    }
+    QFile file(imagePath_);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QByteArray bytes = file.readAll();
+    if (bytes.isEmpty()) {
+        return false;
+    }
+    bgrImage = cv::imdecode(std::vector<uchar>(bytes.begin(), bytes.end()), cv::IMREAD_UNCHANGED);
     if (bgrImage.empty()) {
         return false;
     }
@@ -1079,7 +1091,7 @@ void MainWindow::onLoadExtractModel() {
         }
     } catch (const std::exception& ex) {
         outputText_->setPlainText(QString("元件提取模型加载失败:\n%1\n%2")
-                                      .arg(editExtractModelPath_->text().trimmed(), QString::fromLocal8Bit(ex.what())));
+                                      .arg(editExtractModelPath_->text().trimmed(), dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what())));
     }
 }
 
@@ -1095,7 +1107,7 @@ void MainWindow::onLoadComponentModel() {
         }
     } catch (const std::exception& ex) {
         outputText_->setPlainText(QString("元件检测模型加载失败:\n%1\n%2")
-                                      .arg(editComponentModelPath_->text().trimmed(), QString::fromLocal8Bit(ex.what())));
+                                      .arg(editComponentModelPath_->text().trimmed(), dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what())));
     }
 }
 
@@ -1111,7 +1123,7 @@ void MainWindow::onLoadIcModel() {
         }
     } catch (const std::exception& ex) {
         outputText_->setPlainText(QString("IC检测模型加载失败:\n%1\n%2")
-                                      .arg(editIcModelPath_->text().trimmed(), QString::fromLocal8Bit(ex.what())));
+                                      .arg(editIcModelPath_->text().trimmed(), dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what())));
     }
 }
 
@@ -1127,7 +1139,7 @@ void MainWindow::onLoadNoCadModel() {
         }
     } catch (const std::exception& ex) {
         outputText_->setPlainText(QString("无CAD检测模型加载失败:\n%1\n%2")
-                                      .arg(editNoCadModelPath_->text().trimmed(), QString::fromLocal8Bit(ex.what())));
+                                      .arg(editNoCadModelPath_->text().trimmed(), dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what())));
     }
 }
 
@@ -1203,9 +1215,9 @@ void MainWindow::onGetModelInfo() {
         }
         text += QString("%1信息:\n").arg(displayName);
         try {
-            text += QString::fromStdString(model->GetModelInfo().dump(2)) + "\n";
+            text += QString::fromUtf8(model->GetModelInfo().dump(2).c_str()) + "\n";
         } catch (const std::exception& ex) {
-            text += QString("读取模型信息失败: %1\n").arg(QString::fromLocal8Bit(ex.what()));
+            text += QString("读取模型信息失败: %1\n").arg(dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what()));
         }
         text += "\n";
     };
@@ -1232,7 +1244,7 @@ void MainWindow::loadAllModelsSequentially(
         try {
             model = std::make_unique<dlcv_infer::Model>(path.toStdWString(), kFixedDeviceId);
         } catch (const std::exception& ex) {
-            report(QString("%1加载失败: %2\n%3").arg(name, path, QString::fromLocal8Bit(ex.what())));
+            report(QString("%1加载失败: %2\n%3").arg(name, path, dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what())));
             throw;
         }
         const auto end = std::chrono::steady_clock::now();
@@ -1294,7 +1306,7 @@ void MainWindow::onLoadAllModels() {
                     Qt::QueuedConnection);
             });
         } catch (const std::exception& ex) {
-            error = QString("加载中断: %1").arg(QString::fromLocal8Bit(ex.what()));
+            error = QString("加载中断: %1").arg(dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what()));
         }
 
         QMetaObject::invokeMethod(
@@ -1406,7 +1418,7 @@ void MainWindow::onInfer() {
             const auto end = std::chrono::steady_clock::now();
             elapsedMs = std::chrono::duration<double, std::milli>(end - start).count();
         } catch (const std::exception& ex) {
-            errorDetail = QString::fromLocal8Bit(ex.what());
+            errorDetail = dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what());
         }
 
         QMetaObject::invokeMethod(
@@ -1566,7 +1578,7 @@ MainWindow::RoiProcessResult MainWindow::cropAndRotateRoi(
         result.normToFullAffine = composeAffine(cropToFull, normToCrop);
         return result;
     } catch (const std::exception& ex) {
-        result.invalidReason = QString::fromLocal8Bit(ex.what());
+        result.invalidReason = dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what());
         return result;
     }
 }
@@ -1669,7 +1681,7 @@ MainWindow::PipelineRunResult MainWindow::runPipeline(
                     ? QStringLiteral("IC检测模型") : QStringLiteral("元件检测模型");
                 outcome.failureLog = QString("目标[%1]%2推理失败，保留元件提取结果：%3").arg(
                     categoryToQString(target.objectResult.categoryName), routeName,
-                    QString::fromLocal8Bit(ex.what()));
+                    dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what()));
             }
         }
         std::lock_guard<std::mutex> lock(progressMutex);
