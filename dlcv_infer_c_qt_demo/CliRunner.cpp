@@ -24,6 +24,7 @@
 #include "DlcvInferApi.h"
 #include "MainWindow.h"
 #include "ImageFileReader.h"
+#include "../dlcv_infer_cpp_qt_demo/QtTextEncoding.h"
 #include "json/json.hpp"
 #include "ExtraInfoComparison.h"
 
@@ -134,22 +135,14 @@ std::string ToUtf8(const QString& value) {
 }
 
 QString DecodeApiText(const char* value) {
-    if (value == nullptr) {
-        return QStringLiteral("unknown error");
-    }
-    const QByteArray bytes(value);
-    const QString utf8 = QString::fromUtf8(bytes);
-    if (utf8.toUtf8() == bytes) {
-        return utf8;
-    }
-    return QString::fromLocal8Bit(bytes);
+    return dlcv_qt_encoding::decodeUtf8OrLocal8Bit(value);
 }
 
 std::string CategoryToUtf8(const char* value) {
     if (value == nullptr) {
         return {};
     }
-    return ToUtf8(QString::fromLocal8Bit(value));
+    return ToUtf8(dlcv_qt_encoding::decodeCategoryName(value));
 }
 
 bool ParseBool(const QString& value, bool& parsed) {
@@ -537,7 +530,7 @@ int RunInferCommand(const InferOptions& options) {
     bool releaseCheckPassed = false;
     {
         CoutSilencer silenceApiLogs;
-        const QByteArray modelPath = options.modelPath.toLocal8Bit();
+        const QByteArray modelPath = options.modelPath.toUtf8();
         const int modelIndex = api.loadModel(modelPath.constData(), options.device);
         if (modelIndex < 0) {
             throw std::runtime_error(LastApiError(api));

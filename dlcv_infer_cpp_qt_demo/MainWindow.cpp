@@ -14,6 +14,7 @@
 #include <QDebug>
 #include <QDesktopServices>
 #include <QDoubleSpinBox>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGridLayout>
@@ -39,6 +40,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "ImageViewerWidget.h"
+#include "QtTextEncoding.h"
 
 namespace {
 using json = nlohmann::json;
@@ -344,7 +346,7 @@ void MainWindow::initializeDevicesAsync() {
         }
         catch (const std::exception& e)
         {
-            warning = QString::fromLocal8Bit(e.what());
+            warning = dlcv_qt_encoding::decodeUtf8OrLocal8Bit(e.what());
         }
 
         QMetaObject::invokeMethod(
@@ -402,9 +404,22 @@ bool MainWindow::loadCurrentImage(cv::Mat& image, bool silentOnDecodeFail) const
     if (imagePath_.isEmpty()) {
         return false;
     }
-    // Windows 下 OpenCV 的 imread(std::string) 走本地窄字符路径，Qt 这里需要用本地编码而不是 UTF-8。
+    QFile file(imagePath_);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (silentOnDecodeFail) {
+            qWarning("图像解码失败！");
+        }
+        return false;
+    }
+    const QByteArray bytes = file.readAll();
+    if (bytes.isEmpty()) {
+        if (silentOnDecodeFail) {
+            qWarning("图像解码失败！");
+        }
+        return false;
+    }
     // IMREAD_UNCHANGED：保留位深与通道（8bit/16bit、灰度/彩色/BGRA 等），调用侧按约定转换后再送推理。
-    image = cv::imread(imagePath_.toLocal8Bit().toStdString(), cv::IMREAD_UNCHANGED);
+    image = cv::imdecode(std::vector<uchar>(bytes.begin(), bytes.end()), cv::IMREAD_UNCHANGED);
     if (image.empty()) {
         if (silentOnDecodeFail) {
             qWarning("图像解码失败！");
@@ -442,7 +457,7 @@ QString MainWindow::formatResultText(const dlcv_infer::Result& output) const {
 
         text += QString("[%1] %2")
             .arg(i + 1)
-            .arg(QString::fromLocal8Bit(obj.categoryName.c_str()), -12);
+            .arg(dlcv_qt_encoding::decodeCategoryName(obj.categoryName), -12);
         text += QString("  score=%1  ").arg(obj.score, 0, 'f', 2);
 
         if (!obj.withBbox || obj.bbox.size() < 4) {
@@ -512,14 +527,13 @@ bool MainWindow::loadModelFromPath(const QString& selectedModelPath) {
 
     try
     {
-        const std::string modelPathLocal8 = selectedModelPath.toLocal8Bit().toStdString();
-        model_ = std::make_unique<dlcv_infer::Model>(modelPathLocal8, selectedDeviceId());
+        model_ = std::make_unique<dlcv_infer::Model>(selectedModelPath.toStdWString(), selectedDeviceId());
         modelPath_ = selectedModelPath;
     }
     catch (const std::exception& e)
     {
         model_.reset();
-        reportError("加载模型失败", QString::fromUtf8(e.what()));
+        reportError("加载模型失败", dlcv_qt_encoding::decodeUtf8OrLocal8Bit(e.what()));
         return false;
     }
 
@@ -657,7 +671,7 @@ void MainWindow::onInfer() {
     }
     catch (const std::exception& e)
     {
-        reportError("推理失败", QString::fromLocal8Bit(e.what()));
+        reportError("推理失败", dlcv_qt_encoding::decodeUtf8OrLocal8Bit(e.what()));
         return;
     }
 
@@ -742,7 +756,7 @@ void MainWindow::onInferJson() {
     }
     catch (const std::exception& e)
     {
-        reportError("推理JSON失败", QString::fromLocal8Bit(e.what()));
+        reportError("推理JSON失败", dlcv_qt_encoding::decodeUtf8OrLocal8Bit(e.what()));
         return;
     }
 }
@@ -923,7 +937,7 @@ void MainWindow::startPressureTest() {
                 catch (const std::exception& e)
                 {
                     const QString errorDetail =
-                        QString("[%1] %2").arg(pressureInputDesc, QString::fromLocal8Bit(e.what()));
+                        QString("[%1] %2").arg(pressureInputDesc, dlcv_qt_encoding::decodeUtf8OrLocal8Bit(e.what()));
                     if (!pressureError_.exchange(true)) {
                         {
                             std::lock_guard<std::mutex> lock(pressureErrorMutex_);
@@ -1083,7 +1097,7 @@ void MainWindow::onGetModelInfo() {
     }
     catch (const std::exception& e)
     {
-        outputText_->setPlainText(QString::fromLocal8Bit(e.what()));
+        outputText_->setPlainText(dlcv_qt_encoding::decodeUtf8OrLocal8Bit(e.what()));
         return;
     }
 

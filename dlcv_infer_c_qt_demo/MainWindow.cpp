@@ -37,6 +37,7 @@
 
 #include "ImageViewerWidget.h"
 #include "ImageFileReader.h"
+#include "../dlcv_infer_cpp_qt_demo/QtTextEncoding.h"
 #include "json/json.hpp"
 
 namespace {
@@ -192,7 +193,7 @@ bool MainWindow::runOffscreenInference(const QString& modelPath, const QString& 
         }
         comboDevice_->setCurrentText(deviceName);
     }
-    modelIndex_ = api_.loadModel(modelPath.toLocal8Bit().constData(), device);
+    modelIndex_ = api_.loadModel(modelPath.toUtf8().constData(), device);
     if (modelIndex_ < 0) {
         error = lastCError();
         return false;
@@ -496,7 +497,7 @@ void MainWindow::initializeDevicesAsync() {
                 warning = QString::fromUtf8(gpuInfo.dump(2).c_str());
             }
         } catch (const std::exception& ex) {
-            warning = rawCopy.empty() ? QStringLiteral("C接口未返回GPU信息") : QString::fromLocal8Bit(ex.what());
+            warning = rawCopy.empty() ? QStringLiteral("C接口未返回GPU信息") : dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what());
         }
 
         QMetaObject::invokeMethod(
@@ -576,7 +577,7 @@ void MainWindow::reportError(const QString& title, const QString& detail) {
 
 QString MainWindow::lastCError() const {
     const char* error = api_.getLastError();
-    return error == nullptr ? QString{} : QString::fromLocal8Bit(error);
+    return error == nullptr ? QString{} : dlcv_qt_encoding::decodeUtf8OrLocal8Bit(error);
 }
 
 QString MainWindow::formatResultText(const std::vector<DisplayObjectResult>& results) const {
@@ -590,7 +591,7 @@ QString MainWindow::formatResultText(const std::vector<DisplayObjectResult>& res
         const DisplayObjectResult& object = results[static_cast<size_t>(index)];
         text += QString("[%1] %2")
                     .arg(index + 1)
-                    .arg(QString::fromLocal8Bit(object.categoryName.c_str()), -12);
+                    .arg(dlcv_qt_encoding::decodeCategoryName(object.categoryName), -12);
         text += QString("  score=%1  ").arg(object.score, 0, 'f', 2);
 
         if (!object.withBbox || object.bbox.size() < 4) {
@@ -693,7 +694,7 @@ void MainWindow::onLoadModel() {
     settings_.setValue("LastModelPath", selectedPath);
     freeCurrentModel();
 
-    const QByteArray pathBytes = selectedPath.toLocal8Bit();
+    const QByteArray pathBytes = selectedPath.toUtf8();
     const int modelIndex = api_.loadModel(pathBytes.constData(), selectedDeviceId());
     if (modelIndex < 0) {
         outputText_->setPlainText(lastCError());
@@ -788,7 +789,7 @@ bool MainWindow::inferCurrentImage() {
     const auto end = std::chrono::steady_clock::now();
 
     if (result.get().code != 0) {
-        reportError("推理失败", QString::fromLocal8Bit(resultMessage(result.get()).c_str()));
+        reportError("推理失败", dlcv_qt_encoding::decodeUtf8OrLocal8Bit(resultMessage(result.get())));
         return false;
     }
 
@@ -925,7 +926,7 @@ void MainWindow::startPressureTest() {
                 const auto end = std::chrono::steady_clock::now();
 
                 if (result.get().code != 0) {
-                    const QString detail = QString::fromLocal8Bit(resultMessage(result.get()).c_str());
+                    const QString detail = dlcv_qt_encoding::decodeUtf8OrLocal8Bit(resultMessage(result.get()));
                     if (!pressureError_.exchange(true)) {
                         {
                             std::lock_guard<std::mutex> lock(pressureErrorMutex_);
@@ -1106,6 +1107,6 @@ void MainWindow::onCheckDog() {
             QString::fromUtf8(virbox.value("features", json::array()).dump(2).c_str());
         outputText_->setPlainText(text);
     } catch (const std::exception& ex) {
-        reportError("检查加密狗失败", QString::fromLocal8Bit(ex.what()));
+        reportError("检查加密狗失败", dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what()));
     }
 }

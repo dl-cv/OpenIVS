@@ -23,6 +23,7 @@
 
 #include "ImageViewerWidget.h"
 #include "MainWindow.h"
+#include "QtTextEncoding.h"
 #include "QtUiFont.h"
 #include "dlcv_infer.h"
 #include "ExtraInfoComparison.h"
@@ -141,15 +142,7 @@ std::string ToUtf8(const QString& value) {
 }
 
 QString FromExceptionMessage(const char* message) {
-    if (message == nullptr) {
-        return QStringLiteral("unknown error");
-    }
-    const QByteArray bytes(message);
-    const QString utf8 = QString::fromUtf8(bytes);
-    if (utf8.toUtf8() == bytes) {
-        return utf8;
-    }
-    return QString::fromLocal8Bit(bytes);
+    return dlcv_qt_encoding::decodeUtf8OrLocal8Bit(message);
 }
 
 void PrintHelp(const QString& programPath) {
