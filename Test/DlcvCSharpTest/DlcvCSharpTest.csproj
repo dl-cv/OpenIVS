@@ -124,6 +124,7 @@
     <Compile Include="FlowMaskTransformSelfTest.cs" />
     <Compile Include="ForegroundBackgroundStatisticsSelfTest.cs" />
     <Compile Include="BlobAnalysisSelfTest.cs" />
+    <Compile Include="CategoryAreaSelfTest.cs" />
     <Compile Include="DefectCheckSelfTest.cs" />
     <Compile Include="FlowIndexSelfTest.cs" />
     <Compile Include="FlowOverheadSelfTest.cs" />

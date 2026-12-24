@@ -406,6 +406,11 @@ namespace DlcvCSharpTest
                     return DefectCheckSelfTest.Run();
                 }
 
+                if (args != null && args.Length >= 1 && string.Equals(args[0], "category-area-selftest", StringComparison.OrdinalIgnoreCase))
+                {
+                    return CategoryAreaSelfTest.Run();
+                }
+
                 if (args != null && args.Length >= 1 && string.Equals(args[0], "flow-index-selftest", StringComparison.OrdinalIgnoreCase))
                 {
                     return FlowIndexSelfTest.Run();
@@ -1528,6 +1533,7 @@ namespace DlcvCSharpTest
                 new UnifiedTestCase("结果数量检查", RunCountResultsSelfTest),
                 new UnifiedTestCase("类别数量检查", RunCategoryCountCheckSelfTest),
                 new UnifiedTestCase("缺陷判定模块", DefectCheckSelfTest.Run),
+                new UnifiedTestCase("计算类别面积模块", CategoryAreaSelfTest.Run),
                 new UnifiedTestCase("轮廓平滑模块", ContourSmoothSelfTest.Run),
                 new UnifiedTestCase("流程唯一索引与统一匹配层", FlowIndexSelfTest.Run),
                 new UnifiedTestCase("结果合并同源图复用", RunMergeResultsSharedSourceSelfTest),

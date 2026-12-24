@@ -726,6 +726,27 @@ namespace DlcvModules
             return -1;
         }
 
+        // 汇总原图时，旧位置只能在同一原图的候选窗口内消歧。已按标识绑定的记录保留原字段。
+        internal int BindOriginalPosition(JObject entry)
+        {
+            int pos = MatchIdPos(entry);
+            if (pos >= 0) return pos;
+            if (OriginToPos.TryGetValue(FlowIndex.ParseInt(entry["origin_index"]), out var candidates))
+            {
+                if (candidates.Count > 1 && FlowIndex.SerializeTransform(entry["transform"]) is string sig &&
+                    GetSigToPosSet().TryGetValue(sig, out var matches))
+                {
+                    var windows = candidates.FindAll(matches.Contains);
+                    if (windows.Count > 0) candidates = windows;
+                }
+                if (!SourceIdxToPos.TryGetValue(FlowIndex.ParseInt(entry["index"]), out pos) || !candidates.Contains(pos))
+                    pos = candidates[0];
+            }
+            else pos = MatchPos(entry);
+            if (pos >= 0) entry["index"] = SourcePositions[pos];
+            return pos;
+        }
+
         public bool HasAnyIdMatch(JArray entries)
         {
             if ((IdToPos.Count == 0 && TargetToPos.Count == 0) || entries == null) return false;
