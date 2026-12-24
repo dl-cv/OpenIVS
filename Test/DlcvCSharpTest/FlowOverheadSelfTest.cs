@@ -259,6 +259,10 @@ namespace DlcvCSharpTest
                 FlowMaskStore.Normalize(copy, store);
                 Check(JToken.DeepEquals(copy, legacy), "materialize");
                 var images = Images(image);
+                var statistics = new ForegroundBackgroundStatistics(2, properties: new Dictionary<string, object> { ["median"] = true }, context: ctx);
+                var measured = statistics.Process(images, original).ResultList;
+                FlowMaskStore.Normalize(measured, store);
+                Check(JToken.DeepEquals(measured, statistics.Process(images, legacy).ResultList), "内存掩码与游程编码的统计结果不一致");
                 var boxes = new MaskToRBox(1, context: ctx).Process(images, original).ResultList;
                 Check(JToken.DeepEquals(boxes, new MaskToRBox(1).Process(images, legacy).ResultList), "mask fallback");
                 Check(!boxes.ToString().Contains("_mask_id") && boxes[0]["sample_results"].Count() == expected.Count, "mask count");
@@ -592,6 +596,33 @@ namespace DlcvCSharpTest
                 Check(filter.Count == 1, "derived filter raw input");
             }
             Extension(image);
+            StatisticsGraph(image);
+        }
+
+        private static void StatisticsGraph(Mat image)
+        {
+            var plan = GraphExecutor.Compile(new List<Dictionary<string, object>>
+            {
+                Node(0, "source"), Node(1, "post_process/sliding_merge", 0),
+                Node(2, "post_process/foreground_background_statistics", 1),
+                Node(3, "output/return_json", 2), Node(4, "output/preview", 1)
+            });
+            var session = new GraphExecutionSession(plan);
+            session.Modules[0] = new Source(image);
+            var ctx = new ExecutionContext();
+            ctx.Set("infer_params", new JObject { ["with_mask"] = true });
+            GraphExecutor.RunCompiled(plan, session, ctx, false);
+            var stats = session.NodeOutputs[2].Main.ResultList[0]["sample_results"][0];
+            var sibling = session.NodeOutputs[4].Main.ResultList[0]["sample_results"][0];
+            Check(stats["_mask_id"]?.Type == JTokenType.Integer && stats["mask_rle"] == null, "统计节点提前编码了掩码");
+            Check(sibling["extra_info"] == null, "统计字段影响了并行分支");
+            var perImage = new List<JArray> { new JArray() };
+            FlowGraphModel.AggregateFrontendResults(ctx, perImage, null);
+            var exported = perImage[0].Single();
+            Check(exported["_mask_id"] == null && exported["_flow_mask_index"] == null &&
+                MaskRleUtils.CalculateMaskArea(exported["mask_rle"]) == 64, "统计结果掩码导出异常");
+            Check((bool)exported["extra_info"]["with_mean"] && JToken.DeepEquals(exported["extra_info"], stats["extra_info"]),
+                "统计字段导出异常");
         }
 
         private static void Results()
