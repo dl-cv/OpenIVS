@@ -20,6 +20,8 @@
 
 #include <opencv2/imgproc.hpp>
 
+#include "QtTextEncoding.h"
+
 ImageViewerWidget::ImageViewerWidget(QWidget* parent) : QWidget(parent) {
     setFocusPolicy(Qt::StrongFocus);
     setMouseTracking(true);
@@ -522,7 +524,7 @@ void ImageViewerWidget::drawResults(QPainter& painter, QString& statusText, bool
 
     // 先画掩膜和边框，最后统一绘制标签。
     for (const dlcv_infer::ObjectResult& obj : results_) {
-        const QString categoryName = QString::fromLocal8Bit(obj.categoryName.c_str());
+        const QString categoryName = dlcv_qt_encoding::decodeCategoryName(obj.categoryName);
         const QString categoryLower = categoryName.toLower();
         if (!categoryName.isEmpty() && !categoryLower.contains("ok")) {
             statusText = "NG";

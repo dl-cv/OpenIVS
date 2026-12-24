@@ -9,11 +9,15 @@
 #include <QFileInfo>
 #include <QFont>
 #include <QString>
+#include <QStringList>
 
+#include "../dlcv_infer_cpp_qt_demo/QtTextEncoding.h"
 #include "../dlcv_infer_cpp_qt_demo/QtUiFont.h"
 
 #ifdef _WIN32
 #include <windows.h>
+#include <shellapi.h>
+#pragma comment(lib, "shell32.lib")
 #endif
 
 #include "CudaMemoryInfo.h"
@@ -42,12 +46,36 @@ bool isHelpArgument(const std::string& argument) {
     return argument == "--help" || argument == "-h" || argument == "/?";
 }
 
+QStringList collectCommandLineArgs(int argc, char* argv[]) {
+    QStringList result;
+#ifdef _WIN32
+    int wideArgc = 0;
+    LPWSTR* wideArgv = CommandLineToArgvW(GetCommandLineW(), &wideArgc);
+    if (wideArgv != nullptr && wideArgc > 0) {
+        result.reserve(wideArgc);
+        for (int i = 0; i < wideArgc; ++i) {
+            result.append(QString::fromWCharArray(wideArgv[i]));
+        }
+        LocalFree(wideArgv);
+        return result;
+    }
+    if (wideArgv != nullptr) {
+        LocalFree(wideArgv);
+    }
+#endif
+    result.reserve(argc);
+    for (int i = 0; i < argc; ++i) {
+        result.append(QString::fromLocal8Bit(argv[i]));
+    }
+    return result;
+}
+
 void loadOneModel(
     const char* displayName,
     const QString& modelPath,
     std::unique_ptr<dlcv_infer::Model>& model,
     double& elapsedSeconds) {
-    std::cout << "开始加载" << displayName << ": " << modelPath.toLocal8Bit().constData() << std::endl;
+    std::cout << "开始加载" << displayName << ": " << modelPath.toUtf8().constData() << std::endl;
     const auto start = std::chrono::steady_clock::now();
     model = std::make_unique<dlcv_infer::Model>(modelPath.toStdWString(), 0);
     const auto end = std::chrono::steady_clock::now();
@@ -56,34 +84,34 @@ void loadOneModel(
               << std::endl;
 }
 
-int runCommandLine(int argc, char* argv[]) {
+int runCommandLine(const QStringList& args) {
     initializeCommandLineOutput();
 
-    if (argc == 2 && isHelpArgument(argv[1])) {
+    if (args.size() == 2 && isHelpArgument(args[1].toUtf8().toStdString())) {
         printUsage();
         return 0;
     }
 
-    if (argc != 5 || std::string(argv[1]) != "--load-three-models") {
+    if (args.size() != 5 || args[1] != QStringLiteral("--load-three-models")) {
         std::cerr << "命令行参数错误。\n";
         printUsage();
         return 1;
     }
 
-    const QString extractPath = QString::fromLocal8Bit(argv[2]);
-    const QString componentPath = QString::fromLocal8Bit(argv[3]);
-    const QString icPath = QString::fromLocal8Bit(argv[4]);
+    const QString extractPath = args[2];
+    const QString componentPath = args[3];
+    const QString icPath = args[4];
 
     if (!QFileInfo::exists(extractPath)) {
-        std::cerr << "元件提取模型文件不存在: " << argv[2] << std::endl;
+        std::cerr << "元件提取模型文件不存在: " << extractPath.toUtf8().constData() << std::endl;
         return 1;
     }
     if (!QFileInfo::exists(componentPath)) {
-        std::cerr << "元件检测模型文件不存在: " << argv[3] << std::endl;
+        std::cerr << "元件检测模型文件不存在: " << componentPath.toUtf8().constData() << std::endl;
         return 1;
     }
     if (!QFileInfo::exists(icPath)) {
-        std::cerr << "IC检测模型文件不存在: " << argv[4] << std::endl;
+        std::cerr << "IC检测模型文件不存在: " << icPath.toUtf8().constData() << std::endl;
         return 1;
     }
 
@@ -100,13 +128,14 @@ int runCommandLine(int argc, char* argv[]) {
         const double totalSeconds = extractSeconds + componentSeconds + icSeconds;
         std::cout << "三个模型加载完成，总耗时 " << std::fixed << std::setprecision(2) << totalSeconds << " 秒"
                   << std::endl;
-        std::cout << cuda_memory::describe(0).toStdString() << std::endl;
+        std::cout << cuda_memory::describe(0).toUtf8().constData() << std::endl;
         (void)extractModel;
         (void)componentModel;
         (void)icModel;
         return 0;
     } catch (const std::exception& ex) {
-        std::cerr << "加载失败: " << ex.what() << std::endl;
+        std::cerr << "加载失败: " << dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what()).toUtf8().constData()
+                  << std::endl;
         return 2;
     }
 }
@@ -114,24 +143,27 @@ int runCommandLine(int argc, char* argv[]) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    const bool modelDialogTest = argc == 4 && std::string(argv[1]) == "--model-dialog-test";
-    if (argc > 1 && !modelDialogTest) {
-        return runCommandLine(argc, argv);
+    initializeCommandLineOutput();
+    const QStringList args = collectCommandLineArgs(argc, argv);
+    const bool modelDialogTest = args.size() == 4 && args[1] == QStringLiteral("--model-dialog-test");
+    if (args.size() > 1 && !modelDialogTest) {
+        return runCommandLine(args);
     }
 
     QApplication app(argc, argv);
     app.setApplicationName("C++测试程序2");
     app.setOrganizationName("dlcv");
     dlcv_qt_font::installApplicationUiFont(app, 9);
-    if (modelDialogTest)
-        model_dialog_test::prepare(QString::fromLocal8Bit(argv[2]));
+    const QStringList appArgs = app.arguments();
+    if (modelDialogTest && appArgs.size() == 4)
+        model_dialog_test::prepare(appArgs[2]);
     QObject::connect(&app, &QCoreApplication::aboutToQuit, []() {
         dlcv_infer::Utils::FreeAllModels();
     });
 
     MainWindow w;
     w.show();
-    if (modelDialogTest)
-        model_dialog_test::open(w, QString::fromLocal8Bit(argv[3]));
+    if (modelDialogTest && appArgs.size() == 4)
+        model_dialog_test::open(w, appArgs[3]);
     return app.exec();
 }

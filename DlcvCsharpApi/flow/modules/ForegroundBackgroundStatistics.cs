@@ -22,12 +22,11 @@ namespace DlcvModules
         {
             bool mean = ReadOption("mean", true), median = ReadOption("median", false);
             var images = imageList ?? new List<ModuleImage>();
-            var results = new JArray();
-            foreach (JToken token in resultList ?? new JArray())
+            var results = resultList == null ? new JArray() :
+                Context?.OwnsResults == true ? resultList : (JArray)resultList.DeepClone();
+            foreach (JToken token in results)
             {
-                if (!(token is JObject original)) throw new ArgumentException("结果必须为对象");
-                var entry = (JObject)original.DeepClone();
-                results.Add(entry);
+                if (!(token is JObject entry)) throw new ArgumentException("结果必须为对象");
                 if (entry.Value<string>("type") != "local") continue;
                 JToken detections = entry["sample_results"];
                 if (detections == null) detections = entry["sample_results"] = new JArray();
@@ -50,8 +49,11 @@ namespace DlcvModules
                     bool sampled = false;
                     if (mean || median)
                     {
-                        using (Mat mask = DecodeMask(det))
+                        // 与先调用 FlowMaskStore.Normalize 再解码的顺序一致，显式数组优先于内存掩码和旧的游程编码。
+                        var borrowed = det["mask_array"] == null ? Context?.Masks?.Read(det) : null;
+                        using (Mat decoded = borrowed == null ? DecodeMask(det) : null)
                         {
+                            var mask = borrowed ?? decoded;
                             if (!mask.Empty())
                             {
                                 if (selected == null) selected = SelectImage(images, entry);
@@ -218,7 +220,7 @@ namespace DlcvModules
             return new TransformationState(originalWidth, originalHeight, affine2x3: affine, outputSize: output);
         }
 
-        private static double?[] Measure(ModuleImage wrap, JObject entry, JObject det, Mat mask,
+        private static unsafe double?[] Measure(ModuleImage wrap, JObject entry, JObject det, Mat mask,
             bool mean, bool median, out bool sampled)
         {
             sampled = false;
@@ -247,9 +249,10 @@ namespace DlcvModules
                 if (!Finite(box[i])) throw new ArgumentException("bbox 必须为有限数值");
             }
             if (box[2] <= 0 || box[3] <= 0) return null;
+            bool hasRotation = box.Length == 5;
             double left = box[0], top = box[1], right = box[0] + box[2], bottom = box[1] + box[3];
             double cos = 1, sin = 0;
-            if (box.Length == 5)
+            if (hasRotation)
             {
                 cos = Cardinal(Math.Cos(box[4])); sin = Cardinal(Math.Sin(box[4]));
                 double halfWidth = Math.Abs(cos) * box[2] / 2 + Math.Abs(sin) * box[3] / 2;
@@ -258,119 +261,211 @@ namespace DlcvModules
                 top = box[1] - halfHeight; bottom = box[1] + halfHeight;
             }
             // 旋转选区的最大整数坐标仍可能在框内；候选范围多包含一个像素，不改变 mask 缩放范围。
-            double candidateRight = box.Length == 5 ? Math.Floor(right) + 1 : Math.Ceiling(right);
-            double candidateBottom = box.Length == 5 ? Math.Floor(bottom) + 1 : Math.Ceiling(bottom);
+            double candidateRight = hasRotation ? Math.Floor(right) + 1 : Math.Ceiling(right);
+            double candidateBottom = hasRotation ? Math.Floor(bottom) + 1 : Math.Ceiling(bottom);
             left = Math.Floor(left); top = Math.Floor(top); right = Math.Ceiling(right); bottom = Math.Ceiling(bottom);
             if (!Finite(left) || !Finite(top) || !Finite(right) || !Finite(bottom)) throw new ArgumentException("bbox 尺寸超出数值范围");
             int x1 = Clip(left, sourceSize[0]), y1 = Clip(top, sourceSize[1]);
             int x2 = Clip(candidateRight, sourceSize[0]), y2 = Clip(candidateBottom, sourceSize[1]);
             if (x2 <= x1 || y2 <= y1) return null;
-            using (var foreground = new Mat(y2 - y1, x2 - x1, MatType.CV_8UC1, Scalar.Black))
-            using (var domain = new Mat(y2 - y1, x2 - x1, MatType.CV_8UC1, Scalar.Black))
+            // 整数平移和仿射变换共用原图边界，裁剪偏移已包含在逆矩阵中。
+            int width = x2 - x1, height = y2 - y1;
+            bool direct = !hasRotation && mapping[0] == 1 && mapping[1] == 0 && mapping[3] == 0 && mapping[4] == 1
+                && mapping[2] == Math.Floor(mapping[2]) && mapping[5] == Math.Floor(mapping[5]);
+            mapping[2] += mapping[0] * x1 + mapping[1] * y1;
+            mapping[5] += mapping[3] * x1 + mapping[4] * y1;
+            double minX = double.PositiveInfinity, minY = double.PositiveInfinity, maxX = double.NegativeInfinity, maxY = double.NegativeInfinity;
+            foreach (double y in new[] { -0.5, height - 0.5 })
+                foreach (double x in new[] { -0.5, width - 0.5 })
+                {
+                    double dx = mapping[0] * x + mapping[1] * y + mapping[2];
+                    double dy = mapping[3] * x + mapping[4] * y + mapping[5];
+                    minX = Math.Min(minX, dx); maxX = Math.Max(maxX, dx);
+                    minY = Math.Min(minY, dy); maxY = Math.Max(maxY, dy);
+                }
+            int dx1 = Clip(Math.Floor(minX + 0.5), image.Width), dy1 = Clip(Math.Floor(minY + 0.5), image.Height);
+            int dx2 = Clip(Math.Ceiling(maxX + 0.5), image.Width), dy2 = Clip(Math.Ceiling(maxY + 0.5), image.Height);
+            if (dx2 <= dx1 || dy2 <= dy1) return null;
+            mapping[2] -= dx1; mapping[5] -= dy1;
+            var target = new Rect(dx1, dy1, dx2 - dx1, dy2 - dy1);
+            int maskWidth = mask.Width, maskHeight = mask.Height;
+            bool fullMask = maskWidth == sourceSize[0] && maskHeight == sourceSize[1];
+            if (direct)
             {
-                bool fullMask = mask.Width == sourceSize[0] && mask.Height == sourceSize[1];
-                // 与完整 INTER_NEAREST resize 的逆比例计算顺序一致，裁图不改变缩放范围。
-                double scaleX = 1.0 / ((right - left) / mask.Width), scaleY = 1.0 / ((bottom - top) / mask.Height);
-                for (int y = y1; y < y2; y++)
-                    for (int x = x1; x < x2; x++)
+                x1 -= (int)mapping[2];
+                y1 -= (int)mapping[5];
+                width = target.Width;
+                height = target.Height;
+                if (fullMask || (right - left == maskWidth && bottom - top == maskHeight))
+                {
+                    int mx = fullMask ? x1 : (int)(x1 - left), my = fullMask ? y1 : (int)(y1 - top);
+                    using (var roi = new Mat(image, target))
+                    using (var raw = new Mat(mask, new Rect(mx, my, width, height)))
+                        return MeasurePixels(roi, raw, true, mean, median, out sampled);
+                }
+            }
+
+            // 按完整框计算最近邻索引，裁剪只移动采样起点。
+            if (!fullMask && (right <= left || bottom <= top)) return null;
+            double scaleX = 1.0 / ((right - left) / maskWidth), scaleY = 1.0 / ((bottom - top) / maskHeight);
+            var columns = new int[width];
+            for (int x = 0; x < width; x++)
+                columns[x] = fullMask ? x1 + x : Clip(Math.Floor((x1 + x - left) * scaleX), maskWidth - 1);
+
+            // 0 表示域外，1 表示背景，255 表示前景。最近邻变换一次即可保留三种状态。
+            using (var labels = new Mat(height, width, MatType.CV_8UC1))
+            using (var roi = new Mat(image, target))
+            {
+                for (int y = 0; y < height; y++)
+                {
+                    int my = fullMask ? y1 + y : Clip(Math.Floor((y1 + y - top) * scaleY), maskHeight - 1);
+                    byte* maskRow = (byte*)mask.Ptr(my);
+                    byte* row = (byte*)labels.Ptr(y);
+                    double dy = y1 + y - box[1];
+                    for (int x = 0; x < width; x++)
                     {
-                        double u = (x - box[0]) * cos + (y - box[1]) * sin;
-                        double v = -(x - box[0]) * sin + (y - box[1]) * cos;
-                        if (box.Length == 5 && (u < -box[2] / 2 || u >= box[2] / 2 || v < -box[3] / 2 || v >= box[3] / 2)) continue;
-                        int mx = fullMask ? x : Clip(Math.Floor((x - left) * scaleX), mask.Width - 1);
-                        int my = fullMask ? y : Clip(Math.Floor((y - top) * scaleY), mask.Height - 1);
-                        domain.Set(y - y1, x - x1, (byte)1);
-                        foreground.Set(y - y1, x - x1, mask.At<byte>(my, mx) > 127 ? (byte)1 : (byte)0);
+                        if (hasRotation)
+                        {
+                            double dx = x1 + x - box[0];
+                            double u = dx * cos + dy * sin, v = -dx * sin + dy * cos;
+                            if (u < -box[2] / 2 || u >= box[2] / 2 || v < -box[3] / 2 || v >= box[3] / 2)
+                            {
+                                row[x] = 0;
+                                continue;
+                            }
+                        }
+                        row[x] = maskRow[columns[x]] > 127 ? (byte)255 : (byte)1;
                     }
-                mapping[2] += mapping[0] * x1 + mapping[1] * y1;
-                mapping[5] += mapping[3] * x1 + mapping[4] * y1;
-                double minX = double.PositiveInfinity, minY = double.PositiveInfinity, maxX = double.NegativeInfinity, maxY = double.NegativeInfinity;
-                foreach (double y in new[] { -0.5, foreground.Height - 0.5 })
-                    foreach (double x in new[] { -0.5, foreground.Width - 0.5 })
-                    {
-                        double dx = mapping[0] * x + mapping[1] * y + mapping[2];
-                        double dy = mapping[3] * x + mapping[4] * y + mapping[5];
-                        minX = Math.Min(minX, dx); maxX = Math.Max(maxX, dx);
-                        minY = Math.Min(minY, dy); maxY = Math.Max(maxY, dy);
-                    }
-                int dx1 = Clip(Math.Floor(minX + 0.5), image.Width), dy1 = Clip(Math.Floor(minY + 0.5), image.Height);
-                int dx2 = Clip(Math.Ceiling(maxX + 0.5), image.Width), dy2 = Clip(Math.Ceiling(maxY + 0.5), image.Height);
-                if (dx2 <= dx1 || dy2 <= dy1) return null;
-                mapping[2] -= dx1; mapping[5] -= dy1;
+                }
+                if (direct) return MeasurePixels(roi, labels, true, mean, median, out sampled);
                 using (var matrix = new Mat(2, 3, MatType.CV_64FC1))
-                using (var warpedForeground = new Mat())
-                using (var warpedDomain = new Mat())
-                using (var roi = new Mat(image, new Rect(dx1, dy1, dx2 - dx1, dy2 - dy1)))
-                using (var pixels = new Mat())
+                using (var warped = new Mat())
                 {
                     for (int i = 0; i < 6; i++) matrix.Set(i / 3, i % 3, mapping[i]);
-                    var size = new Size(dx2 - dx1, dy2 - dy1);
-                    Cv2.WarpAffine(foreground, warpedForeground, matrix, size, InterpolationFlags.Nearest, BorderTypes.Constant, Scalar.Black);
-                    Cv2.WarpAffine(domain, warpedDomain, matrix, size, InterpolationFlags.Nearest, BorderTypes.Constant, Scalar.Black);
-                    roi.ConvertTo(pixels, MatType.CV_64F);
-                    var sums = new double[2];
-                    // 按最大绝对值缩放，避免有限大数累加溢出。
-                    var scales = new double[2];
-                    long foregroundCount = Cv2.CountNonZero(warpedForeground);
-                    var counts = new[] { foregroundCount * pixels.Channels(),
-                        ((long)Cv2.CountNonZero(warpedDomain) - foregroundCount) * pixels.Channels() };
-                    var values = median ? new[] { new List<double>(), new List<double>() } : null;
-                    var row = new double[pixels.Width * pixels.Channels()];
-                    for (int y = 0; y < pixels.Height; y++)
+                    Cv2.WarpAffine(labels, warped, matrix, roi.Size(), InterpolationFlags.Nearest, BorderTypes.Constant, Scalar.Black);
+                    return MeasurePixels(roi, warped, false, mean, median, out sampled);
+                }
+            }
+        }
+
+        private static unsafe double?[] MeasurePixels(Mat roi, Mat labels, bool direct, bool mean, bool median, out bool sampled)
+        {
+            if (roi.Depth() == MatType.CV_8U)
+                return MeasureBytes(roi, labels, direct, mean, median, out sampled);
+
+            int width = roi.Width, height = roi.Height, channels = roi.Channels();
+            var counts = new long[2];
+            var scales = new double[2];
+            var sums = new double[2];
+            var values = median ? new[] { new List<double>(), new List<double>() } : null;
+            using (var pixels = new Mat())
+            {
+                roi.ConvertTo(pixels, MatType.CV_64F);
+                // 第一遍检查采样值并求缩放因子，第二遍按原顺序累加，避免有限大数溢出。
+                for (int pass = 0; pass < (mean ? 2 : 1); pass++)
+                for (int y = 0; y < height; y++)
+                {
+                    byte* row = (byte*)labels.Ptr(y);
+                    double* p = (double*)pixels.Ptr(y);
+                    for (int x = 0; x < width; x++, p += channels)
                     {
-                        Marshal.Copy(pixels.Ptr(y), row, 0, row.Length);
-                        for (int x = 0; x < pixels.Width; x++)
+                        if (!direct && row[x] == 0) continue;
+                        int group = row[x] > 127 ? 0 : 1;
+                        if (pass == 0)
                         {
-                            if (warpedDomain.At<byte>(y, x) == 0) continue;
-                            int group = warpedForeground.At<byte>(y, x) > 0 ? 0 : 1;
-                            for (int channel = 0; channel < pixels.Channels(); channel++)
+                            counts[group] += channels;
+                            for (int c = 0; c < channels; c++)
                             {
-                                double value = row[x * pixels.Channels() + channel];
+                                double value = p[c];
                                 if (!Finite(value)) throw new ArgumentException("统计区域图像包含非有限数值");
                                 if (mean) scales[group] = Math.Max(scales[group], Math.Abs(value));
                                 if (median) values[group].Add(value);
                             }
                         }
-                    }
-                    if (mean)
-                    {
-                        for (int y = 0; y < pixels.Height; y++)
+                        else if (scales[group] > 0)
                         {
-                            Marshal.Copy(pixels.Ptr(y), row, 0, row.Length);
-                            for (int x = 0; x < pixels.Width; x++)
-                            {
-                                if (warpedDomain.At<byte>(y, x) == 0) continue;
-                                int group = warpedForeground.At<byte>(y, x) > 0 ? 0 : 1;
-                                if (scales[group] == 0) continue;
-                                for (int channel = 0; channel < pixels.Channels(); channel++)
-                                    sums[group] += row[x * pixels.Channels() + channel] / scales[group];
-                            }
+                            for (int c = 0; c < channels; c++) sums[group] += p[c] / scales[group];
                         }
                     }
-                    sampled = counts[0] + counts[1] > 0;
-                    var statistics = new double?[4];
-                    for (int group = 0; group < 2; group++)
-                    {
-                        if (counts[group] == 0) continue;
-                        if (mean) statistics[group] = Math.Max(-1, Math.Min(1, sums[group] / counts[group])) * scales[group];
-                        if (median)
-                        {
-                            values[group].Sort();
-                            int middle = values[group].Count / 2;
-                            statistics[2 + group] = values[group][middle];
-                            if (values[group].Count % 2 == 0)
-                            {
-                                double leftValue = values[group][middle - 1], rightValue = values[group][middle];
-                                double scale = Math.Max(Math.Abs(leftValue), Math.Abs(rightValue));
-                                statistics[2 + group] = scale == 0 ? 0 : (leftValue / scale + rightValue / scale) / 2 * scale;
-                            }
-                        }
-                        if ((mean && !Finite(statistics[group].Value)) || (median && !Finite(statistics[2 + group].Value)))
-                            throw new ArgumentException("统计结果超出有限数值范围");
-                    }
-                    return statistics;
                 }
             }
+            sampled = counts[0] + counts[1] > 0;
+            var statistics = new double?[4];
+            for (int group = 0; group < 2; group++)
+            {
+                if (counts[group] == 0) continue;
+                if (mean) statistics[group] = Math.Max(-1, Math.Min(1, sums[group] / counts[group])) * scales[group];
+                if (median)
+                {
+                    values[group].Sort();
+                    int middle = values[group].Count / 2;
+                    statistics[2 + group] = values[group][middle];
+                    if (values[group].Count % 2 == 0)
+                    {
+                        double leftValue = values[group][middle - 1], rightValue = values[group][middle];
+                        double scale = Math.Max(Math.Abs(leftValue), Math.Abs(rightValue));
+                        statistics[2 + group] = scale == 0 ? 0 : (leftValue / scale + rightValue / scale) / 2 * scale;
+                    }
+                }
+                if ((mean && !Finite(statistics[group].Value)) || (median && !Finite(statistics[2 + group].Value)))
+                    throw new ArgumentException("统计结果超出有限数值范围");
+            }
+            return statistics;
+        }
+
+        private static unsafe double?[] MeasureBytes(Mat roi, Mat labels, bool direct, bool mean, bool median, out bool sampled)
+        {
+            int width = roi.Width, height = roi.Height, channels = roi.Channels();
+            byte* labelBase = (byte*)labels.Data;
+            byte* imageBase = (byte*)roi.Data;
+            long labelStep = labels.Step(), imageStep = roi.Step();
+            long* bins = stackalloc long[512];
+            for (int i = 0; i < 512; i++) bins[i] = 0;
+            for (int y = 0; y < height; y++)
+            {
+                byte* row = labelBase + y * labelStep;
+                byte* p = imageBase + y * imageStep;
+                for (int x = 0; x < width; x++, p += channels)
+                {
+                    if (!direct && row[x] == 0) continue;
+                    long* hist = row[x] > 127 ? bins : bins + 256;
+                    if (channels == 3)
+                    {
+                        hist[p[0]]++;
+                        hist[p[1]]++;
+                        hist[p[2]]++;
+                    }
+                    else
+                    {
+                        for (int c = 0; c < channels; c++) hist[p[c]]++;
+                    }
+                }
+            }
+            sampled = false;
+            var statistics = new double?[4];
+            for (int group = 0; group < 2; group++)
+            {
+                long* hist = bins + group * 256;
+                long count = 0, sum = 0;
+                for (int i = 0; i < 256; i++)
+                {
+                    count += hist[i];
+                    sum += i * hist[i];
+                }
+                if (count == 0) continue;
+                sampled = true;
+                if (mean) statistics[group] = (double)sum / count;
+                if (median)
+                {
+                    long cumulative = 0;
+                    int i = 0;
+                    while (cumulative + hist[i] <= (count - 1) / 2) cumulative += hist[i++];
+                    int lower = i;
+                    while (cumulative + hist[i] <= count / 2) cumulative += hist[i++];
+                    statistics[2 + group] = (lower + i) * 0.5;
+                }
+            }
+            return statistics;
         }
 
         private static double Cardinal(double value) => Math.Abs(value) < 1e-12 ? 0 :
