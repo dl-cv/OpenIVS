@@ -480,7 +480,7 @@ namespace DlcvModules
 		{
 			typeof(SaveImage), typeof(Preview), typeof(MergeResults), typeof(BBoxIoUDedup),
 			typeof(TextReplacement), typeof(ResultFilter), typeof(MultiCategoryFilter), typeof(PadPostProcess),
-			typeof(CountResults), typeof(CategoryBlock), typeof(CategoryCountCheck), typeof(DefectCheck), typeof(OffsetDistance), typeof(RegionCategoryCheck),
+			typeof(CountResults), typeof(CategoryBlock), typeof(CategoryCountCheck), typeof(CategoryArea), typeof(DefectCheck), typeof(OffsetDistance), typeof(RegionCategoryCheck),
 			typeof(SequenceCheck), typeof(SlidingWindow), typeof(InputImage), typeof(DetModel), typeof(RotatedBBoxModel),
 			typeof(InstanceSegModel), typeof(SemanticSegModel), typeof(ClsModel), typeof(OCRModel)
 		};
