@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <utility>
@@ -191,9 +192,129 @@ int StatisticsNearestIndex(double offset, double scale, int size) {
     return std::min(size - 1, static_cast<int>(std::floor(offset * scale)));
 }
 
+struct StatisticsGroup {
+    uint64_t count = 0;
+    double mean = 0;
+    double median = 0;
+};
+
+using StatisticsResult = std::array<StatisticsGroup, 2>;
+
+StatisticsResult MeasureBytes(const cv::Mat& roi, const cv::Mat& labels, bool direct, bool mean, bool median) {
+    StatisticsResult stats{};
+    uint64_t fgSum = 0, bgSum = 0, fgCount = 0, bgCount = 0;
+    uint64_t bins[2][256]{};
+    const size_t channels = roi.channels();
+    for (int y = 0; y < roi.rows; ++y) {
+        const auto* row = labels.ptr<uint8_t>(y);
+        const auto* pixels = roi.ptr<uint8_t>(y);
+        for (int x = 0; x < roi.cols; ++x) {
+            if (!direct && !row[x]) continue;
+            const auto* p = pixels + x * channels;
+            if (!median) {
+                unsigned sum = 0;
+                if (channels == 3) {
+                    sum = p[0] + p[1] + p[2];
+                } else {
+                    for (size_t c = 0; c < channels; ++c) sum += p[c];
+                }
+                if (row[x] > 127) { fgSum += sum; fgCount += channels; }
+                else { bgSum += sum; bgCount += channels; }
+                continue;
+            }
+            auto* hist = bins[row[x] > 127 ? 0 : 1];
+            if (channels == 3) {
+                ++hist[p[0]];
+                ++hist[p[1]];
+                ++hist[p[2]];
+            } else {
+                for (size_t c = 0; c < channels; ++c) ++hist[p[c]];
+            }
+        }
+    }
+    for (size_t i = 0; i < stats.size(); ++i) {
+        auto& group = stats[i];
+        const auto& hist = bins[i];
+        uint64_t sum = i == 0 ? fgSum : bgSum;
+        group.count = i == 0 ? fgCount : bgCount;
+        if (median) {
+            for (int v = 0; v < 256; ++v) {
+                group.count += hist[v];
+                sum += v * hist[v];
+            }
+        }
+        if (!group.count) continue;
+        if (mean) group.mean = static_cast<double>(sum) / group.count;
+        if (median) {
+            uint64_t cumulative = 0;
+            int v = 0;
+            while (cumulative + hist[v] <= (group.count - 1) / 2) cumulative += hist[v++];
+            const int lower = v;
+            while (cumulative + hist[v] <= group.count / 2) cumulative += hist[v++];
+            group.median = (lower + v) * 0.5;
+        }
+    }
+    return stats;
+}
+
+StatisticsResult MeasurePixels(const cv::Mat& roi, const cv::Mat& labels, bool direct, bool mean, bool median) {
+    if (roi.depth() == CV_8U) return MeasureBytes(roi, labels, direct, mean, median);
+
+    cv::Mat values;
+    roi.convertTo(values, CV_64F);
+    const size_t channels = values.channels();
+    StatisticsResult stats{};
+    double scales[2]{};
+    std::array<std::vector<double>, 2> samples;
+    // 第一遍检查采样值并求缩放因子，第二遍按原顺序累加，避免有限大数溢出。
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1 && median) {
+            for (size_t i = 0; i < stats.size(); ++i) samples[i].reserve(stats[i].count);
+        }
+        for (int y = 0; y < values.rows; ++y) {
+            const auto* row = labels.ptr<uint8_t>(y);
+            const auto* pixels = values.ptr<double>(y);
+            for (int x = 0; x < values.cols; ++x) {
+                if (!direct && !row[x]) continue;
+                const size_t i = row[x] > 127 ? 0 : 1;
+                const auto* p = pixels + x * channels;
+                if (pass == 0) {
+                    stats[i].count += channels;
+                    for (size_t c = 0; c < channels; ++c) {
+                        if (!std::isfinite(p[c])) throw std::invalid_argument("统计区域图像包含非有限数值");
+                        if (mean) scales[i] = std::max(scales[i], std::abs(p[c]));
+                    }
+                } else {
+                    for (size_t c = 0; c < channels; ++c) {
+                        if (scales[i] > 0) stats[i].mean += p[c] / scales[i];
+                        if (median) samples[i].push_back(p[c]);
+                    }
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < stats.size(); ++i) {
+        auto& group = stats[i];
+        if (!group.count) continue;
+        if (mean) group.mean = std::max(-1.0, std::min(1.0, group.mean / group.count)) * scales[i];
+        if (median) {
+            auto& data = samples[i];
+            const auto mid = data.begin() + data.size() / 2;
+            std::nth_element(data.begin(), mid, data.end());
+            group.median = *mid;
+            if (data.size() % 2 == 0) {
+                const double lower = *std::max_element(data.begin(), mid);
+                const double scale = std::max(std::abs(lower), std::abs(*mid));
+                group.median = scale == 0 ? 0 : (lower / scale + *mid / scale) / 2 * scale;
+            }
+        }
+    }
+    return stats;
+}
+
 // 将结果选区映射回原图，避免缩放或旋转改变统计值。
-std::array<std::vector<double>, 2> StatisticsPixels(const ModuleImage& wrap, const Json& entry,
-    const Json& detection, const cv::Mat& mask) {
+StatisticsResult ComputeStatistics(const ModuleImage& wrap, const Json& entry,
+    const Json& detection, const cv::Mat& mask, bool mean, bool median) {
     const StatisticsTransform current = StatisticsState(wrap.TransformState);
     StatisticsTransform source;
     if (entry.contains("transform") && !entry.at("transform").is_null()) {
@@ -218,43 +339,12 @@ std::array<std::vector<double>, 2> StatisticsPixels(const ModuleImage& wrap, con
     const double bottom = std::min(static_cast<double>(source.height), candidates[3]);
     if (right <= left || bottom <= top) return {};
     const cv::Rect clipped(static_cast<int>(left), static_cast<int>(top), static_cast<int>(right - left), static_cast<int>(bottom - top));
-    cv::Mat localMask;
-    if (mask.cols == source.width && mask.rows == source.height) {
-        localMask = mask(clipped);
-    } else {
-        // 按完整 bbox 最近邻索引采样，只分配图内 ROI，图外前景不会挤入图内。
-        localMask.create(clipped.size(), CV_8UC1);
-        const double scaleX = 1.0 / ((bounds[2] - bounds[0]) / mask.cols);
-        const double scaleY = 1.0 / ((bounds[3] - bounds[1]) / mask.rows);
-        for (int y = 0; y < clipped.height; ++y) {
-            const int sy = StatisticsNearestIndex(clipped.y + y - bounds[1], scaleY, mask.rows);
-            const auto* sourceRow = mask.ptr<unsigned char>(sy);
-            auto* row = localMask.ptr<unsigned char>(y);
-            for (int x = 0; x < clipped.width; ++x) {
-                const int sx = StatisticsNearestIndex(clipped.x + x - bounds[0], scaleX, mask.cols);
-                row[x] = sourceRow[sx];
-            }
-        }
-    }
-    cv::Mat foreground;
-    cv::compare(localMask, cv::Scalar(127), foreground, cv::CMP_GT);
-    cv::Mat domain(clipped.size(), CV_8UC1, cv::Scalar(1));
-    if (hasRotation) {
-        const double c = StatisticsTrig(std::cos(rotated[4])), s = StatisticsTrig(std::sin(rotated[4]));
-        for (int y = 0; y < domain.rows; ++y) {
-            auto* row = domain.ptr<unsigned char>(y);
-            for (int x = 0; x < domain.cols; ++x) {
-                const double dx = clipped.x + x - rotated[0], dy = clipped.y + y - rotated[1];
-                const double u = dx * c + dy * s, v = -dx * s + dy * c;
-                row[x] = u >= -rotated[2] / 2 && u < rotated[2] / 2 && v >= -rotated[3] / 2 && v < rotated[3] / 2;
-            }
-        }
-    }
     // affine_2x3 已包含裁剪平移，选区仅逆变换回原图，不采样处理后的图像。
     cv::Matx33d mapping = source.matrix.inv() * cv::Matx33d(1, 0, clipped.x, 0, 1, clipped.y, 0, 0, 1);
+
     double minX = std::numeric_limits<double>::infinity(), minY = minX, maxX = -minX, maxY = -minX;
-    for (double y : {-0.5, domain.rows - 0.5}) {
-        for (double x : {-0.5, domain.cols - 0.5}) {
+    for (double y : {-0.5, clipped.height - 0.5}) {
+        for (double x : {-0.5, clipped.width - 0.5}) {
             const cv::Vec3d point = mapping * cv::Vec3d(x, y, 1);
             if (!std::isfinite(point[0]) || !std::isfinite(point[1])) throw std::invalid_argument("统计映射包含非有限坐标");
             minX = std::min(minX, point[0]); maxX = std::max(maxX, point[0]);
@@ -267,27 +357,54 @@ std::array<std::vector<double>, 2> StatisticsPixels(const ModuleImage& wrap, con
     if (x2 <= x1 || y2 <= y1) return {};
     const cv::Rect target(static_cast<int>(x1), static_cast<int>(y1), static_cast<int>(x2 - x1), static_cast<int>(y2 - y1));
     mapping(0, 2) -= target.x; mapping(1, 2) -= target.y;
-    cv::Mat warpedForeground, warpedDomain;
-    cv::warpAffine(foreground, warpedForeground, cv::Mat(mapping.get_minor<2, 3>(0, 0)), target.size(), cv::INTER_NEAREST);
-    cv::warpAffine(domain, warpedDomain, cv::Mat(mapping.get_minor<2, 3>(0, 0)), target.size(), cv::INTER_NEAREST);
-    cv::Mat values;
-    image(target).convertTo(values, CV_64F);
-    std::array<std::vector<double>, 2> pixels;
-    for (int y = 0; y < target.height; ++y) {
-        const auto* valid = warpedDomain.ptr<unsigned char>(y);
-        const auto* selected = warpedForeground.ptr<unsigned char>(y);
-        const auto* row = values.ptr<double>(y);
-        for (int x = 0; x < target.width; ++x) {
-            if (!valid[x]) continue;
-            auto& region = pixels[selected[x] ? 0 : 1];
-            for (int channel = 0; channel < values.channels(); ++channel) {
-                const double value = row[x * values.channels() + channel];
-                if (!std::isfinite(value)) throw std::invalid_argument("统计区域图像包含非有限数值");
-                region.push_back(value);
-            }
+    const bool direct = !hasRotation && mapping(0, 0) == 1 && mapping(0, 1) == 0
+        && mapping(1, 0) == 0 && mapping(1, 1) == 1
+        && mapping(0, 2) == std::floor(mapping(0, 2)) && mapping(1, 2) == std::floor(mapping(1, 2));
+    cv::Rect region = clipped;
+    const bool fullMask = mask.cols == source.width && mask.rows == source.height;
+    if (direct) {
+        region.x -= static_cast<int>(mapping(0, 2));
+        region.y -= static_cast<int>(mapping(1, 2));
+        region.width = target.width;
+        region.height = target.height;
+        if (fullMask || (bounds[2] - bounds[0] == mask.cols && bounds[3] - bounds[1] == mask.rows)) {
+            const int mx = fullMask ? region.x : static_cast<int>(region.x - bounds[0]);
+            const int my = fullMask ? region.y : static_cast<int>(region.y - bounds[1]);
+            return MeasurePixels(image(target), mask(cv::Rect(mx, my, region.width, region.height)), true, mean, median);
         }
     }
-    return pixels;
+
+    // 按完整框计算最近邻索引，裁剪只移动采样起点。
+    const double scaleX = 1.0 / ((bounds[2] - bounds[0]) / mask.cols);
+    const double scaleY = 1.0 / ((bounds[3] - bounds[1]) / mask.rows);
+    std::vector<int> columns(region.width);
+    for (int x = 0; x < region.width; ++x) {
+        columns[x] = fullMask ? region.x + x : StatisticsNearestIndex(region.x + x - bounds[0], scaleX, mask.cols);
+    }
+    // 0 表示域外，1 表示背景，255 表示前景。最近邻变换一次即可保留三种状态。
+    cv::Mat labels(region.size(), CV_8UC1);
+    const double c = StatisticsTrig(std::cos(rotated[4])), s = StatisticsTrig(std::sin(rotated[4]));
+    for (int y = 0; y < region.height; ++y) {
+        const int my = fullMask ? region.y + y : StatisticsNearestIndex(region.y + y - bounds[1], scaleY, mask.rows);
+        const auto* maskRow = mask.ptr<uint8_t>(my);
+        auto* row = labels.ptr<uint8_t>(y);
+        const double dy = region.y + y - rotated[1];
+        for (int x = 0; x < region.width; ++x) {
+            if (hasRotation) {
+                const double dx = region.x + x - rotated[0];
+                const double u = dx * c + dy * s, v = -dx * s + dy * c;
+                if (u < -rotated[2] / 2 || u >= rotated[2] / 2 || v < -rotated[3] / 2 || v >= rotated[3] / 2) {
+                    row[x] = 0;
+                    continue;
+                }
+            }
+            row[x] = maskRow[columns[x]] > 127 ? 255 : 1;
+        }
+    }
+    if (direct) return MeasurePixels(image(target), labels, true, mean, median);
+    cv::Mat warped;
+    cv::warpAffine(labels, warped, cv::Mat(mapping.get_minor<2, 3>(0, 0)), target.size(), cv::INTER_NEAREST);
+    return MeasurePixels(image(target), warped, false, mean, median);
 }
 
 class ForegroundBackgroundStatisticsModule final : public BaseModule {
@@ -334,43 +451,21 @@ public:
                     detection["extra_info"] = Json::object();
                 }
                 Json& extraInfo = detection["extra_info"];
-                std::array<std::vector<double>, 2> pixels;
+                StatisticsResult stats{};
                 if (mean || median) {
                     const cv::Mat mask = StatisticsMask(detection);
                     if (!mask.empty()) {
                         if (!selected) selected = &StatisticsImage(imageList, entry);
-                        pixels = StatisticsPixels(*selected, entry, detection, mask);
+                        stats = ComputeStatistics(*selected, entry, detection, mask, mean, median);
                     }
                 }
-                const bool sampled = !pixels[0].empty() || !pixels[1].empty();
+                const bool sampled = stats[0].count || stats[1].count;
                 if (mean) extraInfo["with_mean"] = sampled;
                 if (median) extraInfo["with_median"] = sampled;
-                for (size_t i = 0; i < pixels.size(); ++i) {
-                    auto& values = pixels[i];
+                for (size_t i = 0; i < stats.size(); ++i) {
                     const std::string prefix = i == 0 ? "foreground_" : "background_";
-                    if (mean) {
-                        if (values.empty()) extraInfo[prefix + "mean"] = nullptr;
-                        else {
-                            double scale = 0;
-                            for (double value : values) scale = std::max(scale, std::abs(value));
-                            double sum = 0;
-                            if (scale > 0) for (double value : values) sum += value / scale;
-                            extraInfo[prefix + "mean"] = std::max(-1.0, std::min(1.0, sum / values.size())) * scale;
-                        }
-                    }
-                    if (median) {
-                        if (values.empty()) extraInfo[prefix + "median"] = nullptr;
-                        else {
-                            std::sort(values.begin(), values.end());
-                            const size_t mid = values.size() / 2;
-                            double medianValue = values[mid];
-                            if (values.size() % 2 == 0) {
-                                const double scale = std::max(std::abs(values[mid - 1]), std::abs(values[mid]));
-                                medianValue = scale == 0 ? 0 : (values[mid - 1] / scale + values[mid] / scale) / 2 * scale;
-                            }
-                            extraInfo[prefix + "median"] = medianValue;
-                        }
-                    }
+                    if (mean) extraInfo[prefix + "mean"] = stats[i].count ? Json(stats[i].mean) : Json(nullptr);
+                    if (median) extraInfo[prefix + "median"] = stats[i].count ? Json(stats[i].median) : Json(nullptr);
                 }
             }
         }
