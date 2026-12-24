@@ -3137,242 +3137,120 @@ int RunDefectCheckSelfTest() {
     return 0;
 }
 
-json BuildCategoryAreaFlow(const json& properties) {
-    return json::object({
-        {"nodes", json::array({
-            json::object({
-                {"id", 1}, {"order", 1}, {"type", "input/frontend_image"},
-                {"outputs", json::array({
-                    json::object({{"type", "image_chan"}, {"links", json::array({101})}}),
-                    json::object({{"type", "result_chan"}, {"links", json::array({102})}})
-                })}
-            }),
-            json::object({
-                {"id", 2}, {"order", 2}, {"type", "input/build_results"},
-                {"properties", json::object({
-                    {"category_id", 1}, {"category_name", "划痕"}, {"score", 0.95},
-                    {"bbox_x", 10.0}, {"bbox_y", 10.0}, {"bbox_w", 10.0}, {"bbox_h", 5.0}
-                })},
-                {"inputs", json::array({
-                    json::object({{"type", "image_chan"}, {"link", 101}}),
-                    json::object({{"type", "result_chan"}, {"link", 102}})
-                })},
-                {"outputs", json::array({
-                    json::object({{"type", "image_chan"}, {"links", json::array({201})}}),
-                    json::object({{"type", "result_chan"}, {"links", json::array({202})}})
-                })}
-            }),
-            json::object({
-                {"id", 3}, {"order", 3}, {"type", "post_process/category_area"},
-                {"properties", properties},
-                {"inputs", json::array({
-                    json::object({{"type", "image_chan"}, {"link", 201}}),
-                    json::object({{"type", "result_chan"}, {"link", 202}})
-                })},
-                {"outputs", json::array({
-                    json::object({{"type", "image_chan"}, {"links", json::array({301})}}),
-                    json::object({{"type", "result_chan"}, {"links", json::array({302})}})
-                })}
-            }),
-            json::object({
-                {"id", 4}, {"order", 4}, {"type", "output/return_json"},
-                {"inputs", json::array({
-                    json::object({{"type", "image_chan"}, {"link", 301}}),
-                    json::object({{"type", "result_chan"}, {"link", 302}})
-                })},
-                {"outputs", json::array()}
-            })
-        })}
-    });
-}
-
 int RunCategoryAreaSelfTest() {
-    auto fail = [](const std::string& message) -> int {
+    using namespace dlcv_infer::flow;
+    auto fail = [](const std::string& message) {
         PrintUtf8Line("category_area selftest failed: " + message);
         return 1;
     };
-    auto isNear = [](double a, double b) -> bool {
-        return std::fabs(a - b) < 1e-6;
+    const auto factory = ModuleRegistry::Get("post_process/category_area");
+    if (!factory) return fail("module not registered");
+    auto node = [&](const json& props) { return factory(1, "", props, nullptr); };
+    cv::Mat image(64, 64, CV_8UC3, cv::Scalar::all(0));
+    const std::vector<ModuleImage> images{
+        ModuleImage(image, image, TransformationState(64, 64), 1),
+        ModuleImage(image, image, TransformationState(64, 64), 2)
     };
 
-    auto factory = dlcv_infer::flow::ModuleRegistry::Get("post_process/category_area");
-    auto aliasFactory = dlcv_infer::flow::ModuleRegistry::Get("features/category_area");
-    if (!factory || !aliasFactory) {
-        return fail("post_process/category_area or alias not registered");
+    // 原图编号 1 与第二张图的位置重合，缺省编号的条目仍属于第一张图。
+    const json input = json::parse(R"([
+        {"type":"local","index":0,"origin_index":1,"sample_results":[{"category_name":1.0,"area":40}],
+         "extra_info":{"part":1,"category_areas":{"A":2}}},
+        {"type":"local","index":0,"sample_results":[{"area":60}],
+         "extra_info":{"part":2,"other":3,"category_areas":{"B":4}}}
+    ])");
+    auto pure = node({{"category_name", " "}, {"min_area", ""}, {"max_area", ""}});
+    auto rows = pure->Process(images, input).ResultList;
+    if (rows.size() != 3 || rows[2].at("origin_index") != 2 || rows[2].at("index") != 1 ||
+        rows[2].at("image_id") != images[1].ImageId || !rows[2].at("transform").is_object() ||
+        !rows[2].at("sample_results").empty() || rows[2].at("extra_info").at("category_area") != 0)
+        return fail("missing image: " + rows.dump());
+    if (!pure->ScalarOutputsByName.empty()) return fail("unexpected scalar output");
+    for (const auto& row : rows)
+        if (row.contains("ok") || row.contains("reason")) return fail("unexpected verdict");
+    const json areas = {{"A", 2}, {"B", 4}, {"*", 100}};
+    for (int i = 0; i < 2; ++i) {
+        const auto& extra = rows[i].at("extra_info");
+        if (extra.at("part") != i + 1 || extra.contains("other") != (i == 1) ||
+            extra.at("category_areas") != areas || extra.at("category_area") != 100)
+            return fail("group extra_info: " + rows.dump());
+    }
+    rows[0]["extra_info"]["category_areas"]["A"] = 9;
+    if (rows[1].at("extra_info").at("category_areas") != areas || input[0].at("extra_info").contains("category_area"))
+        return fail("shared category_areas or modified input");
+
+    rows = node({{"category_name", 1}})->Process(images, input).ResultList;
+    if (rows[0].at("extra_info").at("category_areas").at("1") != 40) return fail("numeric category area");
+
+    auto minimum = node({{"min_area", "1e-7"}});
+    rows = minimum->Process(images, input).ResultList;
+    if (rows[0].at("ok") != true || rows[2].at("ok") != false || minimum->ScalarOutputsByName.at("ok") != false ||
+        rows[2].at("reason") != json::array({"全部类别总面积为 0 < 最小阈值 1e-07"}))
+        return fail("small threshold: " + rows.dump());
+    const json tiny = json::parse(R"([{"type":"local","index":0,"sample_results":[{"area":1e-7}]}])");
+    auto range = node({{"min_area", "1e-7"}, {"max_area", 1e-7}});
+    rows = range->Process({}, tiny).ResultList;
+    if (rows[0].at("ok") != true || !rows[0].at("reason").is_null() ||
+        range->ScalarOutputsByName.at("ok") != true || range->ScalarOutputsByName.at("reason") != "")
+        return fail("inclusive thresholds");
+    rows = node({{"max_area", 0}})->Process({}, tiny).ResultList;
+    if (rows[0].at("ok") != false || rows[0].at("reason") != json::array({"全部类别总面积为 1e-07 > 最大阈值 0"}))
+        return fail("small area: " + rows.dump());
+
+    const json upstream = json::parse(R"([{"type":"local","index":0,"ok":false,"reason":["上游缺陷"],
+        "sample_results":[{"category_name":"划痕","area":80},{"category_name":"污渍","area":150.25}]}])");
+    rows = node({{"category_name", "划痕"}})->Process({}, upstream).ResultList;
+    if (rows[0].at("ok") != false || rows[0].at("reason") != upstream[0].at("reason") ||
+        rows[0].at("sample_results") != upstream[0].at("sample_results")) return fail("upstream status or detections");
+    rows = node({{"category_name", "污渍"}, {"min_area", 100}, {"max_area", 200}})->Process({}, rows).ResultList;
+    if (rows[0].at("ok") != false || rows[0].at("reason") != upstream[0].at("reason")) return fail("sticky NG");
+    auto limit = node({{"category_name", "污渍"}, {"max_area", "150"}});
+    rows = limit->Process({}, rows).ResultList;
+    const std::string reason = "类别污渍总面积为 150.25 > 最大阈值 150";
+    if (rows[0].at("extra_info").at("category_areas") != json({{"划痕", 80}, {"污渍", 150.25}}) ||
+        rows[0].at("ok") != false || rows[0].at("reason") != json::array({"上游缺陷", reason}) ||
+        limit->ScalarOutputsByName.at("ok") != false || limit->ScalarOutputsByName.at("reason") != "上游缺陷; " + reason)
+        return fail("chained nodes: " + rows.dump());
+
+    const json detections = json::parse(R"([
+        {"area":12.5,"mask_area":99}, {"area":0,"mask_area":15,"mask_rle":{"width":10,"height":10,"runs":[0,20,80]}},
+        {"area":0,"mask_rle":{"width":10,"height":10,"runs":[0,20,80]}}, {"area":0,"bbox":[0,0,10,10]},
+        {"bbox":[10,20,30,40]}, {"bbox":[50,50,10,8,0.5]}, {"bbox":{"x1":1,"y1":2,"x2":6,"y2":8}},
+        {"area":"NaN","bbox":{"w":3,"h":7}}
+    ])");
+    const json expected = {12.5, 15, 20, 0, 1200, 80, 30, 21};
+    json samples = json::array();
+    for (size_t i = 0; i < detections.size(); ++i)
+        samples.push_back({{"type", "local"}, {"index", i}, {"sample_results", json::array({detections[i]})}});
+    rows = pure->Process({}, samples).ResultList;
+    for (size_t i = 0; i < expected.size(); ++i)
+        if (rows.at(i).at("extra_info").at("category_area") != expected[i]) return fail("area source: " + detections[i].dump());
+
+    for (const auto& value : json::array({-1, true, "NaN", "Inf", "1_0", "abc", json::array(), 51})) {
+        try { node({{"min_area", value}, {"max_area", 50}})->Process({}, json::array()); }
+        catch (const std::invalid_argument&) { continue; }
+        return fail("invalid threshold accepted: " + value.dump());
     }
 
-    cv::Mat img0(64, 64, CV_8UC3, cv::Scalar(0, 0, 0));
-    cv::Mat img1(64, 64, CV_8UC3, cv::Scalar(0, 0, 0));
-    dlcv_infer::flow::ModuleImage wrap0(img0, img0, dlcv_infer::flow::TransformationState(64, 64), 0);
-    dlcv_infer::flow::ModuleImage wrap1(img1, img1, dlcv_infer::flow::TransformationState(64, 64), 1);
-    std::vector<dlcv_infer::flow::ModuleImage> singleImg{wrap0};
-
-    // 1. 纯计算模式：仅写 extra_info，不写 ok/reason，保留 sample_results
-    {
-        auto mod = factory(1, "", json::object({{"category_name", "划痕"}, {"min_area", ""}, {"max_area", ""}}), nullptr);
-        json input = json::array({json::object({
-            {"type", "local"}, {"index", 0}, {"origin_index", 0},
-            {"sample_results", json::array({
-                json::object({{"category_name", "划痕"}, {"area", 120.5}}),
-                json::object({{"category_name", "划痕"}, {"area", 79.5}}),
-                json::object({{"category_name", "污渍"}, {"area", 500.0}})
-            })}
-        })});
-        auto io = mod->Process(singleImg, input);
-        const auto& r = io.ResultList.at(0);
-        if (r.contains("ok") || r.contains("reason")) return fail("pure mode must not write ok/reason");
-        if (r.at("sample_results").size() != 3) return fail("sample_results not preserved");
-        if (!isNear(r.at("extra_info").at("category_area").get<double>(), 200.0)) return fail("pure mode area mismatch");
-        if (!isNear(r.at("extra_info").at("category_areas").at("划痕").get<double>(), 200.0)) return fail("pure mode map mismatch");
-        if (mod->ScalarOutputsByName.count("ok") != 0) return fail("pure mode must not emit scalar ok");
+    // 复用已有单目标流程，输入框为 20 × 20，只替换判定节点。
+    auto flow = BuildDefectCheckFlow(1);
+    auto& check = flow["nodes"].at(flow["nodes"].size() - 2);
+    check["type"] = "post_process/category_area";
+    const auto path = JoinPathA(BuildTempRectCorrectionDir(), "category_area.json");
+    for (const std::string maxArea : {"", "400", "399"}) {
+        check["properties"] = {{"category_name", "缺陷"}, {"max_area", maxArea}};
+        std::ofstream(path, std::ios::binary) << flow.dump();
+        FlowGraphModel model;
+        const auto report = model.Load(path, 0);
+        DeleteFileA(path.c_str());
+        if (report.value("code", 1) != 0) return fail(report.dump());
+        const auto out = model.InferOneOutJson(image, json::object());
+        if (out.at("extra_info").at("category_area") != 400) return fail("flow area: " + out.dump());
+        if (maxArea.empty() ? out.contains("ok") || out.contains("reason") : out.at("ok") != (maxArea == "400"))
+            return fail("flow verdict: " + out.dump());
+        if (maxArea == "399" && out.at("reason") != json::array({"类别缺陷总面积为 400 > 最大阈值 399"}))
+            return fail("flow reason: " + out.dump());
     }
-
-    // 2. 空类别 -> "*"
-    {
-        auto mod = factory(1, "", json::object({{"category_name", "  "}}), nullptr);
-        json input = json::array({json::object({
-            {"type", "local"}, {"index", 0}, {"origin_index", 0},
-            {"sample_results", json::array({
-                json::object({{"category_name", "划痕"}, {"area", 100}}),
-                json::object({{"category_name", "污渍"}, {"area", 50}})
-            })}
-        })});
-        auto io = mod->Process(singleImg, input);
-        if (!isNear(io.ResultList.at(0).at("extra_info").at("category_areas").at("*").get<double>(), 150.0)) {
-            return fail("empty category should sum all under *");
-        }
-    }
-
-    // 3. 仅 max_area / min_area + 缺失条目补齐
-    {
-        auto maxNg = factory(1, "", json::object({{"category_name", "划痕"}, {"max_area", "150"}}), nullptr);
-        auto ioNg = maxNg->Process(singleImg, json::array({json::object({
-            {"type", "local"}, {"index", 0}, {"origin_index", 0},
-            {"sample_results", json::array({json::object({{"category_name", "划痕"}, {"area", 150.25}})})}
-        })}));
-        if (ioNg.ResultList.at(0).at("ok").get<bool>() != false ||
-            ioNg.ResultList.at(0).at("reason") != json::array({"类别划痕总面积为 150.25 > 最大阈值 150"})) {
-            return fail("max_area NG mismatch: " + ioNg.ResultList.dump());
-        }
-
-        auto minMod = factory(1, "", json::object({{"category_name", "焊盘"}, {"min_area", 200}}), nullptr);
-        auto ioMin = minMod->Process({wrap0, wrap1}, json::array({json::object({
-            {"type", "local"}, {"index", 0}, {"origin_index", 0},
-            {"sample_results", json::array({json::object({{"category_name", "焊盘"}, {"area", 300}})})}
-        })}));
-        if (ioMin.ResultList.size() != 2 ||
-            ioMin.ResultList.at(0).at("ok").get<bool>() != true ||
-            ioMin.ResultList.at(1).at("ok").get<bool>() != false ||
-            ioMin.ResultList.at(1).at("image_id").get<std::int64_t>() != wrap1.ImageId ||
-            ioMin.ResultList.at(1).at("reason") != json::array({"类别焊盘总面积为 0 < 最小阈值 200"})) {
-            return fail("min_area + missing entry mismatch: " + ioMin.ResultList.dump());
-        }
-    }
-
-    // 4. 区间 + 粘性 NG + 串联
-    {
-        auto n1 = factory(1, "", json::object({{"category_name", "划痕"}, {"max_area", "50"}}), nullptr);
-        auto n2 = factory(2, "", json::object({{"category_name", "污渍"}, {"max_area", "100"}}), nullptr);
-        json input = json::array({json::object({
-            {"type", "local"}, {"index", 0}, {"origin_index", 0},
-            {"extra_info", json::object({{"custom", 7}})},
-            {"sample_results", json::array({
-                json::object({{"category_name", "划痕"}, {"area", 80}}),
-                json::object({{"category_name", "污渍"}, {"area", 200}})
-            })}
-        })});
-        auto io1 = n1->Process(singleImg, input);
-        auto io2 = n2->Process(io1.ImageList, io1.ResultList);
-        const auto& r = io2.ResultList.at(0);
-        if (r.at("ok").get<bool>() != false ||
-            r.at("reason").size() != 2 ||
-            r.at("extra_info").at("custom").get<int>() != 7 ||
-            !isNear(r.at("extra_info").at("category_areas").at("划痕").get<double>(), 80.0) ||
-            !isNear(r.at("extra_info").at("category_areas").at("污渍").get<double>(), 200.0)) {
-            return fail("chained nodes mismatch: " + r.dump());
-        }
-    }
-
-    // 5. 面积提取优先级（area > mask_area > mask_rle > 显式0 > bbox xywh/5元素/对象）
-    {
-        json rle = json::object({{"width", 10}, {"height", 10}, {"runs", json::array({0, 20, 80})}});
-        json dets = json::array({
-            json::object({{"category_name", "A"}, {"area", 12.5}, {"mask_area", 99}, {"mask_rle", rle}}),
-            json::object({{"category_name", "A"}, {"area", 0}, {"mask_area", 15.0}, {"mask_rle", rle}}),
-            json::object({{"category_name", "A"}, {"area", 0}, {"mask_rle", rle}, {"bbox", {0, 0, 100, 100}}}),
-            json::object({{"category_name", "A"}, {"area", 0}, {"bbox", {0, 0, 100, 100}}}),
-            json::object({{"category_name", "A"}, {"bbox", {10, 20, 30, 40}}}),
-            json::object({{"category_name", "A"}, {"bbox", {50, 50, 10, 8, 0.5}}}),
-            json::object({{"category_name", "A"}, {"bbox", json::object({{"x1", 0}, {"y1", 0}, {"x2", 5}, {"y2", 6}})}}),
-            json::object({{"category_name", "A"}, {"bbox", json::object({{"cx", 10}, {"cy", 10}, {"w", 3}, {"h", 7}})}})
-        });
-        auto mod = factory(1, "", json::object({{"category_name", "A"}}), nullptr);
-        auto io = mod->Process(singleImg, json::array({json::object({
-            {"type", "local"}, {"index", 0}, {"origin_index", 0}, {"sample_results", dets}
-        })}));
-        const double actual = io.ResultList.at(0).at("extra_info").at("category_area").get<double>();
-        const double expected = 12.5 + 15.0 + 20.0 + 0.0 + 1200.0 + 80.0 + 30.0 + 21.0;
-        if (!isNear(actual, expected)) return fail("priority/bbox area mismatch: " + std::to_string(actual));
-    }
-
-    // 6. 非法参数抛异常
-    for (const auto& props : std::vector<json>{
-             json::object({{"min_area", -1}}),
-             json::object({{"max_area", "abc"}}),
-             json::object({{"min_area", true}}),
-             json::object({{"min_area", 100}, {"max_area", 50}})}) {
-        bool threw = false;
-        try {
-            auto mod = factory(1, "", props, nullptr);
-            mod->Process(singleImg, json::array());
-        } catch (const std::invalid_argument&) {
-            threw = true;
-        }
-        if (!threw) return fail("invalid props did not throw: " + props.dump());
-    }
-
-    // 7. FlowGraphModel 端到端：纯计算 + 阈值判定（InferOneOutJson）
-    const std::string tempDir = BuildTempRectCorrectionDir();
-    auto runFlow = [&](const char* name, const json& props, bool expectOkField, bool expectOkVal) -> bool {
-        const std::string flowPath = JoinPathA(tempDir, name);
-        {
-            std::ofstream ofs(flowPath, std::ios::binary);
-            if (!ofs) return false;
-            ofs << BuildCategoryAreaFlow(props).dump(2);
-        }
-        bool ok = false;
-        try {
-            dlcv_infer::flow::FlowGraphModel model;
-            const json loadReport = model.Load(flowPath, 0);
-            if (loadReport.value("code", 1) == 0) {
-                cv::Mat image(64, 64, CV_8UC3, cv::Scalar(16, 32, 48));
-                const json out = model.InferOneOutJson(image, json::object());
-                if (out.is_object() && out.contains("extra_info") &&
-                    isNear(out.at("extra_info").at("category_area").get<double>(), 50.0)) {
-                    if (!expectOkField) {
-                        ok = !out.contains("ok");
-                    } else {
-                        ok = out.contains("ok") && out.at("ok").get<bool>() == expectOkVal;
-                    }
-                }
-            }
-        } catch (...) {
-            ok = false;
-        }
-        DeleteFileA(flowPath.c_str());
-        return ok;
-    };
-
-    if (!runFlow("category_area_pure.json", json::object({{"category_name", "划痕"}}), false, false)) {
-        return fail("end-to-end pure flow failed");
-    }
-    if (!runFlow("category_area_ng.json", json::object({{"category_name", "划痕"}, {"max_area", "40"}}), true, false)) {
-        return fail("end-to-end NG flow failed");
-    }
-    if (!runFlow("category_area_ok.json", json::object({{"category_name", "划痕"}, {"min_area", "40"}, {"max_area", "60"}}), true, true)) {
-        return fail("end-to-end OK flow failed");
-    }
-
     PrintUtf8Line("category_area selftest passed");
     return 0;
 }

@@ -651,351 +651,178 @@ private:
 };
 DLCV_FLOW_REGISTER_MODULE("post_process/defect_check", DefectCheckModule);
 
-/// post_process/category_area, features/category_area
+/// post_process/category_area
 class CategoryAreaModule final : public BaseModule {
-public:
-    using BaseModule::BaseModule;
-
-    ModuleIO Process(const std::vector<ModuleImage>& imageList, const Json& resultList) override {
-        Json results = resultList.is_array() ? resultList : Json::array();
-        return ProcessCore(imageList, std::move(results));
-    }
-
-    ModuleIO ProcessOwned(const std::vector<ModuleImage>& imageList, Json&& resultList) override {
-        Json results = resultList.is_array() ? std::move(resultList) : Json::array();
-        return ProcessCore(imageList, std::move(results));
-    }
-
-private:
     static std::string FormatNumber(double value) {
-        if (value == 0.0) return "0";
-        std::ostringstream oss;
-        oss.imbue(std::locale::classic());
-        oss << std::fixed << std::setprecision(6) << value;
-        std::string text = oss.str();
-        const size_t dot = text.find('.');
-        if (dot != std::string::npos) {
-            while (!text.empty() && text.back() == '0') text.pop_back();
-            if (!text.empty() && text.back() == '.') text.pop_back();
-        }
-        if (text.empty() || text == "-0") return "0";
+        if (value == 0) return "0";
+        std::string text = Json(value).dump();
+        if (text.size() > 2 && text.compare(text.size() - 2, 2, ".0") == 0) text.resize(text.size() - 2);
         return text;
     }
 
-    static bool ParseStrictDouble(const std::string& raw, double& outVal) {
-        const std::string trimmed = TrimCopy(raw);
-        if (trimmed.empty()) return false;
-        std::istringstream iss(trimmed);
-        iss.imbue(std::locale::classic());
-        if (!(iss >> outVal)) return false;
-        iss >> std::ws;
-        if (!iss.eof()) return false;
-        return std::isfinite(outVal);
+    static std::string Category(const Json& obj) {
+        const auto it = obj.find("category_name");
+        if (it == obj.end() || it->is_null()) return {};
+        if (it->is_string()) return TrimCopy(it->get_ref<const std::string&>());
+        return it->is_number_float() ? FormatNumber(it->get<double>()) : it->dump();
     }
 
-    bool ParseOptionalThreshold(const char* name, double& outVal) const {
-        if (!Properties.is_object() || !Properties.contains(name)) return false;
-        const Json& token = Properties.at(name);
-        if (token.is_null()) return false;
-        if (token.is_boolean()) {
-            throw std::invalid_argument(std::string(name) + " 必须为非负有限数值或留空");
+    static double Number(const Json& token, double fallback = 0) {
+        if (IsFiniteJsonNumberStrict(token)) return token.get<double>();
+        if (!token.is_string()) return fallback;
+        // std::stod 允许只读数字前缀，这里要求整个字符串都是数值。
+        std::istringstream input(TrimCopy(token.get_ref<const std::string&>()));
+        input.imbue(std::locale::classic());
+        double value;
+        return (input >> value) && input.eof() && std::isfinite(value) ? value : fallback;
+    }
+
+    bool Threshold(const char* name, double& value) const {
+        const auto it = Properties.find(name);
+        if (it == Properties.end() || it->is_null() ||
+            (it->is_string() && TrimCopy(it->get_ref<const std::string&>()).empty())) return false;
+        value = Number(*it, -1);
+        if (value < 0) throw std::invalid_argument(std::string(name) + " 必须为非负有限数值或留空");
+        return true;
+    }
+
+    static double DetectionArea(const Json& det) {
+        const double area = Number(det.value("area", Json()), -1);
+        if (area > 0) return area;
+        const double mask = Number(det.value("mask_area", Json()));
+        if (mask > 0) return mask;
+        const auto rle = det.find("mask_rle");
+        if (rle != det.end() && rle->is_object()) {
+            const double pixels = CalculateMaskArea(*rle);
+            if (std::isfinite(pixels) && pixels > 0) return pixels;
         }
-        if (token.is_string()) {
-            const std::string text = TrimCopy(token.get<std::string>());
-            if (text.empty()) return false;
-            if (!ParseStrictDouble(text, outVal) || outVal < 0.0) {
-                throw std::invalid_argument(std::string(name) + " 必须为非负有限数值或留空");
+        if (area == 0 || !det.contains("bbox")) return 0;
+
+        const auto& box = det.at("bbox");
+        auto rectangle = [](double w, double h) { return std::max(0.0, w) * std::max(0.0, h); };
+        if (box.is_array() && (box.size() == 4 || box.size() == 5))
+            return rectangle(Number(box[2]), Number(box[3]));
+        if (!box.is_object()) return 0;
+        const double missing = std::numeric_limits<double>::quiet_NaN();
+        const double x1 = Number(box.value("x1", Json()), missing), y1 = Number(box.value("y1", Json()), missing);
+        const double x2 = Number(box.value("x2", Json()), missing), y2 = Number(box.value("y2", Json()), missing);
+        if (std::isfinite(x1) && std::isfinite(y1) && std::isfinite(x2) && std::isfinite(y2))
+            return rectangle(x2 - x1, y2 - y1);
+        return rectangle(Number(box.value("w", Json())), Number(box.value("h", Json())));
+    }
+
+    static std::vector<std::vector<size_t>> GroupByOrigin(const std::vector<ModuleImage>& images, Json& results) {
+        std::unordered_map<int, size_t> positions;
+        std::vector<std::vector<size_t>> groups;
+        auto origin = [&](int i) { return images[i].OriginalIndex >= 0 ? images[i].OriginalIndex : i; };
+        auto add = [&](int key, size_t index) {
+            const auto pos = positions.emplace(key, groups.size());
+            if (pos.second) groups.emplace_back();
+            groups[pos.first->second].push_back(index);
+        };
+        for (size_t i = 0; i < results.size(); ++i) {
+            const auto& entry = results[i];
+            if (!entry.is_object() || entry.value("type", "") != "local") continue;
+            int key = ParseEntryOriginIndex(entry);
+            if (key < 0) {
+                key = ParseEntryIndex(entry);
+                if ((!entry.contains("origin_index") || entry.at("origin_index").is_null()) &&
+                    key >= 0 && static_cast<size_t>(key) < images.size()) key = origin(key);
             }
-            return true;
+            add(key, i);
         }
-        if (token.is_number()) {
-            outVal = token.get<double>();
-            if (!std::isfinite(outVal) || outVal < 0.0) {
-                throw std::invalid_argument(std::string(name) + " 必须为非负有限数值或留空");
-            }
-            return true;
+        for (int i = 0; i < static_cast<int>(images.size()); ++i) {
+            const int key = origin(i);
+            if (positions.count(key)) continue;
+            add(key, results.size());
+            results.push_back(MakeLocalResult(i, &images[i], Json::array(), nullptr, key));
         }
-        throw std::invalid_argument(std::string(name) + " 必须为非负有限数值或留空");
-    }
-
-    std::string ReadCategoryName() const {
-        if (!Properties.is_object() || !Properties.contains("category_name")) return std::string();
-        const Json& token = Properties.at("category_name");
-        if (token.is_null()) return std::string();
-        if (token.is_string()) return TrimCopy(token.get<std::string>());
-        return TrimCopy(token.dump());
-    }
-
-    static bool TryFiniteDoubleStrict(const Json& token, double& outVal) {
-        if (token.is_null() || token.is_boolean()) return false;
-        if (token.is_number()) {
-            outVal = token.get<double>();
-            return std::isfinite(outVal);
-        }
-        if (token.is_string()) {
-            return ParseStrictDouble(token.get<std::string>(), outVal);
-        }
-        return false;
-    }
-
-    static bool TryNonNegativeDoubleStrict(const Json& token, double& outVal) {
-        return TryFiniteDoubleStrict(token, outVal) && outVal >= 0.0;
-    }
-
-    static bool MatchesCategory(const Json& det, const std::string& targetCategory) {
-        if (targetCategory.empty()) return true;
-        if (!det.contains("category_name") || det.at("category_name").is_null()) return false;
-        const Json& cat = det.at("category_name");
-        const std::string text = cat.is_string() ? TrimCopy(cat.get<std::string>()) : TrimCopy(cat.dump());
-        return text == targetCategory;
-    }
-
-    static double ExtractDetArea(const Json& det) {
-        bool hasZeroExplicit = false;
-        double explicitArea = 0.0;
-        if (det.contains("area") && TryNonNegativeDoubleStrict(det.at("area"), explicitArea)) {
-            if (explicitArea > 0.0) return explicitArea;
-            hasZeroExplicit = true;
-        }
-
-        double maskAreaField = 0.0;
-        if (det.contains("mask_area") && TryNonNegativeDoubleStrict(det.at("mask_area"), maskAreaField) &&
-            maskAreaField > 0.0) {
-            return maskAreaField;
-        }
-
-        if (det.contains("mask_rle") && det.at("mask_rle").is_object()) {
-            const double rleArea = CalculateMaskArea(det.at("mask_rle"));
-            if (std::isfinite(rleArea) && rleArea > 0.0) return rleArea;
-        }
-
-        if (hasZeroExplicit) return 0.0;
-
-        if (!det.contains("bbox")) return 0.0;
-        const Json& bbox = det.at("bbox");
-        if (bbox.is_object()) {
-            double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0;
-            if (bbox.contains("x1") && bbox.contains("y1") && bbox.contains("x2") && bbox.contains("y2") &&
-                TryFiniteDoubleStrict(bbox.at("x1"), x1) && TryFiniteDoubleStrict(bbox.at("y1"), y1) &&
-                TryFiniteDoubleStrict(bbox.at("x2"), x2) && TryFiniteDoubleStrict(bbox.at("y2"), y2)) {
-                return std::max(0.0, x2 - x1) * std::max(0.0, y2 - y1);
-            }
-            double w = 0.0, h = 0.0;
-            if (bbox.contains("w") && bbox.contains("h") &&
-                TryFiniteDoubleStrict(bbox.at("w"), w) && TryFiniteDoubleStrict(bbox.at("h"), h)) {
-                return std::max(0.0, w) * std::max(0.0, h);
-            }
-            return 0.0;
-        }
-        if (bbox.is_array() && (bbox.size() == 4 || bbox.size() == 5)) {
-            // OpenIVS 内部 Flow 约定 4 元素 bbox 为 [x, y, w, h]，5 元素为 [cx, cy, w, h, angle]
-            double w = 0.0, h = 0.0;
-            if (TryFiniteDoubleStrict(bbox.at(2), w) && TryFiniteDoubleStrict(bbox.at(3), h)) {
-                return std::max(0.0, w) * std::max(0.0, h);
-            }
-        }
-        return 0.0;
-    }
-
-    static int ReadNonNegativeInt(const Json& entry, const char* field) {
-        if (!entry.is_object() || !entry.contains(field)) return -1;
-        const Json& token = entry.at(field);
-        if (token.is_null() || token.is_boolean()) return -1;
-        try {
-            const int value = token.get<int>();
-            return value >= 0 ? value : -1;
-        } catch (...) {
-            return -1;
-        }
-    }
-
-    static int ResolveGroupKey(const Json& entry) {
-        const int originIndex = ReadNonNegativeInt(entry, "origin_index");
-        if (originIndex >= 0) return originIndex;
-        const int index = ReadNonNegativeInt(entry, "index");
-        return index >= 0 ? index : -1;
+        return groups;
     }
 
     static void AddUnique(std::vector<std::string>& items, const std::string& value) {
-        if (!value.empty() && std::find(items.begin(), items.end(), value) == items.end()) {
-            items.push_back(value);
-        }
+        if (!value.empty() && std::find(items.begin(), items.end(), value) == items.end()) items.push_back(value);
     }
 
-    static Json MergeExtraInfo(
-        const Json& results,
-        const std::vector<size_t>& indices,
-        const std::string& areaKey,
-        double totalArea) {
-        Json merged = Json::object();
-        Json categoryAreas = Json::object();
-        for (size_t idx : indices) {
-            const Json& entry = results.at(idx);
-            if (!entry.contains("extra_info") || entry.at("extra_info").is_null()) continue;
-            if (!entry.at("extra_info").is_object()) {
-                throw std::invalid_argument("extra_info 必须为对象");
-            }
-            for (auto it = entry.at("extra_info").begin(); it != entry.at("extra_info").end(); ++it) {
-                if (it.key() == "category_areas" && it.value().is_object()) {
-                    for (auto ait = it.value().begin(); ait != it.value().end(); ++ait) {
-                        categoryAreas[ait.key()] = ait.value();
-                    }
-                } else {
-                    merged[it.key()] = it.value();
-                }
-            }
-        }
-        categoryAreas[areaKey] = totalArea;
-        merged["category_area"] = totalArea;
-        merged["category_areas"] = std::move(categoryAreas);
-        return merged;
+public:
+    using BaseModule::BaseModule;
+
+    ModuleIO Process(const std::vector<ModuleImage>& images, const Json& results) override {
+        return ProcessOwned(images, Json(results));
     }
 
-    static std::vector<std::string> CollectExistingReasons(
-        const Json& results,
-        const std::vector<size_t>& indices,
-        bool& existingFailed) {
-        existingFailed = false;
-        std::vector<std::string> reasons;
-        for (size_t idx : indices) {
-            const Json& entry = results.at(idx);
-            if (entry.contains("ok") && entry.at("ok").is_boolean() && !entry.at("ok").get<bool>()) {
-                existingFailed = true;
-            }
-            if (!entry.contains("reason") || entry.at("reason").is_null()) continue;
-            const Json& rawReason = entry.at("reason");
-            if (rawReason.is_array()) {
-                for (const auto& item : rawReason) {
-                    if (item.is_null()) continue;
-                    AddUnique(reasons, item.is_string() ? item.get<std::string>() : item.dump());
-                }
-            } else {
-                AddUnique(reasons, rawReason.is_string() ? rawReason.get<std::string>() : rawReason.dump());
-            }
-        }
-        return reasons;
-    }
-
-    ModuleIO ProcessCore(const std::vector<ModuleImage>& imageList, Json&& results) {
-        const std::string categoryName = ReadCategoryName();
-        double minArea = 0.0;
-        double maxArea = 0.0;
-        const bool hasMin = ParseOptionalThreshold("min_area", minArea);
-        const bool hasMax = ParseOptionalThreshold("max_area", maxArea);
-        if (hasMin && hasMax && minArea > maxArea) {
-            throw std::invalid_argument("min_area 必须小于等于 max_area");
-        }
-        const bool hasThreshold = hasMin || hasMax;
-        const std::string areaKey = categoryName.empty() ? "*" : categoryName;
-        const std::string displayCat = categoryName.empty() ? "全部类别" : categoryName;
-
-        std::unordered_map<int, std::vector<size_t>> groups;
-        std::vector<int> groupOrder;
-        for (size_t i = 0; i < results.size(); ++i) {
-            const Json& entry = results.at(i);
-            if (!entry.is_object() || entry.value("type", std::string()) != "local") continue;
-            const int key = ResolveGroupKey(entry);
-            auto it = groups.find(key);
-            if (it == groups.end()) {
-                groupOrder.push_back(key);
-                groups[key].push_back(i);
-            } else {
-                it->second.push_back(i);
-            }
-        }
-
-        for (size_t i = 0; i < imageList.size(); ++i) {
-            const ModuleImage& wrap = imageList[i];
-            const int originIndex = wrap.OriginalIndex >= 0 ? wrap.OriginalIndex : static_cast<int>(i);
-            if (groups.find(originIndex) != groups.end() || groups.find(static_cast<int>(i)) != groups.end()) {
-                continue;
-            }
-            Json emptyEntry = MakeLocalResult(
-                static_cast<int>(i), &wrap, Json::array(), nullptr, originIndex, nullptr);
-            const size_t newIndex = results.size();
-            results.push_back(std::move(emptyEntry));
-            groups[originIndex].push_back(newIndex);
-            groupOrder.push_back(originIndex);
-        }
-
+    ModuleIO ProcessOwned(const std::vector<ModuleImage>& images, Json&& results) override {
+        const auto category = Category(Properties);
+        double minArea = 0, maxArea = 0;
+        const bool hasMin = Threshold("min_area", minArea), hasMax = Threshold("max_area", maxArea);
+        if (hasMin && hasMax && minArea > maxArea) throw std::invalid_argument("min_area 必须小于等于 max_area");
+        const bool check = hasMin || hasMax;
+        const std::string label = category.empty() ? "全部类别" : "类别" + category;
         bool allOk = true;
         std::vector<std::string> allReasons;
+        ScalarOutputsByName.clear();
+        if (!results.is_array()) results = Json::array();
 
-        for (int key : groupOrder) {
-            const std::vector<size_t>& indices = groups.at(key);
-            double totalArea = 0.0;
-            for (size_t idx : indices) {
-                const Json& entry = results.at(idx);
-                if (!entry.contains("sample_results") || !entry.at("sample_results").is_array()) continue;
-                for (const auto& det : entry.at("sample_results")) {
-                    if (det.is_object() && MatchesCategory(det, categoryName)) {
-                        totalArea += ExtractDetArea(det);
-                    }
-                }
+        for (const auto& group : GroupByOrigin(images, results)) {
+            double total = 0;
+            Json areas = Json::object();
+            for (size_t i : group) {
+                auto& extra = results[i]["extra_info"];
+                if (extra.is_null()) extra = Json::object();
+                if (!extra.is_object()) throw std::invalid_argument("extra_info 必须为对象");
+                const auto previous = extra.find("category_areas");
+                if (previous != extra.end() && previous->is_object()) areas.update(*previous);
+                const auto samples = results[i].find("sample_results");
+                if (samples == results[i].end() || !samples->is_array()) continue;
+                for (const auto& det : *samples)
+                    if (det.is_object() && (category.empty() || Category(det) == category)) total += DetectionArea(det);
             }
 
-            const Json mergedExtra = MergeExtraInfo(results, indices, areaKey, totalArea);
-            if (!hasThreshold) {
-                for (size_t idx : indices) {
-                    results.at(idx)["extra_info"] = mergedExtra;
-                }
-                continue;
+            areas[category.empty() ? "*" : category] = total;
+            for (size_t i : group) {
+                auto& extra = results[i]["extra_info"];
+                extra["category_area"] = total;
+                extra["category_areas"] = areas;
             }
+            if (!check) continue;
 
-            bool existingFailed = false;
-            std::vector<std::string> combinedReasons = CollectExistingReasons(results, indices, existingFailed);
-            const bool belowMin = hasMin && totalArea < minArea;
-            const bool aboveMax = hasMax && totalArea > maxArea;
-            const bool moduleOk = !belowMin && !aboveMax;
-            const bool groupOk = moduleOk && !existingFailed;
-
-            const std::string fmtArea = FormatNumber(totalArea);
-            if (belowMin) {
-                AddUnique(combinedReasons, "类别" + displayCat + "总面积为 " + fmtArea + " < 最小阈值 " + FormatNumber(minArea));
+            bool ok = true;
+            std::vector<std::string> reasons;
+            for (size_t i : group) {
+                const auto& entry = results[i];
+                if (entry.contains("ok") && entry.at("ok") == false) ok = false;
+                if (!entry.contains("reason")) continue;
+                for (const auto& reason : entry.at("reason"))
+                    if (!reason.is_null()) AddUnique(reasons, reason.is_string() ? reason.get<std::string>() : reason.dump());
             }
-            if (aboveMax) {
-                AddUnique(combinedReasons, "类别" + displayCat + "总面积为 " + fmtArea + " > 最大阈值 " + FormatNumber(maxArea));
+            const bool below = hasMin && total < minArea;
+            if (below || (hasMax && total > maxArea)) {
+                ok = false;
+                const auto limit = below ? " < 最小阈值 " + FormatNumber(minArea) : " > 最大阈值 " + FormatNumber(maxArea);
+                AddUnique(reasons, label + "总面积为 " + FormatNumber(total) + limit);
             }
-
-            Json reasonJson = Json();
-            if (!combinedReasons.empty()) {
-                reasonJson = Json::array();
-                for (const std::string& item : combinedReasons) {
-                    reasonJson.push_back(item);
-                }
+            const Json reason = reasons.empty() ? Json() : Json(reasons);
+            for (size_t i : group) {
+                results[i]["ok"] = ok;
+                results[i]["reason"] = reason;
             }
-
-            for (size_t idx : indices) {
-                Json& entry = results.at(idx);
-                entry["extra_info"] = mergedExtra;
-                entry["ok"] = groupOk;
-                entry["reason"] = reasonJson;
-            }
-
-            if (!groupOk) allOk = false;
-            for (const std::string& item : combinedReasons) {
-                AddUnique(allReasons, item);
-            }
+            allOk &= ok;
+            for (const auto& item : reasons) AddUnique(allReasons, item);
         }
 
-        if (hasThreshold) {
+        if (check) {
             ScalarOutputsByName["ok"] = allOk;
-            std::string reasonText;
-            for (size_t i = 0; i < allReasons.size(); ++i) {
-                if (i > 0) reasonText += "; ";
-                reasonText += allReasons[i];
+            std::string text;
+            for (const auto& item : allReasons) {
+                if (!text.empty()) text += "; ";
+                text += item;
             }
-            ScalarOutputsByName["reason"] = reasonText;
-        } else {
-            ScalarOutputsByName.erase("ok");
-            ScalarOutputsByName.erase("reason");
+            ScalarOutputsByName["reason"] = text;
         }
-
-        return ModuleIO(imageList, std::move(results), Json::array());
+        return ModuleIO(images, std::move(results), Json::array());
     }
 };
 DLCV_FLOW_REGISTER_MODULE("post_process/category_area", CategoryAreaModule);
-DLCV_FLOW_REGISTER_MODULE("features/category_area", CategoryAreaModule);
 
 } // namespace flow
 } // namespace dlcv_infer

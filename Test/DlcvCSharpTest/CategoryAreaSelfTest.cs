@@ -11,343 +11,175 @@ namespace DlcvCSharpTest
         public static int Run()
         {
             int failures = 0;
-            Action<string, Action> check = (name, test) =>
+            void Check(Action test)
             {
-                try { test(); Console.WriteLine("通过 " + name); }
-                catch (Exception ex) { failures++; Console.WriteLine("失败 " + name + ": " + ex.Message); }
-            };
+                try { test(); }
+                catch (Exception ex) { failures++; Console.WriteLine(test.Method.Name + " 失败 " + ex); }
+            }
 
-            check("注册与别名", TestRegistry);
-            check("纯计算模式无ok与reason", TestPureMode);
-            check("空类别统计全部并使用星号键", TestEmptyCategory);
-            check("仅最大面积阈值判定", TestMaxAreaMode);
-            check("仅最小面积阈值与缺失条目补齐", TestMinAreaAndMissingEntry);
-            check("区间判定与粘性NG", TestRangeAndStickyNg);
-            check("多节点串联保留category_areas", TestChainedNodes);
-            check("面积提取优先级与多种框格式", TestAreaPriorityAndBboxFormats);
-            check("非法参数抛出异常", TestInvalidParams);
-            check("同源图多entry汇总", TestGroupMultipleEntries);
-            check("完整流程图ReturnJson输出", TestEndToEndReturnJson);
-
-            Console.WriteLine(failures == 0 ? "计算类别面积节点自测通过" : "计算类别面积节点自测失败: " + failures);
+            GraphExecutor.EnsureModulesRegistered();
+            Check(TestGrouping);
+            Check(TestExtraInfo);
+            Check(TestThresholds);
+            Check(TestChainedNodes);
+            Check(TestAreaSources);
+            Check(TestInvalidProperties);
+            Check(TestFlow);
+            Console.WriteLine(failures == 0 ? "计算类别面积节点自测通过" : "计算类别面积自测失败数 " + failures);
             return failures == 0 ? 0 : 1;
         }
 
-        private static void Require(bool cond, string msg)
+        private static void Require(bool condition, string message)
         {
-            if (!cond) throw new Exception(msg);
+            if (!condition) throw new Exception(message);
         }
 
-        private static bool Near(double a, double b)
+        private static CategoryArea Node(object category = null, object min = null, object max = null)
         {
-            return Math.Abs(a - b) < 1e-6;
-        }
-
-        private static JObject MakeEntry(int index, int originIndex, JArray dets, bool? ok = null, JToken reason = null, JObject extraInfo = null)
-        {
-            var entry = new JObject
+            return new CategoryArea(1, properties: new Dictionary<string, object>
             {
-                ["type"] = "local",
-                ["index"] = index,
-                ["origin_index"] = originIndex,
-                ["sample_results"] = dets ?? new JArray()
-            };
-            if (ok.HasValue) entry["ok"] = ok.Value;
-            if (reason != null) entry["reason"] = reason;
-            if (extraInfo != null) entry["extra_info"] = extraInfo;
-            return entry;
+                ["category_name"] = category ?? "", ["min_area"] = min ?? "", ["max_area"] = max ?? ""
+            });
         }
 
-        private static void TestRegistry()
+        private static void TestGrouping()
         {
-            GraphExecutor.EnsureModulesRegistered();
-            Require(ModuleRegistry.Get("post_process/category_area") == typeof(CategoryArea), "未注册 post_process/category_area");
-            Require(ModuleRegistry.Get("features/category_area") == typeof(CategoryArea), "未注册 features/category_area");
-        }
-
-        private static void TestPureMode()
-        {
-            using (var image = new Mat(64, 64, MatType.CV_8UC3, Scalar.Black))
+            using (var image = new Mat(40, 40, MatType.CV_8UC3, Scalar.Black))
             {
-                var dets = new JArray
+                var images = new List<ModuleImage>
                 {
-                    new JObject { ["category_name"] = "划痕", ["area"] = 120.5 },
-                    new JObject { ["category_name"] = "划痕", ["area"] = 79.5 },
-                    new JObject { ["category_name"] = "污渍", ["area"] = 500.0 }
+                    new ModuleImage(image, image, new TransformationState(40, 40), 1),
+                    new ModuleImage(image, image, new TransformationState(40, 40), 2)
                 };
-                var entry = MakeEntry(0, 0, dets);
-                var mod = new CategoryArea(1, properties: new Dictionary<string, object>
-                {
-                    ["category_name"] = "划痕",
-                    ["min_area"] = "",
-                    ["max_area"] = ""
-                });
-                var io = mod.Process(new List<ModuleImage> { new ModuleImage(image, image, new TransformationState(64, 64), 0) }, new JArray { entry });
-                var res = io.ResultList[0] as JObject;
-                Require((res["sample_results"] as JArray)?.Count == 3, "sample_results 未完整透传");
-                Require(res["ok"] == null, "纯计算模式不应写入 ok");
-                Require(res["reason"] == null, "纯计算模式不应写入 reason");
-                Require(Near(res["extra_info"]["category_area"].Value<double>(), 200.0), "category_area 应为 200");
-                Require(Near(res["extra_info"]["category_areas"]["划痕"].Value<double>(), 200.0), "category_areas[划痕] 应为 200");
-                Require(!mod.ScalarOutputsByName.ContainsKey("ok"), "纯计算模式不应输出标量 ok");
-                Require(entry["extra_info"] == null, "不应原地修改输入 entry");
+                var input = JArray.Parse(@"[
+                    {'type':'local','index':0,'origin_index':1,'sample_results':[{'area':40}]},
+                    {'type':'local','index':0,'sample_results':[{'area':60}]}]");
+                var pure = Node("  ");
+                var rows = pure.Process(images, input).ResultList;
+                Require(rows.Count == 3 && (int)rows[2]["origin_index"] == 2 && (int)rows[2]["index"] == 1,
+                    "原图编号与位置重合时仍应补齐空图");
+                var empty = rows[2];
+                Require((long)empty["image_id"] == images[1].ImageId && empty["transform"] is JObject &&
+                    !empty["sample_results"].HasValues && (double)empty["extra_info"]["category_area"] == 0, "空图信息错误");
+                Require(empty["ok"] == null && empty["reason"] == null && pure.ScalarOutputsByName.Count == 0, "无阈值不判定");
+                Require((double)rows[0]["extra_info"]["category_area"] == 100 &&
+                    (double)rows[1]["extra_info"]["category_area"] == 100, "位置索引未映射到原图");
+                var minimum = Node(min: "1e-7");
+                var checkedRows = minimum.Process(images, input).ResultList;
+                Require((bool)checkedRows[0]["ok"] && !(bool)checkedRows[2]["ok"] && !(bool)minimum.ScalarOutputsByName["ok"] &&
+                    (string)checkedRows[2]["reason"][0] == "全部类别总面积为 0 < 最小阈值 1e-07", "空图下限判定错误");
             }
         }
 
-        private static void TestEmptyCategory()
+        private static void TestExtraInfo()
         {
-            using (var image = new Mat(64, 64, MatType.CV_8UC3, Scalar.Black))
-            {
-                var dets = new JArray
-                {
-                    new JObject { ["category_name"] = "划痕", ["area"] = 100 },
-                    new JObject { ["category_name"] = "污渍", ["area"] = 50 }
-                };
-                var mod = new CategoryArea(1, properties: new Dictionary<string, object> { ["category_name"] = "  " });
-                var io = mod.Process(new List<ModuleImage> { new ModuleImage(image, image, new TransformationState(64, 64), 0) }, new JArray { MakeEntry(0, 0, dets) });
-                var extra = io.ResultList[0]["extra_info"] as JObject;
-                Require(Near(extra["category_area"].Value<double>(), 150.0), "空类别应汇总全部");
-                Require(Near(extra["category_areas"]["*"].Value<double>(), 150.0), "空类别键应为 *");
-            }
+            var input = JArray.Parse(@"[
+                {'type':'local','index':0,'origin_index':1,'sample_results':[{'category_name':1.0,'area':40}],
+                 'extra_info':{'part':1,'category_areas':{'A':2}}},
+                {'type':'local','index':1,'origin_index':1,'sample_results':[{'area':60}],
+                 'extra_info':{'part':2,'other':3,'category_areas':{'B':4}}}]");
+            var rows = Node().Process(null, input).ResultList;
+            var first = rows[0]["extra_info"];
+            var second = rows[1]["extra_info"];
+            Require((int)first["part"] == 1 && first["other"] == null && (int)second["part"] == 2 &&
+                (int)second["other"] == 3, "同组条目相互覆盖");
+            Require((double)first["category_area"] == 100 && (double)second["category_area"] == 100 &&
+                (double)first["category_areas"]["B"] == 4 && (double)second["category_areas"]["A"] == 2 &&
+                (double)second["category_areas"]["*"] == 100, "组内类别面积未合并");
+            var numeric = Node(1).Process(null, input).ResultList;
+            Require((double)numeric[0]["extra_info"]["category_areas"]["1"] == 40, "数字类别面积错误");
+            first["category_areas"]["A"] = 9;
+            Require((int)second["category_areas"]["A"] == 2 && input[0]["extra_info"]["category_area"] == null, "修改污染其他条目或输入");
         }
 
-        private static void TestMaxAreaMode()
+        private static void TestThresholds()
         {
-            using (var image = new Mat(64, 64, MatType.CV_8UC3, Scalar.Black))
-            {
-                var images = new List<ModuleImage> { new ModuleImage(image, image, new TransformationState(64, 64), 0) };
-                var results = new JArray
-                {
-                    MakeEntry(0, 0, new JArray
-                    {
-                        new JObject { ["category_name"] = "划痕", ["area"] = 100 },
-                        new JObject { ["category_name"] = "划痕", ["area"] = 50.25 }
-                    })
-                };
-
-                var okMod = new CategoryArea(1, properties: new Dictionary<string, object>
-                {
-                    ["category_name"] = "划痕",
-                    ["max_area"] = "150.25"
-                });
-                var ioOk = okMod.Process(images, results);
-                Require(ioOk.ResultList[0]["ok"].Value<bool>() == true, "等于上限应为 OK");
-                Require(ioOk.ResultList[0]["reason"].Type == JTokenType.Null, "OK 时 reason 应为 null");
-
-                var ngMod = new CategoryArea(2, properties: new Dictionary<string, object>
-                {
-                    ["category_name"] = "划痕",
-                    ["max_area"] = "150"
-                });
-                var ioNg = ngMod.Process(images, results);
-                Require(ioNg.ResultList[0]["ok"].Value<bool>() == false, "超过上限应为 NG");
-                Require(ioNg.ResultList[0]["reason"][0].ToString() == "类别划痕总面积为 150.25 > 最大阈值 150", "NG 原因格式不符");
-                Require(Convert.ToBoolean(ngMod.ScalarOutputsByName["ok"]) == false, "标量 ok 应为 false");
-            }
-        }
-
-        private static void TestMinAreaAndMissingEntry()
-        {
-            using (var img0 = new Mat(64, 64, MatType.CV_8UC3, Scalar.Black))
-            using (var img1 = new Mat(64, 64, MatType.CV_8UC3, Scalar.Black))
-            {
-                var wrap0 = new ModuleImage(img0, img0, new TransformationState(64, 64), 0);
-                var wrap1 = new ModuleImage(img1, img1, new TransformationState(64, 64), 1);
-                var mod = new CategoryArea(1, properties: new Dictionary<string, object>
-                {
-                    ["category_name"] = "焊盘",
-                    ["min_area"] = 200
-                });
-                var io = mod.Process(
-                    new List<ModuleImage> { wrap0, wrap1 },
-                    new JArray { MakeEntry(0, 0, new JArray { new JObject { ["category_name"] = "焊盘", ["area"] = 300 } }) });
-                Require(io.ResultList.Count == 2, "缺省 local 应补齐");
-                Require(io.ResultList[0]["ok"].Value<bool>() == true, "图0 应为 OK");
-                Require(io.ResultList[1]["ok"].Value<bool>() == false, "图1 应为 NG");
-                Require(Near(io.ResultList[1]["extra_info"]["category_area"].Value<double>(), 0.0), "图1 面积应为 0");
-                Require(io.ResultList[1]["image_id"].Value<long>() == wrap1.ImageId, "补齐 entry 应带 image_id");
-                Require(io.ResultList[1]["reason"][0].ToString() == "类别焊盘总面积为 0 < 最小阈值 200", "图1 原因错误");
-            }
-        }
-
-        private static void TestRangeAndStickyNg()
-        {
-            using (var image = new Mat(64, 64, MatType.CV_8UC3, Scalar.Black))
-            {
-                var images = new List<ModuleImage> { new ModuleImage(image, image, new TransformationState(64, 64), 0) };
-                var entry = MakeEntry(
-                    0,
-                    0,
-                    new JArray { new JObject { ["category_name"] = "焊盘", ["area"] = 250 } },
-                    ok: false,
-                    reason: new JArray("上游缺陷"),
-                    extraInfo: new JObject { ["custom"] = 1 });
-
-                var pure = new CategoryArea(1, properties: new Dictionary<string, object> { ["category_name"] = "焊盘" });
-                var ioPure = pure.Process(images, new JArray { entry });
-                Require(ioPure.ResultList[0]["ok"].Value<bool>() == false, "纯计算模式应保留上游 NG");
-                Require(ioPure.ResultList[0]["extra_info"]["custom"].Value<int>() == 1, "应保留上游 extra_info");
-
-                var range = new CategoryArea(2, properties: new Dictionary<string, object>
-                {
-                    ["category_name"] = "焊盘",
-                    ["min_area"] = "200",
-                    ["max_area"] = "300"
-                });
-                var ioRange = range.Process(images, new JArray { entry });
-                Require(ioRange.ResultList[0]["ok"].Value<bool>() == false, "区间判定通过不能覆盖上游 NG");
-                Require(ioRange.ResultList[0]["reason"][0].ToString() == "上游缺陷", "应保留上游原因");
-            }
+            var input = JArray.Parse(@"[{'type':'local','index':0,'sample_results':[{'area':1e-7}]}]");
+            var node = Node(min: "1e-7", max: 1e-7);
+            var row = node.Process(null, input).ResultList[0];
+            Require((bool)row["ok"] && row["reason"].Type == JTokenType.Null &&
+                (bool)node.ScalarOutputsByName["ok"] && (string)node.ScalarOutputsByName["reason"] == "", "闭区间端点应通过");
+            row = Node(max: 0).Process(null, input).ResultList[0];
+            Require(!(bool)row["ok"] && (string)row["reason"][0] == "全部类别总面积为 1e-07 > 最大阈值 0", "极小面积显示错误");
         }
 
         private static void TestChainedNodes()
         {
-            using (var image = new Mat(64, 64, MatType.CV_8UC3, Scalar.Black))
-            {
-                var images = new List<ModuleImage> { new ModuleImage(image, image, new TransformationState(64, 64), 0) };
-                var results = new JArray
-                {
-                    MakeEntry(0, 0, new JArray
-                    {
-                        new JObject { ["category_name"] = "划痕", ["area"] = 80 },
-                        new JObject { ["category_name"] = "污渍", ["area"] = 200 }
-                    })
-                };
-                var n1 = new CategoryArea(1, properties: new Dictionary<string, object> { ["category_name"] = "划痕", ["max_area"] = "50" });
-                var io1 = n1.Process(images, results);
-                var n2 = new CategoryArea(2, properties: new Dictionary<string, object> { ["category_name"] = "污渍", ["max_area"] = "100" });
-                var io2 = n2.Process(io1.ImageList, io1.ResultList);
-
-                var extra = io2.ResultList[0]["extra_info"] as JObject;
-                Require(Near(extra["category_area"].Value<double>(), 200.0), "后置节点应更新 category_area");
-                Require(Near(extra["category_areas"]["划痕"].Value<double>(), 80.0), "应保留划痕面积");
-                Require(Near(extra["category_areas"]["污渍"].Value<double>(), 200.0), "应记录污渍面积");
-                var reasons = io2.ResultList[0]["reason"] as JArray;
-                Require(reasons != null && reasons.Count == 2, "应合并两条失败原因");
-            }
+            var input = JArray.Parse(@"[{'type':'local','index':0,'ok':false,'reason':['上游缺陷'],
+                'sample_results':[{'category_name':'划痕','area':80},{'category_name':'污渍','area':150.25}]}]");
+            var pure = Node("划痕").Process(null, input).ResultList;
+            var passed = Node("污渍", 100, 200).Process(null, pure).ResultList;
+            foreach (var rows in new[] { pure, passed })
+                Require(!(bool)rows[0]["ok"] && JToken.DeepEquals(rows[0]["reason"], input[0]["reason"]) &&
+                    JToken.DeepEquals(rows[0]["sample_results"], input[0]["sample_results"]), "上游判定或目标丢失");
+            var node = Node("污渍", max: "150");
+            var row = node.Process(null, passed).ResultList[0];
+            Require((double)row["extra_info"]["category_areas"]["划痕"] == 80 &&
+                (double)row["extra_info"]["category_area"] == 150.25, "串联面积错误");
+            const string reason = "类别污渍总面积为 150.25 > 最大阈值 150";
+            Require(!(bool)row["ok"] && JToken.DeepEquals(row["reason"], new JArray("上游缺陷", reason)) &&
+                !(bool)node.ScalarOutputsByName["ok"] && (string)node.ScalarOutputsByName["reason"] == "上游缺陷; " + reason,
+                "失败原因未追加或标量错误");
         }
 
-        private static void TestAreaPriorityAndBboxFormats()
+        private static void TestAreaSources()
         {
-            using (var image = new Mat(64, 64, MatType.CV_8UC3, Scalar.Black))
-            {
-                var maskRle = new JObject
-                {
-                    ["width"] = 10,
-                    ["height"] = 10,
-                    ["runs"] = new JArray(0, 20, 80) // 前景 20 px
-                };
-                var dets = new JArray
-                {
-                    new JObject { ["category_name"] = "A", ["area"] = 12.5, ["mask_area"] = 99, ["mask_rle"] = maskRle },
-                    new JObject { ["category_name"] = "A", ["area"] = 0, ["mask_area"] = 15.0, ["mask_rle"] = maskRle },
-                    new JObject { ["category_name"] = "A", ["area"] = 0, ["mask_rle"] = maskRle, ["bbox"] = new JArray(0, 0, 100, 100) },
-                    new JObject { ["category_name"] = "A", ["area"] = 0, ["bbox"] = new JArray(0, 0, 100, 100) },
-                    new JObject { ["category_name"] = "A", ["bbox"] = new JArray(10, 20, 30, 40) }, // xywh: 30*40=1200
-                    new JObject { ["category_name"] = "A", ["bbox"] = new JArray(50, 50, 10, 8, 0.5) }, // rbox: 80
-                    new JObject { ["category_name"] = "A", ["bbox"] = new JObject { ["x1"] = 0, ["y1"] = 0, ["x2"] = 5, ["y2"] = 6 } }, // 30
-                    new JObject { ["category_name"] = "A", ["bbox"] = new JObject { ["cx"] = 10, ["cy"] = 10, ["w"] = 3, ["h"] = 7 } } // 21
-                };
-                var mod = new CategoryArea(1, properties: new Dictionary<string, object> { ["category_name"] = "A" });
-                var io = mod.Process(new List<ModuleImage> { new ModuleImage(image, image, new TransformationState(64, 64), 0) }, new JArray { MakeEntry(0, 0, dets) });
-                double expected = 12.5 + 15.0 + 20.0 + 0.0 + 1200.0 + 80.0 + 30.0 + 21.0;
-                double actual = io.ResultList[0]["extra_info"]["category_area"].Value<double>();
-                Require(Near(actual, expected), "面积提取优先级不符: actual=" + actual + " expected=" + expected);
-            }
+            var detections = JArray.Parse(@"[
+                {'area':12.5,'mask_area':99}, {'area':0,'mask_area':15,'mask_rle':{'width':10,'height':10,'runs':[0,20,80]}},
+                {'area':0,'mask_rle':{'width':10,'height':10,'runs':[0,20,80]}}, {'area':0,'bbox':[0,0,10,10]},
+                {'bbox':[10,20,30,40]}, {'bbox':[50,50,10,8,0.5]}, {'bbox':{'x1':1,'y1':2,'x2':6,'y2':8}},
+                {'area':'NaN','bbox':{'w':3,'h':7}}]");
+            double[] expected = { 12.5, 15, 20, 0, 1200, 80, 30, 21 };
+            var input = new JArray();
+            for (int i = 0; i < detections.Count; i++)
+                input.Add(FlowIndex.MakeLocalResult(null, new JArray(detections[i]), i));
+            var rows = new CategoryArea(1).Process(null, input).ResultList;
+            for (int i = 0; i < expected.Length; i++)
+                Require((double)rows[i]["extra_info"]["category_area"] == expected[i], "面积来源错误 " + detections[i]);
         }
 
-        private static void TestInvalidParams()
+        private static void TestInvalidProperties()
         {
-            using (var image = new Mat(64, 64, MatType.CV_8UC3, Scalar.Black))
+            foreach (var value in new object[] { -1, true, "NaN", "Inf", "1_0", "abc", double.PositiveInfinity, new JArray(), 51 })
             {
-                var images = new List<ModuleImage> { new ModuleImage(image, image, new TransformationState(64, 64), 0) };
-                var cases = new[]
-                {
-                    new Dictionary<string, object> { ["min_area"] = -1 },
-                    new Dictionary<string, object> { ["max_area"] = -0.1 },
-                    new Dictionary<string, object> { ["min_area"] = "abc" },
-                    new Dictionary<string, object> { ["max_area"] = "NaN" },
-                    new Dictionary<string, object> { ["min_area"] = true },
-                    new Dictionary<string, object> { ["min_area"] = 100, ["max_area"] = 50 }
-                };
-                foreach (var props in cases)
-                {
-                    bool threw = false;
-                    try
-                    {
-                        var mod = new CategoryArea(1, properties: props);
-                        mod.Process(images, new JArray());
-                    }
-                    catch (ArgumentException) { threw = true; }
-                    Require(threw, "非法参数应抛出 ArgumentException");
-                }
-
-                bool extraThrew = false;
-                try
-                {
-                    var mod = new CategoryArea(1);
-                    mod.Process(images, new JArray { new JObject { ["type"] = "local", ["index"] = 0, ["origin_index"] = 0, ["sample_results"] = new JArray(), ["extra_info"] = "bad" } });
-                }
-                catch (ArgumentException) { extraThrew = true; }
-                Require(extraThrew, "非对象 extra_info 应抛出 ArgumentException");
+                try { Node(min: value, max: 50).Process(); }
+                catch (ArgumentException) { continue; }
+                throw new Exception("未拒绝非法阈值 " + value);
             }
+            try { Node().Process(null, JArray.Parse("[{'type':'local','extra_info':'bad'}]")); }
+            catch (ArgumentException) { return; }
+            throw new Exception("未拒绝非法 extra_info");
         }
 
-        private static void TestGroupMultipleEntries()
+        private static void TestFlow()
         {
-            using (var image = new Mat(64, 64, MatType.CV_8UC3, Scalar.Black))
-            {
-                var mod = new CategoryArea(1, properties: new Dictionary<string, object>
-                {
-                    ["category_name"] = "划痕",
-                    ["min_area"] = 90,
-                    ["max_area"] = 110
-                });
-                var io = mod.Process(
-                    new List<ModuleImage> { new ModuleImage(image, image, new TransformationState(64, 64), 0) },
-                    new JArray
-                    {
-                        MakeEntry(0, 0, new JArray { new JObject { ["category_name"] = "划痕", ["area"] = 40 } }),
-                        MakeEntry(1, 0, new JArray { new JObject { ["category_name"] = "划痕", ["area"] = 60 } })
-                    });
-                Require(Near(io.ResultList[0]["extra_info"]["category_area"].Value<double>(), 100.0), "entry0 汇总面积错误");
-                Require(Near(io.ResultList[1]["extra_info"]["category_area"].Value<double>(), 100.0), "entry1 汇总面积错误");
-                Require(io.ResultList[0]["ok"].Value<bool>() && io.ResultList[1]["ok"].Value<bool>(), "汇总面积应在区间内 OK");
-            }
-        }
-
-        private static void TestEndToEndReturnJson()
-        {
+            Require(ModuleRegistry.Get("post_process/category_area") == typeof(CategoryArea), "未注册计算类别面积");
+            var nodes = JArray.Parse(@"[
+                {'id':1,'order':1,'type':'input/frontend_image','outputs':[{'type':'image_chan','links':[1]},{'type':'result_chan','links':[2]}]},
+                {'id':2,'order':2,'type':'input/build_results','properties':{'category_name':'划痕','bbox_x':1,'bbox_y':1,'bbox_w':10,'bbox_h':5},
+                 'inputs':[{'type':'image_chan','link':1},{'type':'result_chan','link':2}],
+                 'outputs':[{'type':'image_chan','links':[3]},{'type':'result_chan','links':[4]}]},
+                {'id':3,'order':3,'type':'post_process/category_area','properties':{'category_name':'划痕'},
+                 'inputs':[{'type':'image_chan','link':3},{'type':'result_chan','link':4}],
+                 'outputs':[{'type':'image_chan','links':[5]},{'type':'result_chan','links':[6]}]},
+                {'id':4,'order':4,'type':'output/return_json','inputs':[{'type':'image_chan','link':5},{'type':'result_chan','link':6}]}]");
             using (var image = new Mat(40, 40, MatType.CV_8UC3, Scalar.Black))
+            foreach (var limit in new[] { "", "50", "40" })
             {
-                var wrap = new ModuleImage(image, image, new TransformationState(40, 40), 0);
-                var entry = MakeEntry(0, 0, new JArray { new JObject { ["category_name"] = "划痕", ["area"] = 42 } });
-
-                // 纯计算模式
-                var ctxPure = new ExecutionContext();
-                var nPure = new CategoryArea(1, properties: new Dictionary<string, object> { ["category_name"] = "划痕" }, context: ctxPure);
-                var rPure = new ReturnJson(2, context: ctxPure);
-                var ioPure = nPure.Process(new List<ModuleImage> { wrap }, new JArray { entry });
-                rPure.Process(ioPure.ImageList, ioPure.ResultList);
-                var lastPure = ctxPure.Get<Dictionary<string, object>>("frontend_json", null)["last"] as Dictionary<string, object>;
-                var byImgPure = lastPure["by_image"] as List<Dictionary<string, object>>;
-                Require(!lastPure.ContainsKey("okng"), "纯计算模式不应输出 okng");
-                Require(!byImgPure[0].ContainsKey("ok"), "纯计算模式不应输出 by_image[0].ok");
-                var extraPure = byImgPure[0]["extra_info"] as JObject;
-                Require(Near(extraPure["category_area"].Value<double>(), 42.0), "纯计算 extra_info 面积应为 42");
-
-                // 阈值判定模式
-                var ctxThr = new ExecutionContext();
-                var nThr = new CategoryArea(1, properties: new Dictionary<string, object> { ["category_name"] = "划痕", ["max_area"] = 40 }, context: ctxThr);
-                var rThr = new ReturnJson(2, context: ctxThr);
-                var ioThr = nThr.Process(new List<ModuleImage> { wrap }, new JArray { entry });
-                rThr.Process(ioThr.ImageList, ioThr.ResultList);
-                var lastThr = ctxThr.Get<Dictionary<string, object>>("frontend_json", null)["last"] as Dictionary<string, object>;
-                var byImgThr = lastThr["by_image"] as List<Dictionary<string, object>>;
-                Require(string.Equals(lastThr["okng"]?.ToString(), "NG", StringComparison.Ordinal), "阈值模式应输出 NG");
-                Require((byImgThr[0]["ok"] as bool?) == false, "by_image[0].ok 应为 false");
-                var extraThr = byImgThr[0]["extra_info"] as JObject;
-                Require(Near(extraThr["category_area"].Value<double>(), 42.0), "阈值模式 extra_info 面积应为 42");
+                nodes[2]["properties"]["max_area"] = limit;
+                var context = new ExecutionContext();
+                context.Set("frontend_image_mat", image);
+                new GraphExecutor(nodes.ToObject<List<Dictionary<string, object>>>(), context).Run();
+                var last = JObject.FromObject(context.Get<Dictionary<string, object>>("frontend_json")["last"]);
+                var row = last["by_image"][0];
+                Require((double)row["extra_info"]["category_area"] == 50, "流程面积错误");
+                if (limit == "")
+                    Require(last["okng"] == null && row["ok"] == null && row["reason"] == null, "纯计算流程不应输出判定");
+                else
+                    Require((bool)row["ok"] == (limit == "50") && (string)last["okng"] == (limit == "50" ? "OK" : "NG"),
+                        "流程判定错误 " + last);
+                if (limit == "40")
+                    Require((string)row["reason"][0] == "类别划痕总面积为 50 > 最大阈值 40", "流程失败原因错误");
             }
         }
     }
