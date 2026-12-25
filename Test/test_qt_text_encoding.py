@@ -14,6 +14,8 @@ QT_DEMO_FILES = (
     "dlcv_infer_cpp_qt_demo2/MainWindow.cpp",
     "dlcv_infer_cpp_qt_demo2/main.cpp",
     "dlcv_infer_cpp_qt_demo3/MainWindow.cpp",
+    "dlcv_infer_cpp_qt_demo4/MainWindow.cpp",
+    "dlcv_infer_cpp_qt_demo4/main.cpp",
     "dlcv_infer_c_qt_demo/ImageViewerWidget.cpp",
     "dlcv_infer_c_qt_demo/MainWindow.cpp",
     "dlcv_infer_c_qt_demo/CliRunner.cpp",

@@ -35,19 +35,11 @@ void initializeCommandLineOutput() {
 }
 
 void printUsage() {
-#ifdef DLCV_DEMO2_TWO_MODEL
-    std::cout << "用法:\n";
-    std::cout << "  C++测试程序4.exe --load-two-models <元件检测模型> <元件识别模型>\n\n";
-    std::cout << "说明:\n";
-    std::cout << "  两个模型按参数顺序串行加载，不加载预热模型，也不执行额外推理。\n";
-    std::cout << "  加载过程中实时输出每个模型的耗时，完成后输出总耗时。\n";
-#else
     std::cout << "用法:\n";
     std::cout << "  C++测试程序2.exe --load-three-models <元件提取模型> <元件检测模型> <IC检测模型>\n\n";
     std::cout << "说明:\n";
     std::cout << "  三个模型按参数顺序串行加载，不加载预热模型，也不执行额外推理。\n";
     std::cout << "  加载过程中实时输出每个模型的耗时，完成后输出总耗时。\n";
-#endif
 }
 
 bool isHelpArgument(const std::string& argument) {
@@ -100,45 +92,6 @@ int runCommandLine(const QStringList& args) {
         return 0;
     }
 
-#ifdef DLCV_DEMO2_TWO_MODEL
-    if (args.size() != 4 || args[1] != QStringLiteral("--load-two-models")) {
-        std::cerr << "命令行参数错误。\n";
-        printUsage();
-        return 1;
-    }
-
-    const QString detectPath = args[2];
-    const QString recognizePath = args[3];
-
-    if (!QFileInfo::exists(detectPath)) {
-        std::cerr << "元件检测模型文件不存在: " << detectPath.toUtf8().constData() << std::endl;
-        return 1;
-    }
-    if (!QFileInfo::exists(recognizePath)) {
-        std::cerr << "元件识别模型文件不存在: " << recognizePath.toUtf8().constData() << std::endl;
-        return 1;
-    }
-
-    try {
-        std::unique_ptr<dlcv_infer::Model> detectModel;
-        std::unique_ptr<dlcv_infer::Model> recognizeModel;
-        double detectSeconds = 0.0;
-        double recognizeSeconds = 0.0;
-        loadOneModel("元件检测模型", detectPath, detectModel, detectSeconds);
-        loadOneModel("元件识别模型", recognizePath, recognizeModel, recognizeSeconds);
-        const double totalSeconds = detectSeconds + recognizeSeconds;
-        std::cout << "两个模型加载完成，总耗时 " << std::fixed << std::setprecision(2) << totalSeconds << " 秒"
-                  << std::endl;
-        std::cout << cuda_memory::describe(0).toUtf8().constData() << std::endl;
-        (void)detectModel;
-        (void)recognizeModel;
-        return 0;
-    } catch (const std::exception& ex) {
-        std::cerr << "加载失败: " << dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what()).toUtf8().constData()
-                  << std::endl;
-        return 2;
-    }
-#else
     if (args.size() != 5 || args[1] != QStringLiteral("--load-three-models")) {
         std::cerr << "命令行参数错误。\n";
         printUsage();
@@ -185,7 +138,6 @@ int runCommandLine(const QStringList& args) {
                   << std::endl;
         return 2;
     }
-#endif
 }
 
 }  // namespace
@@ -199,7 +151,7 @@ int main(int argc, char* argv[]) {
     }
 
     QApplication app(argc, argv);
-    app.setApplicationName(MainWindow::Demo2Config::defaultConfig().windowTitle);
+    app.setApplicationName("C++测试程序2");
     app.setOrganizationName("dlcv");
     dlcv_qt_font::installApplicationUiFont(app, 9);
     const QStringList appArgs = app.arguments();

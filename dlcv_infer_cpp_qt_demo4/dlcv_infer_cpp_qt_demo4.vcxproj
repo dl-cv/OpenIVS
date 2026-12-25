@@ -69,7 +69,7 @@
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <SDLCheck>true</SDLCheck>
       <ConformanceMode>true</ConformanceMode>
-      <PreprocessorDefinitions>_DEBUG;_CONSOLE;NOMINMAX;DLCV_DEMO2_TWO_MODEL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_DEBUG;_CONSOLE;NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <LanguageStandard>stdcpp17</LanguageStandard>
       <AdditionalOptions>/utf-8 /Zc:__cplusplus %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
@@ -91,7 +91,7 @@
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
       <ConformanceMode>true</ConformanceMode>
-      <PreprocessorDefinitions>NDEBUG;_CONSOLE;NOMINMAX;DLCV_DEMO2_TWO_MODEL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NDEBUG;_CONSOLE;NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <LanguageStandard>stdcpp17</LanguageStandard>
       <AdditionalOptions>/utf-8 /Zc:__cplusplus %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
@@ -109,9 +109,9 @@
   </ItemDefinitionGroup>
 
   <ItemGroup>
+    <ClInclude Include="MainWindow.h" />
     <ClInclude Include="..\dlcv_infer_cpp_qt_demo2\CudaMemoryInfo.h" />
     <ClInclude Include="..\dlcv_infer_cpp_qt_demo2\Demo2PipelineUtils.h" />
-    <ClInclude Include="..\dlcv_infer_cpp_qt_demo2\MainWindow.h" />
     <ClInclude Include="..\dlcv_infer_cpp_qt_demo2\ParallelInference.h" />
     <ClInclude Include="..\dlcv_infer_cpp_qt_demo\ImageViewerWidget.h" />
     <ClInclude Include="..\dlcv_infer_cpp_qt_demo\QtTextEncoding.h" />
@@ -119,9 +119,9 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ClCompile Include="main.cpp" />
+    <ClCompile Include="MainWindow.cpp" />
     <ClCompile Include="..\dlcv_infer_cpp_qt_demo2\CudaMemoryInfo.cpp" />
-    <ClCompile Include="..\dlcv_infer_cpp_qt_demo2\main.cpp" />
-    <ClCompile Include="..\dlcv_infer_cpp_qt_demo2\MainWindow.cpp" />
     <ClCompile Include="..\dlcv_infer_cpp_qt_demo\ImageViewerWidget.cpp" />
   </ItemGroup>
 

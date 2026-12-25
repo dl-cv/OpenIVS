@@ -171,8 +171,7 @@ dlcv_infer::ObjectResult resolveFinalDetectionObject(
         mappedObject.mask,
         mappedObject.withBbox,
         mappedObject.withAngle,
-        mappedObject.angle,
-        mappedObject.extraInfo);
+        mappedObject.angle);
 }
 
 dlcv_infer::Result buildDisplayResult(const std::vector<dlcv_infer::ObjectResult>& finalObjects) {
@@ -206,35 +205,7 @@ int readIntSetting(const QSettings& settings, const char* key, int fallback, int
 
 }  // namespace
 
-MainWindow::Demo2Config MainWindow::Demo2Config::fullConfig() {
-    return Demo2Config{};
-}
-
-MainWindow::Demo2Config MainWindow::Demo2Config::twoModelConfig() {
-    Demo2Config config;
-    config.twoModelMode = true;
-    config.windowTitle = QStringLiteral("C++测试程序4");
-    config.settingsAppName = QStringLiteral("DlcvDemoQt4");
-    config.extractModelLabel = QStringLiteral("元件检测模型");
-    config.secondModelLabel = QStringLiteral("元件识别模型");
-    config.loadAllButtonText = QStringLiteral("一键加载两个模型");
-    return config;
-}
-
-MainWindow::Demo2Config MainWindow::Demo2Config::defaultConfig() {
-#ifdef DLCV_DEMO2_TWO_MODEL
-    return twoModelConfig();
-#else
-    return fullConfig();
-#endif
-}
-
-MainWindow::MainWindow(QWidget* parent) : MainWindow(Demo2Config::defaultConfig(), parent) {}
-
-MainWindow::MainWindow(const Demo2Config& config, QWidget* parent)
-    : QMainWindow(parent),
-      config_(config),
-      settings_("dlcv", config_.settingsAppName) {
+MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     setupUi();
     bindSignals();
     restoreUiSettings();
@@ -262,7 +233,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
 }
 
 void MainWindow::setupUi() {
-    setWindowTitle(config_.windowTitle);
+    setWindowTitle("C++测试程序2");
     setMinimumSize(1200, 950);
 
     QWidget* centralWidget = new QWidget(this);
@@ -272,28 +243,22 @@ void MainWindow::setupUi() {
 
     editExtractModelPath_ = new QLineEdit(this);
     editComponentModelPath_ = new QLineEdit(this);
-    if (!config_.twoModelMode) {
-        editIcModelPath_ = new QLineEdit(this);
-        editNoCadModelPath_ = new QLineEdit(this);
-    }
+    editIcModelPath_ = new QLineEdit(this);
+    editNoCadModelPath_ = new QLineEdit(this);
     editImagePath_ = new QLineEdit(this);
 
     buttonBrowseExtractModel_ = new QPushButton("浏览...", this);
     buttonBrowseComponentModel_ = new QPushButton("浏览...", this);
-    if (!config_.twoModelMode) {
-        buttonBrowseIcModel_ = new QPushButton("浏览...", this);
-        buttonBrowseNoCadModel_ = new QPushButton("浏览...", this);
-    }
+    buttonBrowseIcModel_ = new QPushButton("浏览...", this);
+    buttonBrowseNoCadModel_ = new QPushButton("浏览...", this);
     buttonBrowseImage_ = new QPushButton("浏览...", this);
     buttonLoadExtractModel_ = new QPushButton("加载模型", this);
     buttonLoadComponentModel_ = new QPushButton("加载模型", this);
-    if (!config_.twoModelMode) {
-        buttonLoadIcModel_ = new QPushButton("加载模型", this);
-        buttonLoadNoCadModel_ = new QPushButton("加载模型", this);
-    }
+    buttonLoadIcModel_ = new QPushButton("加载模型", this);
+    buttonLoadNoCadModel_ = new QPushButton("加载模型", this);
     buttonInfer_ = new QPushButton("执行推理", this);
     buttonReleaseModels_ = new QPushButton("释放模型", this);
-    buttonLoadAllModels_ = new QPushButton(config_.loadAllButtonText, this);
+    buttonLoadAllModels_ = new QPushButton("一键加载四个模型", this);
     buttonGetModelInfo_ = new QPushButton("获取模型信息", this);
 
     spinWindowWidth_ = new QSpinBox(this);
@@ -316,9 +281,6 @@ void MainWindow::setupUi() {
 
     constexpr int kControlHeight = 34;
     auto setupButton = [kControlHeight](QPushButton* button, int minWidth) {
-        if (button == nullptr) {
-            return;
-        }
         button->setMinimumWidth(minWidth);
         button->setFixedHeight(kControlHeight);
     };
@@ -336,23 +298,15 @@ void MainWindow::setupUi() {
     setupButton(buttonLoadAllModels_, 190);
     setupButton(buttonGetModelInfo_, 150);
 
-    editExtractModelPath_->setPlaceholderText(QString("请选择%1路径").arg(config_.extractModelLabel));
-    editComponentModelPath_->setPlaceholderText(QString("请选择%1路径").arg(config_.secondModelLabel));
-    if (editIcModelPath_ != nullptr) {
-        editIcModelPath_->setPlaceholderText("请选择IC检测模型路径");
-    }
-    if (editNoCadModelPath_ != nullptr) {
-        editNoCadModelPath_->setPlaceholderText("请选择无CAD检测模型路径");
-    }
+    editExtractModelPath_->setPlaceholderText("请选择元件提取模型路径");
+    editComponentModelPath_->setPlaceholderText("请选择元件检测模型路径");
+    editIcModelPath_->setPlaceholderText("请选择IC检测模型路径");
+    editNoCadModelPath_->setPlaceholderText("请选择无CAD检测模型路径");
     editImagePath_->setPlaceholderText("请选择图片路径");
     editExtractModelPath_->setMinimumHeight(kControlHeight);
     editComponentModelPath_->setMinimumHeight(kControlHeight);
-    if (editIcModelPath_ != nullptr) {
-        editIcModelPath_->setMinimumHeight(kControlHeight);
-    }
-    if (editNoCadModelPath_ != nullptr) {
-        editNoCadModelPath_->setMinimumHeight(kControlHeight);
-    }
+    editIcModelPath_->setMinimumHeight(kControlHeight);
+    editNoCadModelPath_->setMinimumHeight(kControlHeight);
     editImagePath_->setMinimumHeight(kControlHeight);
     spinWindowWidth_->setMinimumHeight(kControlHeight);
     spinWindowHeight_->setMinimumHeight(kControlHeight);
@@ -370,30 +324,26 @@ void MainWindow::setupUi() {
     pathGrid->setHorizontalSpacing(8);
     pathGrid->setVerticalSpacing(8);
     pathGrid->setColumnStretch(1, 1);
-    pathGrid->addWidget(makeRowLabel(config_.extractModelLabel), 0, 0);
+    pathGrid->addWidget(makeRowLabel("元件提取模型"), 0, 0);
     pathGrid->addWidget(editExtractModelPath_, 0, 1);
     pathGrid->addWidget(buttonBrowseExtractModel_, 0, 2);
     pathGrid->addWidget(buttonLoadExtractModel_, 0, 3);
-    pathGrid->addWidget(makeRowLabel(config_.secondModelLabel), 1, 0);
+    pathGrid->addWidget(makeRowLabel("元件检测模型"), 1, 0);
     pathGrid->addWidget(editComponentModelPath_, 1, 1);
     pathGrid->addWidget(buttonBrowseComponentModel_, 1, 2);
     pathGrid->addWidget(buttonLoadComponentModel_, 1, 3);
-    int imageRow = 2;
-    if (!config_.twoModelMode) {
-        pathGrid->addWidget(makeRowLabel("IC检测模型"), 2, 0);
-        pathGrid->addWidget(editIcModelPath_, 2, 1);
-        pathGrid->addWidget(buttonBrowseIcModel_, 2, 2);
-        pathGrid->addWidget(buttonLoadIcModel_, 2, 3);
-        pathGrid->addWidget(makeRowLabel("无CAD检测模型"), 3, 0);
-        pathGrid->addWidget(editNoCadModelPath_, 3, 1);
-        pathGrid->addWidget(buttonBrowseNoCadModel_, 3, 2);
-        pathGrid->addWidget(buttonLoadNoCadModel_, 3, 3);
-        imageRow = 4;
-    }
-    pathGrid->addWidget(makeRowLabel("图片路径"), imageRow, 0);
-    pathGrid->addWidget(editImagePath_, imageRow, 1);
-    pathGrid->addWidget(buttonBrowseImage_, imageRow, 2);
-    pathGrid->addWidget(buttonInfer_, imageRow, 3);
+    pathGrid->addWidget(makeRowLabel("IC检测模型"), 2, 0);
+    pathGrid->addWidget(editIcModelPath_, 2, 1);
+    pathGrid->addWidget(buttonBrowseIcModel_, 2, 2);
+    pathGrid->addWidget(buttonLoadIcModel_, 2, 3);
+    pathGrid->addWidget(makeRowLabel("无CAD检测模型"), 3, 0);
+    pathGrid->addWidget(editNoCadModelPath_, 3, 1);
+    pathGrid->addWidget(buttonBrowseNoCadModel_, 3, 2);
+    pathGrid->addWidget(buttonLoadNoCadModel_, 3, 3);
+    pathGrid->addWidget(makeRowLabel("图片路径"), 4, 0);
+    pathGrid->addWidget(editImagePath_, 4, 1);
+    pathGrid->addWidget(buttonBrowseImage_, 4, 2);
+    pathGrid->addWidget(buttonInfer_, 4, 3);
 
     auto* row5 = new QHBoxLayout();
     row5->setSpacing(8);
@@ -459,21 +409,13 @@ void MainWindow::setupUi() {
 void MainWindow::bindSignals() {
     connect(buttonBrowseExtractModel_, &QPushButton::clicked, this, &MainWindow::onBrowseExtractModel);
     connect(buttonBrowseComponentModel_, &QPushButton::clicked, this, &MainWindow::onBrowseComponentModel);
-    if (buttonBrowseIcModel_ != nullptr) {
-        connect(buttonBrowseIcModel_, &QPushButton::clicked, this, &MainWindow::onBrowseIcModel);
-    }
-    if (buttonBrowseNoCadModel_ != nullptr) {
-        connect(buttonBrowseNoCadModel_, &QPushButton::clicked, this, &MainWindow::onBrowseNoCadModel);
-    }
+    connect(buttonBrowseIcModel_, &QPushButton::clicked, this, &MainWindow::onBrowseIcModel);
+    connect(buttonBrowseNoCadModel_, &QPushButton::clicked, this, &MainWindow::onBrowseNoCadModel);
     connect(buttonBrowseImage_, &QPushButton::clicked, this, &MainWindow::onBrowseImage);
     connect(buttonLoadExtractModel_, &QPushButton::clicked, this, &MainWindow::onLoadExtractModel);
     connect(buttonLoadComponentModel_, &QPushButton::clicked, this, &MainWindow::onLoadComponentModel);
-    if (buttonLoadIcModel_ != nullptr) {
-        connect(buttonLoadIcModel_, &QPushButton::clicked, this, &MainWindow::onLoadIcModel);
-    }
-    if (buttonLoadNoCadModel_ != nullptr) {
-        connect(buttonLoadNoCadModel_, &QPushButton::clicked, this, &MainWindow::onLoadNoCadModel);
-    }
+    connect(buttonLoadIcModel_, &QPushButton::clicked, this, &MainWindow::onLoadIcModel);
+    connect(buttonLoadNoCadModel_, &QPushButton::clicked, this, &MainWindow::onLoadNoCadModel);
     connect(buttonLoadAllModels_, &QPushButton::clicked, this, &MainWindow::onLoadAllModels);
     connect(buttonInfer_, &QPushButton::clicked, this, &MainWindow::onInfer);
     connect(buttonReleaseModels_, &QPushButton::clicked, this, &MainWindow::onReleaseModels);
@@ -514,33 +456,21 @@ void MainWindow::reportError(const QString& title, const QString& detail) {
 void MainWindow::setControlsEnabled(bool enabled) {
     buttonBrowseExtractModel_->setEnabled(enabled);
     buttonBrowseComponentModel_->setEnabled(enabled);
-    if (buttonBrowseIcModel_ != nullptr) {
-        buttonBrowseIcModel_->setEnabled(enabled);
-    }
-    if (buttonBrowseNoCadModel_ != nullptr) {
-        buttonBrowseNoCadModel_->setEnabled(enabled);
-    }
+    buttonBrowseIcModel_->setEnabled(enabled);
+    buttonBrowseNoCadModel_->setEnabled(enabled);
     buttonBrowseImage_->setEnabled(enabled);
     buttonLoadExtractModel_->setEnabled(enabled);
     buttonLoadComponentModel_->setEnabled(enabled);
-    if (buttonLoadIcModel_ != nullptr) {
-        buttonLoadIcModel_->setEnabled(enabled);
-    }
-    if (buttonLoadNoCadModel_ != nullptr) {
-        buttonLoadNoCadModel_->setEnabled(enabled);
-    }
+    buttonLoadIcModel_->setEnabled(enabled);
+    buttonLoadNoCadModel_->setEnabled(enabled);
     buttonInfer_->setEnabled(enabled);
     buttonReleaseModels_->setEnabled(enabled);
     buttonLoadAllModels_->setEnabled(enabled);
     buttonGetModelInfo_->setEnabled(enabled);
     editExtractModelPath_->setEnabled(enabled);
     editComponentModelPath_->setEnabled(enabled);
-    if (editIcModelPath_ != nullptr) {
-        editIcModelPath_->setEnabled(enabled);
-    }
-    if (editNoCadModelPath_ != nullptr) {
-        editNoCadModelPath_->setEnabled(enabled);
-    }
+    editIcModelPath_->setEnabled(enabled);
+    editNoCadModelPath_->setEnabled(enabled);
     editImagePath_->setEnabled(enabled);
     spinWindowWidth_->setEnabled(enabled);
     spinWindowHeight_->setEnabled(enabled);
@@ -556,7 +486,7 @@ bool MainWindow::ensureExtractModelLoaded() const {
     if (extractModel_) {
         return true;
     }
-    QMessageBox::information(const_cast<MainWindow*>(this), "提示", QString("请先加载%1。").arg(config_.extractModelLabel));
+    QMessageBox::information(const_cast<MainWindow*>(this), "提示", "请先加载元件提取模型。");
     return false;
 }
 
@@ -564,7 +494,7 @@ bool MainWindow::ensureComponentModelLoaded() const {
     if (componentModel_) {
         return true;
     }
-    QMessageBox::information(const_cast<MainWindow*>(this), "提示", QString("请先加载%1。").arg(config_.secondModelLabel));
+    QMessageBox::information(const_cast<MainWindow*>(this), "提示", "请先加载元件检测模型。");
     return false;
 }
 
@@ -605,10 +535,10 @@ bool MainWindow::loadCurrentImage(cv::Mat& bgrImage, cv::Mat& rgbImage) const {
 }
 
 void MainWindow::onBrowseExtractModel() {
-    if (!tryEnsureIdle(QString("当前正在执行推理，暂不能切换%1。").arg(config_.extractModelLabel))) {
+    if (!tryEnsureIdle("当前正在执行推理，暂不能切换元件提取模型。")) {
         return;
     }
-    QFileDialog dialog(this, QString("选择%1").arg(config_.extractModelLabel));
+    QFileDialog dialog(this, "选择元件提取模型");
     dialog.setNameFilter("AI模型 (*.dvt *.dvo *.dvst *.dvso);;所有文件 (*.*)");
     dialog.setFileMode(QFileDialog::ExistingFile);
     applyDialogInitialPath(dialog, editExtractModelPath_->text().trimmed());
@@ -621,10 +551,10 @@ void MainWindow::onBrowseExtractModel() {
 }
 
 void MainWindow::onBrowseComponentModel() {
-    if (!tryEnsureIdle(QString("当前正在执行推理，暂不能切换%1。").arg(config_.secondModelLabel))) {
+    if (!tryEnsureIdle("当前正在执行推理，暂不能切换元件检测模型。")) {
         return;
     }
-    QFileDialog dialog(this, QString("选择%1").arg(config_.secondModelLabel));
+    QFileDialog dialog(this, "选择元件检测模型");
     dialog.setNameFilter("AI模型 (*.dvt *.dvo *.dvst *.dvso);;所有文件 (*.*)");
     dialog.setFileMode(QFileDialog::ExistingFile);
     applyDialogInitialPath(dialog, editComponentModelPath_->text().trimmed());
@@ -683,36 +613,34 @@ void MainWindow::onBrowseImage() {
 }
 
 void MainWindow::onLoadExtractModel() {
-    if (!tryEnsureIdle(QString("当前正在执行推理，暂不能加载%1。").arg(config_.extractModelLabel))) {
+    if (!tryEnsureIdle("当前正在执行推理，暂不能加载元件提取模型。")) {
         return;
     }
     saveUiSettings();
     try {
         if (loadExtractModel()) {
-            outputText_->setPlainText(cuda_memory::describe(kFixedDeviceId)
-                + QString("\n%1加载成功:\n").arg(config_.extractModelLabel)
+            outputText_->setPlainText(cuda_memory::describe(kFixedDeviceId) + "\n元件提取模型加载成功:\n"
                 + editExtractModelPath_->text().trimmed());
         }
     } catch (const std::exception& ex) {
-        outputText_->setPlainText(QString("%1加载失败:\n%2\n%3")
-                                      .arg(config_.extractModelLabel, editExtractModelPath_->text().trimmed(), dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what())));
+        outputText_->setPlainText(QString("元件提取模型加载失败:\n%1\n%2")
+                                      .arg(editExtractModelPath_->text().trimmed(), dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what())));
     }
 }
 
 void MainWindow::onLoadComponentModel() {
-    if (!tryEnsureIdle(QString("当前正在执行推理，暂不能加载%1。").arg(config_.secondModelLabel))) {
+    if (!tryEnsureIdle("当前正在执行推理，暂不能加载元件检测模型。")) {
         return;
     }
     saveUiSettings();
     try {
         if (loadComponentModel()) {
-            outputText_->setPlainText(cuda_memory::describe(kFixedDeviceId)
-                + QString("\n%1加载成功:\n").arg(config_.secondModelLabel)
+            outputText_->setPlainText(cuda_memory::describe(kFixedDeviceId) + "\n元件检测模型加载成功:\n"
                 + editComponentModelPath_->text().trimmed());
         }
     } catch (const std::exception& ex) {
-        outputText_->setPlainText(QString("%1加载失败:\n%2\n%3")
-                                      .arg(config_.secondModelLabel, editComponentModelPath_->text().trimmed(), dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what())));
+        outputText_->setPlainText(QString("元件检测模型加载失败:\n%1\n%2")
+                                      .arg(editComponentModelPath_->text().trimmed(), dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what())));
     }
 }
 
@@ -751,7 +679,7 @@ void MainWindow::onLoadNoCadModel() {
 bool MainWindow::loadExtractModel() {
     const QString path = editExtractModelPath_->text().trimmed();
     if (path.isEmpty() || !QFileInfo::exists(path)) {
-        QMessageBox::information(this, "提示", QString("请先选择有效的%1文件。").arg(config_.extractModelLabel));
+        QMessageBox::information(this, "提示", "请先选择有效的元件提取模型文件。");
         return false;
     }
     extractModel_ = std::make_unique<dlcv_infer::Model>(path.toStdWString(), kFixedDeviceId);
@@ -762,7 +690,7 @@ bool MainWindow::loadExtractModel() {
 bool MainWindow::loadComponentModel() {
     const QString path = editComponentModelPath_->text().trimmed();
     if (path.isEmpty() || !QFileInfo::exists(path)) {
-        QMessageBox::information(this, "提示", QString("请先选择有效的%1文件。").arg(config_.secondModelLabel));
+        QMessageBox::information(this, "提示", "请先选择有效的元件检测模型文件。");
         return false;
     }
     componentModel_ = std::make_unique<dlcv_infer::Model>(path.toStdWString(), kFixedDeviceId);
@@ -827,12 +755,10 @@ void MainWindow::onGetModelInfo() {
         text += "\n";
     };
 
-    appendModelInfo(config_.extractModelLabel, extractModel_.get());
-    appendModelInfo(config_.secondModelLabel, componentModel_.get());
-    if (!config_.twoModelMode) {
-        appendModelInfo("IC检测模型", icModel_.get());
-        appendModelInfo("无CAD检测模型", noCadModel_.get());
-    }
+    appendModelInfo("元件提取模型", extractModel_.get());
+    appendModelInfo("元件检测模型", componentModel_.get());
+    appendModelInfo("IC检测模型", icModel_.get());
+    appendModelInfo("无CAD检测模型", noCadModel_.get());
     outputText_->setPlainText(text);
 }
 
@@ -844,7 +770,8 @@ void MainWindow::loadAllModelsSequentially(
     const std::function<void(const QString&)>& report) {
     releaseModels();
 
-    const auto loadOne = [&](const QString& name, const QString& path, std::unique_ptr<dlcv_infer::Model>& model) {
+    const auto loadOne = [&](const char* displayName, const QString& path, std::unique_ptr<dlcv_infer::Model>& model) {
+        const QString name = QString::fromUtf8(displayName);
         report(QString("开始加载%1: %2").arg(name, path));
         const auto start = std::chrono::steady_clock::now();
         try {
@@ -859,48 +786,39 @@ void MainWindow::loadAllModelsSequentially(
         return seconds;
     };
 
-    const double extractSeconds = loadOne(config_.extractModelLabel, extractPath, extractModel_);
-    const double componentSeconds = loadOne(config_.secondModelLabel, componentPath, componentModel_);
-    if (config_.twoModelMode) {
-        report(QString("两个模型加载完成，总耗时 %1 秒")
-                   .arg(extractSeconds + componentSeconds, 0, 'f', 2));
-    } else {
-        const double icSeconds = loadOne(QStringLiteral("IC检测模型"), icPath, icModel_);
-        const double noCadSeconds = loadOne(QStringLiteral("无CAD检测模型"), noCadPath, noCadModel_);
-        report(QString("四个模型加载完成，总耗时 %1 秒")
-                   .arg(extractSeconds + componentSeconds + icSeconds + noCadSeconds, 0, 'f', 2));
-    }
+    const double extractSeconds = loadOne("元件提取模型", extractPath, extractModel_);
+    const double componentSeconds = loadOne("元件检测模型", componentPath, componentModel_);
+    const double icSeconds = loadOne("IC检测模型", icPath, icModel_);
+    const double noCadSeconds = loadOne("无CAD检测模型", noCadPath, noCadModel_);
+    report(QString("四个模型加载完成，总耗时 %1 秒")
+               .arg(extractSeconds + componentSeconds + icSeconds + noCadSeconds, 0, 'f', 2));
     report(cuda_memory::describe(kFixedDeviceId));
 }
 
 void MainWindow::onLoadAllModels() {
-    if (!tryEnsureIdle(config_.twoModelMode
-            ? QStringLiteral("当前正在执行推理，暂不能加载两个模型。")
-            : QStringLiteral("当前正在执行推理，暂不能加载四个模型。"))) {
+    if (!tryEnsureIdle("当前正在执行推理，暂不能加载四个模型。")) {
         return;
     }
 
     const QString extractPath = editExtractModelPath_->text().trimmed();
     const QString componentPath = editComponentModelPath_->text().trimmed();
-    const QString icPath = editIcModelPath_ != nullptr ? editIcModelPath_->text().trimmed() : QString();
-    const QString noCadPath = editNoCadModelPath_ != nullptr ? editNoCadModelPath_->text().trimmed() : QString();
+    const QString icPath = editIcModelPath_->text().trimmed();
+    const QString noCadPath = editNoCadModelPath_->text().trimmed();
     if (!QFileInfo::exists(extractPath)) {
-        QMessageBox::information(this, "提示", QString("请先选择有效的%1文件。").arg(config_.extractModelLabel));
+        QMessageBox::information(this, "提示", "请先选择有效的元件提取模型文件。");
         return;
     }
     if (!QFileInfo::exists(componentPath)) {
-        QMessageBox::information(this, "提示", QString("请先选择有效的%1文件。").arg(config_.secondModelLabel));
+        QMessageBox::information(this, "提示", "请先选择有效的元件检测模型文件。");
         return;
     }
-    if (!config_.twoModelMode) {
-        if (!QFileInfo::exists(icPath)) {
-            QMessageBox::information(this, "提示", "请先选择有效的IC检测模型文件。");
-            return;
-        }
-        if (!QFileInfo::exists(noCadPath)) {
-            QMessageBox::information(this, "提示", "请先选择有效的无CAD检测模型文件。");
-            return;
-        }
+    if (!QFileInfo::exists(icPath)) {
+        QMessageBox::information(this, "提示", "请先选择有效的IC检测模型文件。");
+        return;
+    }
+    if (!QFileInfo::exists(noCadPath)) {
+        QMessageBox::information(this, "提示", "请先选择有效的无CAD检测模型文件。");
+        return;
     }
 
     saveUiSettings();
@@ -949,12 +867,8 @@ MainWindow::SlidingWindowConfig MainWindow::captureSlidingWindowConfig() const {
 void MainWindow::restoreUiSettings() {
     editExtractModelPath_->setText(settings_.value("LastExtractModelPath").toString());
     editComponentModelPath_->setText(settings_.value("LastComponentDetectModelPath").toString());
-    if (editIcModelPath_ != nullptr) {
-        editIcModelPath_->setText(settings_.value("LastIcDetectModelPath").toString());
-    }
-    if (editNoCadModelPath_ != nullptr) {
-        editNoCadModelPath_->setText(settings_.value("LastNoCadModelPath").toString());
-    }
+    editIcModelPath_->setText(settings_.value("LastIcDetectModelPath").toString());
+    editNoCadModelPath_->setText(settings_.value("LastNoCadModelPath").toString());
     imagePath_ = settings_.value("LastImagePath").toString();
     editImagePath_->setText(imagePath_);
     spinWindowWidth_->setValue(readIntSetting(settings_, "SlidingWindowWidth", kDefaultWindowWidth, 1, 30000));
@@ -966,12 +880,8 @@ void MainWindow::restoreUiSettings() {
 void MainWindow::saveUiSettings() {
     settings_.setValue("LastExtractModelPath", editExtractModelPath_->text().trimmed());
     settings_.setValue("LastComponentDetectModelPath", editComponentModelPath_->text().trimmed());
-    if (editIcModelPath_ != nullptr) {
-        settings_.setValue("LastIcDetectModelPath", editIcModelPath_->text().trimmed());
-    }
-    if (editNoCadModelPath_ != nullptr) {
-        settings_.setValue("LastNoCadModelPath", editNoCadModelPath_->text().trimmed());
-    }
+    settings_.setValue("LastIcDetectModelPath", editIcModelPath_->text().trimmed());
+    settings_.setValue("LastNoCadModelPath", editNoCadModelPath_->text().trimmed());
     settings_.setValue("LastImagePath", editImagePath_->text().trimmed());
     settings_.setValue("SlidingWindowWidth", spinWindowWidth_->value());
     settings_.setValue("SlidingWindowHeight", spinWindowHeight_->value());
@@ -990,11 +900,7 @@ void MainWindow::onInfer() {
     }
 
     imagePath_ = editImagePath_->text().trimmed();
-    const bool modelsReady = ensureExtractModelLoaded()
-        && ensureComponentModelLoaded()
-        && (config_.twoModelMode || ensureIcModelLoaded())
-        && ensureImageSelected();
-    if (!modelsReady) {
+    if (!ensureExtractModelLoaded() || !ensureComponentModelLoaded() || !ensureIcModelLoaded() || !ensureImageSelected()) {
         inferenceRunning_.store(false);
         return;
     }
@@ -1019,10 +925,10 @@ void MainWindow::onInfer() {
     const QString imagePath = imagePath_;
     const QString extractPath = editExtractModelPath_->text().trimmed();
     const QString componentPath = editComponentModelPath_->text().trimmed();
-    const QString icPath = editIcModelPath_ != nullptr ? editIcModelPath_->text().trimmed() : QString();
+    const QString icPath = editIcModelPath_->text().trimmed();
     dlcv_infer::Model* extractPtr = extractModel_.get();
     dlcv_infer::Model* componentPtr = componentModel_.get();
-    dlcv_infer::Model* icPtr = config_.twoModelMode ? nullptr : icModel_.get();
+    dlcv_infer::Model* icPtr = icModel_.get();
 
     inferenceThread_ = std::thread([this, bgrImage, rgbImage, config, imagePath, extractPath, componentPath, icPath, extractPtr, componentPtr, icPtr]() {
         QString errorDetail;
@@ -1034,7 +940,7 @@ void MainWindow::onInfer() {
                 rgbImage,
                 *extractPtr,
                 *componentPtr,
-                icPtr,
+                *icPtr,
                 config,
                 [this](const PipelineProgressInfo& info) {
                     QMetaObject::invokeMethod(
@@ -1065,24 +971,20 @@ void MainWindow::onInfer() {
                 QString text;
                 text += cuda_memory::describe(kFixedDeviceId) + "\n";
                 text += QString("图片: %1\n").arg(imagePath);
-                text += QString("%1: %2\n").arg(config_.extractModelLabel, extractPath);
-                text += QString("%1: %2\n").arg(config_.secondModelLabel, componentPath);
-                if (!config_.twoModelMode) {
-                    text += QString("IC检测模型: %1\n").arg(icPath);
-                    text += QString("无CAD检测模型: %1\n")
-                                .arg(noCadModel_ ? editNoCadModelPath_->text().trimmed() : QStringLiteral("未加载"));
-                }
+                text += QString("元件提取模型: %1\n").arg(extractPath);
+                text += QString("元件检测模型: %1\n").arg(componentPath);
+                text += QString("IC检测模型: %1\n").arg(icPath);
+                text += QString("无CAD检测模型: %1\n")
+                            .arg(noCadModel_ ? editNoCadModelPath_->text().trimmed() : QStringLiteral("未加载"));
                 text += QString("滑窗参数: %1 x %2, overlap=(%3, %4)\n")
                             .arg(config.windowWidth)
                             .arg(config.windowHeight)
                             .arg(config.overlapX)
                             .arg(config.overlapY);
                 text += QString("滑窗数量: %1\n").arg(runResult.slidingWindowCount);
-                text += QString("%1合并后目标数: %2\n").arg(config_.extractModelLabel).arg(runResult.mergedExtractCount);
-                text += QString("%1结果数: %2\n").arg(config_.secondModelLabel).arg(runResult.componentModelResultCount);
-                if (!config_.twoModelMode) {
-                    text += QString("IC检测模型结果数: %1\n").arg(runResult.icModelResultCount);
-                }
+                text += QString("元件提取模型合并后目标数: %1\n").arg(runResult.mergedExtractCount);
+                text += QString("元件检测模型结果数: %1\n").arg(runResult.componentModelResultCount);
+                text += QString("IC检测模型结果数: %1\n").arg(runResult.icModelResultCount);
                 text += QString("最终结果数: %1\n").arg(static_cast<int>(runResult.finalObjects.size()));
                 text += QString("推理耗时: %1 ms\n\n").arg(elapsedMs, 0, 'f', 2);
 
@@ -1121,7 +1023,7 @@ std::vector<MainWindow::ExtractDetection> MainWindow::inferExtractModelOnWindows
     const int totalWindows = static_cast<int>(windows.size());
     if (totalWindows == 0) {
         if (progressCallback) {
-            progressCallback({60, QString("%1滑窗推理 0/0").arg(config_.extractModelLabel)});
+            progressCallback({60, "元件提取模型滑窗推理 0/0"});
         }
         return output;
     }
@@ -1155,7 +1057,7 @@ std::vector<MainWindow::ExtractDetection> MainWindow::inferExtractModelOnWindows
         ++completed;
         const int percent = 15 + static_cast<int>(std::llround(45.0 * completed / totalWindows));
         if (percent != lastPercent && progressCallback) {
-            progressCallback({percent, QString("%1滑窗推理 %2/%3").arg(config_.extractModelLabel).arg(completed).arg(totalWindows)});
+            progressCallback({percent, QString("元件提取模型滑窗推理 %1/%2").arg(completed).arg(totalWindows)});
             lastPercent = percent;
         }
     });
@@ -1188,9 +1090,9 @@ std::vector<dlcv_infer::ObjectResult> MainWindow::inferDetectionModelAndMapBack(
     const dlcv_infer::ObjectResult& extractFallback,
     bool useIcDetectModel,
     dlcv_infer::Model& componentModel,
-    dlcv_infer::Model* icModel) {
+    dlcv_infer::Model& icModel) {
     const json inferParams = json{{"with_mask", false}};
-    dlcv_infer::Model& activeModel = (useIcDetectModel && icModel != nullptr) ? *icModel : componentModel;
+    dlcv_infer::Model& activeModel = useIcDetectModel ? icModel : componentModel;
     const dlcv_infer::Result roiResult = activeModel.Infer(roiContext.normalizedRoi, inferParams);
     if (roiResult.sampleResults.empty() || roiResult.sampleResults[0].results.empty()) {
         return {extractFallback};
@@ -1199,27 +1101,10 @@ std::vector<dlcv_infer::ObjectResult> MainWindow::inferDetectionModelAndMapBack(
     std::vector<dlcv_infer::ObjectResult> mappedObjects;
     for (const auto& obj : roiResult.sampleResults[0].results) {
         const auto box = demo2::getAabbFromObject(obj, roiContext.normToFullAffine);
-        if (!box.empty()) {
-            dlcv_infer::ObjectResult mapped(obj.categoryId, obj.categoryName, obj.score,
-                static_cast<float>(box.area()), {box.x, box.y, box.width, box.height},
-                false, {}, true, false, -100.0f, obj.extraInfo);
-            mappedObjects.push_back(resolveFinalDetectionObject(mapped, extractFallback));
-        } else if ((!obj.withBbox || obj.bbox.size() < 4) && !obj.categoryName.empty()) {
-            // 分类或文字识别模型可能不返回局部框，保留一阶段目标框与角度并替换为识别结果。
-            dlcv_infer::ObjectResult recognized(
-                obj.categoryId,
-                obj.categoryName,
-                obj.score,
-                extractFallback.area,
-                extractFallback.bbox,
-                extractFallback.withMask,
-                extractFallback.mask,
-                extractFallback.withBbox,
-                extractFallback.withAngle,
-                extractFallback.angle,
-                obj.extraInfo);
-            mappedObjects.push_back(resolveFinalDetectionObject(recognized, extractFallback));
-        }
+        if (box.empty()) continue;
+        dlcv_infer::ObjectResult mapped(obj.categoryId, obj.categoryName, obj.score,
+            static_cast<float>(box.area()), {box.x, box.y, box.width, box.height}, false, {}, true);
+        mappedObjects.push_back(resolveFinalDetectionObject(mapped, extractFallback));
     }
     if (mappedObjects.empty()) {
         return {extractFallback};
@@ -1231,7 +1116,7 @@ MainWindow::PipelineRunResult MainWindow::runPipeline(
     const cv::Mat& fullImageRgb,
     dlcv_infer::Model& extractModel,
     dlcv_infer::Model& componentModel,
-    dlcv_infer::Model* icModel,
+    dlcv_infer::Model& icModel,
     const SlidingWindowConfig& config,
     const std::function<void(const PipelineProgressInfo&)>& progressCallback) {
     PipelineRunResult runResult;
@@ -1251,10 +1136,10 @@ MainWindow::PipelineRunResult MainWindow::runPipeline(
         config.overlapY);
     runResult.slidingWindowCount = static_cast<int>(windows.size());
 
-    report(12, QString("%1滑窗推理 0/%2").arg(config_.extractModelLabel).arg(runResult.slidingWindowCount));
+    report(12, QString("元件提取模型滑窗推理 0/%1").arg(runResult.slidingWindowCount));
     auto mergedExtract =
         inferExtractModelOnWindows(fullImageRgb, extractModel, windows, progressCallback);
-    report(62, QString("合并%1结果").arg(config_.extractModelLabel));
+    report(62, "合并元件提取结果");
     demo2::mergeExtractResults(mergedExtract);
     runResult.mergedExtractCount = static_cast<int>(mergedExtract.size());
 
@@ -1278,9 +1163,7 @@ MainWindow::PipelineRunResult MainWindow::runPipeline(
         LocalOutcome& outcome = outcomes[i];
         std::string_view baseName = target.objectResult.categoryName;
         const int suffix = demo2::parseCategoryAngle(baseName);
-        outcome.icRoute = !config_.twoModelMode
-            && icModel != nullptr
-            && shouldUseIcDetectModel(categoryToQString(std::string(baseName)));
+        outcome.icRoute = shouldUseIcDetectModel(categoryToQString(std::string(baseName)));
         RoiProcessResult roi = cropAndRotateRoi(fullImageRgb, target, suffix);
         if (!roi.isValid) {
             outcome.skipped = true;
@@ -1297,11 +1180,9 @@ MainWindow::PipelineRunResult MainWindow::runPipeline(
             } catch (const std::exception& ex) {
                 outcome.failed = true;
                 const QString routeName = outcome.icRoute
-                    ? QStringLiteral("IC检测模型") : config_.secondModelLabel;
-                outcome.failureLog = QString("目标[%1]%2推理失败，保留%3结果：%4").arg(
-                    categoryToQString(target.objectResult.categoryName),
-                    routeName,
-                    config_.extractModelLabel,
+                    ? QStringLiteral("IC检测模型") : QStringLiteral("元件检测模型");
+                outcome.failureLog = QString("目标[%1]%2推理失败，保留元件提取结果：%3").arg(
+                    categoryToQString(target.objectResult.categoryName), routeName,
                     dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what()));
             }
         }

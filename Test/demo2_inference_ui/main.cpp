@@ -87,9 +87,6 @@ int main(int argc, char* argv[]) {
     const auto document = QJsonDocument::fromJson(configFile.readAll(), &parseError);
     if (parseError.error != QJsonParseError::NoError || !document.isObject()) return 2;
     const auto config = document.object();
-    const bool twoModelMode = config.value("twoModelMode").toBool(false);
-    const QString appTitle = twoModelMode ? QStringLiteral("C++测试程序4") : QStringLiteral("C++测试程序2");
-    app.setApplicationName(appTitle);
     const QString output = config.value("output").toString();
     const auto rejectOutput = []() {
         std::fputs("输出路径无效、已存在、包含目录链接或与输入文件重合\n", stderr);
@@ -145,13 +142,12 @@ int main(int argc, char* argv[]) {
         if (status != 0) fail(QString("设置 workspaceLimit 失败，返回值: %1").arg(status));
         sdkReport.insert("workspace_limit", limit);
     }
-    const char* allFields[] = {"extractModel", "componentModel", "icModel", "noCadModel", "image"};
-    const char* allSettingsKeys[] = {"LastExtractModelPath", "LastComponentDetectModelPath",
+    const char* fields[] = {"extractModel", "componentModel", "icModel", "noCadModel", "image"};
+    const char* settingsKeys[] = {"LastExtractModelPath", "LastComponentDetectModelPath",
         "LastIcDetectModelPath", "LastNoCadModelPath", "LastImagePath"};
-    QVector<int> activeIndices = twoModelMode ? QVector<int>{0, 1, 4} : QVector<int>{0, 1, 2, 3, 4};
-    for (int idx : activeIndices) {
-        const QFileInfo info(config.value(allFields[idx]).toString());
-        if (!info.isAbsolute() || !info.isFile()) fail(QString("输入文件不存在: %1").arg(allFields[idx]));
+    for (const auto* field : fields) {
+        const QFileInfo info(config.value(field).toString());
+        if (!info.isAbsolute() || !info.isFile()) fail(QString("输入文件不存在: %1").arg(field));
     }
     const int width = config.value("windowWidth").toInt(2560);
     const int height = config.value("windowHeight").toInt(2560);
@@ -163,9 +159,9 @@ int main(int argc, char* argv[]) {
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsPath);
     QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, settingsPath);
     {
-        QSettings settings("dlcv", twoModelMode ? "DlcvDemoQt4" : "DlcvDemoQt2");
+        QSettings settings("dlcv", "DlcvDemoQt2");
         settings.clear();
-        for (int idx : activeIndices) settings.setValue(allSettingsKeys[idx], config.value(allFields[idx]).toString());
+        for (int i = 0; i < 5; ++i) settings.setValue(settingsKeys[i], config.value(fields[i]).toString());
         settings.setValue("SlidingWindowWidth", width);
         settings.setValue("SlidingWindowHeight", height);
         settings.setValue("SlidingOverlapX", overlap);
@@ -174,17 +170,14 @@ int main(int argc, char* argv[]) {
         if (settings.status() != QSettings::NoError) fail("测试设置写入失败");
     }
 
-    MainWindow window(twoModelMode ? MainWindow::Demo2Config::twoModelConfig() : MainWindow::Demo2Config::defaultConfig());
+    MainWindow window;
     ImageViewerWidget* viewer = nullptr;
     for (auto* widget : window.findChildren<QWidget*>()) {
         if ((viewer = dynamic_cast<ImageViewerWidget*>(widget))) break;
     }
     if (!viewer) fail("正式窗口缺少图像显示控件");
     viewer->setShowLabelText(false);
-    const QString loadButtonText = twoModelMode ? QStringLiteral("一键加载两个模型") : QStringLiteral("一键加载四个模型");
-    const QString loadedKeyword = twoModelMode ? QStringLiteral("两个模型加载完成") : QStringLiteral("四个模型加载完成");
-    const QString loadFailMessage = twoModelMode ? QStringLiteral("两个模型加载失败") : QStringLiteral("四个模型加载失败");
-    auto* load = findButton(window, loadButtonText);
+    auto* load = findButton(window, "一键加载四个模型");
     auto* infer = findButton(window, "执行推理");
     auto* log = window.findChild<QPlainTextEdit*>();
     auto* progress = window.findChild<QProgressBar*>();
@@ -212,7 +205,7 @@ int main(int argc, char* argv[]) {
             load->click();
         } else if (stage == Stage::Loading && load->isEnabled()) {
             loadLog = text;
-            if (!text.contains(loadedKeyword) || text.contains("加载中断")) fail(loadFailMessage, text);
+            if (!text.contains("四个模型加载完成") || text.contains("加载中断")) fail("四个模型加载失败", text);
             if (!infer->isEnabled()) fail("执行推理按钮未启用", text);
             stage = Stage::Inferring;
             infer->click();
@@ -223,36 +216,21 @@ int main(int argc, char* argv[]) {
             result.insert("success", true);
             result.insert("load_log", loadLog);
             result.insert("ui_log", text);
-            QVector<QPair<QString, QString>> metrics;
-            if (twoModelMode) {
-                metrics = {
-                    {"滑窗数量", "sliding_window_count"},
-                    {"元件检测模型合并后目标数", "merged_extract_count"},
-                    {"元件识别模型结果数", "component_result_count"},
-                    {"最终结果数", "final_result_count"},
-                    {"推理耗时", "elapsed_ms"},
-                };
-            } else {
-                metrics = {
-                    {"滑窗数量", "sliding_window_count"},
-                    {"元件提取模型合并后目标数", "merged_extract_count"},
-                    {"元件检测模型结果数", "component_result_count"},
-                    {"IC检测模型结果数", "ic_result_count"},
-                    {"最终结果数", "final_result_count"},
-                    {"推理耗时", "elapsed_ms"},
-                };
-            }
-            for (const auto& metric : metrics) {
+            const char* labels[] = {"滑窗数量", "元件提取模型合并后目标数", "元件检测模型结果数",
+                "IC检测模型结果数", "最终结果数", "推理耗时"};
+            const char* keys[] = {"sliding_window_count", "merged_extract_count", "component_result_count",
+                "ic_result_count", "final_result_count", "elapsed_ms"};
+            for (int i = 0; i < 6; ++i) {
                 double value = 0;
-                if (!readNumber(text, metric.first, value)) fail(QString("结果日志缺少: %1").arg(metric.first), text);
-                result.insert(metric.second, value);
+                if (!readNumber(text, labels[i], value)) fail(QString("结果日志缺少: %1").arg(labels[i]), text);
+                result.insert(keys[i], value);
             }
             if (!writeFile(output + ".log", (loadLog + "\n" + text).toUtf8())
                 || !writeFile(output, QJsonDocument(result).toJson())) fail("推理结果写入失败", text);
             stage = Stage::Finished;
             poll.stop();
             timeout.stop();
-            window.setWindowTitle(appTitle + " - 已完成");
+            window.setWindowTitle("C++测试程序2 - 已完成");
         }
     });
     poll.start();

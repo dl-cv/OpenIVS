@@ -15,13 +15,13 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="main.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="MainWindow.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
     <ClCompile Include="..\dlcv_infer_cpp_qt_demo2\CudaMemoryInfo.cpp">
-      <Filter>源文件</Filter>
-    </ClCompile>
-    <ClCompile Include="..\dlcv_infer_cpp_qt_demo2\main.cpp">
-      <Filter>源文件</Filter>
-    </ClCompile>
-    <ClCompile Include="..\dlcv_infer_cpp_qt_demo2\MainWindow.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
     <ClCompile Include="..\dlcv_infer_cpp_qt_demo\ImageViewerWidget.cpp">
@@ -29,13 +29,13 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="MainWindow.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
     <ClInclude Include="..\dlcv_infer_cpp_qt_demo2\CudaMemoryInfo.h">
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="..\dlcv_infer_cpp_qt_demo2\Demo2PipelineUtils.h">
-      <Filter>头文件</Filter>
-    </ClInclude>
-    <ClInclude Include="..\dlcv_infer_cpp_qt_demo2\MainWindow.h">
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="..\dlcv_infer_cpp_qt_demo2\ParallelInference.h">
