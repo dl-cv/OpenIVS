@@ -213,6 +213,69 @@ namespace DlcvCSharpTest
                 }
             });
 
+            check("旋转框绘制局部掩膜与全图掩膜，按 B 隐藏红框后保留绿色掩膜", () =>
+            {
+                using (var bg = new Bitmap(600, 600))
+                using (var localMask = new OpenCvSharp.Mat(80, 200, OpenCvSharp.MatType.CV_8UC1, OpenCvSharp.Scalar.All(0)))
+                using (var viewer = new TestViewer { Size = bg.Size })
+                {
+                    using (var g = Graphics.FromImage(bg)) g.Clear(Color.White);
+                    // 左半区为前景（x in [0,100)），顺时针旋转 90° 后应落到中心 (300,300) 上方（y in [200,300)）
+                    using (var leftHalf = new OpenCvSharp.Mat(localMask, new OpenCvSharp.Rect(0, 0, 100, 80)))
+                        leftHalf.SetTo(OpenCvSharp.Scalar.All(255));
+
+                    var obj = new Utils.CSharpObjectResult(0, "rotated_obj", 0.96f, 8000,
+                        new List<double> { 300, 300, 200, 80 }, true, localMask,
+                        withBbox: true, withAngle: true, angle: (float)(Math.PI / 2.0));
+                    var sample = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { obj });
+                    viewer.UpdateImageAndResult(bg, new Utils.CSharpResult(new List<Utils.CSharpSampleResult> { sample }));
+
+                    using (var frame = viewer.CreateVisualizationBitmap())
+                    {
+                        Color topPixel = frame.GetPixel(300, 240);
+                        Color bottomPixel = frame.GetPixel(300, 360);
+                        if (topPixel.G <= topPixel.R || topPixel.G <= topPixel.B)
+                            throw new InvalidOperationException("旋转框上半前景区域未绘制绿色掩膜: " + topPixel);
+                        if (bottomPixel.R < 240 || bottomPixel.G < 240 || bottomPixel.B < 240)
+                            throw new InvalidOperationException("旋转框下半背景区域被误涂色: " + bottomPixel);
+                    }
+
+                    // 按 B 隐藏旋转框边界后，绿色掩膜仍应保留
+                    viewer.Press(Keys.B);
+                    using (var frameNoBox = viewer.CreateVisualizationBitmap())
+                    {
+                        Color topPixel = frameNoBox.GetPixel(300, 240);
+                        Color borderPixel = frameNoBox.GetPixel(340, 300);
+                        if (topPixel.G <= topPixel.R || topPixel.G <= topPixel.B)
+                            throw new InvalidOperationException("隐藏红框后旋转框绿色掩膜消失: " + topPixel);
+                        if (borderPixel.R > 220 && borderPixel.G < 50 && borderPixel.B < 50)
+                            throw new InvalidOperationException("隐藏红框后仍绘制了旋转红框边线: " + borderPixel);
+                    }
+                    viewer.Press(Keys.B);
+                }
+
+                // 全图尺寸掩膜在 WithAngle=true 时直接铺原图，不二次旋转
+                using (var bg = new Bitmap(200, 200))
+                using (var fullMask = new OpenCvSharp.Mat(200, 200, OpenCvSharp.MatType.CV_8UC1, OpenCvSharp.Scalar.All(0)))
+                using (var viewer = new TestViewer { Size = bg.Size })
+                {
+                    using (var g = Graphics.FromImage(bg)) g.Clear(Color.White);
+                    using (var patch = new OpenCvSharp.Mat(fullMask, new OpenCvSharp.Rect(10, 10, 30, 30)))
+                        patch.SetTo(OpenCvSharp.Scalar.All(255));
+                    var obj = new Utils.CSharpObjectResult(0, "rotated_full", 0.95f, 900,
+                        new List<double> { 120, 120, 60, 40 }, true, fullMask,
+                        withBbox: true, withAngle: true, angle: (float)(Math.PI / 2.0));
+                    var sample = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { obj });
+                    viewer.UpdateImageAndResult(bg, new Utils.CSharpResult(new List<Utils.CSharpSampleResult> { sample }));
+                    using (var frame = viewer.CreateVisualizationBitmap())
+                    {
+                        Color p = frame.GetPixel(25, 25);
+                        if (p.G <= p.R || p.G <= p.B)
+                            throw new InvalidOperationException("旋转框全图掩膜未在原图位置绘制: " + p);
+                    }
+                }
+            });
+
             return failures == 0 ? 0 : 1;
         }
 

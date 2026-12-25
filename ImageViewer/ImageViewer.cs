@@ -607,6 +607,34 @@ namespace DLCV
                             );
                         }
 
+                        // 绘制旋转框掩膜（全图掩膜直接铺原图，局部掩膜按旋转框中心与角度变换绘制）
+                        if (objResult.WithMask && objResult.Mask != null && !objResult.Mask.Empty())
+                        {
+                            bool fullImageMask = _image != null
+                                && objResult.Mask.Width == _image.Width
+                                && objResult.Mask.Height == _image.Height;
+                            if (fullImageMask)
+                            {
+                                DrawVisiblePixels(e.Graphics, objResult.Mask,
+                                    new RectangleF(0, 0, _image.Width, _image.Height), null);
+                            }
+                            else if (w > 0f && h > 0f)
+                            {
+                                var state = e.Graphics.Save();
+                                try
+                                {
+                                    e.Graphics.TranslateTransform(cx, cy);
+                                    e.Graphics.RotateTransform(angle * (180f / (float)Math.PI));
+                                    DrawVisiblePixels(e.Graphics, objResult.Mask,
+                                        new RectangleF(-w / 2f, -h / 2f, w, h), null);
+                                }
+                                finally
+                                {
+                                    e.Graphics.Restore(state);
+                                }
+                            }
+                        }
+
                         // 绘制旋转框
                         if (ShowBbox)
                         {

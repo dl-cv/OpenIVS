@@ -103,6 +103,93 @@ namespace DlcvCSharpTest
                     var input = (JObject)rle.DeepClone();
                     Require(ReferenceEquals(Output(input, new double[] { 0, -1, 99, 1, 0, 0 }, new JArray(10, 20, 5, 3, 30))["mask_rle"], input), "旋转框语义改变");
                 });
+                check("旋转框镜像变换垂直翻转局部掩膜", () =>
+                {
+                    using (var expected = new Mat())
+                    {
+                        Cv2.Flip(mask, expected, FlipMode.X);
+                        foreach (var mirror in new[] { new double[] { -1, 0, 99, 0, 1, 0 }, new double[] { 1, 0, 0, 0, -1, 99 } })
+                        {
+                            var result = Output(rle, mirror, new JArray(50, 50, 5, 3, 0.25));
+                            using (var actual = MaskRleUtils.MaskInfoToMat((JToken)result["mask_rle"]))
+                            {
+                                Require(actual.Size() == expected.Size(), "镜像旋转框mask尺寸错误");
+                                Require(Cv2.Norm(expected, actual, NormTypes.INF) == 0, "镜像旋转框mask未垂直翻转");
+                            }
+                        }
+                    }
+                });
+                check("大掩膜 poly 路径输出外轮廓而非全像素", () =>
+                {
+                    using (var big = new Mat(120, 200, MatType.CV_8UC1, Scalar.White))
+                    {
+                        var bigRle = MaskRleUtils.MatToMaskInfo(big);
+                        var resAxis = Output(bigRle, new double[] { 1, 0, 0, 0, 1, 0 }, new JArray(10, 20, 200, 120), emitPoly: true);
+                        var ringsAxis = resAxis["poly"] as List<object>;
+                        Require(ringsAxis != null && ringsAxis.Count == 1, "轴对齐大掩膜应输出1个外轮廓");
+                        var ringAxis = (List<List<float>>)ringsAxis[0];
+                        Require(ringAxis.Count >= 4 && ringAxis.Count <= 16, "轴对齐大掩膜轮廓点数异常: " + ringAxis.Count);
+
+                        var resRot = Output(bigRle, new double[] { 1, 0, 0, 0, 1, 0 }, new JArray(150, 150, 200, 120, Math.PI / 2.0), emitPoly: true);
+                        var ringsRot = resRot["poly"] as List<object>;
+                        Require(ringsRot != null && ringsRot.Count == 1, "旋转大掩膜应输出1个外轮廓");
+                        var ringRot = (List<List<float>>)ringsRot[0];
+                        Require(ringRot.Count >= 4 && ringRot.Count <= 16, "旋转大掩膜轮廓点数异常: " + ringRot.Count);
+                        float minX = float.MaxValue, maxX = float.MinValue, minY = float.MaxValue, maxY = float.MinValue;
+                        foreach (var pt in ringRot)
+                        {
+                            if (pt[0] < minX) minX = pt[0]; if (pt[0] > maxX) maxX = pt[0];
+                            if (pt[1] < minY) minY = pt[1]; if (pt[1] > maxY) maxY = pt[1];
+                        }
+                        // 200x120 绕 (150,150) 旋转 90° 后，X 覆盖 [90,210]、Y 覆盖 [50,250]
+                        Require(Math.Abs(minX - 90f) < 2f && Math.Abs(maxX - 210f) < 2f &&
+                                Math.Abs(minY - 50f) < 2f && Math.Abs(maxY - 250f) < 2f,
+                                $"旋转大掩膜poly范围错误: [{minX},{minY},{maxX},{maxY}]");
+                    }
+                });
+                check("VisualizeOnOriginal 旋转框掩膜按中心和角度绘制", () =>
+                {
+                    using (var canvas = new Mat(400, 400, MatType.CV_8UC3, Scalar.Black))
+                    using (var rotMask = new Mat(60, 160, MatType.CV_8UC1, Scalar.Black))
+                    {
+                        using (var left = new Mat(rotMask, new Rect(0, 0, 80, 60))) left.SetTo(Scalar.White);
+                        var wrap = new ModuleImage(canvas, canvas, new TransformationState(400, 400), 0);
+                        var entry = new JObject
+                        {
+                            ["type"] = "local",
+                            ["index"] = 0,
+                            ["origin_index"] = 0,
+                            ["sample_results"] = new JArray(new JObject
+                            {
+                                ["bbox"] = new JArray(200.0, 200.0, 160.0, 60.0, Math.PI / 2.0),
+                                ["with_angle"] = true,
+                                ["angle"] = Math.PI / 2.0,
+                                ["category_name"] = "rot",
+                                ["score"] = 0.9,
+                                ["mask_rle"] = MaskRleUtils.MatToMaskInfo(rotMask)
+                            })
+                        };
+                        var vis = new VisualizeOnOriginal(2, properties: new Dictionary<string, object>
+                        {
+                            ["display_mask"] = true,
+                            ["display_contours"] = false,
+                            ["display_bbox"] = false,
+                            ["display_text"] = false
+                        });
+                        var outIo = vis.Process(new List<ModuleImage> { wrap }, new JArray(entry));
+                        try
+                        {
+                            Require(outIo.ImageList.Count == 1, "VisualizeOnOriginal未输出图像");
+                            var outMat = outIo.ImageList[0].ImageObject;
+                            var topPx = outMat.At<Vec3b>(160, 200);    // (x=200, y=160) 旋转后上半前景
+                            var botPx = outMat.At<Vec3b>(240, 200);    // (x=200, y=240) 旋转后下半背景
+                            var oldErrPx = outMat.At<Vec3b>(220, 250); // 旧代码按左上角偏移的错误位置
+                            Require(topPx.Item1 > 50, "旋转框前景未在正确上方区域绘制掩膜");
+                            Require(botPx.Item1 == 0 && oldErrPx.Item1 == 0, "旋转框掩膜偏移到了错误位置");
+                        }
+                        finally { foreach (var im in outIo.ImageList) im.ImageObject?.Dispose(); }
+                    }
+                });
             }
             Console.WriteLine("mask方向自测失败数: " + failures);
             return failures == 0 ? 0 : 1;

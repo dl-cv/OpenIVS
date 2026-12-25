@@ -539,9 +539,11 @@ namespace DlcvModules
             }
             if (includeMask && maskInfo != null && maskInfo.Type != JTokenType.Null)
             {
-                var mappedMask = !isRot && item.TryGetValue("bbox", out object globalBox)
-                    ? MapMaskToOriginal(maskInfo, bboxLocal, tC2O, (List<int>)globalBox)
-                    : maskInfo;
+                var mappedMask = isRot
+                    ? MapRotatedMaskToOriginal(maskInfo, tC2O)
+                    : (item.TryGetValue("bbox", out object globalBox)
+                        ? MapMaskToOriginal(maskInfo, bboxLocal, tC2O, (List<int>)globalBox)
+                        : maskInfo);
                 // 混合通道中，已有的标准掩膜也可能通过父节点关联到同组的内部编号。
                 item["mask_rle"] = (Context?.DetachPublishedMasks == true || Context?.Masks != null) && mappedMask.Parent != null
                     ? mappedMask.DeepClone() : mappedMask;
@@ -571,7 +573,7 @@ namespace DlcvModules
 
         // 局部掩膜数组（mask_array，与 bbox 同尺寸）缺少 RLE 时转成 RLE，
         // 让只有 mask_array 的节点在最终输出也携带掩码，供界面按 bbox 还原显示。
-        private static JToken MaskArrayToMaskInfo(JToken maskArray)
+        internal static JToken MaskArrayToMaskInfo(JToken maskArray)
         {
             if (!(maskArray is JArray rows) || rows.Count == 0) return null;
             int height = rows.Count;
@@ -600,6 +602,23 @@ namespace DlcvModules
                     }
                 }
                 return MaskRleUtils.MatToMaskInfo(mask);
+            }
+        }
+
+        private static JToken MapRotatedMaskToOriginal(JToken maskInfo, double[] t)
+        {
+            if (maskInfo == null || t == null || t.Length < 6) return maskInfo;
+            // RBoxLocalToGlobal 将局部 +X 映为右手角 atan2(tux_y, tux_x)；
+            // 行列式为负（镜像翻转）时局部 +Y 与右手垂向相反，沿 Y 轴翻转即可对齐。
+            double det = t[0] * t[4] - t[1] * t[3];
+            if (det >= 0.0) return maskInfo;
+
+            using (var local = MaskRleUtils.MaskInfoToMat(maskInfo))
+            using (var flipped = new Mat())
+            {
+                if (local == null || local.Empty()) return maskInfo;
+                Cv2.Flip(local, flipped, FlipMode.X);
+                return MaskRleUtils.MatToMaskInfo(flipped);
             }
         }
 
@@ -721,66 +740,71 @@ namespace DlcvModules
                 {
                     if (localMask == null || localMask.Empty()) return false;
 
-                    double x0 = 0.0;
-                    double y0 = 0.0;
+                    bool isRot = bboxLocal != null && bboxLocal.Count == 5;
+                    double b0 = 0.0, b1 = 0.0, bw = localMask.Width, bh = localMask.Height, ang = 0.0;
                     if (bboxLocal != null && bboxLocal.Count >= 4)
                     {
                         try
                         {
-                            x0 = bboxLocal[0].Value<double>();
-                            y0 = bboxLocal[1].Value<double>();
+                            b0 = bboxLocal[0].Value<double>();
+                            b1 = bboxLocal[1].Value<double>();
+                            double parsedW = bboxLocal[2].Value<double>();
+                            double parsedH = bboxLocal[3].Value<double>();
+                            if (parsedW > 0.0) bw = parsedW;
+                            if (parsedH > 0.0) bh = parsedH;
+                            if (isRot) ang = bboxLocal[4].Value<double>();
                         }
                         catch
                         {
-                            x0 = 0.0;
-                            y0 = 0.0;
+                            b0 = 0.0; b1 = 0.0; bw = localMask.Width; bh = localMask.Height; ang = 0.0;
+                            isRot = false;
                         }
                     }
 
-                    using (var nz = new Mat())
+                    double sx = bw / Math.Max(1, localMask.Width);
+                    double sy = bh / Math.Max(1, localMask.Height);
+                    double hw = bw * 0.5;
+                    double hh = bh * 0.5;
+                    double cosA = isRot ? Math.Cos(ang) : 1.0;
+                    double sinA = isRot ? Math.Sin(ang) : 0.0;
+
+                    Cv2.FindContours(localMask, out Point[][] contours, out _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
+                    if (contours == null || contours.Length == 0) return false;
+
+                    var rings = new List<object>(contours.Length);
+                    for (int ci = 0; ci < contours.Length; ci++)
                     {
-                        Cv2.FindNonZero(localMask, nz);
-                        if (nz == null || nz.Empty()) return false;
+                        var contour = contours[ci];
+                        if (contour == null || contour.Length == 0) continue;
 
-                        Mat nzReadable = nz;
-                        Mat nzClone = null;
-                        if (!nzReadable.IsContinuous())
+                        var ring = new List<List<float>>(contour.Length);
+                        for (int i = 0; i < contour.Length; i++)
                         {
-                            nzClone = nzReadable.Clone();
-                            nzReadable = nzClone;
-                        }
-
-                        try
-                        {
-                            int nPts = nzReadable.Rows;
-                            if (nPts <= 0) return false;
-
-                            var raw = new int[nPts * 2]; // CV_32SC2: x,y 交错
-                            System.Runtime.InteropServices.Marshal.Copy(nzReadable.Data, raw, 0, raw.Length);
-
-                            var polyList = new List<List<float>>(nPts);
-                            for (int i = 0; i < nPts; i++)
+                            double lx = contour[i].X * sx;
+                            double ly = contour[i].Y * sy;
+                            double cx, cy;
+                            if (isRot)
                             {
-                                int baseIndex = i * 2;
-                                int lx = raw[baseIndex];
-                                int ly = raw[baseIndex + 1];
-
-                                double cx = x0 + lx;
-                                double cy = y0 + ly;
-                                float gx = (float)(t[0] * cx + t[1] * cy + t[2]);
-                                float gy = (float)(t[3] * cx + t[4] * cy + t[5]);
-                                polyList.Add(new List<float> { gx, gy });
+                                double dx = lx - hw;
+                                double dy = ly - hh;
+                                cx = b0 + dx * cosA - dy * sinA;
+                                cy = b1 + dx * sinA + dy * cosA;
                             }
-
-                            if (polyList.Count == 0) return false;
-                            poly = new List<object>(1) { polyList };
-                            return true;
+                            else
+                            {
+                                cx = b0 + lx;
+                                cy = b1 + ly;
+                            }
+                            float gx = (float)(t[0] * cx + t[1] * cy + t[2]);
+                            float gy = (float)(t[3] * cx + t[4] * cy + t[5]);
+                            ring.Add(new List<float> { gx, gy });
                         }
-                        finally
-                        {
-                            if (nzClone != null) nzClone.Dispose();
-                        }
+                        if (ring.Count > 0) rings.Add(ring);
                     }
+
+                    if (rings.Count == 0) return false;
+                    poly = rings;
+                    return true;
                 }
             }
             catch

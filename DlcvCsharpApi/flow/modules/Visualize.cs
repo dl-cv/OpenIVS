@@ -158,7 +158,12 @@ namespace DlcvModules
                     if (vis.DisplayMask || vis.DisplayContours)
                     {
                         bool maskInTargetSpace;
-                        var contours = ReadMaskContours(so, lx, ly, lw, lh, target.Width, target.Height, out maskInTargetSpace);
+                        bool maskRotated = withAngle && angle != -100.0;
+                        double mbx = maskRotated ? so["bbox"][0].Value<double>() : lx;
+                        double mby = maskRotated ? so["bbox"][1].Value<double>() : ly;
+                        double mbw = maskRotated ? Math.Max(1.0, so["bbox"][2].Value<double>()) : lw;
+                        double mbh = maskRotated ? Math.Max(1.0, so["bbox"][3].Value<double>()) : lh;
+                        var contours = ReadMaskContours(so, mbx, mby, mbw, mbh, maskRotated, angle, target.Width, target.Height, out maskInTargetSpace);
                         foreach (var poly in contours)
                         {
                             if (poly == null || poly.Count < 3) continue;
@@ -304,6 +309,7 @@ namespace DlcvModules
 
         private static List<List<Point2d>> ReadMaskContours(
             JObject s, double bx, double by, double bw, double bh,
+            bool withAngle, double angle,
             int targetWidth, int targetHeight, out bool maskInTargetSpace)
         {
             var result = new List<List<Point2d>>();
@@ -323,6 +329,11 @@ namespace DlcvModules
                             double sy = maskInTargetSpace ? 1.0 : Math.Max(1.0, bh) / Math.Max(1, maskMat.Height);
                             double ox = maskInTargetSpace ? 0.0 : bx;
                             double oy = maskInTargetSpace ? 0.0 : by;
+                            bool rotate = !maskInTargetSpace && withAngle && angle != -100.0;
+                            double hw = Math.Max(1.0, bw) * 0.5;
+                            double hh = Math.Max(1.0, bh) * 0.5;
+                            double cosA = rotate ? Math.Cos(angle) : 1.0;
+                            double sinA = rotate ? Math.Sin(angle) : 0.0;
 
                             OpenCvSharp.Point[][] contours;
                             HierarchyIndex[] hierarchy;
@@ -334,7 +345,16 @@ namespace DlcvModules
                                     var list = new List<Point2d>();
                                     foreach (var p in c)
                                     {
-                                        list.Add(new Point2d(ox + p.X * sx, oy + p.Y * sy));
+                                        if (rotate)
+                                        {
+                                            double dx = p.X * sx - hw;
+                                            double dy = p.Y * sy - hh;
+                                            list.Add(new Point2d(ox + dx * cosA - dy * sinA, oy + dx * sinA + dy * cosA));
+                                        }
+                                        else
+                                        {
+                                            list.Add(new Point2d(ox + p.X * sx, oy + p.Y * sy));
+                                        }
                                     }
                                     result.Add(list);
                                 }

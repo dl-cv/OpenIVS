@@ -308,7 +308,7 @@ namespace DlcvTest.WPFViewer
                             double cy = b1;
                             double w = Math.Max(1.0, b2);
                             double h = Math.Max(1.0, b3);
-                            worldContours = RotateContours(localContours, cx, cy, w, h, angle);
+                            worldContours = RotateContours(localContours, cx, cy, w, h, maskW, maskH, angle);
                         }
                         else
                         {
@@ -616,10 +616,15 @@ namespace DlcvTest.WPFViewer
             return result;
         }
 
-        private static List<System.Windows.Point[]> RotateContours(List<System.Windows.Point[]> contours, double cx, double cy, double w, double h, double angle)
+        private static List<System.Windows.Point[]> RotateContours(
+            List<System.Windows.Point[]> contours,
+            double cx, double cy, double w, double h,
+            double maskW, double maskH, double angle)
         {
             var result = new List<System.Windows.Point[]>();
             if (contours == null) return result;
+            double scaleX = (maskW > 0) ? (w / maskW) : 1.0;
+            double scaleY = (maskH > 0) ? (h / maskH) : 1.0;
             double hw = w / 2.0;
             double hh = h / 2.0;
             double c = Math.Cos(angle);
@@ -630,8 +635,8 @@ namespace DlcvTest.WPFViewer
                 var pts = new System.Windows.Point[contour.Length];
                 for (int i = 0; i < contour.Length; i++)
                 {
-                    double dx = contour[i].X - hw;
-                    double dy = contour[i].Y - hh;
+                    double dx = contour[i].X * scaleX - hw;
+                    double dy = contour[i].Y * scaleY - hh;
                     double gx = cx + dx * c - dy * s;
                     double gy = cy + dx * s + dy * c;
                     pts[i] = new System.Windows.Point(gx, gy);

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using Newtonsoft.Json.Linq;
+using OpenCvSharp;
 
 namespace DlcvModules
 {
@@ -28,7 +29,7 @@ namespace DlcvModules
             return Math.Atan2(Math.Sin(value), Math.Cos(value));
         }
 
-        internal static bool SnapRotatedBbox(JObject detection, double deltaRad)
+        internal static bool SnapRotatedBbox(JObject detection, double deltaRad, FlowMaskStore maskStore = null)
         {
             if (detection == null || double.IsNaN(deltaRad) || double.IsInfinity(deltaRad) || deltaRad == 0.0)
                 return false;
@@ -47,10 +48,13 @@ namespace DlcvModules
                 double h = bbox[3].Value<double>();
                 double ang = bbox[4].Value<double>();
                 if (w <= 0.0 || h <= 0.0) return false;
-                detection["bbox"] = new JArray(cx, cy, w * c + h * s, w * s + h * c, WrapAngleRad(ang + deltaRad));
+                double newW = w * c + h * s;
+                double newH = w * s + h * c;
+                detection["bbox"] = new JArray(cx, cy, newW, newH, WrapAngleRad(ang + deltaRad));
                 var extraAng = detection["angle"];
                 if (IsFiniteNumberToken(extraAng) && extraAng.Value<double>() != -100.0)
                     detection["angle"] = WrapAngleRad(extraAng.Value<double>() + deltaRad);
+                SnapDetectionMask(detection, w, h, newW, newH, deltaRad, maskStore);
                 return true;
             }
 
@@ -67,8 +71,11 @@ namespace DlcvModules
                 double w = bbox[2].Value<double>();
                 double h = bbox[3].Value<double>();
                 if (w <= 0.0 || h <= 0.0) return false;
-                detection["bbox"] = new JArray(cx, cy, w * c + h * s, w * s + h * c);
+                double newW = w * c + h * s;
+                double newH = w * s + h * c;
+                detection["bbox"] = new JArray(cx, cy, newW, newH);
                 detection["angle"] = WrapAngleRad(ang + deltaRad);
+                SnapDetectionMask(detection, w, h, newW, newH, deltaRad, maskStore);
                 return true;
             }
 
@@ -83,16 +90,106 @@ namespace DlcvModules
                 if (w <= 0.0 || h <= 0.0) return false;
                 double cx = x + w * 0.5;
                 double cy = y + h * 0.5;
+                double newW = w * c + h * s;
+                double newH = w * s + h * c;
                 double ang = WrapAngleRad(deltaRad);
-                detection["bbox"] = new JArray(cx, cy, w * c + h * s, w * s + h * c, ang);
+                detection["bbox"] = new JArray(cx, cy, newW, newH, ang);
                 if (detection.ContainsKey("with_angle"))
                     detection["with_angle"] = true;
                 if (detection.ContainsKey("angle"))
                     detection["angle"] = ang;
+                SnapDetectionMask(detection, w, h, newW, newH, deltaRad, maskStore);
                 return true;
             }
 
             return false;
+        }
+
+        private static void SnapDetectionMask(
+            JObject detection,
+            double oldW,
+            double oldH,
+            double newW,
+            double newH,
+            double deltaRad,
+            FlowMaskStore maskStore)
+        {
+            if (detection == null || oldW <= 0.0 || oldH <= 0.0 || newW <= 0.0 || newH <= 0.0) return;
+            Mat nativeMask = maskStore?.Read(detection);
+            Mat decoded = null;
+            try
+            {
+                Mat src = nativeMask;
+                bool cameFromNative = nativeMask != null;
+                if (src == null)
+                {
+                    var rle = detection["mask_rle"];
+                    if (rle != null && rle.Type != JTokenType.Null)
+                    {
+                        decoded = MaskRleUtils.MaskInfoToMat(rle);
+                        src = decoded;
+                    }
+                    else if (detection["mask_array"] != null && detection["mask_array"].Type != JTokenType.Null)
+                    {
+                        var info = ReturnJson.MaskArrayToMaskInfo(detection["mask_array"]);
+                        if (info != null)
+                        {
+                            decoded = MaskRleUtils.MaskInfoToMat(info);
+                            src = decoded;
+                        }
+                    }
+                }
+                if (src == null || src.Empty() || src.Width <= 0 || src.Height <= 0) return;
+
+                int outW = Math.Max(1, (int)Math.Round(newW));
+                int outH = Math.Max(1, (int)Math.Round(newH));
+                double cosD = Math.Cos(deltaRad);
+                double sinD = Math.Sin(deltaRad);
+                double sxIn = oldW / src.Width;
+                double syIn = oldH / src.Height;
+                double sxOut = outW / newW;
+                double syOut = outH / newH;
+                double ox = 0.5 * sxIn - oldW * 0.5;
+                double oy = 0.5 * syIn - oldH * 0.5;
+
+                var warped = new Mat();
+                bool transferred = false;
+                try
+                {
+                    using (var matrix = new Mat(2, 3, MatType.CV_64FC1))
+                    {
+                        matrix.Set(0, 0, cosD * sxIn * sxOut);
+                        matrix.Set(0, 1, sinD * syIn * sxOut);
+                        matrix.Set(0, 2, (cosD * ox + sinD * oy + newW * 0.5) * sxOut - 0.5);
+                        matrix.Set(1, 0, -sinD * sxIn * syOut);
+                        matrix.Set(1, 1, cosD * syIn * syOut);
+                        matrix.Set(1, 2, (-sinD * ox + cosD * oy + newH * 0.5) * syOut - 0.5);
+                        Cv2.WarpAffine(src, warped, matrix, new Size(outW, outH),
+                            InterpolationFlags.Nearest, BorderTypes.Constant, Scalar.Black);
+                    }
+                    if (cameFromNative && maskStore != null)
+                    {
+                        int newId = maskStore.Add(warped);
+                        transferred = true;
+                        detection["_mask_id"] = newId;
+                        detection.Remove("mask_rle");
+                        detection.Remove("mask_array");
+                    }
+                    else
+                    {
+                        detection["mask_rle"] = MaskRleUtils.MatToMaskInfo(warped);
+                        detection.Remove("mask_array");
+                    }
+                }
+                finally
+                {
+                    if (!transferred) warped.Dispose();
+                }
+            }
+            finally
+            {
+                decoded?.Dispose();
+            }
         }
 
         private static (string label, double deltaRad) AngleLabelAndDelta(ModuleImage image, int places, double snapThreshold = 0.0)
@@ -175,7 +272,7 @@ namespace DlcvModules
                 {
                     if (detection is JObject obj)
                     {
-                        if (deltaRad != 0.0) SnapRotatedBbox(obj, deltaRad);
+                        if (deltaRad != 0.0) SnapRotatedBbox(obj, deltaRad, Context?.Masks);
                         obj["category_name"] = label;
                     }
                 }
