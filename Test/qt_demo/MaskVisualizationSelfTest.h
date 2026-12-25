@@ -96,8 +96,10 @@ int RunQtMaskVisualizationSelfTest(const QString& outputPath, ObjectResult objec
     viewer.resize(400, 300);
     viewer.clearResults();
     viewer.setImage(largeImage);
-    if (!(viewer.minScale() < 0.0375f)) {
-        std::cerr << "large image minScale is clamped too high: " << viewer.minScale() << "\n";
+    const float expectedMinScale = (300.0f * 0.1f) / 8000.0f;
+    if (std::abs(viewer.minScale() - expectedMinScale) >= 1e-5f) {
+        std::cerr << "large image minScale mismatch: expected=" << expectedMinScale
+                  << " actual=" << viewer.minScale() << "\n";
         return 4;
     }
     const QImage largeFrame = renderFrame();

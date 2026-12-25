@@ -412,7 +412,7 @@ void ImageViewerWidget::calculateMinScale() {
         minScale_ = 0.5f;
         return;
     }
-    minScale_ = std::clamp((panelMin / 2.0f) / imageMax, 1e-5f, maxScale_);
+    minScale_ = std::clamp((panelMin * 0.1f) / imageMax, 1e-5f, maxScale_);
     scale_ = std::max(scale_, minScale_);
 }
 
@@ -425,8 +425,12 @@ void ImageViewerWidget::adjustImagePosition() {
     const float scaledHeight = image_.height() * scale_;
 
     const auto clampAxis = [](float value, float scaledSize, int panelSize) {
-        const float minEdge = 100.0f - scaledSize;
-        const float maxEdge = static_cast<float>(panelSize) - 100.0f;
+        const float visibleMargin = std::min(100.0f, scaledSize);
+        const float minEdge = visibleMargin - scaledSize;
+        const float maxEdge = static_cast<float>(panelSize) - visibleMargin;
+        if (minEdge > maxEdge) {
+            return (static_cast<float>(panelSize) - scaledSize) * 0.5f;
+        }
         return std::max(minEdge, std::min(maxEdge, value));
     };
 
