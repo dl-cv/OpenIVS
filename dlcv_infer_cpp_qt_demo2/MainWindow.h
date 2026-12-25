@@ -29,7 +29,21 @@ class MainWindow : public QMainWindow {
 public:
     using ExtractDetection = demo2::ExtractDetection;
 
+    struct Demo2Config {
+        bool twoModelMode = false;
+        QString windowTitle = QStringLiteral("C++测试程序2");
+        QString settingsAppName = QStringLiteral("DlcvDemoQt2");
+        QString extractModelLabel = QStringLiteral("元件提取模型");
+        QString secondModelLabel = QStringLiteral("元件检测模型");
+        QString loadAllButtonText = QStringLiteral("一键加载四个模型");
+
+        static Demo2Config fullConfig();
+        static Demo2Config twoModelConfig();
+        static Demo2Config defaultConfig();
+    };
+
     explicit MainWindow(QWidget* parent = nullptr);
+    explicit MainWindow(const Demo2Config& config, QWidget* parent = nullptr);
     ~MainWindow() override = default;
 
 protected:
@@ -115,7 +129,7 @@ private:
         const cv::Mat& fullImageRgb,
         dlcv_infer::Model& extractModel,
         dlcv_infer::Model& componentModel,
-        dlcv_infer::Model& icModel,
+        dlcv_infer::Model* icModel,
         const SlidingWindowConfig& config,
         const std::function<void(const PipelineProgressInfo&)>& progressCallback);
 
@@ -135,7 +149,7 @@ private:
         const dlcv_infer::ObjectResult& extractFallback,
         bool useIcDetectModel,
         dlcv_infer::Model& componentModel,
-        dlcv_infer::Model& icModel);
+        dlcv_infer::Model* icModel);
 
 private:
     static constexpr int kDefaultWindowWidth = 2560;
@@ -144,11 +158,12 @@ private:
     static constexpr int kDefaultOverlapY = 1024;
     static constexpr int kFixedDeviceId = 0;
 
+    Demo2Config config_;
     std::unique_ptr<dlcv_infer::Model> extractModel_;
     std::unique_ptr<dlcv_infer::Model> componentModel_;
     std::unique_ptr<dlcv_infer::Model> icModel_;
     std::unique_ptr<dlcv_infer::Model> noCadModel_;
-    QSettings settings_{"dlcv", "DlcvDemoQt2"};
+    QSettings settings_;
 
     QString imagePath_;
     cv::Mat currentBgrImage_;
