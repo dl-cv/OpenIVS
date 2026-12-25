@@ -258,6 +258,38 @@ static int RunFlowOverheadSelfTest() {
     require(dedup->Process({image, image}, input).ResultList.at(1).at("sample_results").empty(), "shared image");
     require(dedup->Process({image, other}, input).ResultList == input, "distinct images");
 
+    // 模拟上游过滤丢弃 origin=0 并经 MergeResults 重排下标后的多图批次：不得按错位 origin_index 串图去重。
+    cv::Mat matA(64, 64, CV_8UC3, cv::Scalar(10, 20, 30));
+    cv::Mat matB(64, 64, CV_8UC3, cv::Scalar(200, 150, 100));
+    ModuleImage imgOrig1(matA, matA, TransformationState(64, 64), 1);
+    ModuleImage imgOrig2(matB, matB, TransformationState(64, 64), 2);
+    ModuleImage imgOrig2Branch2(matB, matB, TransformationState(64, 64), 2);
+    ModuleImage imgOrig0(src, src, TransformationState(src.cols, src.rows), 0);
+    const Json localDet = Json::array({SlidingMergeSelfTestDet(1, "pad", 0.9, 10, 10, 40, 40)});
+    auto shiftedE1 = SlidingMergeSelfTestEntry(0, imgOrig1, localDet);
+    auto shiftedE2 = SlidingMergeSelfTestEntry(1, imgOrig2, localDet);
+    // (a) 携带 image_id 时按图像编号分组，不同裁图不得互相误删。
+    auto shiftedE1WithId = shiftedE1; shiftedE1WithId["image_id"] = imgOrig1.ImageId;
+    auto shiftedE2WithId = shiftedE2; shiftedE2WithId["image_id"] = imgOrig2.ImageId;
+    const Json shiftedWithId = Json::array({shiftedE1WithId, shiftedE2WithId});
+    require(dedup->Process({imgOrig1, imgOrig2}, shiftedWithId).ResultList == shiftedWithId, "shifted batch with image_id");
+    // (b) 缺失 image_id 时按无歧义 origin_index 分组，不同裁图不得互相误删。
+    const Json shiftedNoId = Json::array({shiftedE1, shiftedE2});
+    require(dedup->Process({imgOrig1, imgOrig2}, shiftedNoId).ResultList == shiftedNoId, "shifted batch without image_id");
+    // (c) 同原图第二分支（不同 ImageId）仍须跨分支去重，且不影响 slot 0。
+    auto shiftedE2B2 = SlidingMergeSelfTestEntry(2, imgOrig2Branch2, localDet);
+    shiftedE2B2["image_id"] = imgOrig2Branch2.ImageId;
+    const Json shiftedCrossBranch = Json::array({shiftedE1WithId, shiftedE2WithId, shiftedE2B2});
+    auto crossOut = dedup->Process({imgOrig1, imgOrig2, imgOrig2Branch2}, shiftedCrossBranch).ResultList;
+    require(crossOut.at(0).at("sample_results").size() == 1 &&
+            crossOut.at(1).at("sample_results").size() == 1 &&
+            crossOut.at(2).at("sample_results").empty(), "shifted batch cross-branch dedup");
+    // (d) 重排后 origin=0 位于 slot 1，已丢弃的孤立条目 origin=1 不得与 slot 1 碰撞。
+    auto orphanE = SlidingMergeSelfTestEntry(1, imgOrig1, localDet);
+    auto orig0E = SlidingMergeSelfTestEntry(1, imgOrig0, localDet);
+    const Json reordered = Json::array({orig0E, orphanE});
+    require(dedup->Process({imgOrig2, imgOrig0}, reordered).ResultList == reordered, "reordered orphan no collision");
+
     Json crops = Json::array();
     std::vector<cv::Mat> reference;
     auto addCrop = [&](double x, double y, double w, double h, double angle) {

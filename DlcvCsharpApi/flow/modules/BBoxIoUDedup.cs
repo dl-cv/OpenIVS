@@ -78,17 +78,7 @@ namespace DlcvModules
             string keepStrategy = NormalizeKeepStrategy(GetPropertyString("keep_strategy", "large_area"));
             bool perCategory = GetPropertyBool("per_category", true);
             bool crossModel = GetPropertyBool("cross_model", true);
-            var imageGroups = crossModel ? BuildImageGroupsByIndex(images) : new Dictionary<int, string>();
-            string singleImageGroup = null;
-            if (imageGroups.Count > 0)
-            {
-                var uniqueGroups = new List<string>();
-                foreach (string group in imageGroups.Values)
-                {
-                    if (!uniqueGroups.Contains(group)) uniqueGroups.Add(group);
-                }
-                if (uniqueGroups.Count == 1) singleImageGroup = uniqueGroups[0];
-            }
+            ImageGroupIndex imageGroups = crossModel ? BuildImageGroups(images) : null;
 
             var keepFlags = new Dictionary<int, List<bool>>();
             var grouped = new Dictionary<string, List<Candidate>>(StringComparer.Ordinal);
@@ -112,7 +102,7 @@ namespace DlcvModules
                 if (crossModel && entry["transform"] is JObject transform && !IsIdentityTransform(transform))
                     TryBuildCurrentToOriginal(transform, out t);
                 string entryGroupKey = crossModel
-                    ? BuildCrossModelGroupKey(entry, imageGroups, singleImageGroup)
+                    ? BuildCrossModelGroupKey(entry, imageGroups)
                     : BuildStrictGroupKey(idx, originIdx, TransformGroupKey(entry["transform"]));
 
                 for (int detIdx = 0; detIdx < dets.Count; detIdx++)
@@ -316,36 +306,120 @@ namespace DlcvModules
             return defaultValue;
         }
 
-        private static Dictionary<int, string> BuildImageGroupsByIndex(List<ModuleImage> images)
+        private sealed class ImageGroupIndex
         {
-            var groups = new Dictionary<int, string>();
-            if (images == null) return groups;
+            public readonly Dictionary<long, string> ByImageId = new Dictionary<long, string>();
+            public readonly Dictionary<int, string> ByOriginIndex = new Dictionary<int, string>();
+            public readonly Dictionary<int, string> ByIndex = new Dictionary<int, string>();
+            public readonly Dictionary<int, int> OriginIndexBySlot = new Dictionary<int, int>();
+            public readonly HashSet<long> AmbiguousImageIds = new HashSet<long>();
+            public readonly HashSet<int> AmbiguousOriginIndices = new HashSet<int>();
+            public string SingleImageGroup;
+        }
+
+        private static void InsertUniqueGroup<TKey>(
+            Dictionary<TKey, string> map,
+            HashSet<TKey> ambiguous,
+            TKey key,
+            string fingerprint)
+        {
+            if (ambiguous.Contains(key)) return;
+            if (map.TryGetValue(key, out string existing))
+            {
+                if (!string.Equals(existing, fingerprint, StringComparison.Ordinal))
+                {
+                    map.Remove(key);
+                    ambiguous.Add(key);
+                }
+            }
+            else
+            {
+                map[key] = fingerprint;
+            }
+        }
+
+        private static ImageGroupIndex BuildImageGroups(List<ModuleImage> images)
+        {
+            var index = new ImageGroupIndex();
+            if (images == null) return index;
             var cache = new Dictionary<IntPtr, string>();
+            string singleCandidate = null;
+            bool multipleFingerprints = false;
 
             for (int i = 0; i < images.Count; i++)
             {
-                string fingerprint = ImageFingerprint(images[i], cache);
-                if (!string.IsNullOrEmpty(fingerprint))
+                var image = images[i];
+                string fingerprint = ImageFingerprint(image, cache);
+                if (string.IsNullOrEmpty(fingerprint)) continue;
+
+                index.ByIndex[i] = fingerprint;
+                index.OriginIndexBySlot[i] = image.OriginalIndex;
+                if (image.ImageId > 0)
                 {
-                    groups[i] = fingerprint;
+                    InsertUniqueGroup(index.ByImageId, index.AmbiguousImageIds, image.ImageId, fingerprint);
+                }
+                if (image.OriginalIndex >= 0)
+                {
+                    InsertUniqueGroup(index.ByOriginIndex, index.AmbiguousOriginIndices, image.OriginalIndex, fingerprint);
+                }
+                if (singleCandidate == null)
+                {
+                    singleCandidate = fingerprint;
+                }
+                else if (!string.Equals(singleCandidate, fingerprint, StringComparison.Ordinal))
+                {
+                    multipleFingerprints = true;
                 }
             }
-            return groups;
+            if (!multipleFingerprints && !string.IsNullOrEmpty(singleCandidate))
+            {
+                index.SingleImageGroup = singleCandidate;
+            }
+            return index;
         }
 
-        private static string BuildCrossModelGroupKey(JObject entry, Dictionary<int, string> imageGroups, string singleImageGroup)
+        private static string BuildCrossModelGroupKey(JObject entry, ImageGroupIndex imageGroups)
         {
-            int idx = SafeInt(entry["index"], -1);
-            int originIdx = SafeInt(entry["origin_index"], idx);
-
             string group;
-            if (imageGroups != null)
+            long imageId = FlowIndex.ParsePositiveImageId(entry["image_id"]);
+            if (imageId > 0 && imageGroups != null && imageGroups.ByImageId.TryGetValue(imageId, out group))
             {
-                if (imageGroups.TryGetValue(originIdx, out group)) return "image|" + group;
-                if (imageGroups.TryGetValue(idx, out group)) return "image|" + group;
+                return "image|" + group;
             }
 
-            if (!string.IsNullOrEmpty(singleImageGroup)) return "image|" + singleImageGroup;
+            int idx = SafeInt(entry["index"], -1);
+            var originToken = entry["origin_index"];
+            bool hasOriginIdx = originToken != null && originToken.Type != JTokenType.Null;
+            int originIdx = hasOriginIdx ? SafeInt(originToken, -1) : idx;
+
+            if (imageGroups != null)
+            {
+                if (originIdx >= 0 && imageGroups.ByOriginIndex.TryGetValue(originIdx, out group))
+                {
+                    return "image|" + group;
+                }
+                if (idx >= 0 && imageGroups.ByIndex.TryGetValue(idx, out group))
+                {
+                    int slotOrig = imageGroups.OriginIndexBySlot.TryGetValue(idx, out int orig) ? orig : -1;
+                    if (!hasOriginIdx || originIdx < 0 || slotOrig == originIdx)
+                    {
+                        return "image|" + group;
+                    }
+                }
+                // 兼容未显式区分 OriginalIndex（均保持默认 0）的合成测试或多图调用。
+                if (originIdx >= 0 && imageGroups.AmbiguousOriginIndices.Contains(0) &&
+                    imageGroups.ByIndex.TryGetValue(originIdx, out group) &&
+                    imageGroups.OriginIndexBySlot.TryGetValue(originIdx, out int fallbackOrig) &&
+                    fallbackOrig == 0)
+                {
+                    return "image|" + group;
+                }
+                if (!string.IsNullOrEmpty(imageGroups.SingleImageGroup))
+                {
+                    return "image|" + imageGroups.SingleImageGroup;
+                }
+            }
+
             string transformSig = TransformGroupKey(entry["transform"]);
             return BuildStrictGroupKey(idx, originIdx, transformSig);
         }

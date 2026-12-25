@@ -79,17 +79,7 @@ public:
         const std::string keepStrategy = NormalizeKeepStrategy(ReadString("keep_strategy", "large_area"));
         const bool perCategory = ReadBool("per_category", true);
         const bool crossModel = ReadBool("cross_model", true);
-        const std::unordered_map<int, std::string> imageGroups = crossModel ? BuildImageGroupsByIndex(images) : std::unordered_map<int, std::string>();
-        std::string singleImageGroup;
-        if (!imageGroups.empty()) {
-            std::vector<std::string> uniqueGroups;
-            for (const auto& kv : imageGroups) {
-                if (std::find(uniqueGroups.begin(), uniqueGroups.end(), kv.second) == uniqueGroups.end()) {
-                    uniqueGroups.push_back(kv.second);
-                }
-            }
-            if (uniqueGroups.size() == 1) singleImageGroup = uniqueGroups.front();
-        }
+        const ImageGroupIndex imageGroups = crossModel ? BuildImageGroups(images) : ImageGroupIndex{};
 
         std::unordered_map<int, std::vector<bool>> keepFlags;
         std::unordered_map<std::string, std::vector<Candidate>> grouped;
@@ -107,7 +97,7 @@ public:
             const int originIdx = entry.contains("origin_index") ? SafeIntFromJson(entry.at("origin_index"), idx) : idx;
             const std::string transformSig = TransformGroupKey(entry.contains("transform") ? &entry.at("transform") : nullptr);
             const std::string entryGroupKey = crossModel
-                ? BuildCrossModelGroupKey(entry, imageGroups, singleImageGroup)
+                ? BuildCrossModelGroupKey(entry, imageGroups)
                 : BuildStrictGroupKey(idx, originIdx, transformSig);
 
             for (int detIdx = 0; detIdx < static_cast<int>(dets.size()); detIdx++) {
@@ -276,9 +266,32 @@ public:
     }
 
 private:
-    static std::unordered_map<int, std::string> BuildImageGroupsByIndex(const std::vector<ModuleImage>& images) {
-        std::unordered_map<int, std::string> groups;
+    struct ImageGroupIndex {
+        std::unordered_map<std::int64_t, std::string> ByImageId;
+        std::unordered_map<int, std::string> ByOriginIndex;
+        std::unordered_map<int, std::string> ByIndex;
+        std::unordered_map<int, int> OriginIndexBySlot;
+        std::unordered_set<std::int64_t> AmbiguousImageIds;
+        std::unordered_set<int> AmbiguousOriginIndices;
+        std::string SingleImageGroup;
+    };
+
+    static ImageGroupIndex BuildImageGroups(const std::vector<ModuleImage>& images) {
+        ImageGroupIndex index;
         std::map<std::tuple<uintptr_t, int, int, size_t, int>, std::string> cache;
+        auto insertUnique = [](auto& map, auto& ambiguous, auto key, const std::string& fingerprint) {
+            if (ambiguous.count(key) > 0) return;
+            auto it = map.find(key);
+            if (it == map.end()) {
+                map.emplace(key, fingerprint);
+            } else if (it->second != fingerprint) {
+                map.erase(it);
+                ambiguous.insert(key);
+            }
+        };
+
+        std::string singleCandidate;
+        bool multipleFingerprints = false;
         for (int i = 0; i < static_cast<int>(images.size()); ++i) {
             const auto& image = images[i];
             const auto& mat = image.OriginalImage.empty() ? image.ImageObject : image.OriginalImage;
@@ -287,25 +300,65 @@ private:
             auto inserted = cache.try_emplace(key);
             if (inserted.second) inserted.first->second = ImageFingerprint(image);
             const auto& fingerprint = inserted.first->second;
-            if (!fingerprint.empty()) {
-                groups[i] = fingerprint;
+            if (fingerprint.empty()) continue;
+
+            index.ByIndex[i] = fingerprint;
+            index.OriginIndexBySlot[i] = image.OriginalIndex;
+            if (image.ImageId > 0) {
+                insertUnique(index.ByImageId, index.AmbiguousImageIds, image.ImageId, fingerprint);
+            }
+            if (image.OriginalIndex >= 0) {
+                insertUnique(index.ByOriginIndex, index.AmbiguousOriginIndices, image.OriginalIndex, fingerprint);
+            }
+            if (singleCandidate.empty()) {
+                singleCandidate = fingerprint;
+            } else if (singleCandidate != fingerprint) {
+                multipleFingerprints = true;
             }
         }
-        return groups;
+        if (!multipleFingerprints && !singleCandidate.empty()) {
+            index.SingleImageGroup = std::move(singleCandidate);
+        }
+        return index;
     }
 
-    static std::string BuildCrossModelGroupKey(const Json& entry,
-                                               const std::unordered_map<int, std::string>& imageGroups,
-                                               const std::string& singleImageGroup) {
+    static std::string BuildCrossModelGroupKey(const Json& entry, const ImageGroupIndex& imageGroups) {
+        const std::int64_t imageId = ParseEntryImageId(entry);
+        if (imageId > 0) {
+            auto itId = imageGroups.ByImageId.find(imageId);
+            if (itId != imageGroups.ByImageId.end()) return std::string("image|") + itId->second;
+        }
+
         const int idx = entry.contains("index") ? SafeIntFromJson(entry.at("index"), -1) : -1;
-        const int originIdx = entry.contains("origin_index") ? SafeIntFromJson(entry.at("origin_index"), idx) : idx;
+        const bool hasOriginIdx = entry.contains("origin_index") && !entry.at("origin_index").is_null();
+        const int originIdx = hasOriginIdx ? SafeIntFromJson(entry.at("origin_index"), -1) : idx;
 
-        auto it = imageGroups.find(originIdx);
-        if (it != imageGroups.end()) return std::string("image|") + it->second;
-        it = imageGroups.find(idx);
-        if (it != imageGroups.end()) return std::string("image|") + it->second;
+        if (originIdx >= 0) {
+            auto itOrig = imageGroups.ByOriginIndex.find(originIdx);
+            if (itOrig != imageGroups.ByOriginIndex.end()) return std::string("image|") + itOrig->second;
+        }
+        if (idx >= 0) {
+            auto itIdx = imageGroups.ByIndex.find(idx);
+            if (itIdx != imageGroups.ByIndex.end()) {
+                auto itSlotOrig = imageGroups.OriginIndexBySlot.find(idx);
+                const int slotOrig = itSlotOrig != imageGroups.OriginIndexBySlot.end() ? itSlotOrig->second : -1;
+                if (!hasOriginIdx || originIdx < 0 || slotOrig == originIdx) {
+                    return std::string("image|") + itIdx->second;
+                }
+            }
+        }
+        // 兼容未显式区分 OriginalIndex（均保持默认 0）的合成测试或多图调用。
+        if (originIdx >= 0 && imageGroups.AmbiguousOriginIndices.count(0) > 0) {
+            auto itFallback = imageGroups.ByIndex.find(originIdx);
+            auto itSlotOrig = imageGroups.OriginIndexBySlot.find(originIdx);
+            if (itFallback != imageGroups.ByIndex.end() &&
+                itSlotOrig != imageGroups.OriginIndexBySlot.end() &&
+                itSlotOrig->second == 0) {
+                return std::string("image|") + itFallback->second;
+            }
+        }
 
-        if (!singleImageGroup.empty()) return std::string("image|") + singleImageGroup;
+        if (!imageGroups.SingleImageGroup.empty()) return std::string("image|") + imageGroups.SingleImageGroup;
         const std::string transformSig = TransformGroupKey(entry.contains("transform") ? &entry.at("transform") : nullptr);
         return BuildStrictGroupKey(idx, originIdx, transformSig);
     }

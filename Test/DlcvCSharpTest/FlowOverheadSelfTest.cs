@@ -83,6 +83,53 @@ namespace DlcvCSharpTest
                 images[1] = Images(other)[0];
                 Check(JToken.DeepEquals(op.Process(images, repeated).ResultList, repeated), "distinct original");
             }
+
+            // 模拟上游过滤丢弃 origin=0 并经 MergeResults 重排下标后的多图批次：不得按错位 origin_index 串图去重。
+            using (var matA = new Mat(64, 64, MatType.CV_8UC3, new Scalar(10, 20, 30)))
+            using (var matB = new Mat(64, 64, MatType.CV_8UC3, new Scalar(200, 150, 100)))
+            {
+                var imgOrig1 = new ModuleImage(matA, matA, new TransformationState(64, 64), 1);
+                var imgOrig2 = new ModuleImage(matB, matB, new TransformationState(64, 64), 2);
+                var imgOrig2Branch2 = new ModuleImage(matB, matB, new TransformationState(64, 64), 2);
+                var imgOrig0 = new ModuleImage(mat, mat, new TransformationState(mat.Width, mat.Height), 0);
+                Func<int, int, long?, JObject> mkEntry = (slotIdx, origIdx, imgId) =>
+                {
+                    var e = new JObject
+                    {
+                        ["type"] = "local",
+                        ["index"] = slotIdx,
+                        ["origin_index"] = origIdx,
+                        ["sample_results"] = new JArray(Det(10, 10, 40, 40, 0.9))
+                    };
+                    if (imgId.HasValue) e["image_id"] = imgId.Value;
+                    return e;
+                };
+
+                // (a) 携带 image_id 时按图像编号分组，不同裁图不得互相误删。
+                var shiftedWithId = new JArray(mkEntry(0, 1, imgOrig1.ImageId), mkEntry(1, 2, imgOrig2.ImageId));
+                Check(JToken.DeepEquals(op.Process(new List<ModuleImage> { imgOrig1, imgOrig2 }, shiftedWithId).ResultList, shiftedWithId),
+                    "shifted batch with image_id");
+
+                // (b) 缺失 image_id 时按无歧义 origin_index 分组，不同裁图不得互相误删。
+                var shiftedNoId = new JArray(mkEntry(0, 1, null), mkEntry(1, 2, null));
+                Check(JToken.DeepEquals(op.Process(new List<ModuleImage> { imgOrig1, imgOrig2 }, shiftedNoId).ResultList, shiftedNoId),
+                    "shifted batch without image_id");
+
+                // (c) 同原图第二分支（不同 ImageId）仍须跨分支去重，且不影响 slot 0。
+                var shiftedCrossBranch = new JArray(
+                    mkEntry(0, 1, imgOrig1.ImageId),
+                    mkEntry(1, 2, imgOrig2.ImageId),
+                    mkEntry(2, 2, imgOrig2Branch2.ImageId));
+                var crossOut = op.Process(new List<ModuleImage> { imgOrig1, imgOrig2, imgOrig2Branch2 }, shiftedCrossBranch).ResultList;
+                Check(crossOut[0]["sample_results"].Count() == 1 &&
+                      crossOut[1]["sample_results"].Count() == 1 &&
+                      !crossOut[2]["sample_results"].HasValues, "shifted batch cross-branch dedup");
+
+                // (d) 重排后 origin=0 位于 slot 1，已丢弃的孤立条目 origin=1 不得与 slot 1 碰撞。
+                var reordered = new JArray(mkEntry(1, 0, null), mkEntry(1, 1, null));
+                Check(JToken.DeepEquals(op.Process(new List<ModuleImage> { imgOrig2, imgOrig0 }, reordered).ResultList, reordered),
+                    "reordered orphan no collision");
+            }
         }
 
         private static void Branches(Mat mat)
