@@ -13,7 +13,7 @@ ENV_NAMES = ("OpenCV_DIR", "OpenCV_INCLUDE_DIR", "OpenCV_LIB_DIR", "OpenCvInclud
              "OpenCvLibDir", "OpenCvBinDir", "OpenCV_BIN_DIR")
 PROJECTS = tuple(f"{name}/{name}.vcxproj" for name in (
     "dlcv_infer_cpp", "dlcv_infer_cpp_dll_demo", "dlcv_infer_cpp_dll_demo2", "dlcv_infer_c_demo",
-    "dlcv_infer_cpp_qt_demo", "dlcv_infer_cpp_qt_demo2", "dlcv_infer_cpp_qt_demo3", "dlcv_infer_c_qt_demo",
+    "dlcv_infer_cpp_qt_demo", "dlcv_infer_cpp_qt_demo2", "dlcv_infer_cpp_qt_demo3", "dlcv_infer_cpp_qt_demo4", "dlcv_infer_c_qt_demo",
 )) + ("Test/dlcv_infer_cpp_test/dlcv_infer_cpp_test.vcxproj",
       "Test/dlcv_infer_c_test/dlcv_infer_c_test.vcxproj",
       "Test/qt_demo/dlcv_infer_cpp_qt_mask_test.vcxproj",

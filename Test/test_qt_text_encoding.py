@@ -14,6 +14,8 @@ QT_DEMO_FILES = (
     "dlcv_infer_cpp_qt_demo2/MainWindow.cpp",
     "dlcv_infer_cpp_qt_demo2/main.cpp",
     "dlcv_infer_cpp_qt_demo3/MainWindow.cpp",
+    "dlcv_infer_cpp_qt_demo4/MainWindow.cpp",
+    "dlcv_infer_cpp_qt_demo4/main.cpp",
     "dlcv_infer_c_qt_demo/ImageViewerWidget.cpp",
     "dlcv_infer_c_qt_demo/MainWindow.cpp",
     "dlcv_infer_c_qt_demo/CliRunner.cpp",
@@ -97,6 +99,63 @@ class QtDemo2CliEncodingTest(unittest.TestCase):
         self.assertNotIn("\ufffd", stdout_text)
         self.assertNotIn("\ufffd", stderr_text)
         self.assertIn("开始加载元件提取模型:", stdout_text)
+        self.assertIn(invalid_name, stdout_text)
+        self.assertIn("加载失败:", stderr_text)
+        self.assertIn("模型文件可能已损坏或不完整", stderr_text)
+        self.assertIn(invalid_name, stderr_text)
+
+
+class QtDemo4CliEncodingTest(unittest.TestCase):
+    @staticmethod
+    def _demo4_exe() -> str:
+        exe = os.environ.get("DLCV_QT_DEMO4_EXE", "").strip()
+        if not exe:
+            raise unittest.SkipTest("未设置 DLCV_QT_DEMO4_EXE，跳过实机 CLI 编码校验")
+        if not Path(exe).is_file():
+            raise AssertionError(f"DLCV_QT_DEMO4_EXE 不存在: {exe}")
+        return exe
+
+    def test_help_outputs_valid_utf8(self):
+        exe = self._demo4_exe()
+        proc = subprocess.run([exe, "--help"], capture_output=True, timeout=30)
+        self.assertEqual(proc.returncode, 0)
+        stdout_text = proc.stdout.decode("utf-8", errors="strict")
+        self.assertNotIn("\ufffd", stdout_text)
+        self.assertIn("C++测试程序4.exe --load-two-models", stdout_text)
+        self.assertIn("<元件检测模型>", stdout_text)
+        self.assertIn("<元件识别模型>", stdout_text)
+
+    def test_missing_chinese_model_path_outputs_valid_utf8(self):
+        exe = self._demo4_exe()
+        missing_name = "不存在的中文模型_测试.dvt"
+        proc = subprocess.run(
+            [exe, "--load-two-models", missing_name, "b.dvt"],
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 1)
+        stderr_text = proc.stderr.decode("utf-8", errors="strict")
+        self.assertNotIn("\ufffd", stderr_text)
+        self.assertIn("元件检测模型文件不存在:", stderr_text)
+        self.assertIn(missing_name, stderr_text)
+
+    def test_invalid_chinese_model_file_outputs_valid_utf8(self):
+        exe = self._demo4_exe()
+        with tempfile.TemporaryDirectory(prefix="qt_demo4_utf8_") as tmp:
+            invalid_name = "损坏中文模型_测试.dvt"
+            invalid_path = Path(tmp) / invalid_name
+            invalid_path.write_bytes(b"invalid model payload")
+            proc = subprocess.run(
+                [exe, "--load-two-models", str(invalid_path), str(invalid_path)],
+                capture_output=True,
+                timeout=30,
+            )
+        self.assertEqual(proc.returncode, 2)
+        stdout_text = proc.stdout.decode("utf-8", errors="strict")
+        stderr_text = proc.stderr.decode("utf-8", errors="strict")
+        self.assertNotIn("\ufffd", stdout_text)
+        self.assertNotIn("\ufffd", stderr_text)
+        self.assertIn("开始加载元件检测模型:", stdout_text)
         self.assertIn(invalid_name, stdout_text)
         self.assertIn("加载失败:", stderr_text)
         self.assertIn("模型文件可能已损坏或不完整", stderr_text)
