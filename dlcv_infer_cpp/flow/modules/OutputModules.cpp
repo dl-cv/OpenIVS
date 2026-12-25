@@ -364,6 +364,59 @@ static Json MapExtraInfoToGlobal(const Json& detection, const std::vector<double
     return extraInfo;
 }
 
+static Json MapMaskToOriginal(const Json& maskInfo, const Json& bboxLocal, const std::vector<double>& t, const Json& globalBox) {
+    if (!maskInfo.is_object() || maskInfo.empty() || t.size() < 6 ||
+        !bboxLocal.is_array() || bboxLocal.size() < 4 ||
+        !globalBox.is_array() || globalBox.size() < 4) {
+        return maskInfo;
+    }
+    const bool diagonal = std::abs(t[1]) < 1e-8 && std::abs(t[3]) < 1e-8;
+    const bool swapped = std::abs(t[0]) < 1e-8 && std::abs(t[4]) < 1e-8;
+    if (diagonal && t[0] > 0.0 && t[4] > 0.0) return maskInfo;
+    const int width = globalBox.at(2).get<int>() - globalBox.at(0).get<int>();
+    const int height = globalBox.at(3).get<int>() - globalBox.at(1).get<int>();
+    if (width <= 0 || height <= 0) return maskInfo;
+
+    const cv::Mat local = MaskInfoToMat(maskInfo);
+    if (local.empty() || local.cols <= 0 || local.rows <= 0) return maskInfo;
+    cv::Mat mapped;
+    if (diagonal || swapped) {
+        const bool flipX = (swapped ? t[1] : t[0]) < 0.0;
+        const bool flipY = (swapped ? t[3] : t[4]) < 0.0;
+        if (swapped) cv::transpose(local, mapped);
+        if (flipX || flipY) {
+            const int flipCode = (flipX && flipY) ? -1 : (flipX ? 1 : 0);
+            cv::flip(swapped ? mapped : local, mapped, flipCode);
+        }
+    } else {
+        const double sx = bboxLocal.at(2).get<double>() / static_cast<double>(local.cols);
+        const double sy = bboxLocal.at(3).get<double>() / static_cast<double>(local.rows);
+        const double x = bboxLocal.at(0).get<double>() + sx * 0.5;
+        const double y = bboxLocal.at(1).get<double>() + sy * 0.5;
+        cv::Mat matrix(2, 3, CV_64FC1);
+        matrix.at<double>(0, 0) = t[0] * sx;
+        matrix.at<double>(0, 1) = t[1] * sy;
+        matrix.at<double>(1, 0) = t[3] * sx;
+        matrix.at<double>(1, 1) = t[4] * sy;
+        matrix.at<double>(0, 2) = t[0] * x + t[1] * y + t[2] - globalBox.at(0).get<double>() - 0.5;
+        matrix.at<double>(1, 2) = t[3] * x + t[4] * y + t[5] - globalBox.at(1).get<double>() - 0.5;
+        cv::warpAffine(local, mapped, matrix, cv::Size(width, height), cv::INTER_NEAREST, cv::BORDER_CONSTANT, cv::Scalar(0));
+    }
+    return MatToMaskInfo(mapped);
+}
+
+static Json MapRotatedMaskToOriginal(const Json& maskInfo, const std::vector<double>& t) {
+    if (!maskInfo.is_object() || maskInfo.empty() || t.size() < 6) return maskInfo;
+    const double det = t[0] * t[4] - t[1] * t[3];
+    if (!(det < 0.0)) return maskInfo;
+    const cv::Mat local = MaskInfoToMat(maskInfo);
+    if (local.empty()) return maskInfo;
+    cv::Mat mapped;
+    // RBoxLocalToGlobal 将局部 +X 映为全局 +X；镜像变换 (det < 0) 下 T(v) 与全局 +Y 反向。
+    cv::flip(local, mapped, 0);
+    return MatToMaskInfo(mapped);
+}
+
 static void AppendOutResultItemTyped(
     const Json& d,
     const std::vector<double>& T_c2o,
@@ -390,8 +443,10 @@ static void AppendOutResultItemTyped(
     }
     const auto& geometryTransform = polygonTransform.empty() ? T_c2o : polygonTransform;
 
+    bool isRot = false;
+    Json bboxLocal;
     if (d.contains("bbox") && d.at("bbox").is_array()) {
-        Json bboxLocal = d.at("bbox");
+        bboxLocal = d.at("bbox");
         if (bboxLocal.size() == 4 && d.value("with_angle", false)) {
             double angle = -100.0;
             try {
@@ -405,7 +460,7 @@ static void AppendOutResultItemTyped(
                 bboxLocal = Json::array({ bboxLocal.at(0), bboxLocal.at(1), bboxLocal.at(2), bboxLocal.at(3), angle });
             }
         }
-        const bool isRot = (bboxLocal.size() == 5);
+        isRot = (bboxLocal.size() == 5);
         if (isRot) {
             Json rboxG = RBoxLocalToGlobal(bboxLocal, geometryTransform);
             if (!rboxG.is_null()) {
@@ -433,6 +488,14 @@ static void AppendOutResultItemTyped(
     } else if (includeMask && polygonOnly) {
         const auto polygon = ReadResultPolygon(d);
         if (!polygon.empty()) item.Poly.push_back(MapResultPolygon(polygon, geometryTransform));
+    }
+
+    if (includeMask && item.MaskRle.is_object() && !item.MaskRle.empty()) {
+        if (isRot) {
+            item.MaskRle = MapRotatedMaskToOriginal(item.MaskRle, geometryTransform);
+        } else if (item.Bbox.is_array() && item.Bbox.size() >= 4 && bboxLocal.is_array() && bboxLocal.size() >= 4) {
+            item.MaskRle = MapMaskToOriginal(item.MaskRle, bboxLocal, geometryTransform, item.Bbox);
+        }
     }
 
     if (d.contains("area")) {

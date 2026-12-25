@@ -1,6 +1,7 @@
 #pragma once
 
 #include "flow/BaseModule.h"
+#include "flow/utils/MaskRleUtils.h"
 
 #include <algorithm>
 #include <array>
@@ -304,6 +305,38 @@ inline double WrapAngleRad(double value) {
     return std::atan2(std::sin(value), std::cos(value));
 }
 
+inline bool SnapRotatedMaskInPlace(Json& detection, double oldW, double oldH, double newW, double newH, double deltaRad) {
+    if (!detection.is_object() || !detection.contains("mask_rle") || !detection.at("mask_rle").is_object()) {
+        return false;
+    }
+    if (!(oldW > 0.0) || !(oldH > 0.0) || !(newW > 0.0) || !(newH > 0.0) || !std::isfinite(deltaRad)) {
+        return false;
+    }
+    const cv::Mat local = MaskInfoToMat(detection.at("mask_rle"));
+    if (local.empty() || local.cols <= 0 || local.rows <= 0) {
+        return false;
+    }
+    const int outW = (std::max)(1, static_cast<int>(std::llround(newW)));
+    const int outH = (std::max)(1, static_cast<int>(std::llround(newH)));
+    const double sx = oldW / static_cast<double>(local.cols);
+    const double sy = oldH / static_cast<double>(local.rows);
+    const double ox = static_cast<double>(outW) / newW;
+    const double oy = static_cast<double>(outH) / newH;
+    const double cd = std::cos(deltaRad);
+    const double sd = std::sin(deltaRad);
+    cv::Mat transform(2, 3, CV_64FC1);
+    transform.at<double>(0, 0) = ox * cd * sx;
+    transform.at<double>(0, 1) = ox * sd * sy;
+    transform.at<double>(0, 2) = ox * (cd * (0.5 * sx - 0.5 * oldW) + sd * (0.5 * sy - 0.5 * oldH) + 0.5 * newW) - 0.5;
+    transform.at<double>(1, 0) = oy * (-sd) * sx;
+    transform.at<double>(1, 1) = oy * cd * sy;
+    transform.at<double>(1, 2) = oy * (-sd * (0.5 * sx - 0.5 * oldW) + cd * (0.5 * sy - 0.5 * oldH) + 0.5 * newH) - 0.5;
+    cv::Mat mapped;
+    cv::warpAffine(local, mapped, transform, cv::Size(outW, outH), cv::INTER_NEAREST, cv::BORDER_CONSTANT, cv::Scalar(0));
+    detection["mask_rle"] = MatToMaskInfo(mapped);
+    return true;
+}
+
 inline bool SnapRotatedBboxInPlace(Json& detection, double deltaRad) {
     if (!detection.is_object() || !std::isfinite(deltaRad) || deltaRad == 0.0) return false;
     if (!detection.contains("bbox") || !detection.at("bbox").is_array()) return false;
@@ -321,11 +354,14 @@ inline bool SnapRotatedBboxInPlace(Json& detection, double deltaRad) {
         const double h = bbox.at(3).get<double>();
         const double ang = bbox.at(4).get<double>();
         if (!(w > 0.0) || !(h > 0.0)) return false;
-        bbox = Json::array({cx, cy, w * c + h * s, w * s + h * c, WrapAngleRad(ang + deltaRad)});
+        const double nw = w * c + h * s;
+        const double nh = w * s + h * c;
+        bbox = Json::array({cx, cy, nw, nh, WrapAngleRad(ang + deltaRad)});
         if (detection.contains("angle") && IsFiniteJsonNumberStrict(detection.at("angle"))) {
             const double extraAng = detection.at("angle").get<double>();
             if (extraAng != -100.0) detection["angle"] = WrapAngleRad(extraAng + deltaRad);
         }
+        SnapRotatedMaskInPlace(detection, w, h, nw, nh, deltaRad);
         return true;
     }
 
@@ -343,8 +379,11 @@ inline bool SnapRotatedBboxInPlace(Json& detection, double deltaRad) {
         const double w = bbox.at(2).get<double>();
         const double h = bbox.at(3).get<double>();
         if (!(w > 0.0) || !(h > 0.0)) return false;
-        bbox = Json::array({cx, cy, w * c + h * s, w * s + h * c});
+        const double nw = w * c + h * s;
+        const double nh = w * s + h * c;
+        bbox = Json::array({cx, cy, nw, nh});
         detection["angle"] = WrapAngleRad(ang + deltaRad);
+        SnapRotatedMaskInPlace(detection, w, h, nw, nh, deltaRad);
         return true;
     }
 
@@ -359,14 +398,17 @@ inline bool SnapRotatedBboxInPlace(Json& detection, double deltaRad) {
         if (!(w > 0.0) || !(h > 0.0)) return false;
         const double cx = x + w * 0.5;
         const double cy = y + h * 0.5;
+        const double nw = w * c + h * s;
+        const double nh = w * s + h * c;
         const double ang = WrapAngleRad(deltaRad);
-        bbox = Json::array({cx, cy, w * c + h * s, w * s + h * c, ang});
+        bbox = Json::array({cx, cy, nw, nh, ang});
         if (detection.contains("with_angle")) {
             detection["with_angle"] = true;
         }
         if (detection.contains("angle")) {
             detection["angle"] = ang;
         }
+        SnapRotatedMaskInPlace(detection, w, h, nw, nh, deltaRad);
         return true;
     }
 

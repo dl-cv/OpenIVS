@@ -325,7 +325,7 @@ public:
         otherLookups.reserve(ExtraInputsIn.size());
         for (const auto& ch : ExtraInputsIn) {
             if (!ch.ResultList.is_array()) continue;
-            otherLookups.push_back(LookupResults(ch.ResultList, ch.ImageList, true, false));
+            otherLookups.push_back(LookupResults(ch.ResultList, ch.ImageList, false, false));
         }
         if (otherLookups.empty()) return items;
 
