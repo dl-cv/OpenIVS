@@ -2,7 +2,10 @@
 
 #include <QByteArray>
 #include <QString>
+#include <QtGlobal>
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 #include <QStringDecoder>
+#endif
 
 #include <string>
 
@@ -88,8 +91,10 @@ inline QString decodeCategoryName(const std::string& name) {
     }
 #ifdef _WIN32
     return decodeCodePage(name.data(), static_cast<int>(name.size()), 936u);
-#else
+#elif QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     return QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size()));
+#else
+    return QString::fromUtf8(name.data(), static_cast<int>(name.size()));
 #endif
 }
 
@@ -133,11 +138,18 @@ inline QString decodeUtf8OrLocal8Bit(const char* text) {
     }
     return QString::fromLocal8Bit(bytes);
 #else
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     QStringDecoder decoder(QStringDecoder::Utf8);
     const QString decoded = decoder.decode(bytes);
     if (!decoder.hasError() && decoded.toUtf8() == bytes) {
         return decoded;
     }
+#else
+    const QString decoded = QString::fromUtf8(bytes);
+    if (decoded.toUtf8() == bytes) {
+        return decoded;
+    }
+#endif
     return QString::fromLocal8Bit(bytes);
 #endif
 }
