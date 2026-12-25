@@ -14,7 +14,11 @@ namespace {
 
 void printUsage() {
     std::cout << "用法:\n"
+#ifdef _WIN32
               << "  C++测试程序4.exe --load-two-models <元件检测模型> <元件识别模型>\n\n"
+#else
+              << "  dlcv_infer_cpp_qt_demo4 --load-two-models <元件检测模型> <元件识别模型>\n\n"
+#endif
               << "按顺序加载两个模型，输出各自耗时和总耗时，不执行推理。\n";
 }
 

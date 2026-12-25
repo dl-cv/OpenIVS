@@ -1,15 +1,19 @@
 #include "CudaMemoryInfo.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <pdh.h>
 #include <pdhmsg.h>
+#pragma comment(lib, "pdh.lib")
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
 
 #include <cmath>
 #include <cwchar>
 #include <string>
 #include <vector>
-
-#pragma comment(lib, "pdh.lib")
 
 namespace {
 
@@ -26,6 +30,7 @@ struct NvmlMemory {
     unsigned long long used;
 };
 
+#ifdef _WIN32
 // WDDM 下 NVML 的进程显存字段不可用，用性能计数器读取本进程在显卡上的独占显存。
 bool tryGetProcessUsedBytes(unsigned long long& usedBytes) {
     usedBytes = 0;
@@ -116,6 +121,117 @@ bool tryGetDeviceTotalBytes(int deviceIndex, unsigned long long& totalBytes) {
     FreeLibrary(module);
     return succeeded;
 }
+#else
+constexpr int kNvmlSuccess = 0;
+constexpr int kNvmlErrorInsufficientSize = 7;
+
+struct NvmlProcessInfoV1 {
+    unsigned int pid;
+    unsigned long long usedGpuMemory;
+};
+
+struct NvmlProcessInfoV2 {
+    unsigned int pid;
+    unsigned long long usedGpuMemory;
+    unsigned int gpuInstanceId;
+    unsigned int computeInstanceId;
+};
+
+using NvmlGetComputeProcessesFn = int (*)(void*, unsigned int*, void*);
+
+struct LinuxNvmlMemorySnapshot {
+    bool hasDeviceMemory = false;
+    bool hasProcessMemory = false;
+    unsigned long long processUsedBytes = 0;
+    unsigned long long deviceUsedBytes = 0;
+    unsigned long long deviceTotalBytes = 0;
+};
+
+template <typename ProcessInfo>
+bool tryQueryProcessUsedBytes(
+    void* device,
+    NvmlGetComputeProcessesFn fn,
+    unsigned int currentPid,
+    unsigned long long& usedBytes) {
+    if (fn == nullptr) return false;
+    unsigned int count = 0;
+    int status = fn(device, &count, nullptr);
+    if (status == kNvmlSuccess) {
+        usedBytes = 0;
+        return true;
+    }
+    if (status != kNvmlErrorInsufficientSize || count == 0) {
+        return false;
+    }
+    std::vector<ProcessInfo> infos(count + 8);
+    count = static_cast<unsigned int>(infos.size());
+    status = fn(device, &count, infos.data());
+    if (status != kNvmlSuccess) {
+        return false;
+    }
+    unsigned long long sum = 0;
+    for (unsigned int i = 0; i < count; ++i) {
+        if (infos[i].pid == currentPid && infos[i].usedGpuMemory != ~0ULL) {
+            sum += infos[i].usedGpuMemory;
+        }
+    }
+    usedBytes = sum;
+    return true;
+}
+
+LinuxNvmlMemorySnapshot queryLinuxNvmlMemory(int deviceIndex) {
+    LinuxNvmlMemorySnapshot snapshot;
+    if (deviceIndex < 0) return snapshot;
+
+    void* module = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (module == nullptr) {
+        module = dlopen("libnvidia-ml.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (module == nullptr) {
+        return snapshot;
+    }
+
+    auto loadSymbol = [module](const char* primary, const char* fallback = nullptr) -> void* {
+        void* sym = dlsym(module, primary);
+        if (sym == nullptr && fallback != nullptr) {
+            sym = dlsym(module, fallback);
+        }
+        return sym;
+    };
+
+    const auto init = reinterpret_cast<NvmlInitFn>(loadSymbol("nvmlInit_v2", "nvmlInit"));
+    const auto shutdown = reinterpret_cast<NvmlShutdownFn>(loadSymbol("nvmlShutdown"));
+    const auto getHandle = reinterpret_cast<NvmlDeviceGetHandleByIndexFn>(
+        loadSymbol("nvmlDeviceGetHandleByIndex_v2", "nvmlDeviceGetHandleByIndex"));
+    const auto getMemory = reinterpret_cast<NvmlDeviceGetMemoryInfoFn>(loadSymbol("nvmlDeviceGetMemoryInfo"));
+
+    if (init != nullptr && shutdown != nullptr && getHandle != nullptr && getMemory != nullptr && init() == kNvmlSuccess) {
+        void* device = nullptr;
+        if (getHandle(static_cast<unsigned int>(deviceIndex), &device) == kNvmlSuccess && device != nullptr) {
+            NvmlMemory memory = {};
+            if (getMemory(device, &memory) == kNvmlSuccess && memory.total > 0) {
+                snapshot.hasDeviceMemory = true;
+                snapshot.deviceUsedBytes = memory.used;
+                snapshot.deviceTotalBytes = memory.total;
+            }
+
+            const unsigned int pid = static_cast<unsigned int>(getpid());
+            const auto getProcV2 = reinterpret_cast<NvmlGetComputeProcessesFn>(
+                loadSymbol("nvmlDeviceGetComputeRunningProcesses_v3", "nvmlDeviceGetComputeRunningProcesses_v2"));
+            const auto getProcV1 = reinterpret_cast<NvmlGetComputeProcessesFn>(
+                loadSymbol("nvmlDeviceGetComputeRunningProcesses"));
+            if (tryQueryProcessUsedBytes<NvmlProcessInfoV2>(device, getProcV2, pid, snapshot.processUsedBytes) ||
+                tryQueryProcessUsedBytes<NvmlProcessInfoV1>(device, getProcV1, pid, snapshot.processUsedBytes)) {
+                snapshot.hasProcessMemory = true;
+            }
+        }
+        shutdown();
+    }
+
+    dlclose(module);
+    return snapshot;
+}
+#endif
 
 }  // namespace
 
@@ -130,6 +246,7 @@ QString formatSize(unsigned long long bytes) {
 }
 
 QString describe(int deviceIndex) {
+#ifdef _WIN32
     unsigned long long usedBytes = 0;
     if (!tryGetProcessUsedBytes(usedBytes)) {
         return QStringLiteral("CUDA 显存: 不可用");
@@ -141,6 +258,21 @@ QString describe(int deviceIndex) {
             .arg(formatSize(usedBytes), formatSize(totalBytes));
     }
     return QStringLiteral("CUDA 显存: 本程序 %1").arg(formatSize(usedBytes));
+#else
+    const LinuxNvmlMemorySnapshot snapshot = queryLinuxNvmlMemory(deviceIndex);
+    if (snapshot.hasProcessMemory && snapshot.hasDeviceMemory) {
+        return QStringLiteral("CUDA 显存: 本程序 %1 / 共 %2")
+            .arg(formatSize(snapshot.processUsedBytes), formatSize(snapshot.deviceTotalBytes));
+    }
+    if (snapshot.hasProcessMemory) {
+        return QStringLiteral("CUDA 显存: 本程序 %1").arg(formatSize(snapshot.processUsedBytes));
+    }
+    if (snapshot.hasDeviceMemory) {
+        return QStringLiteral("CUDA 显存: 设备已用 %1 / 共 %2")
+            .arg(formatSize(snapshot.deviceUsedBytes), formatSize(snapshot.deviceTotalBytes));
+    }
+    return QStringLiteral("CUDA 显存: 不可用");
+#endif
 }
 
 }  // namespace cuda_memory
