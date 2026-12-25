@@ -1,7 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
-using dlcv_infer_csharp;
 using OpenCvSharp;
 using CSharpObjectResult = dlcv_infer_csharp.Utils.CSharpObjectResult;
 
@@ -12,201 +10,71 @@ namespace DlcvDemo2
         public CSharpObjectResult ObjectResult { get; set; }
         public Rect2d MergeAabb { get; set; }
         public int Order { get; set; }
+        public bool TouchesInternalWindowEdge { get; set; }
     }
 
     internal static class ExtractMergeUtils
     {
-        private const double MergeIouThreshold = 0.2;
-        private const double MergeIosThreshold = 0.2;
-
-        public static Rect2d GetAabbFromObject(CSharpObjectResult obj)
+        public static bool TouchesInternalWindowEdge(Rect2d box, Rect window, int width, int height)
         {
-            if (obj.Bbox == null || obj.Bbox.Count < 4)
-            {
-                return new Rect2d();
-            }
-
-            double w = Math.Abs(obj.Bbox[2]);
-            double h = Math.Abs(obj.Bbox[3]);
-            if (w <= 0 || h <= 0)
-            {
-                return new Rect2d();
-            }
-
-            if (obj.WithAngle || obj.Bbox.Count == 5)
-            {
-                double cx = obj.Bbox[0];
-                double cy = obj.Bbox[1];
-                return new Rect2d(cx - w / 2.0, cy - h / 2.0, w, h);
-            }
-
-            return new Rect2d(obj.Bbox[0], obj.Bbox[1], w, h);
+            const int margin = 6;
+            return (window.X > 0 && box.X <= window.X + margin)
+                || (window.Y > 0 && box.Y <= window.Y + margin)
+                || (window.Right < width && box.Right >= window.Right - margin)
+                || (window.Bottom < height && box.Bottom >= window.Bottom - margin);
         }
 
-        public static List<ExtractDetection> MergeExtractResults(List<ExtractDetection> fullImageDetections)
+        private static int CompareRepresentativePriority(ExtractDetection a, ExtractDetection b)
         {
-            var mergedAll = new List<ExtractDetection>();
-            if (fullImageDetections == null || fullImageDetections.Count == 0)
-            {
-                return mergedAll;
-            }
-
-            foreach (var group in fullImageDetections.GroupBy(x => x.ObjectResult.CategoryName ?? string.Empty))
-            {
-                var clusters = new List<ExtractDetection>();
-                var orderedGroup = group
-                    .OrderByDescending(x => GetObjectArea(x.ObjectResult))
-                    .ThenByDescending(x => x.ObjectResult.Score)
-                    .ThenBy(x => x.Order);
-
-                foreach (var detection in orderedGroup)
-                {
-                    bool merged = false;
-                    for (int i = 0; i < clusters.Count; i++)
-                    {
-                        if (!CanMerge(clusters[i].MergeAabb, detection.MergeAabb))
-                        {
-                            continue;
-                        }
-
-                        clusters[i].MergeAabb = UnionRect(clusters[i].MergeAabb, detection.MergeAabb);
-                        if (ShouldPreferRepresentative(detection, clusters[i]))
-                        {
-                            clusters[i].ObjectResult = detection.ObjectResult;
-                            clusters[i].Order = Math.Min(clusters[i].Order, detection.Order);
-                        }
-
-                        merged = true;
-                        break;
-                    }
-
-                    if (!merged)
-                    {
-                        clusters.Add(new ExtractDetection
-                        {
-                            ObjectResult = detection.ObjectResult,
-                            MergeAabb = detection.MergeAabb,
-                            Order = detection.Order
-                        });
-                    }
-                }
-
-                foreach (var cluster in clusters)
-                {
-                    if (!cluster.ObjectResult.WithAngle || cluster.ObjectResult.Bbox == null || cluster.ObjectResult.Bbox.Count < 4)
-                    {
-                        cluster.ObjectResult = BuildAabbObject(cluster.ObjectResult, cluster.MergeAabb);
-                    }
-                }
-
-                mergedAll.AddRange(clusters);
-            }
-
-            mergedAll.Sort((a, b) => a.Order.CompareTo(b.Order));
-            return mergedAll;
+            int edge = a.TouchesInternalWindowEdge.CompareTo(b.TouchesInternalWindowEdge);
+            if (edge != 0) return edge;
+            var x = a.ObjectResult;
+            var y = b.ObjectResult;
+            int area = (y.Bbox[2] * y.Bbox[3]).CompareTo(x.Bbox[2] * x.Bbox[3]);
+            if (area != 0) return area;
+            int score = y.Score.CompareTo(x.Score);
+            return score != 0 ? score : a.Order.CompareTo(b.Order);
         }
 
-        private static double GetObjectArea(CSharpObjectResult obj)
+        public static void MergeExtractResults(List<ExtractDetection> items)
         {
-            if (obj.Bbox != null && obj.Bbox.Count >= 4)
+            for (int i = 0; i < items.Count; ++i) items[i].Order = i;
+            items.Sort(CompareRepresentativePriority);
+            int kept = 0;
+            for (int i = 0; i < items.Count; ++i)
             {
-                return Math.Abs(obj.Bbox[2] * obj.Bbox[3]);
+                var item = items[i];
+                int j = 0;
+                while (j < kept && !CanMerge(items[j], item)) ++j;
+                if (j < kept)
+                    items[j].Order = Math.Min(items[j].Order, item.Order);
+                else
+                    items[kept++] = item;
             }
-
-            return obj.Area > 0 ? obj.Area : 0.0;
+            items.RemoveRange(kept, items.Count - kept);
+            items.Sort((a, b) => a.Order.CompareTo(b.Order));
         }
 
-        private static bool CanMerge(Rect2d a, Rect2d b)
+        private static bool CanMerge(ExtractDetection rep, ExtractDetection candidate)
         {
-            double inter = IntersectionArea(a, b);
-            if (inter <= 0)
-            {
-                return false;
-            }
+            var a = rep.MergeAabb;
+            var b = candidate.MergeAabb;
+            double w = Math.Min(a.Right, b.Right) - Math.Max(a.X, b.X);
+            if (w <= 0) return false;
+            double h = Math.Min(a.Bottom, b.Bottom) - Math.Max(a.Y, b.Y);
+            if (h <= 0) return false;
 
-            double areaA = Math.Max(0, a.Width) * Math.Max(0, a.Height);
-            double areaB = Math.Max(0, b.Width) * Math.Max(0, b.Height);
-            double union = areaA + areaB - inter;
-            if (union <= 0)
-            {
-                return false;
-            }
-
-            double iou = inter / union;
-            double ios = inter / Math.Max(1e-6, Math.Min(areaA, areaB));
-            return iou >= MergeIouThreshold || ios >= MergeIosThreshold;
-        }
-
-        private static bool ShouldPreferRepresentative(ExtractDetection candidate, ExtractDetection current)
-        {
-            double areaCandidate = GetObjectArea(candidate.ObjectResult);
-            double areaCurrent = GetObjectArea(current.ObjectResult);
-            if (areaCandidate > areaCurrent + 1e-6)
-            {
+            double areaA = a.Width * a.Height, areaB = b.Width * b.Height;
+            if (w * h < 0.2 * Math.Min(areaA, areaB)) return false;
+            if (rep.ObjectResult.CategoryName == candidate.ObjectResult.CategoryName) return true;
+            string left = (rep.ObjectResult.CategoryName ?? "").Trim();
+            string right = (candidate.ObjectResult.CategoryName ?? "").Trim();
+            DetectionGeometryUtils.ParseCategoryAngle(left, out int lenA);
+            DetectionGeometryUtils.ParseCategoryAngle(right, out int lenB);
+            if (lenA == lenB && string.CompareOrdinal(left, 0, right, 0, lenA) == 0)
                 return true;
-            }
-
-            if (Math.Abs(areaCandidate - areaCurrent) <= 1e-6)
-            {
-                if (candidate.ObjectResult.Score > current.ObjectResult.Score + 1e-6)
-                {
-                    return true;
-                }
-
-                if (Math.Abs(candidate.ObjectResult.Score - current.ObjectResult.Score) <= 1e-6 &&
-                    candidate.Order < current.Order)
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        private static Rect2d UnionRect(Rect2d a, Rect2d b)
-        {
-            double minX = Math.Min(a.X, b.X);
-            double minY = Math.Min(a.Y, b.Y);
-            double maxX = Math.Max(a.X + a.Width, b.X + b.Width);
-            double maxY = Math.Max(a.Y + a.Height, b.Y + b.Height);
-            return new Rect2d(minX, minY, Math.Max(0, maxX - minX), Math.Max(0, maxY - minY));
-        }
-
-        private static double IntersectionArea(Rect2d a, Rect2d b)
-        {
-            double x1 = Math.Max(a.X, b.X);
-            double y1 = Math.Max(a.Y, b.Y);
-            double x2 = Math.Min(a.X + a.Width, b.X + b.Width);
-            double y2 = Math.Min(a.Y + a.Height, b.Y + b.Height);
-            if (x2 <= x1 || y2 <= y1)
-            {
-                return 0;
-            }
-
-            return (x2 - x1) * (y2 - y1);
-        }
-
-        private static CSharpObjectResult BuildAabbObject(CSharpObjectResult source, Rect2d aabb)
-        {
-            var bbox = new List<double>
-            {
-                aabb.X,
-                aabb.Y,
-                Math.Max(0, aabb.Width),
-                Math.Max(0, aabb.Height)
-            };
-
-            return new CSharpObjectResult(
-                source.CategoryId,
-                source.CategoryName,
-                source.Score,
-                (float)(bbox[2] * bbox[3]),
-                bbox,
-                false,
-                new Mat(),
-                true,
-                false,
-                -100f);
+            return candidate.TouchesInternalWindowEdge && !rep.TouchesInternalWindowEdge
+                && areaB < areaA && w * h >= 0.5 * areaB;
         }
     }
 }

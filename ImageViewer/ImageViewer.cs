@@ -573,16 +573,41 @@ namespace DLCV
                         }
                     }
 
-                    // 处理旋转框检测
-                    if (objResult.WithAngle)
+                    float x = (float)bbox[0], y = (float)bbox[1];
+                    float w = (float)bbox[2], h = (float)bbox[3];
+                    float angle = objResult.Angle == -100 && bbox.Count == 5 ? (float)bbox[4] : objResult.Angle;
+                    bool rotated = (objResult.WithAngle || bbox.Count == 5) && angle != -100 &&
+                        !float.IsNaN(angle) && !float.IsInfinity(angle);
+                    if (objResult.WithMask && objResult.Mask != null && !objResult.Mask.Empty())
                     {
-                        // 旋转框检测：[cx, cy, w, h]
-                        float cx = (float)bbox[0];
-                        float cy = (float)bbox[1];
-                        float w = (float)bbox[2];
-                        float h = (float)bbox[3];
-                        float angle = objResult.Angle;
+                        if (_image != null && objResult.Mask.Width == _image.Width && objResult.Mask.Height == _image.Height)
+                            DrawVisiblePixels(e.Graphics, objResult.Mask, new RectangleF(0, 0, _image.Width, _image.Height), null);
+                        else if (w > 0 && h > 0)
+                        {
+                            if (!rotated || angle == 0)
+                            {
+                                var bounds = rotated
+                                    ? new RectangleF(x - w / 2, y - h / 2, w, h)
+                                    : new RectangleF(x, y, w, h);
+                                DrawVisiblePixels(e.Graphics, objResult.Mask, bounds, null);
+                            }
+                            else
+                            {
+                                var state = e.Graphics.Save();
+                                try
+                                {
+                                    e.Graphics.TranslateTransform(x, y);
+                                    e.Graphics.RotateTransform(angle * (180f / (float)Math.PI));
+                                    DrawVisiblePixels(e.Graphics, objResult.Mask, new RectangleF(-w / 2, -h / 2, w, h), null);
+                                }
+                                finally { e.Graphics.Restore(state); }
+                            }
+                        }
+                    }
 
+                    if (rotated)
+                    {
+                        if (!ShowBbox && !showLabel) continue;
                         // 计算旋转框的四个角点
                         PointF[] points = new PointF[4];
                         float cos = (float)Math.Cos(angle);
@@ -599,11 +624,11 @@ namespace DLCV
                         // 计算旋转后的四个角点
                         for (int i = 0; i < 4; i++)
                         {
-                            float x = offsets[i * 2];
-                            float y = offsets[i * 2 + 1];
+                            float dx = offsets[i * 2];
+                            float dy = offsets[i * 2 + 1];
                             points[i] = new PointF(
-                                cx + x * cos - y * sin,
-                                cy + x * sin + y * cos
+                                x + dx * cos - dy * sin,
+                                y + dx * sin + dy * cos
                             );
                         }
 
@@ -625,23 +650,6 @@ namespace DLCV
                     }
                     else
                     {
-                        // 普通检测框：[x, y, w, h]
-                        float x = (float)bbox[0];
-                        float y = (float)bbox[1];
-                        float w = (float)bbox[2];
-                        float h = (float)bbox[3];
-
-                        // 完整原图尺寸 Mask 已在原图坐标系；只有 ROI Mask 才映射到 bbox。
-                        if (objResult.WithMask && objResult.Mask != null && !objResult.Mask.Empty())
-                        {
-                            bool fullImageMask = _image != null
-                                && objResult.Mask.Width == _image.Width
-                                && objResult.Mask.Height == _image.Height;
-                            DrawVisiblePixels(e.Graphics, objResult.Mask, fullImageMask
-                                ? new RectangleF(0, 0, _image.Width, _image.Height)
-                                : new RectangleF(x, y, w, h), null);
-                        }
-
                         // 绘制边界框
                         if (ShowBbox)
                         {

@@ -620,50 +620,50 @@ std::vector<double> ParseFlowBboxToModel(
     return std::vector<double>();
 }
 
-cv::Mat BuildMaskFromFlowPoly(const Json& entry, const std::vector<double>& bbox, bool isRotated) {
-    if (isRotated) return cv::Mat();
-    if (!entry.is_object() || !entry.contains("poly") || !entry.at("poly").is_array()) return cv::Mat();
-    if (bbox.size() < 4) return cv::Mat();
-
-    const int width = std::max(1, static_cast<int>(std::llround(std::max(0.0, bbox[2]))));
-    const int height = std::max(1, static_cast<int>(std::llround(std::max(0.0, bbox[3]))));
-    const double x0 = bbox[0];
-    const double y0 = bbox[1];
-
-    cv::Mat mask = cv::Mat::zeros(height, width, CV_8UC1);
-    bool anyDrawn = false;
-    const Json& poly = entry.at("poly");
-
-    for (const auto& contourToken : poly) {
-        if (!contourToken.is_array() || contourToken.size() < 3) continue;
-        std::vector<cv::Point> contour;
-        contour.reserve(contourToken.size());
-        for (const auto& pt : contourToken) {
-            if (!pt.is_array() || pt.size() < 2) continue;
-            const int px = static_cast<int>(std::llround(ReadJsonNumber(pt.at(0), 0.0) - x0));
-            const int py = static_cast<int>(std::llround(ReadJsonNumber(pt.at(1), 0.0) - y0));
-            contour.emplace_back(
-                std::max(0, std::min(width - 1, px)),
-                std::max(0, std::min(height - 1, py))
-            );
-        }
-        if (contour.size() > 2) {
-            const std::vector<std::vector<cv::Point>> contours{ contour };
-            cv::fillPoly(mask, contours, cv::Scalar(255));
-            anyDrawn = true;
-        }
-    }
-    return anyDrawn ? mask : cv::Mat();
-}
-
-cv::Mat BuildMaskFromFlowEntry(const Json& entry, const std::vector<double>& bbox, bool isRotated) {
-    if (entry.is_object() && entry.contains("mask_rle") && entry.at("mask_rle").is_object()) {
+cv::Mat BuildMaskFromFlowEntry(const Json& entry, const std::vector<double>& bbox, bool isRotated, float angle) {
+    const auto rle = entry.find("mask_rle");
+    if (rle != entry.end() && rle->is_object() && !rle->empty()) {
         try {
-            cv::Mat m = dlcv_infer::flow::MaskInfoToMat(entry.at("mask_rle"));
-            if (!m.empty()) return m;
+            cv::Mat mask = dlcv_infer::flow::MaskInfoToMat(*rle);
+            if (!mask.empty()) return mask;
         } catch (...) {}
     }
-    return BuildMaskFromFlowPoly(entry, bbox, isRotated);
+    const auto poly = entry.find("poly");
+    if (poly == entry.end() || !poly->is_array() || poly->empty() || bbox.size() < 4) return {};
+    const double w = bbox[2], h = bbox[3];
+    if (!(w > 0 && h > 0) || w > INT_MAX || h > INT_MAX ||
+        (isRotated && (!std::isfinite(angle) || angle == -100.0f))) return {};
+    const int width = std::max(1, static_cast<int>(std::llround(w)));
+    const int height = std::max(1, static_cast<int>(std::llround(h)));
+    if (width > INT_MAX / height) return {};
+
+    const bool rotate = isRotated && angle != 0;
+    const double c = rotate ? std::cos(double(angle)) : 1.0;
+    const double s = rotate ? std::sin(double(angle)) : 0.0;
+    const double sx = isRotated ? width / w : 1.0;
+    const double sy = isRotated ? height / h : 1.0;
+    cv::Mat mask;
+    for (const auto& ring : *poly) {
+        if (!ring.is_array() || ring.size() < 3) continue;
+        std::vector<cv::Point> contour;
+        contour.reserve(ring.size());
+        for (const auto& pt : ring) {
+            if (!pt.is_array() || pt.size() < 2) continue;
+            const double dx = ReadJsonNumber(pt.at(0)) - bbox[0];
+            const double dy = ReadJsonNumber(pt.at(1)) - bbox[1];
+            const double x = isRotated ? (dx * c + dy * s + w * 0.5) * sx : dx;
+            const double y = isRotated ? (dy * c - dx * s + h * 0.5) * sy : dy;
+            contour.emplace_back(
+                std::max(0, std::min(width - 1, static_cast<int>(std::llround(x)))),
+                std::max(0, std::min(height - 1, static_cast<int>(std::llround(y)))));
+        }
+        if (contour.size() < 3) continue;
+        if (mask.empty()) mask = cv::Mat::zeros(height, width, CV_8UC1);
+        const cv::Point* points = contour.data();
+        const int count = static_cast<int>(contour.size());
+        cv::fillPoly(mask, &points, &count, 1, cv::Scalar(255));
+    }
+    return mask;
 }
 
 double ComputeFlowArea(const Json& entry, const cv::Mat& mask, const std::vector<double>& bbox, bool allowMaskDerived) {
@@ -711,7 +711,7 @@ std::vector<dlcv_infer::ObjectResult> ConvertFlowResultListToObjects(const Json&
 
         cv::Mat mask;
         if (emitMaskOutput) {
-            mask = BuildMaskFromFlowEntry(entry, bbox, isRotated);
+            mask = BuildMaskFromFlowEntry(entry, bbox, isRotated, angle);
         }
         const bool withMask = emitMaskOutput && !mask.empty();
         const float area = static_cast<float>(ComputeFlowArea(entry, mask, bbox, emitMaskOutput));
@@ -740,21 +740,33 @@ std::vector<dlcv_infer::ObjectResult> ConvertFlowResultListToObjects(const Json&
     return out;
 }
 
-Json MaskToPointsJson(const cv::Mat& mask, double xOffset, double yOffset) {
-    Json points = Json::array();
-    if (mask.empty()) return points;
+Json MaskToPointsJson(const cv::Mat& mask, const std::vector<double>& bbox, bool isRotated, float angle) {
+    if (mask.empty() || bbox.size() < 4) return {};
+    if (isRotated && (!(bbox[2] > 0 && bbox[3] > 0) || !std::isfinite(angle) || angle == -100.0f)) return {};
 
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-    if (contours.empty()) return points;
+    if (contours.empty()) return {};
 
-    for (const auto& pt : contours[0]) {
+    // 与局部多边形还原互逆，零角度旋转框仍以中心为原点。
+    const bool rotate = isRotated && angle != 0;
+    const double c = rotate ? std::cos(double(angle)) : 1.0;
+    const double s = rotate ? std::sin(double(angle)) : 0.0;
+    const double sx = isRotated ? bbox[2] / mask.cols : 1.0;
+    const double sy = isRotated ? bbox[3] / mask.rows : 1.0;
+    const double x0 = isRotated ? bbox[2] * 0.5 : 0.0;
+    const double y0 = isRotated ? bbox[3] * 0.5 : 0.0;
+    Json::array_t points;
+    points.reserve(contours.front().size());
+    for (const auto& pt : contours.front()) {
+        const double u = pt.x * sx - x0;
+        const double v = pt.y * sy - y0;
         Json p = Json::object();
-        p["x"] = static_cast<int>(std::llround(static_cast<double>(pt.x) + xOffset));
-        p["y"] = static_cast<int>(std::llround(static_cast<double>(pt.y) + yOffset));
-        points.push_back(p);
+        p["x"] = static_cast<int>(std::llround(bbox[0] + u * c - v * s));
+        p["y"] = static_cast<int>(std::llround(bbox[1] + u * s + v * c));
+        points.push_back(std::move(p));
     }
-    return points;
+    return Json(std::move(points));
 }
 
 Json NormalizeFlowOneOutJson(const Json& flowResultList, bool emitMaskOutput) {
@@ -781,16 +793,14 @@ Json NormalizeFlowOneOutJson(const Json& flowResultList, bool emitMaskOutput) {
         out["angle"] = withAngle ? static_cast<double>(angle) : -100.0;
 
         cv::Mat mask;
-        Json maskPoints = Json::array();
+        Json maskPoints;
         if (emitMaskOutput) {
-            mask = BuildMaskFromFlowEntry(entry, bbox, isRotated);
-            if (!mask.empty() && bbox.size() >= 4 && !isRotated) {
-                maskPoints = MaskToPointsJson(mask, bbox[0], bbox[1]);
-            }
+            mask = BuildMaskFromFlowEntry(entry, bbox, isRotated, angle);
+            if (!mask.empty()) maskPoints = MaskToPointsJson(mask, bbox, isRotated, angle);
         }
 
         if (!maskPoints.empty()) {
-            out["mask"] = maskPoints;
+            out["mask"] = std::move(maskPoints);
             out["with_mask"] = true;
         } else {
             out["mask"] = Json::object({ {"height", -1}, {"mask_ptr", 0}, {"width", -1} });

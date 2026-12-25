@@ -4303,8 +4303,8 @@ json BuildCrossModelLabelMergeFlow() {
                     {"bbox_h", 20.0}
                 })},
                 {"inputs", json::array({
-                    json::object({{"type", "image_chan"}, {"link", 101}}),
-                    json::object({{"type", "result_chan"}, {"link", 102}})
+                    json::object({{"type", "image_chan"}, {"link", 301}}),
+                    json::object({{"type", "result_chan"}, {"link", 302}})
                 })},
                 {"outputs", json::array({
                     json::object({{"type", "image_chan"}, {"links", json::array({401})}}),
@@ -4319,7 +4319,7 @@ json BuildCrossModelLabelMergeFlow() {
                 {"inputs", json::array({
                     json::object({{"type", "image_chan"}, {"link", 301}}),
                     json::object({{"type", "result_chan"}, {"link", 302}}),
-                    json::object({{"type", "image_chan"}, {"link", 301}}),
+                    json::object({{"type", "image_chan"}, {"link", 401}}),
                     json::object({{"type", "result_chan"}, {"link", 402}})
                 })},
                 {"outputs", json::array({
@@ -7164,6 +7164,11 @@ static int RunLeanFlowSelfTest() {
     check(need(off) == FlowMaskPolicy::Required, "area property");
     check(need({{"with_mask", false}, {"enable_mask_area", false}}) == FlowMaskPolicy::Skip, "area disabled");
     nodes[1].BaseProperties.clear();
+    for (auto type : {"post_process/image_angle", "post_process/cross_model_label_merge"}) {
+        nodes[1].Type = type;
+        check(need(off) == FlowMaskPolicy::Skip && need(Json::object()) == FlowMaskPolicy::Preserve, type);
+    }
+    nodes[1].Type = "features/result_filter_advanced";
     connect(1, 3, 1);
     for (auto type : {"post_process/mask_to_rbox", "features/contour_smooth", "features/poly_filter",
                       "post_process/mask_area", "post_process/category_area", "unknown"}) {

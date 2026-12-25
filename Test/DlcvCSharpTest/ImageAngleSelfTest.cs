@@ -116,6 +116,36 @@ namespace DlcvCSharpTest
                         Math.Abs(det4["angle"].Value<double>() - (-r1)) > 1e-9)
                         throw new Exception("cross-model merge snap 4-elem bbox mismatch: " + det4);
                     Console.WriteLine("PASS cross-model-merge-snap-xywh");
+
+                    // 1° 吸附后局部掩膜顺时针旋转，左半前景在中心列上方可见、下方不可见。
+                    using (var store = new FlowMaskStore())
+                    using (var mask = new Mat(40, 100, MatType.CV_8UC1, Scalar.Black))
+                    {
+                        ctx.Masks = store;
+                        using (var left = new Mat(mask, new Rect(0, 0, 50, 40))) left.SetTo(Scalar.White);
+                        var native = new JObject { ["category_name"] = "A", ["bbox"] = new JArray(0, 0, 200, 80),
+                            ["_mask_id"] = store.Add(mask.Clone()) };
+                        var encoded = new JObject { ["category_name"] = "A", ["bbox"] = new JArray(0, 0, 200, 80),
+                            ["mask_rle"] = MaskRleUtils.MatToMaskInfo(mask) };
+                        var inputMasks = new JArray { FlowIndex.MakeLocalResult(img, new JArray { native, encoded }, index: 0) };
+                        var snapped = angMod.Process(new List<ModuleImage> { img }, inputMasks);
+                        var combined = merger.Process(new List<ModuleImage> { img }, inputMasks);
+                        foreach (var output in new[] { snapped, combined })
+                        {
+                            var samples = output.ResultList[0]["sample_results"];
+                            var actual = store.Read((JObject)samples[0]);
+                            using (var decoded = MaskRleUtils.MaskInfoToMat(samples[1]["mask_rle"]))
+                            {
+                                if (actual.Size() != new Size(201, 83) || actual.At<byte>(8, 100) != 255 ||
+                                    actual.At<byte>(75, 100) != 0 || Cv2.Norm(actual, decoded, NormTypes.INF) != 0)
+                                    throw new Exception("吸附后的掩膜尺寸、方向或编码不一致");
+                            }
+                        }
+                        if (Cv2.Norm(store.Read(native), mask, NormTypes.INF) != 0 ||
+                            !JToken.DeepEquals(encoded["mask_rle"], MaskRleUtils.MatToMaskInfo(mask)))
+                            throw new Exception("吸附修改了上游掩膜");
+                        Console.WriteLine("PASS cross-model-merge-snap-mask");
+                    }
                 }
                 catch (Exception ex)
                 {

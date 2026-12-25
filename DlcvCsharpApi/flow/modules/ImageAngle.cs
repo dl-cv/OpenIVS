@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using Newtonsoft.Json.Linq;
+using OpenCvSharp;
 
 namespace DlcvModules
 {
@@ -28,71 +29,82 @@ namespace DlcvModules
             return Math.Atan2(Math.Sin(value), Math.Cos(value));
         }
 
-        internal static bool SnapRotatedBbox(JObject detection, double deltaRad)
+        internal static bool SnapRotatedBbox(JObject detection, double deltaRad, FlowMaskStore maskStore)
         {
-            if (detection == null || double.IsNaN(deltaRad) || double.IsInfinity(deltaRad) || deltaRad == 0.0)
+            if (deltaRad == 0.0 || double.IsNaN(deltaRad) || double.IsInfinity(deltaRad) ||
+                !(detection?["bbox"] is JArray bbox) || (bbox.Count != 4 && bbox.Count != 5))
                 return false;
-            var bbox = detection["bbox"] as JArray;
-            if (bbox == null) return false;
-            double c = Math.Cos(Math.Abs(deltaRad));
-            double s = Math.Sin(Math.Abs(deltaRad));
+            for (int i = 0; i < bbox.Count; i++)
+                if (!IsFiniteNumberToken(bbox[i])) return false;
 
+            double x = bbox[0].Value<double>(), y = bbox[1].Value<double>();
+            double w = bbox[2].Value<double>(), h = bbox[3].Value<double>();
+            if (w <= 0.0 || h <= 0.0) return false;
+            double cos = Math.Cos(deltaRad), sin = Math.Sin(deltaRad);
+            double newW = w * Math.Abs(cos) + h * Math.Abs(sin);
+            double newH = w * Math.Abs(sin) + h * Math.Abs(cos);
+            if (double.IsInfinity(newW) || double.IsInfinity(newH)) return false;
+            var angle = detection["angle"];
             if (bbox.Count == 5)
             {
-                for (int i = 0; i < 5; i++)
-                    if (!IsFiniteNumberToken(bbox[i])) return false;
-                double cx = bbox[0].Value<double>();
-                double cy = bbox[1].Value<double>();
-                double w = bbox[2].Value<double>();
-                double h = bbox[3].Value<double>();
-                double ang = bbox[4].Value<double>();
-                if (w <= 0.0 || h <= 0.0) return false;
-                detection["bbox"] = new JArray(cx, cy, w * c + h * s, w * s + h * c, WrapAngleRad(ang + deltaRad));
-                var extraAng = detection["angle"];
-                if (IsFiniteNumberToken(extraAng) && extraAng.Value<double>() != -100.0)
-                    detection["angle"] = WrapAngleRad(extraAng.Value<double>() + deltaRad);
-                return true;
+                detection["bbox"] = new JArray(x, y, newW, newH, WrapAngleRad(bbox[4].Value<double>() + deltaRad));
+                if (IsFiniteNumberToken(angle) && angle.Value<double>() != -100.0)
+                    detection["angle"] = WrapAngleRad(angle.Value<double>() + deltaRad);
             }
-
-            if (bbox.Count == 4 && detection["with_angle"]?.Type == JTokenType.Boolean && detection["with_angle"].Value<bool>())
+            else if (detection["with_angle"]?.Type == JTokenType.Boolean && detection["with_angle"].Value<bool>())
             {
-                var rawAng = detection["angle"];
-                if (!IsFiniteNumberToken(rawAng)) return false;
-                double ang = rawAng.Value<double>();
-                if (ang == -100.0) return false;
-                for (int i = 0; i < 4; i++)
-                    if (!IsFiniteNumberToken(bbox[i])) return false;
-                double cx = bbox[0].Value<double>();
-                double cy = bbox[1].Value<double>();
-                double w = bbox[2].Value<double>();
-                double h = bbox[3].Value<double>();
-                if (w <= 0.0 || h <= 0.0) return false;
-                detection["bbox"] = new JArray(cx, cy, w * c + h * s, w * s + h * c);
-                detection["angle"] = WrapAngleRad(ang + deltaRad);
-                return true;
+                if (!IsFiniteNumberToken(angle) || angle.Value<double>() == -100.0) return false;
+                detection["bbox"] = new JArray(x, y, newW, newH);
+                detection["angle"] = WrapAngleRad(angle.Value<double>() + deltaRad);
             }
-
-            if (bbox.Count == 4)
+            else
             {
-                for (int i = 0; i < 4; i++)
-                    if (!IsFiniteNumberToken(bbox[i])) return false;
-                double x = bbox[0].Value<double>();
-                double y = bbox[1].Value<double>();
-                double w = bbox[2].Value<double>();
-                double h = bbox[3].Value<double>();
-                if (w <= 0.0 || h <= 0.0) return false;
-                double cx = x + w * 0.5;
-                double cy = y + h * 0.5;
-                double ang = WrapAngleRad(deltaRad);
-                detection["bbox"] = new JArray(cx, cy, w * c + h * s, w * s + h * c, ang);
-                if (detection.ContainsKey("with_angle"))
-                    detection["with_angle"] = true;
-                if (detection.ContainsKey("angle"))
-                    detection["angle"] = ang;
-                return true;
+                double snapped = WrapAngleRad(deltaRad);
+                detection["bbox"] = new JArray(x + w * 0.5, y + h * 0.5, newW, newH, snapped);
+                if (detection.ContainsKey("with_angle")) detection["with_angle"] = true;
+                if (angle != null) detection["angle"] = snapped;
             }
 
-            return false;
+            var native = maskStore?.Read(detection);
+            if (native == null && !ResultFilterRegion.HasMask(detection)) return true;
+            if (newW > int.MaxValue || newH > int.MaxValue) return true;
+            int outW = Math.Max(1, (int)Math.Round(newW, MidpointRounding.AwayFromZero));
+            int outH = Math.Max(1, (int)Math.Round(newH, MidpointRounding.AwayFromZero));
+            if ((long)outW * outH > int.MaxValue) return true;
+            using (var decoded = native == null ? ReturnJson.DecodeLocalMask(detection) : null)
+            {
+                var src = native ?? decoded;
+                if (src == null || src.Empty()) return true;
+                // 在两个掩膜的像素中心之间映射，局部坐标系转动的方向与框角增量相反。
+                double sx = w / src.Width, sy = h / src.Height;
+                double ox = (sx - w) * 0.5, oy = (sy - h) * 0.5;
+                double scaleX = outW / newW, scaleY = outH / newH;
+                var warped = new Mat();
+                try
+                {
+                    using (var matrix = new Mat(2, 3, MatType.CV_64FC1))
+                    {
+                        matrix.Set(0, 0, cos * sx * scaleX);
+                        matrix.Set(0, 1, sin * sy * scaleX);
+                        matrix.Set(0, 2, (cos * ox + sin * oy) * scaleX + (outW - 1) * 0.5);
+                        matrix.Set(1, 0, -sin * sx * scaleY);
+                        matrix.Set(1, 1, cos * sy * scaleY);
+                        matrix.Set(1, 2, (-sin * ox + cos * oy) * scaleY + (outH - 1) * 0.5);
+                        Cv2.WarpAffine(src, warped, matrix, new Size(outW, outH), InterpolationFlags.Nearest);
+                    }
+                    if (native != null)
+                    {
+                        int id = maskStore.Add(warped);
+                        warped = null; // 生命周期交给流程上下文。
+                        detection["_mask_id"] = id;
+                        detection.Remove("mask_rle");
+                    }
+                    else detection["mask_rle"] = MaskRleUtils.MatToMaskInfo(warped);
+                    detection.Remove("mask_array");
+                }
+                finally { warped?.Dispose(); }
+            }
+            return true;
         }
 
         private static (string label, double deltaRad) AngleLabelAndDelta(ModuleImage image, int places, double snapThreshold = 0.0)
@@ -175,7 +187,7 @@ namespace DlcvModules
                 {
                     if (detection is JObject obj)
                     {
-                        if (deltaRad != 0.0) SnapRotatedBbox(obj, deltaRad);
+                        if (deltaRad != 0.0) SnapRotatedBbox(obj, deltaRad, Context?.Masks);
                         obj["category_name"] = label;
                     }
                 }

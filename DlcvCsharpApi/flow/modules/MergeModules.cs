@@ -510,7 +510,7 @@ namespace DlcvModules
                                 detCopy["category_name"] = mergedLabel;
                                 detChanged = true;
                             }
-                            if (snapDeltaRad.HasValue && ImageAngle.SnapRotatedBbox(detCopy, snapDeltaRad.Value))
+                            if (snapDeltaRad.HasValue && ImageAngle.SnapRotatedBbox(detCopy, snapDeltaRad.Value, Context?.Masks))
                                 detChanged = true;
                             if (detChanged)
                             {

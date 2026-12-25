@@ -498,9 +498,9 @@ namespace DlcvDemo2
             runResult.SlidingWindowCount = windows.Count;
 
             ReportInferenceProgress(progress, 12, $"元件提取模型滑窗推理 0/{windows.Count}");
-            List<ExtractDetection> extractDetections = InferExtractModelOnWindows(fullImageRgb, windows, progress);
+            List<ExtractDetection> mergedExtract = InferExtractModelOnWindows(fullImageRgb, windows, progress);
             ReportInferenceProgress(progress, 62, "合并元件提取结果");
-            List<ExtractDetection> mergedExtract = ExtractMergeUtils.MergeExtractResults(extractDetections);
+            ExtractMergeUtils.MergeExtractResults(mergedExtract);
             runResult.MergedExtractCount = mergedExtract.Count;
 
             int roiTotal = mergedExtract.Count;
@@ -512,12 +512,11 @@ namespace DlcvDemo2
                 var target = mergedExtract[index];
                 var roiResult = new PipelineRunResult();
                 roiResults[index] = roiResult;
-                string baseName;
-                int normalizeAngle;
-                DetectionGeometryUtils.ParseCategoryAndAngle(target.ObjectResult.CategoryName, out baseName, out normalizeAngle);
-                bool useIcDetectModel = ShouldUseIcDetectModel(baseName);
+                string name = (target.ObjectResult.CategoryName ?? "").Trim();
+                int suffix = DetectionGeometryUtils.ParseCategoryAngle(name, out int baseLength);
+                bool useIcDetectModel = ShouldUseIcDetectModel(name.Substring(0, baseLength));
 
-                using (RoiProcessResult roi = CropAndRotateRoi(fullImageRgb, target, normalizeAngle))
+                using (RoiProcessResult roi = CropAndRotateRoi(fullImageRgb, target, suffix))
                 {
                     if (!roi.IsValid)
                     {
@@ -583,7 +582,6 @@ namespace DlcvDemo2
         private List<ExtractDetection> InferExtractModelOnWindows(Mat fullImageRgb, List<Rect> windows, IProgress<InferenceProgressInfo> progress)
         {
             var output = new List<ExtractDetection>();
-            int order = 0;
             int totalWindows = windows != null ? windows.Count : 0;
             if (totalWindows == 0)
             {
@@ -599,8 +597,7 @@ namespace DlcvDemo2
                 var detections = new List<ExtractDetection>();
                 windowResults[i] = detections;
                 Rect window = windows[i];
-                using (var view = new Mat(fullImageRgb, window))
-                using (var tile = view.Clone())
+                using (var tile = new Mat(fullImageRgb, window))
                 {
                     CSharpResult tileResult = extractModel.Infer(tile, new JObject { ["with_mask"] = false });
                     if (tileResult.SampleResults != null && tileResult.SampleResults.Count > 0)
@@ -608,7 +605,7 @@ namespace DlcvDemo2
                         foreach (var obj in tileResult.SampleResults[0].Results)
                         {
                             CSharpObjectResult mapped = DetectionGeometryUtils.LiftExtractObjectToFull(obj, window);
-                            Rect2d aabb = ExtractMergeUtils.GetAabbFromObject(mapped);
+                            Rect2d aabb = DetectionGeometryUtils.GetAabbFromObject(mapped);
                             if (aabb.Width <= 0 || aabb.Height <= 0)
                             {
                                 continue;
@@ -617,7 +614,12 @@ namespace DlcvDemo2
                             detections.Add(new ExtractDetection
                             {
                                 ObjectResult = mapped,
-                                MergeAabb = aabb
+                                MergeAabb = aabb,
+                                TouchesInternalWindowEdge = ExtractMergeUtils.TouchesInternalWindowEdge(
+                                    aabb,
+                                    window,
+                                    fullImageRgb.Width,
+                                    fullImageRgb.Height)
                             });
                         }
                     }
@@ -632,97 +634,27 @@ namespace DlcvDemo2
             });
             foreach (var detections in windowResults)
             {
-                foreach (var detection in detections)
-                {
-                    detection.Order = order++;
-                    output.Add(detection);
-                }
+                output.AddRange(detections);
             }
 
             return output;
         }
 
-        private RoiProcessResult CropAndRotateRoi(Mat fullImageRgb, ExtractDetection target, int normalizeAngle)
+        private static RoiProcessResult CropAndRotateRoi(Mat image, ExtractDetection target, int suffix)
         {
-            var result = new RoiProcessResult
-            {
-                IsValid = false,
-                InvalidReason = "未知错误"
-            };
-
-            Mat roi = null;
-            Mat normalized = null;
-            double[] fullToCropAffine = null;
-
+            var result = new RoiProcessResult();
             try
             {
-                if (DetectionGeometryUtils.TryBuildRotatedCrop(fullImageRgb, target.ObjectResult, 0, out roi, out fullToCropAffine))
-                {
-                    // 使用旋转裁剪结果
-                }
-                else
-                {
-                    Rect roiRect = DetectionGeometryUtils.ClampRectToImage(target.MergeAabb, fullImageRgb.Width, fullImageRgb.Height);
-                    if (roiRect.Width <= 1 || roiRect.Height <= 1)
-                    {
-                        result.InvalidReason = "ROI无效";
-                        return result;
-                    }
-
-                    roi = new Mat(fullImageRgb, roiRect).Clone();
-                    fullToCropAffine = new[] { 1.0, 0.0, -roiRect.X, 0.0, 1.0, -roiRect.Y };
-                }
-
-                if (roi == null || roi.Empty())
-                {
-                    result.InvalidReason = "ROI为空";
-                    return result;
-                }
-
-                normalized = DetectionGeometryUtils.RotateRoiByRightAngle(roi, normalizeAngle);
-                if (normalized == null || normalized.Empty())
-                {
-                    if (normalized != null)
-                    {
-                        normalized.Dispose();
-                        normalized = null;
-                    }
-
-                    result.InvalidReason = "ROI归一化失败";
-                    return result;
-                }
-
-                int _;
-                int __;
-                double[] cropToNorm = DetectionGeometryUtils.BuildRightAngleAffine(roi.Width, roi.Height, normalizeAngle, out _, out __);
-                double[] normToCrop = DetectionGeometryUtils.InvertAffine2x3(cropToNorm);
-                double[] cropToFull = DetectionGeometryUtils.InvertAffine2x3(fullToCropAffine);
-                double[] normToFull = DetectionGeometryUtils.ComposeAffine(cropToFull, normToCrop);
-
-                result.IsValid = true;
-                result.InvalidReason = string.Empty;
-                result.NormalizedRoi = normalized;
-                normalized = null;
-                result.NormToFullAffine = normToFull;
-                return result;
+                result.NormalizedRoi = DetectionGeometryUtils.CropAndRotate(image, target, suffix, out var toFull);
+                result.NormToFullAffine = toFull;
+                result.IsValid = !result.NormalizedRoi.Empty();
+                if (!result.IsValid) result.InvalidReason = "ROI无效";
             }
             catch (Exception ex)
             {
                 result.InvalidReason = ex.Message;
-                return result;
             }
-            finally
-            {
-                if (normalized != null)
-                {
-                    normalized.Dispose();
-                }
-
-                if (roi != null)
-                {
-                    roi.Dispose();
-                }
-            }
+            return result;
         }
 
         private List<CSharpObjectResult> InferDetectionModelAndMapBack(RoiProcessResult roiContext, CSharpObjectResult extractFallback, bool useIcDetectModel)

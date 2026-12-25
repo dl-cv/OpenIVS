@@ -364,6 +364,45 @@ static Json MapExtraInfoToGlobal(const Json& detection, const std::vector<double
     return extraInfo;
 }
 
+static void MapMaskToOriginal(Json& maskInfo, const Json& bboxLocal, const std::vector<double>& t,
+                              const Json& globalBox, const Json* array = nullptr) {
+    const bool rotated = globalBox.size() == 5;
+    const bool diagonal = std::abs(t[1]) < 1e-8 && std::abs(t[3]) < 1e-8;
+    // 旋转框的方向跟随局部 X 轴，只有镜像会反转局部 Y 方向。
+    const bool needsMapping = rotated ? t[0] * t[4] < t[1] * t[3]
+        : globalBox.size() == 4 && !(diagonal && t[0] > 0 && t[4] > 0);
+    if (!needsMapping) {
+        if (array) maskInfo = MaskArrayToMaskInfo(*array);
+        return;
+    }
+
+    cv::Mat local = array ? MaskArrayToMat(*array) : MaskInfoToMat(maskInfo);
+    if (local.empty()) return;
+    const bool swapped = std::abs(t[0]) < 1e-8 && std::abs(t[4]) < 1e-8;
+    if (rotated || diagonal || swapped) {
+        const bool flipX = !rotated && (swapped ? t[1] : t[0]) < 0;
+        const bool flipY = rotated || (swapped ? t[3] : t[4]) < 0;
+        if (!rotated && swapped) cv::transpose(local, local);
+        if (flipX || flipY) cv::flip(local, local, flipX && flipY ? -1 : (flipX ? 1 : 0));
+        maskInfo = MatToMaskInfo(local);
+        return;
+    }
+
+    const double width = globalBox.at(2).get<double>() - globalBox.at(0).get<double>();
+    const double height = globalBox.at(3).get<double>() - globalBox.at(1).get<double>();
+    if (!(width > 0 && height > 0) || width * height > INT_MAX) return;
+    const double sx = bboxLocal.at(2).get<double>() / local.cols;
+    const double sy = bboxLocal.at(3).get<double>() / local.rows;
+    const double x = bboxLocal.at(0).get<double>() + sx * 0.5;
+    const double y = bboxLocal.at(1).get<double>() + sy * 0.5;
+    const cv::Matx23d matrix(
+        t[0] * sx, t[1] * sy, t[0] * x + t[1] * y + t[2] - globalBox.at(0).get<double>() - 0.5,
+        t[3] * sx, t[4] * sy, t[3] * x + t[4] * y + t[5] - globalBox.at(1).get<double>() - 0.5);
+    cv::Mat mapped;
+    cv::warpAffine(local, mapped, matrix, cv::Size(static_cast<int>(width), static_cast<int>(height)), cv::INTER_NEAREST);
+    maskInfo = MatToMaskInfo(mapped);
+}
+
 static void AppendOutResultItemTyped(
     const Json& d,
     const std::vector<double>& T_c2o,
@@ -391,7 +430,8 @@ static void AppendOutResultItemTyped(
     const auto& geometryTransform = polygonTransform.empty() ? T_c2o : polygonTransform;
 
     if (d.contains("bbox") && d.at("bbox").is_array()) {
-        Json bboxLocal = d.at("bbox");
+        const auto& bboxLocal = d.at("bbox");
+        Json rotatedBox;
         if (bboxLocal.size() == 4 && d.value("with_angle", false)) {
             double angle = -100.0;
             try {
@@ -402,12 +442,12 @@ static void AppendOutResultItemTyped(
                 angle = -100.0;
             }
             if (angle != -100.0) {
-                bboxLocal = Json::array({ bboxLocal.at(0), bboxLocal.at(1), bboxLocal.at(2), bboxLocal.at(3), angle });
+                rotatedBox = bboxLocal;
+                rotatedBox.push_back(angle);
             }
         }
-        const bool isRot = (bboxLocal.size() == 5);
-        if (isRot) {
-            Json rboxG = RBoxLocalToGlobal(bboxLocal, geometryTransform);
+        if (bboxLocal.size() == 5 || !rotatedBox.empty()) {
+            Json rboxG = RBoxLocalToGlobal(rotatedBox.empty() ? bboxLocal : rotatedBox, geometryTransform);
             if (!rboxG.is_null()) {
                 item.Bbox = std::move(rboxG);
                 item.Metadata["is_rotated"] = true;
@@ -421,6 +461,7 @@ static void AppendOutResultItemTyped(
         }
     }
 
+    const Json* maskArray = nullptr;
     if (keepMaskForDedup && d.contains("mask_rle") && d.at("mask_rle").is_object()) {
         if (owned) item.MaskRle = std::move(owned->at("mask_rle"));
         else item.MaskRle = d.at("mask_rle");
@@ -428,11 +469,17 @@ static void AppendOutResultItemTyped(
         // 仅用于汇总时的精确比较，ToJson 只输出对象形式的 mask_rle。
         item.MaskRle = d.at("_flow_mask_index");
     } else if (keepMaskForDedup && d.contains("mask_array") && !d.at("mask_array").is_null()) {
-        Json maskInfo = MaskArrayToMaskInfo(d.at("mask_array"));
-        if (maskInfo.is_object() && !maskInfo.empty()) item.MaskRle = std::move(maskInfo);
+        maskArray = &d.at("mask_array");
     } else if (includeMask && polygonOnly) {
         const auto polygon = ReadResultPolygon(d);
         if (!polygon.empty()) item.Poly.push_back(MapResultPolygon(polygon, geometryTransform));
+    }
+
+    if (includeMask && item.Bbox.size() >= 4 && geometryTransform.size() >= 6 &&
+        (maskArray || (item.MaskRle.is_object() && !item.MaskRle.empty()))) {
+        MapMaskToOriginal(item.MaskRle, d.at("bbox"), geometryTransform, item.Bbox, maskArray);
+    } else if (maskArray) {
+        item.MaskRle = MaskArrayToMaskInfo(*maskArray);
     }
 
     if (d.contains("area")) {

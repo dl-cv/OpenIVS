@@ -13,6 +13,7 @@
 #include <opencv2/core.hpp>
 
 #include "dlcv_infer.h"
+#include "Demo2PipelineUtils.h"
 
 class QCloseEvent;
 class QLabel;
@@ -26,12 +27,7 @@ class ImageViewerWidget;
 
 class MainWindow : public QMainWindow {
 public:
-    struct ExtractDetection {
-        dlcv_infer::ObjectResult objectResult = dlcv_infer::ObjectResult(
-            0, "", 0.0f, 0.0f, {}, false, cv::Mat(), true, false, -100.0f);
-        cv::Rect2d mergeAabb;
-        int order = 0;
-    };
+    using ExtractDetection = demo2::ExtractDetection;
 
     explicit MainWindow(QWidget* parent = nullptr);
     ~MainWindow() override = default;
@@ -56,7 +52,7 @@ private:
         bool isValid = false;
         QString invalidReason;
         cv::Mat normalizedRoi;
-        std::vector<double> normToFullAffine;
+        cv::Matx23d normToFullAffine;
     };
 
     struct PipelineRunResult {
@@ -132,7 +128,7 @@ private:
     RoiProcessResult cropAndRotateRoi(
         const cv::Mat& fullImageRgb,
         const ExtractDetection& target,
-        int normalizeAngle);
+        int suffix);
 
     std::vector<dlcv_infer::ObjectResult> inferDetectionModelAndMapBack(
         const RoiProcessResult& roiContext,

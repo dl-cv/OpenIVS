@@ -213,6 +213,36 @@ namespace DlcvCSharpTest
                 }
             });
 
+            check("隐藏旋转框后仍按中心绘制局部掩膜，全图掩膜保持原位", () =>
+            {
+                using (var bg = new Bitmap(400, 400))
+                using (var viewer = new TestViewer { Size = bg.Size })
+                {
+                    using (var g = Graphics.FromImage(bg)) g.Clear(Color.White);
+                    viewer.Press(Keys.B);
+                    foreach (var (width, height, angle, x, y) in new[] {
+                        (100, 40, 0f, 140, 200),
+                        (100, 40, (float)(Math.PI / 2), 200, 140),
+                        (400, 400, (float)(Math.PI / 2), 30, 30) })
+                    using (var mask = new OpenCvSharp.Mat(height, width, OpenCvSharp.MatType.CV_8UC1, OpenCvSharp.Scalar.Black))
+                    {
+                        using (var left = new OpenCvSharp.Mat(mask, new OpenCvSharp.Rect(0, 0, width / 2, height)))
+                            left.SetTo(OpenCvSharp.Scalar.White);
+                        var obj = new Utils.CSharpObjectResult(0, "rot", 0.96f, 8000,
+                            new List<double> { 200, 200, 200, 80 }, true, mask, withBbox: true, withAngle: true, angle: angle);
+                        var sample = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { obj });
+                        viewer.UpdateImageAndResult(bg, new Utils.CSharpResult(new List<Utils.CSharpSampleResult> { sample }));
+                        using (var frame = viewer.CreateVisualizationBitmap())
+                        {
+                            Color fg = frame.GetPixel(x, y);
+                            Color background = frame.GetPixel(400 - x, 400 - y);
+                            if (fg.G <= fg.R || fg.G <= fg.B || background.R < 240 || background.B < 240)
+                                throw new InvalidOperationException($"掩膜位置错误，宽度 {width}，角度 {angle}");
+                        }
+                    }
+                }
+            });
+
             return failures == 0 ? 0 : 1;
         }
 

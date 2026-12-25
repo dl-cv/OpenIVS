@@ -1,6 +1,7 @@
 #pragma once
 
 #include "flow/BaseModule.h"
+#include "flow/utils/MaskRleUtils.h"
 
 #include <algorithm>
 #include <array>
@@ -304,73 +305,69 @@ inline double WrapAngleRad(double value) {
     return std::atan2(std::sin(value), std::cos(value));
 }
 
+inline void SnapRotatedMaskInPlace(Json& detection, double w, double h, double nw, double nh, double c, double s) {
+    const auto rle = detection.find("mask_rle");
+    const auto array = detection.find("mask_array");
+    const bool hasRle = rle != detection.end() && rle->is_object() && !rle->empty();
+    if (!hasRle && (array == detection.end() || !array->is_array() || array->empty())) return;
+    if (nw > INT_MAX || nh > INT_MAX) return;
+    const int outW = (std::max)(1, static_cast<int>(std::llround(nw)));
+    const int outH = (std::max)(1, static_cast<int>(std::llround(nh)));
+    if (outW > INT_MAX / outH) return;
+
+    const cv::Mat local = hasRle ? MaskInfoToMat(*rle) : MaskArrayToMat(*array);
+    if (local.empty()) return;
+    // 框转过增量角后，局部像素绕中心反向旋转，保持原图位置。
+    const double sx = w / local.cols, sy = h / local.rows;
+    const double ox = outW / nw, oy = outH / nh;
+    const double x = (sx - w) * 0.5, y = (sy - h) * 0.5;
+    const cv::Matx23d transform(
+        ox * c * sx, ox * s * sy, ox * (c * x + s * y) + (outW - 1) * 0.5,
+        -oy * s * sx, oy * c * sy, oy * (-s * x + c * y) + (outH - 1) * 0.5);
+    cv::Mat mapped;
+    cv::warpAffine(local, mapped, transform, cv::Size(outW, outH), cv::INTER_NEAREST);
+    detection["mask_rle"] = MatToMaskInfo(mapped);
+    if (array != detection.end()) detection.erase("mask_array");
+}
+
 inline bool SnapRotatedBboxInPlace(Json& detection, double deltaRad) {
     if (!detection.is_object() || !std::isfinite(deltaRad) || deltaRad == 0.0) return false;
     if (!detection.contains("bbox") || !detection.at("bbox").is_array()) return false;
     auto& bbox = detection.at("bbox");
-    const double c = std::cos(std::abs(deltaRad));
-    const double s = std::sin(std::abs(deltaRad));
+    if (bbox.size() != 4 && bbox.size() != 5) return false;
+    for (const auto& value : bbox) {
+        if (!IsFiniteJsonNumberStrict(value)) return false;
+    }
 
+    const double w = bbox.at(2).get<double>(), h = bbox.at(3).get<double>();
+    if (!(w > 0.0 && h > 0.0)) return false;
+    const double c = std::cos(deltaRad), s = std::sin(deltaRad);
+    const double nw = w * std::abs(c) + h * std::abs(s);
+    const double nh = w * std::abs(s) + h * std::abs(c);
+    if (!std::isfinite(nw) || !std::isfinite(nh)) return false;
+
+    const auto angle = detection.find("angle");
+    const bool hasAngle = angle != detection.end() && IsFiniteJsonNumberStrict(*angle);
     if (bbox.size() == 5) {
-        for (size_t i = 0; i < 5; ++i) {
-            if (!IsFiniteJsonNumberStrict(bbox.at(i))) return false;
-        }
-        const double cx = bbox.at(0).get<double>();
-        const double cy = bbox.at(1).get<double>();
-        const double w = bbox.at(2).get<double>();
-        const double h = bbox.at(3).get<double>();
-        const double ang = bbox.at(4).get<double>();
-        if (!(w > 0.0) || !(h > 0.0)) return false;
-        bbox = Json::array({cx, cy, w * c + h * s, w * s + h * c, WrapAngleRad(ang + deltaRad)});
-        if (detection.contains("angle") && IsFiniteJsonNumberStrict(detection.at("angle"))) {
-            const double extraAng = detection.at("angle").get<double>();
-            if (extraAng != -100.0) detection["angle"] = WrapAngleRad(extraAng + deltaRad);
-        }
-        return true;
+        bbox.at(4) = WrapAngleRad(bbox.at(4).get<double>() + deltaRad);
+        if (hasAngle && angle->get<double>() != -100.0)
+            *angle = WrapAngleRad(angle->get<double>() + deltaRad);
+    } else if (detection.contains("with_angle") && detection.at("with_angle").is_boolean() &&
+               detection.at("with_angle").get<bool>()) {
+        if (!hasAngle || angle->get<double>() == -100.0) return false;
+        *angle = WrapAngleRad(angle->get<double>() + deltaRad);
+    } else {
+        bbox.at(0) = bbox.at(0).get<double>() + w * 0.5;
+        bbox.at(1) = bbox.at(1).get<double>() + h * 0.5;
+        const double snapped = WrapAngleRad(deltaRad);
+        bbox.push_back(snapped);
+        if (detection.contains("with_angle")) detection["with_angle"] = true;
+        if (angle != detection.end()) *angle = snapped;
     }
-
-    if (bbox.size() == 4 &&
-        detection.contains("with_angle") && detection.at("with_angle").is_boolean() &&
-        detection.at("with_angle").get<bool>() &&
-        detection.contains("angle") && IsFiniteJsonNumberStrict(detection.at("angle"))) {
-        const double ang = detection.at("angle").get<double>();
-        if (ang == -100.0) return false;
-        for (size_t i = 0; i < 4; ++i) {
-            if (!IsFiniteJsonNumberStrict(bbox.at(i))) return false;
-        }
-        const double cx = bbox.at(0).get<double>();
-        const double cy = bbox.at(1).get<double>();
-        const double w = bbox.at(2).get<double>();
-        const double h = bbox.at(3).get<double>();
-        if (!(w > 0.0) || !(h > 0.0)) return false;
-        bbox = Json::array({cx, cy, w * c + h * s, w * s + h * c});
-        detection["angle"] = WrapAngleRad(ang + deltaRad);
-        return true;
-    }
-
-    if (bbox.size() == 4) {
-        for (size_t i = 0; i < 4; ++i) {
-            if (!IsFiniteJsonNumberStrict(bbox.at(i))) return false;
-        }
-        const double x = bbox.at(0).get<double>();
-        const double y = bbox.at(1).get<double>();
-        const double w = bbox.at(2).get<double>();
-        const double h = bbox.at(3).get<double>();
-        if (!(w > 0.0) || !(h > 0.0)) return false;
-        const double cx = x + w * 0.5;
-        const double cy = y + h * 0.5;
-        const double ang = WrapAngleRad(deltaRad);
-        bbox = Json::array({cx, cy, w * c + h * s, w * s + h * c, ang});
-        if (detection.contains("with_angle")) {
-            detection["with_angle"] = true;
-        }
-        if (detection.contains("angle")) {
-            detection["angle"] = ang;
-        }
-        return true;
-    }
-
-    return false;
+    bbox.at(2) = nw;
+    bbox.at(3) = nh;
+    SnapRotatedMaskInPlace(detection, w, h, nw, nh, c, s);
+    return true;
 }
 
 } // namespace flow

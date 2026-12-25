@@ -12,6 +12,55 @@
 #include <vector>
 
 #include "../../dlcv_infer_cpp_qt_demo2/ParallelInference.h"
+#include "../../dlcv_infer_cpp_qt_demo2/Demo2PipelineUtils.h"
+
+inline void RunDemo2PipelineGeometrySelfTest() {
+    auto check = [](bool ok, const char* message) {
+        if (!ok) throw std::runtime_error(message);
+    };
+    auto detection = [](const char* name, std::vector<double> box, float angle = 0, float score = 0.9f) {
+        dlcv_infer::ObjectResult obj(0, name, score, 0, box, false, {}, true, true, angle);
+        return demo2::ExtractDetection{obj, demo2::getAabbFromObject(obj)};
+    };
+    const float quarter = static_cast<float>(CV_PI / 2);
+    const auto vertical = detection("IC0", {500, 400, 200, 100}, quarter);
+    check(cv::norm(vertical.mergeAabb.tl() - cv::Point2d(450, 300)) < 0.001, "旋转框左上角错误");
+    const auto diagonal = detection("IC90", {50, 50, 100, 40}, quarter / 2);
+    check(std::abs(diagonal.mergeAabb.width - 140 * std::sqrt(0.5)) < 0.001, "斜框投影错误");
+
+    // A 与 B、B 与 C 重叠，不能用 A 和 B 的并集吞并 C。
+    std::vector<demo2::ExtractDetection> items{vertical, detection("IC90", {570, 400, 200, 100}, -quarter),
+        detection("IC0", {640, 400, 200, 100}, quarter), detection("R0", {500, 400, 100, 200})};
+    demo2::mergeExtractResults(items);
+    check(items.size() == 3 && items[1].objectResult.bbox[0] == 640, "链式吞并或误删异类完整框");
+
+    auto strip = detection("Other270", {510, 400, 20, 190});
+    strip.touchesInternalWindowEdge = demo2::touchesInternalWindowEdge(strip.mergeAabb, {500, 0, 500, 900}, 1000, 900);
+    check(strip.touchesInternalWindowEdge && !demo2::touchesInternalWindowEdge(
+        {0, 0, 100, 100}, {0, 0, 500, 500}, 1000, 900), "内部滑窗边界判定错误");
+    items = {strip, vertical, detection("IC270", {500, 400, 100, 200})};
+    demo2::mergeExtractResults(items);
+    check(items.size() == 1 && items.front().objectResult.categoryName == "IC0", "截断窄条或跨角度重复");
+
+    items.clear();
+    for (float score : {0.5f, 0.5000007f, 0.5000014f, std::numeric_limits<float>::quiet_NaN()})
+        items.push_back(detection("IC", {20, 20, 10, 10}, 0, score));
+    demo2::mergeExtractResults(items);
+    check(items.size() == 1 && items.front().objectResult.score == 0.5000014f, "近似分数排序错误");
+
+    cv::Mat image = cv::Mat::zeros(900, 1000, CV_8U);
+    image.at<uchar>(360, 520) = 255;
+    cv::Matx23d toFull;
+    auto roi = demo2::cropAndRotate(image, vertical, 0, toFull);
+    check(roi.size() == cv::Size(120, 240) && roi.at<uchar>(80, 80) == 255, "重复旋转或外扩错误");
+    const auto box = demo2::getAabbFromObject(detection("pin", {80, 80, 20, 20}).objectResult, toFull);
+    check(cv::norm(box.tl() - cv::Point2d(510, 350)) < 0.001, "检测框回映射偏移");
+    roi = demo2::cropAndRotate(image, vertical, -1, toFull);
+    check(roi.size() == cv::Size(240, 120) && roi.at<uchar>(39, 80) == 255, "无后缀裁图方向错误");
+    roi = demo2::cropAndRotate(image, detection("IC", {500, 400, 500, 100}), -1, toFull);
+    check(roi.size() == cv::Size(564, 120) && roi.data == image.ptr(340) + 218, "水平裁图应限制外扩并复用原图");
+    std::cout << "测试程序2合并与裁图几何自测通过" << std::endl;
+}
 
 inline int RunDemo2ParallelSelfTest() {
     using demo2::RunModelTasks;
@@ -111,6 +160,7 @@ inline int RunDemo2ParallelSelfTest() {
             }
             check(caught && active.load() == 0 && otherFinished.load(), "须等待其他工作线程结束后抛出实际异常");
         }
+        RunDemo2PipelineGeometrySelfTest();
         std::cout << "测试程序2外层并发测试通过" << std::endl;
         return 0;
     } catch (const std::exception& error) {
