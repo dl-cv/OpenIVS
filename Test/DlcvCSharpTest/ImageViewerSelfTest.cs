@@ -243,6 +243,25 @@ namespace DlcvCSharpTest
                 }
             });
 
+            check("MinScale 按控件短边 0.1 倍计算，缩至下限后边界正常", () =>
+            {
+                using (var bg = new Bitmap(1000, 800))
+                using (var viewer = new TestViewer { Size = new Size(400, 300) })
+                {
+                    using (var g = Graphics.FromImage(bg)) g.Clear(Color.White);
+                    viewer.UpdateImage(bg);
+                    float expectedMinScale = (300f * 0.1f) / 1000f;
+                    if (Math.Abs(viewer.MinScale - expectedMinScale) >= 1e-5f)
+                        throw new InvalidOperationException($"MinScale 应为 {expectedMinScale}，实际={viewer.MinScale}");
+                    viewer.ZoomOutRepeatedly(60);
+                    using (var frame = viewer.Frame())
+                    {
+                        if (frame.Width != 400 || frame.Height != 300)
+                            throw new InvalidOperationException("缩至下限后渲染尺寸异常");
+                    }
+                }
+            });
+
             return failures == 0 ? 0 : 1;
         }
 
@@ -274,6 +293,12 @@ namespace DlcvCSharpTest
             public TestViewer() { Size = new Size(600, 400); }
 
             public void Press(Keys key) => OnKeyDown(new KeyEventArgs(key));
+
+            public void ZoomOutRepeatedly(int steps)
+            {
+                for (int i = 0; i < steps; i++)
+                    OnMouseWheel(new MouseEventArgs(MouseButtons.None, 0, Width / 2, Height / 2, -120));
+            }
 
             public void LoadOverlappingLabels()
             {

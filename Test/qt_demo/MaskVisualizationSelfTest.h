@@ -85,6 +85,51 @@ int RunQtMaskVisualizationSelfTest(const QString& outputPath, ObjectResult objec
             return 3;
         }
     }
+
+    // 超大图像（理想缩放 < 0.05）应能缩小贴边并严格居中，不能被最小缩放硬下限截断或偏移。
+    cv::Mat largeImage(8000, 5000, CV_8UC1, cv::Scalar(0));
+    constexpr int border = 80;
+    largeImage.rowRange(0, border).setTo(cv::Scalar(255));
+    largeImage.rowRange(largeImage.rows - border, largeImage.rows).setTo(cv::Scalar(255));
+    largeImage.colRange(0, border).setTo(cv::Scalar(255));
+    largeImage.colRange(largeImage.cols - border, largeImage.cols).setTo(cv::Scalar(255));
+    viewer.resize(400, 300);
+    viewer.clearResults();
+    viewer.setImage(largeImage);
+    const float expectedMinScale = (300.0f * 0.1f) / 8000.0f;
+    if (std::abs(viewer.minScale() - expectedMinScale) >= 1e-5f) {
+        std::cerr << "large image minScale mismatch: expected=" << expectedMinScale
+                  << " actual=" << viewer.minScale() << "\n";
+        return 4;
+    }
+    const QImage largeFrame = renderFrame();
+    auto isBright = [](const QColor& c) { return c.red() > 200 && c.green() > 200 && c.blue() > 200; };
+    auto isBg = [](const QColor& c) { return c.red() < 40 && c.green() < 40 && c.blue() < 40; };
+    if (!isBright(largeFrame.pixelColor(200, 1)) ||
+        !isBright(largeFrame.pixelColor(200, 298)) ||
+        !isBright(largeFrame.pixelColor(107, 150)) ||
+        !isBright(largeFrame.pixelColor(292, 150))) {
+        std::cerr << "large image borders are not fitted inside panel\n";
+        return 4;
+    }
+    if (!isBg(largeFrame.pixelColor(50, 150)) || !isBg(largeFrame.pixelColor(350, 150))) {
+        std::cerr << "large image overflowed into panel background\n";
+        return 4;
+    }
+    int leftEdge = -1;
+    int rightEdge = -1;
+    for (int x = 0; x < largeFrame.width(); ++x) {
+        if (isBright(largeFrame.pixelColor(x, 150))) {
+            if (leftEdge < 0) leftEdge = x;
+            rightEdge = x;
+        }
+    }
+    if (leftEdge < 0 || rightEdge < 0 || std::abs(leftEdge - (largeFrame.width() - 1 - rightEdge)) > 2) {
+        std::cerr << "large image is not horizontally centered: left=" << leftEdge
+                  << " right=" << rightEdge << "\n";
+        return 4;
+    }
+
     std::cout << "mask visualization selftest passed\n";
     return 0;
 }

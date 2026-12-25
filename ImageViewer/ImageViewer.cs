@@ -385,20 +385,14 @@ namespace DLCV
             // 分轴独立计算坐标边界
             void CalculateAxisBoundary(float position, float scaledSize, int panelSize, out float newPosition)
             {
-                // 计算图片右/下边界
-                float farEdge = position + scaledSize;
+                // 确保图片至少露出 min(100, scaledSize)，避免缩到小于 100px 时边界反转
+                float visibleMargin = Math.Min(100f, scaledSize);
+                float minEdge = visibleMargin - scaledSize;
+                float maxEdge = panelSize - visibleMargin;
 
-                // 核心逻辑：确保图片始终在可视区域内至少露出 100px
-                float minEdge = 100 - scaledSize;  // 当图片完全左/上移时，右/下边界至少露出 100px
-                float maxEdge = panelSize - 100;   // 当图片完全右/下移时，左/上边界至少露出 100px
-
-                newPosition = Clamp(position, minEdge, maxEdge);
-
-                // 特殊场景优化：当图片尺寸小于 Panel 时，强制居中（可选）
-                //if (scaledSize < panelSize)
-                //{
-                //    newPosition = Clamp(position, 100, panelSize - scaledSize - 100);
-                //}
+                newPosition = minEdge > maxEdge
+                    ? (panelSize - scaledSize) * 0.5f
+                    : Clamp(position, minEdge, maxEdge);
             }
 
             // 计算 X 轴位置
@@ -958,8 +952,8 @@ namespace DLCV
             // 计算图像的最长边长度
             float imageMaxDimension = Math.Max(_image.Width, _image.Height);
 
-            // 计算MinScale，使得图像能缩小到panel最短边的一半大小
-            MinScale = (panelMinDimension / 2) / imageMaxDimension;
+            // 计算 MinScale，使得图像最长边能缩小到 panel 最短边的 0.1 倍大小
+            MinScale = Math.Max(1e-5f, Math.Min(MaxScale, (panelMinDimension * 0.1f) / imageMaxDimension));
         }
 
         // 当Panel大小改变时重新计算MinScale

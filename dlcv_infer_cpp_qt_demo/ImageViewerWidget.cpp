@@ -301,6 +301,7 @@ void ImageViewerWidget::keyPressEvent(QKeyEvent* event) {
 void ImageViewerWidget::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
     calculateMinScale();
+    adjustImagePosition();
 }
 
 QImage ImageViewerWidget::bgrToQImage(const cv::Mat& bgrImage) {
@@ -398,9 +399,10 @@ void ImageViewerWidget::fitToPanel() {
         scale_ = static_cast<float>(width()) / static_cast<float>(image_.width());
     }
 
+    calculateMinScale();
+    scale_ = std::clamp(scale_, minScale_, maxScale_);
     imagePosition_.setX((width() - image_.width() * scale_) / 2.0f);
     imagePosition_.setY((height() - image_.height() * scale_) / 2.0f);
-    calculateMinScale();
     adjustImagePosition();
 }
 
@@ -409,14 +411,16 @@ void ImageViewerWidget::calculateMinScale() {
         minScale_ = 0.5f;
         return;
     }
+    if (width() <= 0 || height() <= 0) {
+        return;
+    }
     const float panelMin = static_cast<float>(std::min(width(), height()));
     const float imageMax = static_cast<float>(std::max(image_.width(), image_.height()));
     if (imageMax <= 0.0f) {
         minScale_ = 0.5f;
         return;
     }
-    minScale_ = (panelMin / 2.0f) / imageMax;
-    minScale_ = std::max(0.05f, minScale_);
+    minScale_ = std::clamp((panelMin * 0.1f) / imageMax, 1e-5f, maxScale_);
     scale_ = std::max(scale_, minScale_);
 }
 
@@ -429,8 +433,12 @@ void ImageViewerWidget::adjustImagePosition() {
     const float scaledHeight = image_.height() * scale_;
 
     const auto clampAxis = [](float value, float scaledSize, int panelSize) {
-        const float minEdge = 100.0f - scaledSize;
-        const float maxEdge = static_cast<float>(panelSize) - 100.0f;
+        const float visibleMargin = std::min(100.0f, scaledSize);
+        const float minEdge = visibleMargin - scaledSize;
+        const float maxEdge = static_cast<float>(panelSize) - visibleMargin;
+        if (minEdge > maxEdge) {
+            return (static_cast<float>(panelSize) - scaledSize) * 0.5f;
+        }
         return std::max(minEdge, std::min(maxEdge, value));
     };
 
