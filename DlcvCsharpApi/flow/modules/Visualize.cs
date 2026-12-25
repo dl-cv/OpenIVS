@@ -155,49 +155,19 @@ namespace DlcvModules
                     }
 
                     // 绘制 mask/contours
-                    if (vis.DisplayMask || vis.DisplayContours)
+                    if ((vis.DisplayMask || vis.DisplayContours) && ResultFilterRegion.HasMask(so))
                     {
-                        bool maskInTargetSpace;
-                        bool maskRotated = withAngle && angle != -100.0;
-                        double mbx = maskRotated ? so["bbox"][0].Value<double>() : lx;
-                        double mby = maskRotated ? so["bbox"][1].Value<double>() : ly;
-                        double mbw = maskRotated ? Math.Max(1.0, so["bbox"][2].Value<double>()) : lw;
-                        double mbh = maskRotated ? Math.Max(1.0, so["bbox"][3].Value<double>()) : lh;
-                        var contours = ReadMaskContours(so, mbx, mby, mbw, mbh, maskRotated, angle, target.Width, target.Height, out maskInTargetSpace);
-                        foreach (var poly in contours)
+                        var contours = ReadMaskContours(so, ptsGlobal, target.Width, target.Height);
+                        if (contours.Length > 0 && vis.DisplayMask)
                         {
-                            if (poly == null || poly.Count < 3) continue;
-
-                            var polyGlobal = new List<Point>();
-                            foreach (var p in poly)
+                            using (var overlay = target.Clone())
                             {
-                                double x = p.X, y = p.Y;
-                                if (inv2x3 != null && !maskInTargetSpace)
-                                {
-                                    double gx = inv2x3[0] * x + inv2x3[1] * y + inv2x3[2];
-                                    double gy = inv2x3[3] * x + inv2x3[4] * y + inv2x3[5];
-                                    polyGlobal.Add(new Point((int)Math.Round(gx), (int)Math.Round(gy)));
-                                }
-                                else
-                                {
-                                    polyGlobal.Add(new Point((int)Math.Round(x), (int)Math.Round(y)));
-                                }
-                            }
-
-                            var ptsArr = new Point[][] { polyGlobal.ToArray() };
-                            if (vis.DisplayMask)
-                            {
-                                using (var overlay = target.Clone())
-                                {
-                                    Cv2.FillPoly(overlay, ptsArr, vis.MaskFillColor);
-                                    Cv2.AddWeighted(overlay, 0.35, target, 0.65, 0, target);
-                                }
-                            }
-                            if (vis.DisplayContours)
-                            {
-                                Cv2.Polylines(target, ptsArr, true, vis.BboxColor, vis.BboxLineWidth, LineTypes.AntiAlias);
+                                Cv2.FillPoly(overlay, contours, vis.MaskFillColor);
+                                Cv2.AddWeighted(overlay, 0.35, target, 0.65, 0, target);
                             }
                         }
+                        if (contours.Length > 0 && vis.DisplayContours)
+                            Cv2.Polylines(target, contours, true, vis.BboxColor, vis.BboxLineWidth, LineTypes.AntiAlias);
                     }
 
                     // 绘制 bbox（旋转用 rot 颜色）
@@ -307,64 +277,35 @@ namespace DlcvModules
 			return true;
 		}
 
-        private static List<List<Point2d>> ReadMaskContours(
-            JObject s, double bx, double by, double bw, double bh,
-            bool withAngle, double angle,
-            int targetWidth, int targetHeight, out bool maskInTargetSpace)
+        private static Point[][] ReadMaskContours(JObject detection, List<Point2d> corners, int targetWidth, int targetHeight)
         {
-            var result = new List<List<Point2d>>();
-            maskInTargetSpace = false;
-
-            var maskRle = s["mask_rle"];
-            if (maskRle != null)
+            try
             {
-                try
+                using (var mask = ReturnJson.DecodeLocalMask(detection))
                 {
-                    using (var maskMat = MaskRleUtils.MaskInfoToMat(maskRle))
-                    {
-                        if (maskMat != null && !maskMat.Empty())
-                        {
-                            maskInTargetSpace = maskMat.Width == targetWidth && maskMat.Height == targetHeight;
-                            double sx = maskInTargetSpace ? 1.0 : Math.Max(1.0, bw) / Math.Max(1, maskMat.Width);
-                            double sy = maskInTargetSpace ? 1.0 : Math.Max(1.0, bh) / Math.Max(1, maskMat.Height);
-                            double ox = maskInTargetSpace ? 0.0 : bx;
-                            double oy = maskInTargetSpace ? 0.0 : by;
-                            bool rotate = !maskInTargetSpace && withAngle && angle != -100.0;
-                            double hw = Math.Max(1.0, bw) * 0.5;
-                            double hh = Math.Max(1.0, bh) * 0.5;
-                            double cosA = rotate ? Math.Cos(angle) : 1.0;
-                            double sinA = rotate ? Math.Sin(angle) : 0.0;
+                    if (mask == null || mask.Empty()) return Array.Empty<Point[]>();
+                    Cv2.FindContours(mask, out Point[][] contours, out _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
+                    if (mask.Width == targetWidth && mask.Height == targetHeight) return contours;
 
-                            OpenCvSharp.Point[][] contours;
-                            HierarchyIndex[] hierarchy;
-                            Cv2.FindContours(maskMat, out contours, out hierarchy, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
-                            if (contours != null)
-                            {
-                                foreach (var c in contours)
-                                {
-                                    var list = new List<Point2d>();
-                                    foreach (var p in c)
-                                    {
-                                        if (rotate)
-                                        {
-                                            double dx = p.X * sx - hw;
-                                            double dy = p.Y * sy - hh;
-                                            list.Add(new Point2d(ox + dx * cosA - dy * sinA, oy + dx * sinA + dy * cosA));
-                                        }
-                                        else
-                                        {
-                                            list.Add(new Point2d(ox + p.X * sx, oy + p.Y * sy));
-                                        }
-                                    }
-                                    result.Add(list);
-                                }
-                            }
+                    // 框的两条邻边已包含缩放、旋转和原图变换，直接按掩膜尺寸插值。
+                    var origin = corners[0];
+                    double xx = (corners[1].X - origin.X) / mask.Width;
+                    double xy = (corners[3].X - origin.X) / mask.Height;
+                    double yx = (corners[1].Y - origin.Y) / mask.Width;
+                    double yy = (corners[3].Y - origin.Y) / mask.Height;
+                    foreach (var contour in contours)
+                    {
+                        for (int i = 0; i < contour.Length; i++)
+                        {
+                            var p = contour[i];
+                            contour[i] = new Point(Clamp(origin.X + p.X * xx + p.Y * xy),
+                                                   Clamp(origin.Y + p.X * yx + p.Y * yy));
                         }
                     }
+                    return contours;
                 }
-                catch { }
             }
-            return result;
+            catch { return Array.Empty<Point[]>(); }
         }
 
         private class VisConfig

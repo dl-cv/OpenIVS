@@ -479,6 +479,7 @@ namespace DlcvModules
 		private static readonly HashSet<Type> MaskPassThrough = new HashSet<Type>
 		{
 			typeof(SaveImage), typeof(Preview), typeof(MergeResults), typeof(BBoxIoUDedup),
+			typeof(ImageAngle), typeof(CrossModelLabelMerge),
 			typeof(TextReplacement), typeof(ResultFilter), typeof(MultiCategoryFilter), typeof(PadPostProcess),
 			typeof(CountResults), typeof(CategoryBlock), typeof(CategoryCountCheck), typeof(DefectCheck), typeof(OffsetDistance), typeof(RegionCategoryCheck),
 			typeof(SequenceCheck), typeof(SlidingWindow), typeof(InputImage), typeof(DetModel), typeof(RotatedBBoxModel),

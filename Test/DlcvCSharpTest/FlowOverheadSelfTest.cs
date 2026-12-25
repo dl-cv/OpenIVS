@@ -561,6 +561,13 @@ namespace DlcvCSharpTest
             outputs.Extra.Add(new ModuleChannel(new List<ModuleImage>(), outputs.Main.ResultList));
             outputs.Extra.Add(new ModuleChannel(new List<ModuleImage>(), new JArray()));
             Check(outputs.SharesResults(0) && outputs.SharesResults(1) && !outputs.SharesResults(2), "channel alias");
+            var anglePlan = GraphExecutor.Compile(new List<Dictionary<string, object>>
+            {
+                Node(0, "model/instance_seg"), Node(1, "post_process/image_angle", 0),
+                Node(2, "post_process/cross_model_label_merge", 1), Node(3, "output/return_json", 2)
+            });
+            Check(!anglePlan.Nodes[0].DownstreamNeedsMaskAlways && anglePlan.Nodes[0].DownstreamReachesOutput,
+                "angle and label merge respect output mask flag");
             var nodes = new List<Dictionary<string, object>>
             {
                 Node(0, "source"), Node(1, "post_process/sliding_merge", 0), Node(2, "output/return_json", 1),

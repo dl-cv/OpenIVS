@@ -532,30 +532,43 @@ namespace DlcvModules
                 }
             }
 
-            var maskInfo = includeMask && nativeMask != null ? MaskRleUtils.MatToMaskInfo(nativeMask) : detObj["mask_rle"];
-            if (includeMask && (maskInfo == null || maskInfo.Type == JTokenType.Null))
-            {
-                maskInfo = MaskArrayToMaskInfo(detObj["mask_array"]);
-            }
-            if (includeMask && maskInfo != null && maskInfo.Type != JTokenType.Null)
-            {
-                var mappedMask = isRot
-                    ? MapRotatedMaskToOriginal(maskInfo, tC2O)
-                    : (item.TryGetValue("bbox", out object globalBox)
-                        ? MapMaskToOriginal(maskInfo, bboxLocal, tC2O, (List<int>)globalBox)
-                        : maskInfo);
-                // 混合通道中，已有的标准掩膜也可能通过父节点关联到同组的内部编号。
-                item["mask_rle"] = (Context?.DetachPublishedMasks == true || Context?.Masks != null) && mappedMask.Parent != null
-                    ? mappedMask.DeepClone() : mappedMask;
-                if (emitPoly && TryBuildMaskPoly(maskInfo, bboxLocal, tC2O, out List<object> poly))
-                {
-                    item["poly"] = poly;
-                }
-            }
-
-            else if (includeMask && polygon != null)
+            if (includeMask && polygon != null)
             {
                 item["poly"] = new JArray { ResultFilterRegion.MapPolygon(polygon, geometryTransform) };
+            }
+            else if (includeMask && (nativeMask != null || ResultFilterRegion.HasMask(detObj)))
+            {
+                var maskInfo = nativeMask == null ? detObj["mask_rle"] : null;
+                if (maskInfo?.Type == JTokenType.Null) maskInfo = null;
+                // 旋转框的角度跟随局部 X 轴，只有镜像会反转局部 Y 方向。
+                bool mirror = isRot && tC2O[0] * tC2O[4] < tC2O[1] * tC2O[3];
+                bool mapAxis = !isRot && item.ContainsKey("bbox") &&
+                    !(isAxisAlignedTransform && tC2O[0] > 0 && tC2O[4] > 0);
+                using (var decoded = nativeMask == null && (maskInfo == null || emitPoly || mirror || mapAxis)
+                    ? DecodeLocalMask(detObj) : null)
+                {
+                    var local = nativeMask ?? decoded;
+                    if (local != null && !local.Empty())
+                    {
+                        if (emitPoly && TryBuildMaskPoly(local, bboxLocal, tC2O, out List<object> poly))
+                            item["poly"] = poly;
+                        if (mirror)
+                        {
+                            using (var flipped = new Mat())
+                            {
+                                Cv2.Flip(local, flipped, FlipMode.X);
+                                maskInfo = MaskRleUtils.MatToMaskInfo(flipped);
+                            }
+                        }
+                        else if (mapAxis)
+                            maskInfo = MapMaskToOriginal(local, bboxLocal, tC2O, (List<int>)item["bbox"]) ?? maskInfo;
+                        if (maskInfo == null) maskInfo = MaskRleUtils.MatToMaskInfo(local);
+                    }
+                    // 混合通道中，已有的标准掩膜也可能通过父节点关联到同组的内部编号。
+                    if (maskInfo != null)
+                        item["mask_rle"] = (Context?.DetachPublishedMasks == true || Context?.Masks != null) && maskInfo.Parent != null
+                            ? maskInfo.DeepClone() : maskInfo;
+                }
             }
 
             var extraInfoSource = detObj["extra_info"] as JObject;
@@ -571,11 +584,12 @@ namespace DlcvModules
             outResults.Add(item);
         }
 
-        // 局部掩膜数组（mask_array，与 bbox 同尺寸）缺少 RLE 时转成 RLE，
-        // 让只有 mask_array 的节点在最终输出也携带掩码，供界面按 bbox 还原显示。
-        internal static JToken MaskArrayToMaskInfo(JToken maskArray)
+        // 已有的游程编码优先。数组直接转成二值掩膜，避免在变换前编码再解码。
+        internal static Mat DecodeLocalMask(JObject detection)
         {
-            if (!(maskArray is JArray rows) || rows.Count == 0) return null;
+            var rle = detection["mask_rle"];
+            if (rle != null && rle.Type != JTokenType.Null) return MaskRleUtils.MaskInfoToMat(rle);
+            if (!(detection["mask_array"] is JArray rows) || rows.Count == 0) return null;
             int height = rows.Count;
             int width = -1;
             for (int y = 0; y < height; y++)
@@ -584,60 +598,45 @@ namespace DlcvModules
                 if (width < 0) width = row.Count;
                 else if (row.Count != width) return null;
             }
-            if (width <= 0) return null;
+            if (width <= 0 || (long)width * height > int.MaxValue) return null;
 
-            using (var mask = new Mat(height, width, MatType.CV_8UC1, Scalar.Black))
+            var mask = new Mat(height, width, MatType.CV_8UC1);
+            try
             {
+                bool hasLow = false, hasHigh = false;
                 for (int y = 0; y < height; y++)
                 {
                     var row = (JArray)rows[y];
                     for (int x = 0; x < width; x++)
                     {
-                        int value;
-                        try { value = row[x].Value<int>(); }
-                        catch { return null; }
-                        if (value < 0) value = 0;
-                        else if (value > 255) value = 255;
+                        int value = Math.Max(0, Math.Min(255, row[x].Value<int>()));
+                        hasLow |= value > 0 && value <= 127;
+                        hasHigh |= value > 1;
                         mask.At<byte>(y, x) = (byte)value;
                     }
                 }
-                return MaskRleUtils.MatToMaskInfo(mask);
+                if (hasLow && hasHigh) Cv2.Threshold(mask, mask, 127, 255, ThresholdTypes.Binary);
+                return mask;
             }
-        }
-
-        private static JToken MapRotatedMaskToOriginal(JToken maskInfo, double[] t)
-        {
-            if (maskInfo == null || t == null || t.Length < 6) return maskInfo;
-            // RBoxLocalToGlobal 将局部 +X 映为右手角 atan2(tux_y, tux_x)；
-            // 行列式为负（镜像翻转）时局部 +Y 与右手垂向相反，沿 Y 轴翻转即可对齐。
-            double det = t[0] * t[4] - t[1] * t[3];
-            if (det >= 0.0) return maskInfo;
-
-            using (var local = MaskRleUtils.MaskInfoToMat(maskInfo))
-            using (var flipped = new Mat())
+            catch
             {
-                if (local == null || local.Empty()) return maskInfo;
-                Cv2.Flip(local, flipped, FlipMode.X);
-                return MaskRleUtils.MatToMaskInfo(flipped);
+                mask.Dispose();
+                return null;
             }
         }
 
         // Mask remains bbox-relative; only its axes must follow the original image.
         // Axis permutations use native transpose/flip without resizing or a full-image canvas.
-        private static JToken MapMaskToOriginal(JToken maskInfo, JArray bbox, double[] t, List<int> globalBox)
+        private static JToken MapMaskToOriginal(Mat local, JArray bbox, double[] t, List<int> globalBox)
         {
             bool diagonal = Math.Abs(t[1]) < 1e-8 && Math.Abs(t[3]) < 1e-8;
             bool swapped = Math.Abs(t[0]) < 1e-8 && Math.Abs(t[4]) < 1e-8;
-            // Positive axis scaling and translation are already handled by the output bbox.
-            if (diagonal && t[0] > 0 && t[4] > 0) return maskInfo;
             int width = globalBox[2] - globalBox[0];
             int height = globalBox[3] - globalBox[1];
-            if (width <= 0 || height <= 0) return maskInfo;
+            if (width <= 0 || height <= 0 || (long)width * height > int.MaxValue) return null;
 
-            using (var local = MaskRleUtils.MaskInfoToMat(maskInfo))
             using (var mapped = new Mat())
             {
-                if (local.Empty()) return maskInfo;
                 if (diagonal || swapped)
                 {
                     bool flipX = (swapped ? t[1] : t[0]) < 0;
@@ -729,83 +728,51 @@ namespace DlcvModules
             }
         }
 
-        private static bool TryBuildMaskPoly(JToken maskInfo, JArray bboxLocal, double[] t, out List<object> poly)
+        private static bool TryBuildMaskPoly(Mat localMask, JArray bboxLocal, double[] t, out List<object> poly)
         {
             poly = null;
-            if (maskInfo == null || t == null || t.Length < 6) return false;
-
             try
             {
-                using (var localMask = MaskRleUtils.MaskInfoToMat(maskInfo))
+                bool rotated = bboxLocal?.Count == 5;
+                double x = 0, y = 0, w = localMask.Width, h = localMask.Height;
+                if (bboxLocal != null && bboxLocal.Count >= 4)
                 {
-                    if (localMask == null || localMask.Empty()) return false;
-
-                    bool isRot = bboxLocal != null && bboxLocal.Count == 5;
-                    double b0 = 0.0, b1 = 0.0, bw = localMask.Width, bh = localMask.Height, ang = 0.0;
-                    if (bboxLocal != null && bboxLocal.Count >= 4)
-                    {
-                        try
-                        {
-                            b0 = bboxLocal[0].Value<double>();
-                            b1 = bboxLocal[1].Value<double>();
-                            double parsedW = bboxLocal[2].Value<double>();
-                            double parsedH = bboxLocal[3].Value<double>();
-                            if (parsedW > 0.0) bw = parsedW;
-                            if (parsedH > 0.0) bh = parsedH;
-                            if (isRot) ang = bboxLocal[4].Value<double>();
-                        }
-                        catch
-                        {
-                            b0 = 0.0; b1 = 0.0; bw = localMask.Width; bh = localMask.Height; ang = 0.0;
-                            isRot = false;
-                        }
-                    }
-
-                    double sx = bw / Math.Max(1, localMask.Width);
-                    double sy = bh / Math.Max(1, localMask.Height);
-                    double hw = bw * 0.5;
-                    double hh = bh * 0.5;
-                    double cosA = isRot ? Math.Cos(ang) : 1.0;
-                    double sinA = isRot ? Math.Sin(ang) : 0.0;
-
-                    Cv2.FindContours(localMask, out Point[][] contours, out _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
-                    if (contours == null || contours.Length == 0) return false;
-
-                    var rings = new List<object>(contours.Length);
-                    for (int ci = 0; ci < contours.Length; ci++)
-                    {
-                        var contour = contours[ci];
-                        if (contour == null || contour.Length == 0) continue;
-
-                        var ring = new List<List<float>>(contour.Length);
-                        for (int i = 0; i < contour.Length; i++)
-                        {
-                            double lx = contour[i].X * sx;
-                            double ly = contour[i].Y * sy;
-                            double cx, cy;
-                            if (isRot)
-                            {
-                                double dx = lx - hw;
-                                double dy = ly - hh;
-                                cx = b0 + dx * cosA - dy * sinA;
-                                cy = b1 + dx * sinA + dy * cosA;
-                            }
-                            else
-                            {
-                                cx = b0 + lx;
-                                cy = b1 + ly;
-                            }
-                            float gx = (float)(t[0] * cx + t[1] * cy + t[2]);
-                            float gy = (float)(t[3] * cx + t[4] * cy + t[5]);
-                            ring.Add(new List<float> { gx, gy });
-                        }
-                        if (ring.Count > 0) rings.Add(ring);
-                    }
-
-                    if (rings.Count == 0) return false;
-                    poly = rings;
-                    return true;
+                    x = bboxLocal[0].Value<double>();
+                    y = bboxLocal[1].Value<double>();
+                    w = bboxLocal[2].Value<double>();
+                    h = bboxLocal[3].Value<double>();
+                    if (!(w > 0 && h > 0)) return false;
                 }
+                double angle = rotated ? bboxLocal[4].Value<double>() : 0;
+                if (double.IsNaN(angle) || double.IsInfinity(angle) || angle == -100) return false;
+                Cv2.FindContours(localMask, out Point[][] contours, out _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
+                if (contours.Length == 0) return false;
+                double cos = angle == 0 ? 1 : Math.Cos(angle);
+                double sin = angle == 0 ? 0 : Math.Sin(angle);
+                double sx = w / localMask.Width, sy = h / localMask.Height;
+                if (rotated)
+                {
+                    x -= (w * cos - h * sin) * 0.5;
+                    y -= (w * sin + h * cos) * 0.5;
+                }
+                // 合成局部掩膜到原图的变换，逐点只计算一次。
+                double originX = t[0] * x + t[1] * y + t[2];
+                double originY = t[3] * x + t[4] * y + t[5];
+                double xx = (t[0] * cos + t[1] * sin) * sx, xy = (t[1] * cos - t[0] * sin) * sy;
+                double yx = (t[3] * cos + t[4] * sin) * sx, yy = (t[4] * cos - t[3] * sin) * sy;
+                var rings = new List<object>(contours.Length);
+                foreach (var contour in contours)
+                {
+                    var ring = new List<List<float>>(contour.Length);
+                    foreach (var point in contour)
+                        ring.Add(new List<float>(2) {
+                            (float)(originX + point.X * xx + point.Y * xy),
+                            (float)(originY + point.X * yx + point.Y * yy)
+                        });
+                    rings.Add(ring);
+                }
+                poly = rings;
+                return true;
             }
             catch
             {

@@ -128,99 +128,52 @@ static int RunImageAngleSelfTest(int argc, wchar_t** argv) {
             std::cout << "PASS cross-model-merge-no-parent-inherit" << std::endl;
         }
 
-        // Verify SnapRotatedBboxInPlace warps mask_rle on +90 deg snap (asymmetric pixel test).
-        {
-            cv::Mat asym(2, 4, CV_8UC1, cv::Scalar(0));
-            asym.at<uint8_t>(0, 3) = 255; // top-right corner in old 4x2 box
-            Json det = Json{
-                {"category_name", "M"},
-                {"bbox", Json::array({10.0, 10.0, 4.0, 2.0})},
-                {"with_angle", false},
-                {"angle", -100.0},
-                {"mask_rle", MatToMaskInfo(asym)}
-            };
-            const double halfPi = 3.14159265358979323846 * 0.5;
-            if (!SnapRotatedBboxInPlace(det, halfPi))
-                throw std::runtime_error("SnapRotatedBboxInPlace failed on +90 deg mask test");
-            cv::Mat snapped = MaskInfoToMat(det.at("mask_rle"));
-            if (snapped.cols != 2 || snapped.rows != 4 || snapped.at<uint8_t>(0, 0) != 255 || cv::countNonZero(snapped) != 1)
-                throw std::runtime_error("snapped mask mismatch: " + det.at("mask_rle").dump());
-            std::cout << "PASS snap-rotated-mask-90deg" << std::endl;
-        }
+        // 非对称掩膜可区分正负旋转方向。增量为零时保留原始表示。
+        cv::Mat localMask = cv::Mat::zeros(2, 4, CV_8UC1);
+        localMask.at<uint8_t>(0, 3) = 255;
+        const Json maskRle = MatToMaskInfo(localMask);
+        const Json box = Json::array({1.0, 2.0, 4.0, 2.0});
+        Json snappedDet = {{"bbox", box}, {"mask_rle", maskRle}};
+        if (SnapRotatedBboxInPlace(snappedDet, 0.0) || snappedDet.at("mask_rle") != maskRle || snappedDet.at("bbox") != box)
+            throw std::runtime_error("zero snap changed detection");
+        if (!SnapRotatedBboxInPlace(snappedDet, CV_PI / 2))
+            throw std::runtime_error("snap failed");
+        const cv::Mat snapped = MaskInfoToMat(snappedDet.at("mask_rle"));
+        if (snapped.size() != cv::Size(2, 4) || snapped.at<uint8_t>(0, 0) != 255 || cv::countNonZero(snapped) != 1)
+            throw std::runtime_error("snapped mask mismatch");
+        Json arrayDet = {{"bbox", box}, {"mask_array", {{0, 0, 0, 1}, {0, 0, 0, 0}}}};
+        if (!SnapRotatedBboxInPlace(arrayDet, CV_PI / 2) || arrayDet.contains("mask_array") ||
+            arrayDet.at("mask_rle") != snappedDet.at("mask_rle"))
+            throw std::runtime_error("array and RLE mask snap disagree");
+        std::cout << "PASS snap-rotated-mask-90deg" << std::endl;
 
-        // Verify OutputModules MapMaskToOriginal (non-rotated flip/rotate & rotated mirror flip).
-        {
-            auto outFactory = ModuleRegistry::Get("output/return_json");
-            if (!outFactory) throw std::runtime_error("output/return_json not registered");
-            cv::Mat origMat(10, 10, CV_8UC3, cv::Scalar::all(0));
-            cv::Mat localMask(2, 4, CV_8UC1, cv::Scalar(0));
-            localMask.at<uint8_t>(0, 0) = 255; // top-left pixel
-
-            // 1) Non-rotated horizontal flip: x_c = 9 - x_o
-            {
-                TransformationState st(10, 10);
-                st.AffineMatrix2x3 = {-1.0, 0.0, 9.0, 0.0, 1.0, 0.0};
-                ModuleImage im(origMat, origMat, st, 0);
-                Json res = Json::array({MakeLocalResult(0, &im, Json::array({Json{
-                    {"category_name", "H"}, {"score", 1.0},
-                    {"bbox", Json::array({1.0, 2.0, 4.0, 2.0})},
-                    {"mask_rle", MatToMaskInfo(localMask)}
-                }}))});
-                ExecutionContext outCtx;
-                auto payloads = std::make_shared<std::vector<FlowFrontendByNodePayload>>();
-                outCtx.Set("flow_output_payloads", payloads);
-                auto outMod = outFactory(10, "", Json::object(), &outCtx);
-                outMod->Process({im}, res);
-                const auto& item = payloads->at(0).Payload.ByImage.at(0).Results.at(0);
-                cv::Mat mapped = MaskInfoToMat(item.MaskRle);
-                if (mapped.cols != 4 || mapped.rows != 2 || mapped.at<uint8_t>(0, 3) != 255 || cv::countNonZero(mapped) != 1)
-                    throw std::runtime_error("non-rotated hflip mask mismatch: " + item.MaskRle.dump());
-            }
-            // 2) Non-rotated 90 deg CCW: (x_o, y_o) -> (y_o, 9 - x_o)
-            {
-                TransformationState st(10, 10);
-                st.AffineMatrix2x3 = {0.0, 1.0, 0.0, -1.0, 0.0, 9.0};
-                ModuleImage im(origMat, origMat, st, 0);
-                Json res = Json::array({MakeLocalResult(0, &im, Json::array({Json{
-                    {"category_name", "R90"}, {"score", 1.0},
-                    {"bbox", Json::array({1.0, 2.0, 4.0, 2.0})},
-                    {"mask_rle", MatToMaskInfo(localMask)}
-                }}))});
-                ExecutionContext outCtx;
-                auto payloads = std::make_shared<std::vector<FlowFrontendByNodePayload>>();
-                outCtx.Set("flow_output_payloads", payloads);
-                auto outMod = outFactory(11, "", Json::object(), &outCtx);
-                outMod->Process({im}, res);
-                const auto& item = payloads->at(0).Payload.ByImage.at(0).Results.at(0);
-                cv::Mat mapped = MaskInfoToMat(item.MaskRle);
-                // T_c2o: (x_c=1, y_c=2) -> (x_o=7, y_o=1); bbox maps to [5, 1, 7, 5].
-                // Top-left local pixel maps to top-right (row=0, col=1) in transposed 4x2 mask.
-                if (mapped.cols != 2 || mapped.rows != 4 || mapped.at<uint8_t>(0, 1) != 255 || cv::countNonZero(mapped) != 1)
-                    throw std::runtime_error("non-rotated 90ccw mask mismatch: " + item.MaskRle.dump());
-            }
-            // 3) Rotated horizontal flip (det < 0): local mask flips vertically (flipCode=0).
-            {
-                TransformationState st(10, 10);
-                st.AffineMatrix2x3 = {-1.0, 0.0, 9.0, 0.0, 1.0, 0.0};
-                ModuleImage im(origMat, origMat, st, 0);
-                Json res = Json::array({MakeLocalResult(0, &im, Json::array({Json{
-                    {"category_name", "RH"}, {"score", 1.0},
-                    {"bbox", Json::array({5.0, 5.0, 4.0, 2.0, 0.0})},
-                    {"with_angle", true}, {"angle", 0.0},
-                    {"mask_rle", MatToMaskInfo(localMask)}
-                }}))});
-                ExecutionContext outCtx;
-                auto payloads = std::make_shared<std::vector<FlowFrontendByNodePayload>>();
-                outCtx.Set("flow_output_payloads", payloads);
-                auto outMod = outFactory(12, "", Json::object(), &outCtx);
-                outMod->Process({im}, res);
-                const auto& item = payloads->at(0).Payload.ByImage.at(0).Results.at(0);
-                cv::Mat mapped = MaskInfoToMat(item.MaskRle);
-                if (mapped.cols != 4 || mapped.rows != 2 || mapped.at<uint8_t>(1, 0) != 255 || cv::countNonZero(mapped) != 1)
-                    throw std::runtime_error("rotated hflip mask mismatch: " + item.MaskRle.dump());
-            }
-            std::cout << "PASS output-map-mask-to-original" << std::endl;
-        }
+        auto outFactory = ModuleRegistry::Get("output/return_json");
+        if (!outFactory) throw std::runtime_error("output/return_json not registered");
+        const cv::Mat origMat = cv::Mat::zeros(10, 10, CV_8UC3);
+        auto checkOutputMask = [&](const std::vector<double>& affine, const Json& bbox,
+                                   cv::Size size, cv::Point pixel) {
+            TransformationState st(10, 10);
+            st.AffineMatrix2x3 = affine;
+            ModuleImage im(origMat, origMat, st, 0);
+            Json sample = {{"category_name", "A"}, {"score", 1.0}, {"bbox", bbox}, {"mask_rle", maskRle}};
+            Json results = Json::array({MakeLocalResult(0, &im, Json::array({sample}))});
+            ExecutionContext outCtx;
+            auto payloads = std::make_shared<std::vector<FlowFrontendByNodePayload>>();
+            outCtx.Set("flow_output_payloads", payloads);
+            outFactory(10, "", Json::object(), &outCtx)->Process({im}, results);
+            const auto& item = payloads->at(0).Payload.ByImage.at(0).Results.at(0);
+            const cv::Mat mapped = MaskInfoToMat(item.MaskRle);
+            if (mapped.size() != size || mapped.at<uint8_t>(pixel) != 255 || cv::countNonZero(mapped) != 1)
+                throw std::runtime_error("output mask mismatch: " + item.MaskRle.dump());
+        };
+        const Json rotated = Json::array({5.0, 5.0, 4.0, 2.0, 0.25});
+        const std::vector<double> mirror = {-1, 0, 9, 0, 1, 0};
+        const std::vector<double> quarterTurn = {0, 1, 0, -1, 0, 9};
+        checkOutputMask(mirror, box, {4, 2}, {0, 0});
+        checkOutputMask(quarterTurn, box, {2, 4}, {1, 3});
+        checkOutputMask(mirror, rotated, {4, 2}, {3, 1});
+        checkOutputMask(quarterTurn, rotated, {4, 2}, {3, 0});
+        std::cout << "PASS output-map-mask-to-original" << std::endl;
     } catch (const std::exception& ex) {
         std::cerr << "FAIL cross-model-merge-snap-bbox: " << ex.what() << std::endl;
         return 1;

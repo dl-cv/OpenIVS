@@ -7,7 +7,6 @@
 #include <chrono>
 #include <cmath>
 #include <exception>
-#include <map>
 #include <mutex>
 #include <utility>
 
@@ -27,7 +26,6 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
-#include <QRegularExpression>
 #include <QScreen>
 #include <QSpinBox>
 #include <QSplitter>
@@ -43,18 +41,6 @@ namespace {
 using json = nlohmann::json;
 
 using demo2::RunModelTasks;
-using demo2::buildRightAngleAffine;
-using demo2::clampRectToImage;
-using demo2::composeAffine;
-using demo2::computeCropExpand;
-using demo2::computeRemainingRightAngle;
-using demo2::expandRect2d;
-using demo2::getAabbFromObject;
-using demo2::invertAffine2x3;
-using demo2::normalizeRightAngle;
-using demo2::rotateRoiByRightAngle;
-using demo2::tryBuildRotatedCrop;
-using demo2::tryMapObjectToFull;
 
 void applyDialogInitialPath(QFileDialog& dialog, const QString& path) {
     if (path.isEmpty()) {
@@ -151,39 +137,6 @@ std::vector<cv::Rect> buildSlidingWindows(
     return windows;
 }
 
-bool parseCategoryAndAngle(const QString& categoryName, QString& baseName, int& angle) {
-    const QString normalized = categoryName.trimmed();
-    angle = 0;
-    if (normalized.isEmpty()) {
-        baseName.clear();
-        return false;
-    }
-
-    static const QRegularExpression kCategoryAngleRegex("^(.*?)(0|90|180|270)$");
-    const QRegularExpressionMatch match = kCategoryAngleRegex.match(normalized);
-    if (!match.hasMatch()) {
-        baseName = normalized;
-        return false;
-    }
-
-    const QString prefix = match.captured(1).trimmed();
-    if (prefix.isEmpty()) {
-        baseName = normalized;
-        return false;
-    }
-
-    bool ok = false;
-    const int parsedAngle = match.captured(2).toInt(&ok);
-    if (!ok) {
-        baseName = prefix;
-        angle = 0;
-        return false;
-    }
-    baseName = prefix;
-    angle = normalizeRightAngle(parsedAngle);
-    return true;
-}
-
 bool shouldUseIcDetectModel(const QString& baseName) {
     return baseName.compare(QStringLiteral("IC"), Qt::CaseInsensitive) == 0
         || baseName.compare(QStringLiteral("IC-BGA"), Qt::CaseInsensitive) == 0
@@ -200,40 +153,6 @@ bool shouldMapBackToExtractCategory(const QString& detectionCategoryName) {
     }
     return normalized == QStringLiteral("元件")
         || normalized.compare(QStringLiteral("IC"), Qt::CaseInsensitive) == 0;
-}
-
-std::vector<MainWindow::ExtractDetection> mergeExtractResultsDecoded(
-    const std::vector<MainWindow::ExtractDetection>& fullImageDetections) {
-    return demo2::mergeExtractResults(fullImageDetections, [](const std::string& raw) {
-        return categoryToQString(raw).toUtf8().toStdString();
-    });
-}
-
-dlcv_infer::ObjectResult liftExtractObjectToFull(const dlcv_infer::ObjectResult& localObject, const cv::Rect& windowRect) {
-    if (localObject.bbox.size() < 4) {
-        return localObject;
-    }
-    std::vector<double> bbox = localObject.bbox;
-    bbox[0] += windowRect.x;
-    bbox[1] += windowRect.y;
-    bool withAngle = localObject.withAngle || bbox.size() == 5;
-    float angle = localObject.angle;
-    if (!withAngle) {
-        angle = -100.0f;
-    } else if (std::abs(angle + 100.0f) < 1e-4f && bbox.size() >= 5) {
-        angle = static_cast<float>(bbox[4]);
-    }
-    return dlcv_infer::ObjectResult(
-        localObject.categoryId,
-        localObject.categoryName,
-        localObject.score,
-        localObject.area,
-        bbox,
-        false,
-        cv::Mat(),
-        true,
-        withAngle,
-        angle);
 }
 
 dlcv_infer::ObjectResult resolveFinalDetectionObject(
@@ -1116,21 +1035,21 @@ std::vector<MainWindow::ExtractDetection> MainWindow::inferExtractModelOnWindows
     RunModelTasks(totalWindows, [&](int i) {
         auto& detections = outcomes[i];
         const cv::Rect window = windows[i];
-        const cv::Mat tile = fullImageRgb(window).clone();
-        const dlcv_infer::Result tileResult = extractModel.Infer(tile, inferParams);
+        const cv::Mat tile = fullImageRgb(window);
+        auto tileResult = extractModel.Infer(tile, inferParams);
         if (!tileResult.sampleResults.empty()) {
-            for (const auto& obj : tileResult.sampleResults[0].results) {
-                const dlcv_infer::ObjectResult mapped = liftExtractObjectToFull(obj, window);
-                const cv::Rect2d aabb = getAabbFromObject(mapped);
-                if (aabb.width <= 0.0 || aabb.height <= 0.0) {
-                    continue;
+            for (auto& mapped : tileResult.sampleResults[0].results) {
+                if (mapped.bbox.size() < 4) continue;
+                mapped.bbox[0] += window.x;
+                mapped.bbox[1] += window.y;
+                if (mapped.bbox.size() == 5) {
+                    mapped.angle = static_cast<float>(demo2::objectAngle(mapped));
+                    mapped.withAngle = true;
                 }
-                ExtractDetection detection;
-                detection.objectResult = mapped;
-                detection.mergeAabb = aabb;
-                detection.touchesInternalWindowEdge = demo2::touchesInternalWindowEdge(
-                    aabb, window, fullImageRgb.cols, fullImageRgb.rows);
-                detections.push_back(std::move(detection));
+                const auto aabb = demo2::getAabbFromObject(mapped);
+                if (aabb.empty()) continue;
+                detections.push_back({std::move(mapped), aabb, 0, demo2::touchesInternalWindowEdge(
+                    aabb, window, fullImageRgb.cols, fullImageRgb.rows)});
             }
         }
 
@@ -1142,10 +1061,8 @@ std::vector<MainWindow::ExtractDetection> MainWindow::inferExtractModelOnWindows
             lastPercent = percent;
         }
     });
-    int order = 0;
     for (auto& detections : outcomes) {
         for (auto& detection : detections) {
-            detection.order = order++;
             output.push_back(std::move(detection));
         }
     }
@@ -1155,67 +1072,12 @@ std::vector<MainWindow::ExtractDetection> MainWindow::inferExtractModelOnWindows
 MainWindow::RoiProcessResult MainWindow::cropAndRotateRoi(
     const cv::Mat& fullImageRgb,
     const ExtractDetection& target,
-    int normalizeAngle,
-    bool hasAngleSuffix) {
+    int suffix) {
     RoiProcessResult result;
-    result.isValid = false;
-    result.invalidReason = "未知错误";
-
-    cv::Mat roi;
-    std::vector<double> fullToCropAffine;
     try {
-        double expandW = 0.0;
-        double expandH = 0.0;
-        if (target.objectResult.bbox.size() >= 4) {
-            computeCropExpand(
-                std::abs(target.objectResult.bbox[2]),
-                std::abs(target.objectResult.bbox[3]),
-                expandW,
-                expandH);
-        } else {
-            computeCropExpand(target.mergeAabb.width, target.mergeAabb.height, expandW, expandH);
-        }
-
-        const bool usedRotatedCrop = tryBuildRotatedCrop(
-            fullImageRgb, target.objectResult, expandW, expandH, roi, fullToCropAffine);
-        if (!usedRotatedCrop) {
-            const cv::Rect2d expanded = expandRect2d(
-                target.mergeAabb, expandW, expandH, fullImageRgb.cols, fullImageRgb.rows);
-            const cv::Rect roiRect = clampRectToImage(
-                (expanded.width > 0.0 && expanded.height > 0.0) ? expanded : target.mergeAabb,
-                fullImageRgb.cols,
-                fullImageRgb.rows);
-            if (roiRect.width <= 1 || roiRect.height <= 1) {
-                result.invalidReason = "ROI无效";
-                return result;
-            }
-            roi = fullImageRgb(roiRect).clone();
-            fullToCropAffine = {1.0, 0.0, static_cast<double>(-roiRect.x), 0.0, 1.0, static_cast<double>(-roiRect.y)};
-        }
-        if (roi.empty()) {
-            result.invalidReason = "ROI为空";
-            return result;
-        }
-
-        const int effectiveRotateAngle = usedRotatedCrop
-            ? computeRemainingRightAngle(normalizeAngle, hasAngleSuffix, target.objectResult)
-            : (hasAngleSuffix ? normalizeRightAngle(normalizeAngle) : 0);
-
-        cv::Mat normalized = rotateRoiByRightAngle(roi, effectiveRotateAngle);
-        if (normalized.empty()) {
-            result.invalidReason = "ROI归一化失败";
-            return result;
-        }
-
-        int dstW = 0;
-        int dstH = 0;
-        const std::vector<double> cropToNorm = buildRightAngleAffine(roi.cols, roi.rows, effectiveRotateAngle, dstW, dstH);
-        const std::vector<double> normToCrop = invertAffine2x3(cropToNorm);
-        const std::vector<double> cropToFull = invertAffine2x3(fullToCropAffine);
-        result.isValid = true;
-        result.invalidReason.clear();
-        result.normalizedRoi = normalized;
-        result.normToFullAffine = composeAffine(cropToFull, normToCrop);
+        result.normalizedRoi = demo2::cropAndRotate(fullImageRgb, target, suffix, result.normToFullAffine);
+        result.isValid = !result.normalizedRoi.empty();
+        if (!result.isValid) result.invalidReason = "ROI无效";
         return result;
     } catch (const std::exception& ex) {
         result.invalidReason = dlcv_qt_encoding::decodeUtf8OrLocal8Bit(ex.what());
@@ -1238,10 +1100,11 @@ std::vector<dlcv_infer::ObjectResult> MainWindow::inferDetectionModelAndMapBack(
 
     std::vector<dlcv_infer::ObjectResult> mappedObjects;
     for (const auto& obj : roiResult.sampleResults[0].results) {
-        dlcv_infer::ObjectResult mapped = dlcv_infer::ObjectResult(0, "", 0.0f, 0.0f, {}, false, cv::Mat());
-        if (tryMapObjectToFull(obj, roiContext.normToFullAffine, mapped)) {
-            mappedObjects.push_back(resolveFinalDetectionObject(mapped, extractFallback));
-        }
+        const auto box = demo2::getAabbFromObject(obj, roiContext.normToFullAffine);
+        if (box.empty()) continue;
+        dlcv_infer::ObjectResult mapped(obj.categoryId, obj.categoryName, obj.score,
+            static_cast<float>(box.area()), {box.x, box.y, box.width, box.height}, false, {}, true);
+        mappedObjects.push_back(resolveFinalDetectionObject(mapped, extractFallback));
     }
     if (mappedObjects.empty()) {
         return {extractFallback};
@@ -1274,10 +1137,10 @@ MainWindow::PipelineRunResult MainWindow::runPipeline(
     runResult.slidingWindowCount = static_cast<int>(windows.size());
 
     report(12, QString("元件提取模型滑窗推理 0/%1").arg(runResult.slidingWindowCount));
-    const std::vector<ExtractDetection> extractDetections =
+    auto mergedExtract =
         inferExtractModelOnWindows(fullImageRgb, extractModel, windows, progressCallback);
     report(62, "合并元件提取结果");
-    const std::vector<ExtractDetection> mergedExtract = mergeExtractResultsDecoded(extractDetections);
+    demo2::mergeExtractResults(mergedExtract);
     runResult.mergedExtractCount = static_cast<int>(mergedExtract.size());
 
     const int roiTotal = runResult.mergedExtractCount;
@@ -1298,12 +1161,10 @@ MainWindow::PipelineRunResult MainWindow::runPipeline(
     RunModelTasks(roiTotal, [&](int i) {
         const ExtractDetection& target = mergedExtract[i];
         LocalOutcome& outcome = outcomes[i];
-        QString baseName;
-        int normalizeAngle = 0;
-        const bool hasAngleSuffix = parseCategoryAndAngle(
-            categoryToQString(target.objectResult.categoryName), baseName, normalizeAngle);
-        outcome.icRoute = shouldUseIcDetectModel(baseName);
-        RoiProcessResult roi = cropAndRotateRoi(fullImageRgb, target, normalizeAngle, hasAngleSuffix);
+        std::string_view baseName = target.objectResult.categoryName;
+        const int suffix = demo2::parseCategoryAngle(baseName);
+        outcome.icRoute = shouldUseIcDetectModel(categoryToQString(std::string(baseName)));
+        RoiProcessResult roi = cropAndRotateRoi(fullImageRgb, target, suffix);
         if (!roi.isValid) {
             outcome.skipped = true;
             outcome.skipLog = QString("跳过目标[%1]：%2").arg(

@@ -119,40 +119,32 @@ namespace DlcvCSharpTest
                         }
                     }
                 });
-                check("大掩膜 poly 路径输出外轮廓而非全像素", () =>
+                check("大掩膜仅输出外轮廓，按框尺寸缩放后旋转", () =>
                 {
-                    using (var big = new Mat(120, 200, MatType.CV_8UC1, Scalar.White))
+                    using (var big = new Mat(600, 1000, MatType.CV_8UC1, Scalar.White))
                     {
                         var bigRle = MaskRleUtils.MatToMaskInfo(big);
-                        var resAxis = Output(bigRle, new double[] { 1, 0, 0, 0, 1, 0 }, new JArray(10, 20, 200, 120), emitPoly: true);
-                        var ringsAxis = resAxis["poly"] as List<object>;
-                        Require(ringsAxis != null && ringsAxis.Count == 1, "轴对齐大掩膜应输出1个外轮廓");
-                        var ringAxis = (List<List<float>>)ringsAxis[0];
-                        Require(ringAxis.Count >= 4 && ringAxis.Count <= 16, "轴对齐大掩膜轮廓点数异常: " + ringAxis.Count);
-
-                        var resRot = Output(bigRle, new double[] { 1, 0, 0, 0, 1, 0 }, new JArray(150, 150, 200, 120, Math.PI / 2.0), emitPoly: true);
-                        var ringsRot = resRot["poly"] as List<object>;
-                        Require(ringsRot != null && ringsRot.Count == 1, "旋转大掩膜应输出1个外轮廓");
-                        var ringRot = (List<List<float>>)ringsRot[0];
-                        Require(ringRot.Count >= 4 && ringRot.Count <= 16, "旋转大掩膜轮廓点数异常: " + ringRot.Count);
-                        float minX = float.MaxValue, maxX = float.MinValue, minY = float.MaxValue, maxY = float.MinValue;
-                        foreach (var pt in ringRot)
+                        var identity = new double[] { 1, 0, 0, 0, 1, 0 };
+                        foreach (var box in new[] { new JArray(10, 20, 200, 120), new JArray(150, 150, 200, 120, Math.PI / 2) })
                         {
-                            if (pt[0] < minX) minX = pt[0]; if (pt[0] > maxX) maxX = pt[0];
-                            if (pt[1] < minY) minY = pt[1]; if (pt[1] > maxY) maxY = pt[1];
+                            var rings = (List<object>)Output(bigRle, identity, box, emitPoly: true)["poly"];
+                            var ring = (List<List<float>>)rings[0];
+                            Require(rings.Count == 1 && ring.Count == 4, "实心矩形应只输出四个角点");
+                            float minX = box.Count == 5 ? 90 : 10;
+                            float minY = box.Count == 5 ? 50 : 20;
+                            Require(ring.Exists(p => Math.Abs(p[0] - minX) < 1 && Math.Abs(p[1] - minY) < 1),
+                                "轮廓左上角坐标错误");
+                            Require(ring.Exists(p => Math.Abs(p[0] - 210) < 1 && Math.Abs(p[1] - (box.Count == 5 ? 250 : 140)) < 1),
+                                "轮廓右下角坐标错误");
                         }
-                        // 200x120 绕 (150,150) 旋转 90° 后，X 覆盖 [90,210]、Y 覆盖 [50,250]
-                        Require(Math.Abs(minX - 90f) < 2f && Math.Abs(maxX - 210f) < 2f &&
-                                Math.Abs(minY - 50f) < 2f && Math.Abs(maxY - 250f) < 2f,
-                                $"旋转大掩膜poly范围错误: [{minX},{minY},{maxX},{maxY}]");
                     }
                 });
                 check("VisualizeOnOriginal 旋转框掩膜按中心和角度绘制", () =>
                 {
                     using (var canvas = new Mat(400, 400, MatType.CV_8UC3, Scalar.Black))
-                    using (var rotMask = new Mat(60, 160, MatType.CV_8UC1, Scalar.Black))
+                    using (var rotMask = new Mat(30, 80, MatType.CV_8UC1, Scalar.Black))
                     {
-                        using (var left = new Mat(rotMask, new Rect(0, 0, 80, 60))) left.SetTo(Scalar.White);
+                        using (var left = new Mat(rotMask, new Rect(0, 0, 40, 30))) left.SetTo(Scalar.White);
                         var wrap = new ModuleImage(canvas, canvas, new TransformationState(400, 400), 0);
                         var entry = new JObject
                         {

@@ -52,7 +52,7 @@ private:
         bool isValid = false;
         QString invalidReason;
         cv::Mat normalizedRoi;
-        std::vector<double> normToFullAffine;
+        cv::Matx23d normToFullAffine;
     };
 
     struct PipelineRunResult {
@@ -128,8 +128,7 @@ private:
     RoiProcessResult cropAndRotateRoi(
         const cv::Mat& fullImageRgb,
         const ExtractDetection& target,
-        int normalizeAngle,
-        bool hasAngleSuffix);
+        int suffix);
 
     std::vector<dlcv_infer::ObjectResult> inferDetectionModelAndMapBack(
         const RoiProcessResult& roiContext,

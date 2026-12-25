@@ -230,7 +230,7 @@ namespace DlcvTest.WPFViewer
                     angle = det.Bbox[4];
                 }
 
-                bool withAngle = isRotated && angle != -100f;
+                bool withAngle = isRotated && angle != -100f && !double.IsNaN(angle) && !double.IsInfinity(angle);
                 item.IsRotated = withAngle;
 
                 // bbox 约定：普通框 [x,y,w,h]，旋转框 [cx,cy,w,h]
@@ -273,12 +273,6 @@ namespace DlcvTest.WPFViewer
                     };
                 }
 
-                // 若用户关闭 bbox 显示，则不输出 Polygon（但保留 BboxRect 供 mask/text 定位使用）
-                if (!opt.DisplayBbox)
-                {
-                    item.Polygon = null;
-                }
-
                 // 文本
                 if (opt.DisplayText)
                 {
@@ -295,32 +289,9 @@ namespace DlcvTest.WPFViewer
                 // Mask / Contours（支持旋转：将 mask 轮廓按 bbox + angle 变换到图像坐标）
                 if (det.WithMask && det.Mask != null && !det.Mask.Empty() && (opt.DisplayMask || opt.DisplayContours))
                 {
-                    var localContours = ReadMaskContours(det.Mask, 0, 0);
-                    if (localContours != null && localContours.Count > 0)
+                    var worldContours = ReadMaskContours(det.Mask, item.Polygon);
+                    if (worldContours.Count > 0)
                     {
-                        List<System.Windows.Point[]> worldContours;
-                        double maskW = det.Mask.Width;
-                        double maskH = det.Mask.Height;
-
-                        if (withAngle && !double.IsNaN(angle) && !double.IsInfinity(angle))
-                        {
-                            double cx = b0;
-                            double cy = b1;
-                            double w = Math.Max(1.0, b2);
-                            double h = Math.Max(1.0, b3);
-                            worldContours = RotateContours(localContours, cx, cy, w, h, maskW, maskH, angle);
-                        }
-                        else
-                        {
-                            // 非旋转框：将 mask 轮廓缩放并偏移到 bbox 位置
-                            // 处理 mask 尺寸与 bbox 尺寸不一致的情况（如语义分割 DVT 模型）
-                            double x = b0;
-                            double y = b1;
-                            double w = Math.Max(1.0, b2);
-                            double h = Math.Max(1.0, b3);
-                            worldContours = ScaleAndOffsetContours(localContours, x, y, w, h, maskW, maskH);
-                        }
-
                         if (opt.DisplayMask)
                         {
                             item.MaskContours = worldContours;
@@ -333,6 +304,9 @@ namespace DlcvTest.WPFViewer
                         }
                     }
                 }
+
+                // 隐藏框线时仍需用四角定位掩膜。
+                if (!opt.DisplayBbox) item.Polygon = null;
 
                 // 中心点
                 if (opt.DisplayCenterPoint)
@@ -520,18 +494,18 @@ namespace DlcvTest.WPFViewer
             }
         }
 
-        private static List<System.Windows.Point[]> ReadMaskContours(Mat mask, double bx, double by)
+        private static List<System.Windows.Point[]> ReadMaskContours(Mat mask, System.Windows.Point[] corners)
         {
             var result = new List<System.Windows.Point[]>();
             try
             {
-                if (mask == null || mask.Empty()) return result;
+                if (mask == null || mask.Empty() || mask.Channels() != 1) return result;
                 if (mask.Type() != MatType.CV_8UC1)
                 {
                     using (var tmp = new Mat())
                     {
                         mask.ConvertTo(tmp, MatType.CV_8UC1);
-                        return ReadMaskContours(tmp, bx, by);
+                        return ReadMaskContours(tmp, corners);
                     }
                 }
 
@@ -540,13 +514,17 @@ namespace DlcvTest.WPFViewer
                 Cv2.FindContours(mask, out contours, out hierarchy, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
                 if (contours == null) return result;
 
+                // 邻边向量保留旋转方向，按掩膜实际宽高换算每个像素的位移。
+                var origin = corners[0];
+                var stepX = (corners[1] - origin) / mask.Width;
+                var stepY = (corners[3] - origin) / mask.Height;
                 foreach (var c in contours)
                 {
                     if (c == null || c.Length < 3) continue;
                     var pts = new System.Windows.Point[c.Length];
                     for (int i = 0; i < c.Length; i++)
                     {
-                        pts[i] = new System.Windows.Point(c[i].X + bx, c[i].Y + by);
+                        pts[i] = origin + stepX * c[i].X + stepY * c[i].Y;
                     }
                     result.Add(pts);
                 }
@@ -554,94 +532,6 @@ namespace DlcvTest.WPFViewer
             catch
             {
                 // ignore
-            }
-            return result;
-        }
-
-        private static List<System.Windows.Point[]> OffsetContours(List<System.Windows.Point[]> contours, double ox, double oy)
-        {
-            var result = new List<System.Windows.Point[]>();
-            if (contours == null) return result;
-            foreach (var c in contours)
-            {
-                if (c == null || c.Length == 0) continue;
-                var pts = new System.Windows.Point[c.Length];
-                for (int i = 0; i < c.Length; i++)
-                {
-                    pts[i] = new System.Windows.Point(c[i].X + ox, c[i].Y + oy);
-                }
-                result.Add(pts);
-            }
-            return result;
-        }
-
-        /// <summary>
-        /// 将轮廓从 mask 坐标系变换到图像坐标系：先按比例缩放，再偏移到 bbox 位置。
-        /// 用于处理 mask 尺寸与 bbox 尺寸不一致的情况（如语义分割模型返回固定大小的 mask）。
-        /// </summary>
-        /// <param name="contours">mask 坐标系中的轮廓</param>
-        /// <param name="bboxX">bbox 左上角 X</param>
-        /// <param name="bboxY">bbox 左上角 Y</param>
-        /// <param name="bboxW">bbox 宽度</param>
-        /// <param name="bboxH">bbox 高度</param>
-        /// <param name="maskW">mask 宽度</param>
-        /// <param name="maskH">mask 高度</param>
-        /// <returns>图像坐标系中的轮廓</returns>
-        private static List<System.Windows.Point[]> ScaleAndOffsetContours(
-            List<System.Windows.Point[]> contours,
-            double bboxX, double bboxY,
-            double bboxW, double bboxH,
-            double maskW, double maskH)
-        {
-            var result = new List<System.Windows.Point[]>();
-            if (contours == null) return result;
-
-            // 计算缩放比例：bbox 尺寸 / mask 尺寸
-            double scaleX = (maskW > 0) ? (bboxW / maskW) : 1.0;
-            double scaleY = (maskH > 0) ? (bboxH / maskH) : 1.0;
-
-            foreach (var c in contours)
-            {
-                if (c == null || c.Length == 0) continue;
-                var pts = new System.Windows.Point[c.Length];
-                for (int i = 0; i < c.Length; i++)
-                {
-                    // 先缩放，再偏移
-                    double newX = c[i].X * scaleX + bboxX;
-                    double newY = c[i].Y * scaleY + bboxY;
-                    pts[i] = new System.Windows.Point(newX, newY);
-                }
-                result.Add(pts);
-            }
-            return result;
-        }
-
-        private static List<System.Windows.Point[]> RotateContours(
-            List<System.Windows.Point[]> contours,
-            double cx, double cy, double w, double h,
-            double maskW, double maskH, double angle)
-        {
-            var result = new List<System.Windows.Point[]>();
-            if (contours == null) return result;
-            double scaleX = (maskW > 0) ? (w / maskW) : 1.0;
-            double scaleY = (maskH > 0) ? (h / maskH) : 1.0;
-            double hw = w / 2.0;
-            double hh = h / 2.0;
-            double c = Math.Cos(angle);
-            double s = Math.Sin(angle);
-            foreach (var contour in contours)
-            {
-                if (contour == null || contour.Length == 0) continue;
-                var pts = new System.Windows.Point[contour.Length];
-                for (int i = 0; i < contour.Length; i++)
-                {
-                    double dx = contour[i].X * scaleX - hw;
-                    double dy = contour[i].Y * scaleY - hh;
-                    double gx = cx + dx * c - dy * s;
-                    double gy = cy + dx * s + dy * c;
-                    pts[i] = new System.Windows.Point(gx, gy);
-                }
-                result.Add(pts);
             }
             return result;
         }

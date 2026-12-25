@@ -117,95 +117,34 @@ namespace DlcvCSharpTest
                         throw new Exception("cross-model merge snap 4-elem bbox mismatch: " + det4);
                     Console.WriteLine("PASS cross-model-merge-snap-xywh");
 
-                    // Verify SnapRotatedBbox warps both mask_rle and native FlowMaskStore masks accurately without mutating upstream.
-                    using (var maskStore = new FlowMaskStore())
-                    using (var baseMask = new Mat(60, 120, MatType.CV_8UC1, Scalar.Black))
+                    // 1° 吸附后局部掩膜顺时针旋转，左半前景在中心列上方可见、下方不可见。
+                    using (var store = new FlowMaskStore())
+                    using (var mask = new Mat(40, 100, MatType.CV_8UC1, Scalar.Black))
                     {
-                        using (var inner = new Mat(baseMask, new Rect(10, 8, 100, 44))) inner.SetTo(Scalar.White);
-                        double r2 = 2.0 * Math.PI / 180.0; // within snap_threshold=3°
-                        var imgTilt = new ModuleImage(mat, mat, new TransformationState(200, 200,
-                            affine2x3: new[] { Math.Cos(r2), Math.Sin(r2), 0, -Math.Sin(r2), Math.Cos(r2), 0 }), 8);
-                        var ctxMask = new ExecutionContext { Masks = maskStore };
-                        FlowIndex.GetFlowRelations(ctxMask).RegisterImages(new List<ModuleImage> { imgTilt });
-                        int nativeId = maskStore.Add(baseMask.Clone());
-                        var detNative = new JObject
+                        ctx.Masks = store;
+                        using (var left = new Mat(mask, new Rect(0, 0, 50, 40))) left.SetTo(Scalar.White);
+                        var native = new JObject { ["category_name"] = "A", ["bbox"] = new JArray(0, 0, 200, 80),
+                            ["_mask_id"] = store.Add(mask.Clone()) };
+                        var encoded = new JObject { ["category_name"] = "A", ["bbox"] = new JArray(0, 0, 200, 80),
+                            ["mask_rle"] = MaskRleUtils.MatToMaskInfo(mask) };
+                        var inputMasks = new JArray { FlowIndex.MakeLocalResult(img, new JArray { native, encoded }, index: 0) };
+                        var snapped = angMod.Process(new List<ModuleImage> { img }, inputMasks);
+                        var combined = merger.Process(new List<ModuleImage> { img }, inputMasks);
+                        foreach (var output in new[] { snapped, combined })
                         {
-                            ["category_name"] = "IC",
-                            ["bbox"] = new JArray(20.0, 30.0, 120.0, 60.0),
-                            ["with_angle"] = false,
-                            ["angle"] = -100.0,
-                            ["_mask_id"] = nativeId
-                        };
-                        var detRle = new JObject
-                        {
-                            ["category_name"] = "IC",
-                            ["bbox"] = new JArray(20.0, 30.0, 120.0, 60.0),
-                            ["with_angle"] = false,
-                            ["angle"] = -100.0,
-                            ["mask_rle"] = MaskRleUtils.MatToMaskInfo(baseMask)
-                        };
-                        var kindMask = new JArray { FlowIndex.MakeLocalResult(imgTilt, new JArray { detNative, detRle }, index: 0) };
-                        var angMod2 = (BaseModule)Activator.CreateInstance(type, 10, null, new Dictionary<string, object> { ["snap_threshold"] = 3.0 }, ctxMask);
-                        var angOut2 = angMod2.Process(new List<ModuleImage> { imgTilt }, kindMask);
-                        var mergerMask = (BaseModule)Activator.CreateInstance(mergeType, 11, null, new Dictionary<string, object> { ["fixed_text"] = "" }, ctxMask);
-                        mergerMask.ExtraInputsIn.Add(new ModuleChannel(angOut2.ImageList, angOut2.ResultList));
-                        var mergedMask = mergerMask.Process(new List<ModuleImage> { imgTilt }, kindMask);
-                        var mergedDets = (JArray)((JObject)mergedMask.ResultList[0])["sample_results"];
-                        var mNative = (JObject)mergedDets[0];
-                        var mRle = (JObject)mergedDets[1];
-
-                        // Upstream native mask slot must remain untouched.
-                        if (maskStore.Read(detNative).Size() != baseMask.Size())
-                            throw new Exception("upstream native mask mutated");
-                        int newNativeId = mNative["_mask_id"].Value<int>();
-                        if (newNativeId == nativeId)
-                            throw new Exception("snapped native mask did not allocate new slot");
-
-                        double expWm = 120.0 * Math.Cos(r2) + 60.0 * Math.Sin(r2);
-                        double expHm = 120.0 * Math.Sin(r2) + 60.0 * Math.Cos(r2);
-                        int expOutW = Math.Max(1, (int)Math.Round(expWm));
-                        int expOutH = Math.Max(1, (int)Math.Round(expHm));
-                        Mat warpedNative = maskStore.Read(mNative);
-                        using (var warpedRle = MaskRleUtils.MaskInfoToMat(mRle["mask_rle"]))
-                        {
-                            if (warpedNative.Width != expOutW || warpedNative.Height != expOutH ||
-                                warpedRle.Width != expOutW || warpedRle.Height != expOutH)
-                                throw new Exception($"snapped mask size mismatch: native={warpedNative.Size()}, rle={warpedRle.Size()}, exp={expOutW}x{expOutH}");
-                            if (Cv2.Norm(warpedNative, warpedRle, NormTypes.INF) != 0)
-                                throw new Exception("native and rle snapped masks differ");
-
-                            // Render both pre-snap (angle=0) and post-snap (angle=-r2) into local canvas and check IoU >= 0.95.
-                            using (var canvasBefore = new Mat(200, 200, MatType.CV_8UC1, Scalar.Black))
-                            using (var canvasAfter = new Mat(200, 200, MatType.CV_8UC1, Scalar.Black))
-                            using (var inter = new Mat())
-                            using (var uni = new Mat())
+                            var samples = output.ResultList[0]["sample_results"];
+                            var actual = store.Read((JObject)samples[0]);
+                            using (var decoded = MaskRleUtils.MaskInfoToMat(samples[1]["mask_rle"]))
                             {
-                                baseMask.CopyTo(new Mat(canvasBefore, new Rect(20, 30, 120, 60)));
-                                double cxm = mRle["bbox"][0].Value<double>();
-                                double cym = mRle["bbox"][1].Value<double>();
-                                double wm = mRle["bbox"][2].Value<double>();
-                                double hm = mRle["bbox"][3].Value<double>();
-                                double angm = mRle["bbox"][4].Value<double>();
-                                double ca = Math.Cos(angm), sa = Math.Sin(angm);
-                                double sxm = wm / warpedRle.Width, sym = hm / warpedRle.Height;
-                                double oxm = 0.5 * sxm - wm * 0.5, oym = 0.5 * sym - hm * 0.5;
-                                using (var matToCanvas = new Mat(2, 3, MatType.CV_64FC1))
-                                {
-                                    matToCanvas.Set(0, 0, ca * sxm); matToCanvas.Set(0, 1, -sa * sym);
-                                    matToCanvas.Set(0, 2, cxm + ca * oxm - sa * oym - 0.5);
-                                    matToCanvas.Set(1, 0, sa * sxm); matToCanvas.Set(1, 1, ca * sym);
-                                    matToCanvas.Set(1, 2, cym + sa * oxm + ca * oym - 0.5);
-                                    Cv2.WarpAffine(warpedRle, canvasAfter, matToCanvas, new Size(200, 200),
-                                        InterpolationFlags.Nearest, BorderTypes.Constant, Scalar.Black);
-                                }
-                                Cv2.BitwiseAnd(canvasBefore, canvasAfter, inter);
-                                Cv2.BitwiseOr(canvasBefore, canvasAfter, uni);
-                                double iou = (double)Cv2.CountNonZero(inter) / Math.Max(1, Cv2.CountNonZero(uni));
-                                if (iou < 0.95)
-                                    throw new Exception("snapped rotated mask IoU too low: " + iou);
+                                if (actual.Size() != new Size(201, 83) || actual.At<byte>(8, 100) != 255 ||
+                                    actual.At<byte>(75, 100) != 0 || Cv2.Norm(actual, decoded, NormTypes.INF) != 0)
+                                    throw new Exception("吸附后的掩膜尺寸、方向或编码不一致");
                             }
                         }
-                        Console.WriteLine("PASS cross-model-merge-snap-mask-iou");
+                        if (Cv2.Norm(store.Read(native), mask, NormTypes.INF) != 0 ||
+                            !JToken.DeepEquals(encoded["mask_rle"], MaskRleUtils.MatToMaskInfo(mask)))
+                            throw new Exception("吸附修改了上游掩膜");
+                        Console.WriteLine("PASS cross-model-merge-snap-mask");
                     }
                 }
                 catch (Exception ex)

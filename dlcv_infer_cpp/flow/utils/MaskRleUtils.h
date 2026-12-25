@@ -399,24 +399,25 @@ inline double CalculateMaskArea(const Json& maskInfo) {
     return static_cast<double>(area);
 }
 
-inline Json MaskArrayToMaskInfo(const Json& maskArray) {
-    if (!maskArray.is_array() || maskArray.empty()) return Json();
+inline cv::Mat MaskArrayToMat(const Json& maskArray) {
+    if (!maskArray.is_array() || maskArray.empty()) return {};
     const size_t height = maskArray.size();
     size_t width = 0;
     for (size_t y = 0; y < height; ++y) {
-        if (!maskArray.at(y).is_array()) return Json();
+        if (!maskArray.at(y).is_array()) return {};
         if (y == 0) {
             width = maskArray.at(y).size();
         } else if (maskArray.at(y).size() != width) {
-            return Json();
+            return {};
         }
     }
     if (width == 0 || height > static_cast<size_t>(INT_MAX) || width > static_cast<size_t>(INT_MAX) ||
         width > static_cast<size_t>(INT_MAX) / height) {
-        return Json();
+        return {};
     }
 
-    cv::Mat mask(static_cast<int>(height), static_cast<int>(width), CV_8UC1, cv::Scalar(0));
+    cv::Mat mask(static_cast<int>(height), static_cast<int>(width), CV_8UC1);
+    bool hasLow = false, hasHigh = false;
     for (size_t y = 0; y < height; ++y) {
         const Json& row = maskArray.at(y);
         for (size_t x = 0; x < width; ++x) {
@@ -424,14 +425,23 @@ inline Json MaskArrayToMaskInfo(const Json& maskArray) {
             try {
                 value = row.at(x).get<int>();
             } catch (...) {
-                return Json();
+                return {};
             }
             if (value < 0) value = 0;
             else if (value > 255) value = 255;
+            hasLow |= value == 1;
+            hasHigh |= value > 1;
             mask.at<unsigned char>(static_cast<int>(y), static_cast<int>(x)) = static_cast<unsigned char>(value);
         }
     }
-    return MatToMaskInfo(mask);
+    // 变换前统一二值化，避免裁掉高灰度像素后改变前景阈值。
+    if (hasLow && hasHigh) cv::threshold(mask, mask, 127, 255, cv::THRESH_BINARY);
+    return mask;
+}
+
+inline Json MaskArrayToMaskInfo(const Json& maskArray) {
+    const auto mask = MaskArrayToMat(maskArray);
+    return mask.empty() ? Json() : MatToMaskInfo(mask);
 }
 
 } // namespace flow

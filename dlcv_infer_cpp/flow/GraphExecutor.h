@@ -198,6 +198,7 @@ struct FlowMaskPolicy final {
             "post_process/multi_category_filter", "features/multi_category_filter",
             "post_process/bbox_iou_dedup", "features/bbox_iou_dedup",
             "post_process/merge_results", "features/merge_results",
+            "post_process/image_angle", "post_process/cross_model_label_merge", "features/cross_model_label_merge",
             "post_process/text_replacement", "features/text_replacement",
             "post_process/count_results", "features/count_results",
             "post_process/category_block", "post_process/category_count_check",
