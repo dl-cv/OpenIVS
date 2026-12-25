@@ -42,10 +42,19 @@
 namespace {
 using json = nlohmann::json;
 
-constexpr double kMergeIouThreshold = 0.2;
-constexpr double kMergeIosThreshold = 0.2;
-
 using demo2::RunModelTasks;
+using demo2::buildRightAngleAffine;
+using demo2::clampRectToImage;
+using demo2::composeAffine;
+using demo2::computeCropExpand;
+using demo2::computeRemainingRightAngle;
+using demo2::expandRect2d;
+using demo2::getAabbFromObject;
+using demo2::invertAffine2x3;
+using demo2::normalizeRightAngle;
+using demo2::rotateRoiByRightAngle;
+using demo2::tryBuildRotatedCrop;
+using demo2::tryMapObjectToFull;
 
 void applyDialogInitialPath(QFileDialog& dialog, const QString& path) {
     if (path.isEmpty()) {
@@ -142,42 +151,37 @@ std::vector<cv::Rect> buildSlidingWindows(
     return windows;
 }
 
-int normalizeRightAngle(int angle) {
-    int normalized = angle % 360;
-    if (normalized < 0) {
-        normalized += 360;
-    }
-    if (normalized != 0 && normalized != 90 && normalized != 180 && normalized != 270) {
-        return 0;
-    }
-    return normalized;
-}
-
-void parseCategoryAndAngle(const QString& categoryName, QString& baseName, int& angle) {
+bool parseCategoryAndAngle(const QString& categoryName, QString& baseName, int& angle) {
     const QString normalized = categoryName.trimmed();
     angle = 0;
     if (normalized.isEmpty()) {
         baseName.clear();
-        return;
+        return false;
     }
 
     static const QRegularExpression kCategoryAngleRegex("^(.*?)(0|90|180|270)$");
     const QRegularExpressionMatch match = kCategoryAngleRegex.match(normalized);
     if (!match.hasMatch()) {
         baseName = normalized;
-        return;
+        return false;
+    }
+
+    const QString prefix = match.captured(1).trimmed();
+    if (prefix.isEmpty()) {
+        baseName = normalized;
+        return false;
     }
 
     bool ok = false;
-    int parsedAngle = match.captured(2).toInt(&ok);
+    const int parsedAngle = match.captured(2).toInt(&ok);
     if (!ok) {
-        parsedAngle = 0;
+        baseName = prefix;
+        angle = 0;
+        return false;
     }
-    baseName = match.captured(1);
-    if (baseName.trimmed().isEmpty()) {
-        baseName = normalized;
-    }
+    baseName = prefix;
     angle = normalizeRightAngle(parsedAngle);
+    return true;
 }
 
 bool shouldUseIcDetectModel(const QString& baseName) {
@@ -198,169 +202,11 @@ bool shouldMapBackToExtractCategory(const QString& detectionCategoryName) {
         || normalized.compare(QStringLiteral("IC"), Qt::CaseInsensitive) == 0;
 }
 
-cv::Rect2d getAabbFromObject(const dlcv_infer::ObjectResult& obj) {
-    if (obj.bbox.size() < 4) {
-        return {};
-    }
-    const double w = std::abs(obj.bbox[2]);
-    const double h = std::abs(obj.bbox[3]);
-    if (w <= 0.0 || h <= 0.0) {
-        return {};
-    }
-    if (obj.withAngle || obj.bbox.size() == 5) {
-        const double cx = obj.bbox[0];
-        const double cy = obj.bbox[1];
-        return cv::Rect2d(cx - w / 2.0, cy - h / 2.0, w, h);
-    }
-    return cv::Rect2d(obj.bbox[0], obj.bbox[1], w, h);
-}
-
-double getObjectArea(const dlcv_infer::ObjectResult& obj) {
-    if (obj.bbox.size() >= 4) {
-        return std::abs(obj.bbox[2] * obj.bbox[3]);
-    }
-    return obj.area > 0.0f ? static_cast<double>(obj.area) : 0.0;
-}
-
-double intersectionArea(const cv::Rect2d& a, const cv::Rect2d& b) {
-    const double x1 = std::max(a.x, b.x);
-    const double y1 = std::max(a.y, b.y);
-    const double x2 = std::min(a.x + a.width, b.x + b.width);
-    const double y2 = std::min(a.y + a.height, b.y + b.height);
-    if (x2 <= x1 || y2 <= y1) {
-        return 0.0;
-    }
-    return (x2 - x1) * (y2 - y1);
-}
-
-cv::Rect2d unionRect(const cv::Rect2d& a, const cv::Rect2d& b) {
-    const double minX = std::min(a.x, b.x);
-    const double minY = std::min(a.y, b.y);
-    const double maxX = std::max(a.x + a.width, b.x + b.width);
-    const double maxY = std::max(a.y + a.height, b.y + b.height);
-    return cv::Rect2d(minX, minY, std::max(0.0, maxX - minX), std::max(0.0, maxY - minY));
-}
-
-bool canMerge(const cv::Rect2d& a, const cv::Rect2d& b) {
-    const double inter = intersectionArea(a, b);
-    if (inter <= 0.0) {
-        return false;
-    }
-    const double areaA = std::max(0.0, a.width) * std::max(0.0, a.height);
-    const double areaB = std::max(0.0, b.width) * std::max(0.0, b.height);
-    const double unionArea = areaA + areaB - inter;
-    if (unionArea <= 0.0) {
-        return false;
-    }
-    const double iou = inter / unionArea;
-    const double ios = inter / std::max(1e-6, std::min(areaA, areaB));
-    return iou >= kMergeIouThreshold || ios >= kMergeIosThreshold;
-}
-
-dlcv_infer::ObjectResult buildAabbObject(const dlcv_infer::ObjectResult& source, const cv::Rect2d& aabb) {
-    std::vector<double> bbox{
-        aabb.x,
-        aabb.y,
-        std::max(0.0, aabb.width),
-        std::max(0.0, aabb.height)};
-    return dlcv_infer::ObjectResult(
-        source.categoryId,
-        source.categoryName,
-        source.score,
-        static_cast<float>(bbox[2] * bbox[3]),
-        bbox,
-        false,
-        cv::Mat(),
-        true,
-        false,
-        -100.0f);
-}
-
-bool shouldPreferRepresentative(
-    double areaCandidate,
-    float scoreCandidate,
-    int orderCandidate,
-    double areaCurrent,
-    float scoreCurrent,
-    int orderCurrent) {
-    if (areaCandidate > areaCurrent + 1e-6) {
-        return true;
-    }
-    if (std::abs(areaCandidate - areaCurrent) <= 1e-6) {
-        if (scoreCandidate > scoreCurrent + 1e-6f) {
-            return true;
-        }
-        if (std::abs(scoreCandidate - scoreCurrent) <= 1e-6f && orderCandidate < orderCurrent) {
-            return true;
-        }
-    }
-    return false;
-}
-
-std::vector<MainWindow::ExtractDetection> mergeExtractResults(
+std::vector<MainWindow::ExtractDetection> mergeExtractResultsDecoded(
     const std::vector<MainWindow::ExtractDetection>& fullImageDetections) {
-    std::vector<MainWindow::ExtractDetection> mergedAll;
-    if (fullImageDetections.empty()) {
-        return mergedAll;
-    }
-
-    std::map<std::string, std::vector<MainWindow::ExtractDetection>> groups;
-    for (const auto& item : fullImageDetections) {
-        groups[item.objectResult.categoryName].push_back(item);
-    }
-
-    for (auto& groupPair : groups) {
-        auto& group = groupPair.second;
-        std::sort(group.begin(), group.end(), [](const MainWindow::ExtractDetection& a, const MainWindow::ExtractDetection& b) {
-            const double areaA = getObjectArea(a.objectResult);
-            const double areaB = getObjectArea(b.objectResult);
-            if (areaA != areaB) {
-                return areaA > areaB;
-            }
-            if (a.objectResult.score != b.objectResult.score) {
-                return a.objectResult.score > b.objectResult.score;
-            }
-            return a.order < b.order;
-        });
-
-        std::vector<MainWindow::ExtractDetection> clusters;
-        for (const auto& detection : group) {
-            bool merged = false;
-            for (auto& cluster : clusters) {
-                if (!canMerge(cluster.mergeAabb, detection.mergeAabb)) {
-                    continue;
-                }
-                cluster.mergeAabb = unionRect(cluster.mergeAabb, detection.mergeAabb);
-                if (shouldPreferRepresentative(
-                        getObjectArea(detection.objectResult),
-                        detection.objectResult.score,
-                        detection.order,
-                        getObjectArea(cluster.objectResult),
-                        cluster.objectResult.score,
-                        cluster.order)) {
-                    cluster.objectResult = detection.objectResult;
-                    cluster.order = std::min(cluster.order, detection.order);
-                }
-                merged = true;
-                break;
-            }
-            if (!merged) {
-                clusters.push_back(detection);
-            }
-        }
-
-        for (auto& cluster : clusters) {
-            if (!cluster.objectResult.withAngle || cluster.objectResult.bbox.size() < 4) {
-                cluster.objectResult = buildAabbObject(cluster.objectResult, cluster.mergeAabb);
-            }
-        }
-        mergedAll.insert(mergedAll.end(), clusters.begin(), clusters.end());
-    }
-
-    std::sort(mergedAll.begin(), mergedAll.end(), [](const MainWindow::ExtractDetection& a, const MainWindow::ExtractDetection& b) {
-        return a.order < b.order;
+    return demo2::mergeExtractResults(fullImageDetections, [](const std::string& raw) {
+        return categoryToQString(raw).toUtf8().toStdString();
     });
-    return mergedAll;
 }
 
 dlcv_infer::ObjectResult liftExtractObjectToFull(const dlcv_infer::ObjectResult& localObject, const cv::Rect& windowRect) {
@@ -388,238 +234,6 @@ dlcv_infer::ObjectResult liftExtractObjectToFull(const dlcv_infer::ObjectResult&
         true,
         withAngle,
         angle);
-}
-
-cv::Rect clampRectToImage(const cv::Rect2d& rect, int imageWidth, int imageHeight) {
-    int left = static_cast<int>(std::floor(rect.x));
-    int top = static_cast<int>(std::floor(rect.y));
-    int right = static_cast<int>(std::ceil(rect.x + rect.width));
-    int bottom = static_cast<int>(std::ceil(rect.y + rect.height));
-    left = std::max(0, std::min(imageWidth - 1, left));
-    top = std::max(0, std::min(imageHeight - 1, top));
-    right = std::max(left + 1, std::min(imageWidth, right));
-    bottom = std::max(top + 1, std::min(imageHeight, bottom));
-    return cv::Rect(left, top, right - left, bottom - top);
-}
-
-std::vector<double> matrixFromAffineMat(const cv::Mat& affine) {
-    return {
-        affine.at<double>(0, 0),
-        affine.at<double>(0, 1),
-        affine.at<double>(0, 2),
-        affine.at<double>(1, 0),
-        affine.at<double>(1, 1),
-        affine.at<double>(1, 2)};
-}
-
-bool tryBuildRotatedCrop(
-    const cv::Mat& fullImage,
-    const dlcv_infer::ObjectResult& obj,
-    int padding,
-    cv::Mat& roi,
-    std::vector<double>& fullToCropAffine) {
-    roi.release();
-    fullToCropAffine.clear();
-    if (obj.bbox.size() < 4) {
-        return false;
-    }
-    const bool hasAngle = obj.withAngle || obj.bbox.size() == 5;
-    if (!hasAngle) {
-        return false;
-    }
-
-    const double cx = obj.bbox[0];
-    const double cy = obj.bbox[1];
-    const double w = std::abs(obj.bbox[2]) + std::max(0, padding) * 2.0;
-    const double h = std::abs(obj.bbox[3]) + std::max(0, padding) * 2.0;
-    if (w <= 1.0 || h <= 1.0) {
-        return false;
-    }
-
-    double angleRad = obj.angle;
-    if (std::abs(angleRad + 100.0) < 1e-6 && obj.bbox.size() >= 5) {
-        angleRad = obj.bbox[4];
-    }
-    if (std::abs(angleRad + 100.0) < 1e-6) {
-        angleRad = 0.0;
-    }
-    const double angleDeg = angleRad * 180.0 / CV_PI;
-    cv::Mat rotMat = cv::getRotationMatrix2D(cv::Point2f(static_cast<float>(cx), static_cast<float>(cy)), angleDeg, 1.0);
-    rotMat.at<double>(0, 2) += w / 2.0 - cx;
-    rotMat.at<double>(1, 2) += h / 2.0 - cy;
-    const int outW = std::max(1, static_cast<int>(std::llround(w)));
-    const int outH = std::max(1, static_cast<int>(std::llround(h)));
-    cv::warpAffine(fullImage, roi, rotMat, cv::Size(outW, outH));
-    if (roi.empty()) {
-        roi.release();
-        return false;
-    }
-    fullToCropAffine = matrixFromAffineMat(rotMat);
-    return true;
-}
-
-cv::Mat rotateRoiByRightAngle(const cv::Mat& roi, int angle) {
-    if (angle == 0) {
-        return roi;
-    }
-    cv::Mat rotated;
-    if (angle == 90) {
-        cv::rotate(roi, rotated, cv::ROTATE_90_COUNTERCLOCKWISE);
-        return rotated;
-    }
-    if (angle == 180) {
-        cv::rotate(roi, rotated, cv::ROTATE_180);
-        return rotated;
-    }
-    if (angle == 270) {
-        cv::rotate(roi, rotated, cv::ROTATE_90_CLOCKWISE);
-        return rotated;
-    }
-    return roi;
-}
-
-std::vector<double> buildRightAngleAffine(int srcW, int srcH, int angle, int& dstW, int& dstH) {
-    angle = normalizeRightAngle(angle);
-    if (angle == 90) {
-        dstW = srcH;
-        dstH = srcW;
-        return {0.0, 1.0, 0.0, -1.0, 0.0, static_cast<double>(srcW)};
-    }
-    if (angle == 180) {
-        dstW = srcW;
-        dstH = srcH;
-        return {-1.0, 0.0, static_cast<double>(srcW), 0.0, -1.0, static_cast<double>(srcH)};
-    }
-    if (angle == 270) {
-        dstW = srcH;
-        dstH = srcW;
-        return {0.0, -1.0, static_cast<double>(srcH), 1.0, 0.0, 0.0};
-    }
-    dstW = srcW;
-    dstH = srcH;
-    return {1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
-}
-
-std::vector<double> invertAffine2x3(const std::vector<double>& a) {
-    if (a.size() != 6) {
-        return {1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
-    }
-    const double det = a[0] * a[4] - a[1] * a[3];
-    if (std::abs(det) < 1e-12) {
-        return {1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
-    }
-    const double inv00 = a[4] / det;
-    const double inv01 = -a[1] / det;
-    const double inv10 = -a[3] / det;
-    const double inv11 = a[0] / det;
-    const double inv02 = -(inv00 * a[2] + inv01 * a[5]);
-    const double inv12 = -(inv10 * a[2] + inv11 * a[5]);
-    return {inv00, inv01, inv02, inv10, inv11, inv12};
-}
-
-std::vector<double> composeAffine(const std::vector<double>& first, const std::vector<double>& second) {
-    auto to3x3 = [](const std::vector<double>& a) {
-        if (a.size() != 6) {
-            return std::vector<double>{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
-        }
-        return std::vector<double>{a[0], a[1], a[2], a[3], a[4], a[5], 0.0, 0.0, 1.0};
-    };
-    const std::vector<double> m1 = to3x3(first);
-    const std::vector<double> m2 = to3x3(second);
-    std::vector<double> m(9, 0.0);
-    for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 3; ++c) {
-            m[r * 3 + c] =
-                m1[r * 3 + 0] * m2[0 * 3 + c] +
-                m1[r * 3 + 1] * m2[1 * 3 + c] +
-                m1[r * 3 + 2] * m2[2 * 3 + c];
-        }
-    }
-    return {m[0], m[1], m[2], m[3], m[4], m[5]};
-}
-
-cv::Point2d applyAffine(const std::vector<double>& a, const cv::Point2d& p) {
-    return cv::Point2d(a[0] * p.x + a[1] * p.y + a[2], a[3] * p.x + a[4] * p.y + a[5]);
-}
-
-bool tryMapObjectToFull(
-    const dlcv_infer::ObjectResult& obj,
-    const std::vector<double>& normToFullAffine,
-    dlcv_infer::ObjectResult& mapped) {
-    if (obj.bbox.size() < 4) {
-        return false;
-    }
-
-    std::vector<cv::Point2d> points;
-    if (obj.withAngle || obj.bbox.size() == 5) {
-        const double cx = obj.bbox[0];
-        const double cy = obj.bbox[1];
-        const double w = std::abs(obj.bbox[2]);
-        const double h = std::abs(obj.bbox[3]);
-        if (w <= 0.0 || h <= 0.0) {
-            return false;
-        }
-        double angle = obj.angle;
-        if (std::abs(angle + 100.0) < 1e-6 && obj.bbox.size() >= 5) {
-            angle = obj.bbox[4];
-        }
-        if (std::abs(angle + 100.0) < 1e-6) {
-            angle = 0.0;
-        }
-        const double cosV = std::cos(angle);
-        const double sinV = std::sin(angle);
-        const cv::Point2d offsets[] = {
-            {-w / 2.0, -h / 2.0},
-            {w / 2.0, -h / 2.0},
-            {w / 2.0, h / 2.0},
-            {-w / 2.0, h / 2.0}};
-        for (const auto& offset : offsets) {
-            points.emplace_back(
-                cx + offset.x * cosV - offset.y * sinV,
-                cy + offset.x * sinV + offset.y * cosV);
-        }
-    } else {
-        const double x = obj.bbox[0];
-        const double y = obj.bbox[1];
-        const double w = std::abs(obj.bbox[2]);
-        const double h = std::abs(obj.bbox[3]);
-        if (w <= 0.0 || h <= 0.0) {
-            return false;
-        }
-        points.emplace_back(x, y);
-        points.emplace_back(x + w, y);
-        points.emplace_back(x + w, y + h);
-        points.emplace_back(x, y + h);
-    }
-
-    double minX = 1e300;
-    double minY = 1e300;
-    double maxX = -1e300;
-    double maxY = -1e300;
-    for (const auto& p : points) {
-        const cv::Point2d mappedPoint = applyAffine(normToFullAffine, p);
-        minX = std::min(minX, mappedPoint.x);
-        minY = std::min(minY, mappedPoint.y);
-        maxX = std::max(maxX, mappedPoint.x);
-        maxY = std::max(maxY, mappedPoint.y);
-    }
-    const double outW = maxX - minX;
-    const double outH = maxY - minY;
-    if (outW <= 1e-6 || outH <= 1e-6) {
-        return false;
-    }
-    mapped = dlcv_infer::ObjectResult(
-        obj.categoryId,
-        obj.categoryName,
-        obj.score,
-        static_cast<float>(outW * outH),
-        std::vector<double>{minX, minY, outW, outH},
-        false,
-        cv::Mat(),
-        true,
-        false,
-        -100.0f);
-    return true;
 }
 
 dlcv_infer::ObjectResult resolveFinalDetectionObject(
@@ -1514,6 +1128,8 @@ std::vector<MainWindow::ExtractDetection> MainWindow::inferExtractModelOnWindows
                 ExtractDetection detection;
                 detection.objectResult = mapped;
                 detection.mergeAabb = aabb;
+                detection.touchesInternalWindowEdge = demo2::touchesInternalWindowEdge(
+                    aabb, window, fullImageRgb.cols, fullImageRgb.rows);
                 detections.push_back(std::move(detection));
             }
         }
@@ -1539,7 +1155,8 @@ std::vector<MainWindow::ExtractDetection> MainWindow::inferExtractModelOnWindows
 MainWindow::RoiProcessResult MainWindow::cropAndRotateRoi(
     const cv::Mat& fullImageRgb,
     const ExtractDetection& target,
-    int normalizeAngle) {
+    int normalizeAngle,
+    bool hasAngleSuffix) {
     RoiProcessResult result;
     result.isValid = false;
     result.invalidReason = "未知错误";
@@ -1547,8 +1164,27 @@ MainWindow::RoiProcessResult MainWindow::cropAndRotateRoi(
     cv::Mat roi;
     std::vector<double> fullToCropAffine;
     try {
-        if (!tryBuildRotatedCrop(fullImageRgb, target.objectResult, 0, roi, fullToCropAffine)) {
-            const cv::Rect roiRect = clampRectToImage(target.mergeAabb, fullImageRgb.cols, fullImageRgb.rows);
+        double expandW = 0.0;
+        double expandH = 0.0;
+        if (target.objectResult.bbox.size() >= 4) {
+            computeCropExpand(
+                std::abs(target.objectResult.bbox[2]),
+                std::abs(target.objectResult.bbox[3]),
+                expandW,
+                expandH);
+        } else {
+            computeCropExpand(target.mergeAabb.width, target.mergeAabb.height, expandW, expandH);
+        }
+
+        const bool usedRotatedCrop = tryBuildRotatedCrop(
+            fullImageRgb, target.objectResult, expandW, expandH, roi, fullToCropAffine);
+        if (!usedRotatedCrop) {
+            const cv::Rect2d expanded = expandRect2d(
+                target.mergeAabb, expandW, expandH, fullImageRgb.cols, fullImageRgb.rows);
+            const cv::Rect roiRect = clampRectToImage(
+                (expanded.width > 0.0 && expanded.height > 0.0) ? expanded : target.mergeAabb,
+                fullImageRgb.cols,
+                fullImageRgb.rows);
             if (roiRect.width <= 1 || roiRect.height <= 1) {
                 result.invalidReason = "ROI无效";
                 return result;
@@ -1561,7 +1197,11 @@ MainWindow::RoiProcessResult MainWindow::cropAndRotateRoi(
             return result;
         }
 
-        cv::Mat normalized = rotateRoiByRightAngle(roi, normalizeAngle);
+        const int effectiveRotateAngle = usedRotatedCrop
+            ? computeRemainingRightAngle(normalizeAngle, hasAngleSuffix, target.objectResult)
+            : (hasAngleSuffix ? normalizeRightAngle(normalizeAngle) : 0);
+
+        cv::Mat normalized = rotateRoiByRightAngle(roi, effectiveRotateAngle);
         if (normalized.empty()) {
             result.invalidReason = "ROI归一化失败";
             return result;
@@ -1569,7 +1209,7 @@ MainWindow::RoiProcessResult MainWindow::cropAndRotateRoi(
 
         int dstW = 0;
         int dstH = 0;
-        const std::vector<double> cropToNorm = buildRightAngleAffine(roi.cols, roi.rows, normalizeAngle, dstW, dstH);
+        const std::vector<double> cropToNorm = buildRightAngleAffine(roi.cols, roi.rows, effectiveRotateAngle, dstW, dstH);
         const std::vector<double> normToCrop = invertAffine2x3(cropToNorm);
         const std::vector<double> cropToFull = invertAffine2x3(fullToCropAffine);
         result.isValid = true;
@@ -1637,7 +1277,7 @@ MainWindow::PipelineRunResult MainWindow::runPipeline(
     const std::vector<ExtractDetection> extractDetections =
         inferExtractModelOnWindows(fullImageRgb, extractModel, windows, progressCallback);
     report(62, "合并元件提取结果");
-    const std::vector<ExtractDetection> mergedExtract = mergeExtractResults(extractDetections);
+    const std::vector<ExtractDetection> mergedExtract = mergeExtractResultsDecoded(extractDetections);
     runResult.mergedExtractCount = static_cast<int>(mergedExtract.size());
 
     const int roiTotal = runResult.mergedExtractCount;
@@ -1660,9 +1300,10 @@ MainWindow::PipelineRunResult MainWindow::runPipeline(
         LocalOutcome& outcome = outcomes[i];
         QString baseName;
         int normalizeAngle = 0;
-        parseCategoryAndAngle(categoryToQString(target.objectResult.categoryName), baseName, normalizeAngle);
+        const bool hasAngleSuffix = parseCategoryAndAngle(
+            categoryToQString(target.objectResult.categoryName), baseName, normalizeAngle);
         outcome.icRoute = shouldUseIcDetectModel(baseName);
-        RoiProcessResult roi = cropAndRotateRoi(fullImageRgb, target, normalizeAngle);
+        RoiProcessResult roi = cropAndRotateRoi(fullImageRgb, target, normalizeAngle, hasAngleSuffix);
         if (!roi.isValid) {
             outcome.skipped = true;
             outcome.skipLog = QString("跳过目标[%1]：%2").arg(

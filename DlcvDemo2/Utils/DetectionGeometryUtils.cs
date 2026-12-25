@@ -8,38 +8,93 @@ namespace DlcvDemo2
 {
     internal static class DetectionGeometryUtils
     {
+        public const double CropExpandPercent = 10.0;
+        public const double CropExpandPercentLimit = 32.0;
+
         private static readonly Regex CategoryAngleRegex = new Regex(@"^(.*?)(0|90|180|270)$", RegexOptions.Compiled);
 
-        public static void ParseCategoryAndAngle(string categoryName, out string baseName, out int angle)
+        public static bool ParseCategoryAndAngle(string categoryName, out string baseName, out int angle)
         {
             string normalizedCategoryName = (categoryName ?? string.Empty).Trim();
             angle = 0;
             if (normalizedCategoryName.Length == 0)
             {
                 baseName = string.Empty;
-                return;
+                return false;
             }
 
             Match match = CategoryAngleRegex.Match(normalizedCategoryName);
             if (!match.Success)
             {
                 baseName = normalizedCategoryName;
-                return;
+                return false;
+            }
+
+            string prefix = (match.Groups[1].Value ?? string.Empty).Trim();
+            if (prefix.Length == 0)
+            {
+                baseName = normalizedCategoryName;
+                return false;
             }
 
             int parsedAngle;
             if (!int.TryParse(match.Groups[2].Value, out parsedAngle))
             {
-                parsedAngle = 0;
+                baseName = prefix;
+                angle = 0;
+                return false;
             }
 
-            baseName = match.Groups[1].Value;
-            if (string.IsNullOrWhiteSpace(baseName))
-            {
-                baseName = normalizedCategoryName;
-            }
-
+            baseName = prefix;
             angle = NormalizeRightAngle(parsedAngle);
+            return true;
+        }
+
+        public static bool HasRotatedAngle(CSharpObjectResult obj)
+        {
+            return obj.WithAngle || (obj.Bbox != null && obj.Bbox.Count == 5);
+        }
+
+        public static double ResolveObjectAngleRad(CSharpObjectResult obj)
+        {
+            double angleRad = obj.Angle;
+            if (Math.Abs(angleRad + 100.0) < 1e-6 && obj.Bbox != null && obj.Bbox.Count >= 5)
+            {
+                angleRad = obj.Bbox[4];
+            }
+
+            if (Math.Abs(angleRad + 100.0) < 1e-6 || double.IsNaN(angleRad) || double.IsInfinity(angleRad))
+            {
+                angleRad = 0.0;
+            }
+
+            return angleRad;
+        }
+
+        public static void ComputeCropExpand(double width, double height, out double expandW, out double expandH)
+        {
+            double ratio = CropExpandPercent / 100.0;
+            expandW = Math.Min(Math.Max(0.0, width) * ratio, CropExpandPercentLimit);
+            expandH = Math.Min(Math.Max(0.0, height) * ratio, CropExpandPercentLimit);
+        }
+
+        public static int ComputeRemainingRightAngle(int targetNormalizeAngle, bool hasTargetAngleSuffix, CSharpObjectResult obj)
+        {
+            if (!hasTargetAngleSuffix)
+            {
+                return 0;
+            }
+
+            int target = NormalizeRightAngle(targetNormalizeAngle);
+            if (!HasRotatedAngle(obj))
+            {
+                return target;
+            }
+
+            double angleDeg = ResolveObjectAngleRad(obj) * 180.0 / Math.PI;
+            int snappedQuarter = (int)Math.Round(angleDeg / 90.0, MidpointRounding.AwayFromZero);
+            int snappedDeg = NormalizeRightAngle(snappedQuarter * 90);
+            return NormalizeRightAngle(target - snappedDeg);
         }
 
         public static int NormalizeRightAngle(int angle)
@@ -60,16 +115,23 @@ namespace DlcvDemo2
 
         public static Rect2d ExpandRect(Rect2d rect, int padding, int imageWidth, int imageHeight)
         {
+            double safePadding = Math.Max(0, padding);
+            return ExpandRect(rect, safePadding, safePadding, imageWidth, imageHeight);
+        }
+
+        public static Rect2d ExpandRect(Rect2d rect, double expandW, double expandH, int imageWidth, int imageHeight)
+        {
             if (imageWidth <= 0 || imageHeight <= 0 || rect.Width <= 0 || rect.Height <= 0)
             {
                 return new Rect2d();
             }
 
-            double safePadding = Math.Max(0, padding);
-            double left = Math.Max(0, rect.X - safePadding);
-            double top = Math.Max(0, rect.Y - safePadding);
-            double right = Math.Min(imageWidth, rect.X + rect.Width + safePadding);
-            double bottom = Math.Min(imageHeight, rect.Y + rect.Height + safePadding);
+            double safeExpandW = Math.Max(0.0, expandW);
+            double safeExpandH = Math.Max(0.0, expandH);
+            double left = Math.Max(0, rect.X - safeExpandW);
+            double top = Math.Max(0, rect.Y - safeExpandH);
+            double right = Math.Min(imageWidth, rect.X + rect.Width + safeExpandW);
+            double bottom = Math.Min(imageHeight, rect.Y + rect.Height + safeExpandH);
             if (right <= left || bottom <= top)
             {
                 return new Rect2d();
@@ -130,6 +192,12 @@ namespace DlcvDemo2
 
         public static bool TryBuildRotatedCrop(Mat fullImage, CSharpObjectResult obj, int padding, out Mat roi, out double[] fullToCropAffine)
         {
+            double safePadding = Math.Max(0, padding);
+            return TryBuildRotatedCrop(fullImage, obj, safePadding, safePadding, out roi, out fullToCropAffine);
+        }
+
+        public static bool TryBuildRotatedCrop(Mat fullImage, CSharpObjectResult obj, double expandW, double expandH, out Mat roi, out double[] fullToCropAffine)
+        {
             roi = null;
             fullToCropAffine = null;
 
@@ -138,31 +206,21 @@ namespace DlcvDemo2
                 return false;
             }
 
-            bool hasAngle = obj.WithAngle || obj.Bbox.Count == 5;
-            if (!hasAngle)
+            if (!HasRotatedAngle(obj))
             {
                 return false;
             }
 
             double cx = obj.Bbox[0];
             double cy = obj.Bbox[1];
-            double w = Math.Abs(obj.Bbox[2]) + Math.Max(0, padding) * 2.0;
-            double h = Math.Abs(obj.Bbox[3]) + Math.Max(0, padding) * 2.0;
+            double w = Math.Abs(obj.Bbox[2]) + Math.Max(0.0, expandW) * 2.0;
+            double h = Math.Abs(obj.Bbox[3]) + Math.Max(0.0, expandH) * 2.0;
             if (w <= 1 || h <= 1)
             {
                 return false;
             }
 
-            double angleRad = obj.Angle;
-            if (Math.Abs(angleRad + 100.0) < 1e-6 && obj.Bbox.Count >= 5)
-            {
-                angleRad = obj.Bbox[4];
-            }
-            if (Math.Abs(angleRad + 100.0) < 1e-6)
-            {
-                angleRad = 0.0;
-            }
-
+            double angleRad = ResolveObjectAngleRad(obj);
             double angleDeg = angleRad * 180.0 / Math.PI;
             Mat rotMat = null;
             try

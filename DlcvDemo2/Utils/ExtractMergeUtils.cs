@@ -12,12 +12,16 @@ namespace DlcvDemo2
         public CSharpObjectResult ObjectResult { get; set; }
         public Rect2d MergeAabb { get; set; }
         public int Order { get; set; }
+        public bool TouchesInternalWindowEdge { get; set; }
     }
 
     internal static class ExtractMergeUtils
     {
         private const double MergeIouThreshold = 0.2;
         private const double MergeIosThreshold = 0.2;
+        private const double CrossCategoryMergeIouThreshold = 0.5;
+        private const double CrossCategoryMergeIosThreshold = 0.5;
+        private const double InternalWindowEdgeMarginPx = 6.0;
 
         public static Rect2d GetAabbFromObject(CSharpObjectResult obj)
         {
@@ -37,10 +41,59 @@ namespace DlcvDemo2
             {
                 double cx = obj.Bbox[0];
                 double cy = obj.Bbox[1];
-                return new Rect2d(cx - w / 2.0, cy - h / 2.0, w, h);
+                double angleRad = DetectionGeometryUtils.ResolveObjectAngleRad(obj);
+                double cosAbs = Math.Abs(Math.Cos(angleRad));
+                double sinAbs = Math.Abs(Math.Sin(angleRad));
+                double aabbW = w * cosAbs + h * sinAbs;
+                double aabbH = w * sinAbs + h * cosAbs;
+                return new Rect2d(cx - aabbW / 2.0, cy - aabbH / 2.0, aabbW, aabbH);
             }
 
             return new Rect2d(obj.Bbox[0], obj.Bbox[1], w, h);
+        }
+
+        public static bool TouchesInternalWindowEdge(
+            Rect2d aabb,
+            Rect window,
+            int fullImageWidth,
+            int fullImageHeight,
+            double marginPx = InternalWindowEdgeMarginPx)
+        {
+            if (aabb.Width <= 0 || aabb.Height <= 0 || window.Width <= 0 || window.Height <= 0)
+            {
+                return false;
+            }
+
+            double margin = Math.Max(0.0, marginPx);
+            if (window.X > 0 && aabb.X <= window.X + margin)
+            {
+                return true;
+            }
+
+            if (window.Y > 0 && aabb.Y <= window.Y + margin)
+            {
+                return true;
+            }
+
+            if (window.X + window.Width < fullImageWidth
+                && aabb.X + aabb.Width >= window.X + window.Width - margin)
+            {
+                return true;
+            }
+
+            if (window.Y + window.Height < fullImageHeight
+                && aabb.Y + aabb.Height >= window.Y + window.Height - margin)
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private sealed class RankedDetection
+        {
+            public ExtractDetection Detection;
+            public string BaseCategory;
         }
 
         public static List<ExtractDetection> MergeExtractResults(List<ExtractDetection> fullImageDetections)
@@ -51,59 +104,89 @@ namespace DlcvDemo2
                 return mergedAll;
             }
 
-            foreach (var group in fullImageDetections.GroupBy(x => x.ObjectResult.CategoryName ?? string.Empty))
+            var ranked = new List<RankedDetection>(fullImageDetections.Count);
+            foreach (var item in fullImageDetections)
             {
-                var clusters = new List<ExtractDetection>();
-                var orderedGroup = group
-                    .OrderByDescending(x => GetObjectArea(x.ObjectResult))
-                    .ThenByDescending(x => x.ObjectResult.Score)
-                    .ThenBy(x => x.Order);
-
-                foreach (var detection in orderedGroup)
+                Rect2d aabb = item.MergeAabb;
+                if (aabb.Width <= 0 || aabb.Height <= 0)
                 {
-                    bool merged = false;
-                    for (int i = 0; i < clusters.Count; i++)
-                    {
-                        if (!CanMerge(clusters[i].MergeAabb, detection.MergeAabb))
-                        {
-                            continue;
-                        }
-
-                        clusters[i].MergeAabb = UnionRect(clusters[i].MergeAabb, detection.MergeAabb);
-                        if (ShouldPreferRepresentative(detection, clusters[i]))
-                        {
-                            clusters[i].ObjectResult = detection.ObjectResult;
-                            clusters[i].Order = Math.Min(clusters[i].Order, detection.Order);
-                        }
-
-                        merged = true;
-                        break;
-                    }
-
-                    if (!merged)
-                    {
-                        clusters.Add(new ExtractDetection
-                        {
-                            ObjectResult = detection.ObjectResult,
-                            MergeAabb = detection.MergeAabb,
-                            Order = detection.Order
-                        });
-                    }
+                    aabb = GetAabbFromObject(item.ObjectResult);
                 }
 
-                foreach (var cluster in clusters)
+                if (aabb.Width <= 0 || aabb.Height <= 0)
                 {
-                    if (!cluster.ObjectResult.WithAngle || cluster.ObjectResult.Bbox == null || cluster.ObjectResult.Bbox.Count < 4)
-                    {
-                        cluster.ObjectResult = BuildAabbObject(cluster.ObjectResult, cluster.MergeAabb);
-                    }
+                    continue;
                 }
 
-                mergedAll.AddRange(clusters);
+                string baseName;
+                int parsedAngle;
+                DetectionGeometryUtils.ParseCategoryAndAngle(item.ObjectResult.CategoryName, out baseName, out parsedAngle);
+                ranked.Add(new RankedDetection
+                {
+                    Detection = new ExtractDetection
+                    {
+                        ObjectResult = item.ObjectResult,
+                        MergeAabb = aabb,
+                        Order = item.Order,
+                        TouchesInternalWindowEdge = item.TouchesInternalWindowEdge
+                    },
+                    BaseCategory = baseName ?? string.Empty
+                });
+            }
+
+            ranked.Sort((a, b) => CompareRepresentativePriority(a.Detection, b.Detection));
+
+            var clusters = new List<RankedDetection>(ranked.Count);
+            foreach (var item in ranked)
+            {
+                bool merged = false;
+                for (int i = 0; i < clusters.Count; i++)
+                {
+                    if (!CanMerge(clusters[i].Detection, clusters[i].BaseCategory, item.Detection, item.BaseCategory))
+                    {
+                        continue;
+                    }
+
+                    clusters[i].Detection.Order = Math.Min(clusters[i].Detection.Order, item.Detection.Order);
+                    merged = true;
+                    break;
+                }
+
+                if (!merged)
+                {
+                    clusters.Add(item);
+                }
+            }
+
+            foreach (var cluster in clusters)
+            {
+                mergedAll.Add(cluster.Detection);
             }
 
             mergedAll.Sort((a, b) => a.Order.CompareTo(b.Order));
             return mergedAll;
+        }
+
+        private static int CompareRepresentativePriority(ExtractDetection a, ExtractDetection b)
+        {
+            if (a.TouchesInternalWindowEdge != b.TouchesInternalWindowEdge)
+            {
+                return a.TouchesInternalWindowEdge ? 1 : -1;
+            }
+
+            double areaA = GetObjectArea(a.ObjectResult);
+            double areaB = GetObjectArea(b.ObjectResult);
+            if (Math.Abs(areaA - areaB) > 1e-6)
+            {
+                return areaA > areaB ? -1 : 1;
+            }
+
+            if (Math.Abs(a.ObjectResult.Score - b.ObjectResult.Score) > 1e-6)
+            {
+                return a.ObjectResult.Score > b.ObjectResult.Score ? -1 : 1;
+            }
+
+            return a.Order.CompareTo(b.Order);
         }
 
         private static double GetObjectArea(CSharpObjectResult obj)
@@ -116,8 +199,14 @@ namespace DlcvDemo2
             return obj.Area > 0 ? obj.Area : 0.0;
         }
 
-        private static bool CanMerge(Rect2d a, Rect2d b)
+        private static bool CanMerge(
+            ExtractDetection clusterRep,
+            string clusterBaseCategory,
+            ExtractDetection candidate,
+            string candidateBaseCategory)
         {
+            Rect2d a = clusterRep.MergeAabb;
+            Rect2d b = candidate.MergeAabb;
             double inter = IntersectionArea(a, b);
             if (inter <= 0)
             {
@@ -134,42 +223,18 @@ namespace DlcvDemo2
 
             double iou = inter / union;
             double ios = inter / Math.Max(1e-6, Math.Min(areaA, areaB));
-            return iou >= MergeIouThreshold || ios >= MergeIosThreshold;
-        }
+            if (string.Equals(clusterBaseCategory, candidateBaseCategory, StringComparison.Ordinal))
+            {
+                return iou >= MergeIouThreshold || ios >= MergeIosThreshold;
+            }
 
-        private static bool ShouldPreferRepresentative(ExtractDetection candidate, ExtractDetection current)
-        {
-            double areaCandidate = GetObjectArea(candidate.ObjectResult);
-            double areaCurrent = GetObjectArea(current.ObjectResult);
-            if (areaCandidate > areaCurrent + 1e-6)
+            if (iou >= CrossCategoryMergeIouThreshold)
             {
                 return true;
             }
 
-            if (Math.Abs(areaCandidate - areaCurrent) <= 1e-6)
-            {
-                if (candidate.ObjectResult.Score > current.ObjectResult.Score + 1e-6)
-                {
-                    return true;
-                }
-
-                if (Math.Abs(candidate.ObjectResult.Score - current.ObjectResult.Score) <= 1e-6 &&
-                    candidate.Order < current.Order)
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        private static Rect2d UnionRect(Rect2d a, Rect2d b)
-        {
-            double minX = Math.Min(a.X, b.X);
-            double minY = Math.Min(a.Y, b.Y);
-            double maxX = Math.Max(a.X + a.Width, b.X + b.Width);
-            double maxY = Math.Max(a.Y + a.Height, b.Y + b.Height);
-            return new Rect2d(minX, minY, Math.Max(0, maxX - minX), Math.Max(0, maxY - minY));
+            return (clusterRep.TouchesInternalWindowEdge || candidate.TouchesInternalWindowEdge)
+                && ios >= CrossCategoryMergeIosThreshold;
         }
 
         private static double IntersectionArea(Rect2d a, Rect2d b)
@@ -184,29 +249,6 @@ namespace DlcvDemo2
             }
 
             return (x2 - x1) * (y2 - y1);
-        }
-
-        private static CSharpObjectResult BuildAabbObject(CSharpObjectResult source, Rect2d aabb)
-        {
-            var bbox = new List<double>
-            {
-                aabb.X,
-                aabb.Y,
-                Math.Max(0, aabb.Width),
-                Math.Max(0, aabb.Height)
-            };
-
-            return new CSharpObjectResult(
-                source.CategoryId,
-                source.CategoryName,
-                source.Score,
-                (float)(bbox[2] * bbox[3]),
-                bbox,
-                false,
-                new Mat(),
-                true,
-                false,
-                -100f);
         }
     }
 }

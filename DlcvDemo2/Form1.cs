@@ -514,10 +514,10 @@ namespace DlcvDemo2
                 roiResults[index] = roiResult;
                 string baseName;
                 int normalizeAngle;
-                DetectionGeometryUtils.ParseCategoryAndAngle(target.ObjectResult.CategoryName, out baseName, out normalizeAngle);
+                bool hasAngleSuffix = DetectionGeometryUtils.ParseCategoryAndAngle(target.ObjectResult.CategoryName, out baseName, out normalizeAngle);
                 bool useIcDetectModel = ShouldUseIcDetectModel(baseName);
 
-                using (RoiProcessResult roi = CropAndRotateRoi(fullImageRgb, target, normalizeAngle))
+                using (RoiProcessResult roi = CropAndRotateRoi(fullImageRgb, target, normalizeAngle, hasAngleSuffix))
                 {
                     if (!roi.IsValid)
                     {
@@ -617,7 +617,12 @@ namespace DlcvDemo2
                             detections.Add(new ExtractDetection
                             {
                                 ObjectResult = mapped,
-                                MergeAabb = aabb
+                                MergeAabb = aabb,
+                                TouchesInternalWindowEdge = ExtractMergeUtils.TouchesInternalWindowEdge(
+                                    aabb,
+                                    window,
+                                    fullImageRgb.Width,
+                                    fullImageRgb.Height)
                             });
                         }
                     }
@@ -642,7 +647,7 @@ namespace DlcvDemo2
             return output;
         }
 
-        private RoiProcessResult CropAndRotateRoi(Mat fullImageRgb, ExtractDetection target, int normalizeAngle)
+        private RoiProcessResult CropAndRotateRoi(Mat fullImageRgb, ExtractDetection target, int normalizeAngle, bool hasAngleSuffix)
         {
             var result = new RoiProcessResult
             {
@@ -656,13 +661,44 @@ namespace DlcvDemo2
 
             try
             {
-                if (DetectionGeometryUtils.TryBuildRotatedCrop(fullImageRgb, target.ObjectResult, 0, out roi, out fullToCropAffine))
+                double expandW = 0.0;
+                double expandH = 0.0;
+                if (target.ObjectResult.Bbox != null && target.ObjectResult.Bbox.Count >= 4)
                 {
-                    // 使用旋转裁剪结果
+                    DetectionGeometryUtils.ComputeCropExpand(
+                        Math.Abs(target.ObjectResult.Bbox[2]),
+                        Math.Abs(target.ObjectResult.Bbox[3]),
+                        out expandW,
+                        out expandH);
                 }
                 else
                 {
-                    Rect roiRect = DetectionGeometryUtils.ClampRectToImage(target.MergeAabb, fullImageRgb.Width, fullImageRgb.Height);
+                    DetectionGeometryUtils.ComputeCropExpand(
+                        target.MergeAabb.Width,
+                        target.MergeAabb.Height,
+                        out expandW,
+                        out expandH);
+                }
+
+                bool usedRotatedCrop = DetectionGeometryUtils.TryBuildRotatedCrop(
+                    fullImageRgb,
+                    target.ObjectResult,
+                    expandW,
+                    expandH,
+                    out roi,
+                    out fullToCropAffine);
+                if (!usedRotatedCrop)
+                {
+                    Rect2d expandedAabb = DetectionGeometryUtils.ExpandRect(
+                        target.MergeAabb,
+                        expandW,
+                        expandH,
+                        fullImageRgb.Width,
+                        fullImageRgb.Height);
+                    Rect roiRect = DetectionGeometryUtils.ClampRectToImage(
+                        expandedAabb.Width > 0 && expandedAabb.Height > 0 ? expandedAabb : target.MergeAabb,
+                        fullImageRgb.Width,
+                        fullImageRgb.Height);
                     if (roiRect.Width <= 1 || roiRect.Height <= 1)
                     {
                         result.InvalidReason = "ROI无效";
@@ -679,7 +715,11 @@ namespace DlcvDemo2
                     return result;
                 }
 
-                normalized = DetectionGeometryUtils.RotateRoiByRightAngle(roi, normalizeAngle);
+                int effectiveRotateAngle = usedRotatedCrop
+                    ? DetectionGeometryUtils.ComputeRemainingRightAngle(normalizeAngle, hasAngleSuffix, target.ObjectResult)
+                    : (hasAngleSuffix ? DetectionGeometryUtils.NormalizeRightAngle(normalizeAngle) : 0);
+
+                normalized = DetectionGeometryUtils.RotateRoiByRightAngle(roi, effectiveRotateAngle);
                 if (normalized == null || normalized.Empty())
                 {
                     if (normalized != null)
@@ -694,7 +734,7 @@ namespace DlcvDemo2
 
                 int _;
                 int __;
-                double[] cropToNorm = DetectionGeometryUtils.BuildRightAngleAffine(roi.Width, roi.Height, normalizeAngle, out _, out __);
+                double[] cropToNorm = DetectionGeometryUtils.BuildRightAngleAffine(roi.Width, roi.Height, effectiveRotateAngle, out _, out __);
                 double[] normToCrop = DetectionGeometryUtils.InvertAffine2x3(cropToNorm);
                 double[] cropToFull = DetectionGeometryUtils.InvertAffine2x3(fullToCropAffine);
                 double[] normToFull = DetectionGeometryUtils.ComposeAffine(cropToFull, normToCrop);

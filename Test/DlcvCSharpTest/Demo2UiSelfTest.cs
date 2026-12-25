@@ -23,6 +23,10 @@ namespace DlcvCSharpTest
         {
             try
             {
+                if (args.Length == 3 && string.Equals(args[1], "--geometry-selftest", StringComparison.Ordinal))
+                {
+                    return RunGeometrySelfTest(args[2]);
+                }
                 if (args.Length != 2)
                     throw new ArgumentException("用法: demo2-ui-selftest <配置JSON>");
                 var config = JObject.Parse(File.ReadAllText(Path.GetFullPath(args[1]), Encoding.UTF8));
@@ -65,6 +69,123 @@ namespace DlcvCSharpTest
                 Console.Error.WriteLine(error);
                 return 1;
             }
+        }
+
+        private static int RunGeometrySelfTest(string demo2ExePath)
+        {
+            const BindingFlags staticFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            Action<bool, string> check = (cond, msg) =>
+            {
+                if (!cond) throw new InvalidOperationException(msg);
+            };
+            Func<double, double, double, bool> near = (a, b, tol) => Math.Abs(a - b) <= tol;
+
+            string fullPath = Path.GetFullPath(demo2ExePath);
+            if (!File.Exists(fullPath)) throw new FileNotFoundException("Demo2 程序集不存在", fullPath);
+            Assembly assembly = Assembly.LoadFrom(fullPath);
+            Type mergeType = assembly.GetType("DlcvDemo2.ExtractMergeUtils", true);
+            Type detType = assembly.GetType("DlcvDemo2.ExtractDetection", true);
+            Type geomType = assembly.GetType("DlcvDemo2.DetectionGeometryUtils", true);
+
+            MethodInfo getAabb = mergeType.GetMethod("GetAabbFromObject", staticFlags);
+            MethodInfo touchesEdge = mergeType.GetMethod("TouchesInternalWindowEdge", staticFlags);
+            MethodInfo mergeResults = mergeType.GetMethod("MergeExtractResults", staticFlags);
+            MethodInfo computeExpand = geomType.GetMethod("ComputeCropExpand", staticFlags);
+            MethodInfo computeRemAngle = geomType.GetMethod("ComputeRemainingRightAngle", staticFlags);
+            MethodInfo tryRotCrop = geomType.GetMethod("TryBuildRotatedCrop", staticFlags, null,
+                new[] { typeof(OpenCvSharp.Mat), typeof(Utils.CSharpObjectResult), typeof(double), typeof(double), typeof(OpenCvSharp.Mat).MakeByRefType(), typeof(double[]).MakeByRefType() }, null);
+            MethodInfo rotRight = geomType.GetMethod("RotateRoiByRightAngle", staticFlags);
+            MethodInfo buildRightAffine = geomType.GetMethod("BuildRightAngleAffine", staticFlags);
+            MethodInfo invertAffine = geomType.GetMethod("InvertAffine2x3", staticFlags);
+            MethodInfo composeAffine = geomType.GetMethod("ComposeAffine", staticFlags);
+            MethodInfo applyAffine = geomType.GetMethod("ApplyAffine", staticFlags);
+            MethodInfo tryMapFull = geomType.GetMethod("TryMapObjectToFull", staticFlags);
+
+            // 1. 旋转框真实外接矩形
+            var vertIc = new Utils.CSharpObjectResult(
+                0, "IC0", 0.96f, 0f, new System.Collections.Generic.List<double> { 6000.0, 2500.0, 980.0, 440.0 },
+                false, new OpenCvSharp.Mat(), true, true, (float)(Math.PI / 2.0));
+            var aabb = (OpenCvSharp.Rect2d)getAabb.Invoke(null, new object[] { vertIc });
+            check(near(aabb.Width, 440.0, 0.5) && near(aabb.Height, 980.0, 0.5), "C# 90度旋转框外接矩形宽高错误");
+
+            // 2. 防链式吞并：14 个竖向旋转 IC
+            Type listType = typeof(System.Collections.Generic.List<>).MakeGenericType(detType);
+            object detList = Activator.CreateInstance(listType);
+            MethodInfo addMethod = listType.GetMethod("Add");
+            for (int i = 0; i < 14; i++)
+            {
+                double cx = 4000.0 + i * 406.0;
+                float ang = (float)((i % 2 == 0) ? (Math.PI / 2.0) : (-Math.PI / 2.0));
+                var obj = new Utils.CSharpObjectResult(
+                    0, "IC0", 0.96f, 0f, new System.Collections.Generic.List<double> { cx, 2545.0, 980.0, 440.0 },
+                    false, new OpenCvSharp.Mat(), true, true, ang);
+                object item = Activator.CreateInstance(detType);
+                detType.GetProperty("ObjectResult").SetValue(item, obj);
+                detType.GetProperty("MergeAabb").SetValue(item, getAabb.Invoke(null, new object[] { obj }));
+                detType.GetProperty("Order").SetValue(item, i);
+                detType.GetProperty("TouchesInternalWindowEdge").SetValue(item, false);
+                addMethod.Invoke(detList, new[] { item });
+            }
+            var merged14 = (System.Collections.ICollection)mergeResults.Invoke(null, new[] { detList });
+            check(merged14.Count == 14, "C# 相邻竖向旋转目标不应被链式吞并: " + merged14.Count);
+
+            // 3. 跨角度去重 + 截断窄条抑制
+            var winA = new OpenCvSharp.Rect(4608, 1536, 2560, 2560);
+            var winB = new OpenCvSharp.Rect(6144, 1536, 2560, 2560);
+            object cutList = Activator.CreateInstance(listType);
+            Action<Utils.CSharpObjectResult, OpenCvSharp.Rect, int> pushCut = (obj, win, ord) =>
+            {
+                var box = (OpenCvSharp.Rect2d)getAabb.Invoke(null, new object[] { obj });
+                bool cut = (bool)touchesEdge.Invoke(null, new object[] { box, win, 10617, 8867, 6.0 });
+                object item = Activator.CreateInstance(detType);
+                detType.GetProperty("ObjectResult").SetValue(item, obj);
+                detType.GetProperty("MergeAabb").SetValue(item, box);
+                detType.GetProperty("Order").SetValue(item, ord);
+                detType.GetProperty("TouchesInternalWindowEdge").SetValue(item, cut);
+                addMethod.Invoke(cutList, new[] { item });
+            };
+            pushCut(new Utils.CSharpObjectResult(0, "IC270", 0.92f, 0f, new System.Collections.Generic.List<double> { 6230, 2545, 170, 950 }, false, new OpenCvSharp.Mat(), true, true, 0f), winB, 0);
+            pushCut(new Utils.CSharpObjectResult(0, "IC0", 0.96f, 0f, new System.Collections.Generic.List<double> { 6235, 2545, 440, 1020 }, false, new OpenCvSharp.Mat(), true, true, 0f), winA, 1);
+            pushCut(new Utils.CSharpObjectResult(0, "IC270", 0.95f, 0f, new System.Collections.Generic.List<double> { 6236, 2546, 1018, 438 }, false, new OpenCvSharp.Mat(), true, true, (float)(Math.PI / 2.0)), winA, 2);
+            var mergedCut = (System.Collections.IList)mergeResults.Invoke(null, new[] { cutList });
+            check(mergedCut.Count == 1, "C# 跨角度与截断窄条应合并为1条: " + mergedCut.Count);
+            var repObj = (Utils.CSharpObjectResult)detType.GetProperty("ObjectResult").GetValue(mergedCut[0]);
+            check(repObj.CategoryName == "IC0", "C# 合并代表应保留未截断完整目标");
+
+            // 4. 外扩 + 防双重旋转 + 往返逆映射
+            object[] expArgs = { 100.0, 500.0, 0.0, 0.0 };
+            computeExpand.Invoke(null, expArgs);
+            check(near((double)expArgs[2], 10.0, 1e-6) && near((double)expArgs[3], 32.0, 1e-6), "C# 外扩比例/上限错误");
+            var rot90 = new Utils.CSharpObjectResult(0, "IC0", 0.96f, 0f, new System.Collections.Generic.List<double> { 500, 400, 200, 100 }, false, new OpenCvSharp.Mat(), true, true, (float)(Math.PI / 2.0));
+            check((int)computeRemAngle.Invoke(null, new object[] { 0, true, rot90 }) == 270, "C# 补转角度错误");
+            using (var canvas = new OpenCvSharp.Mat(900, 1000, OpenCvSharp.MatType.CV_8UC3, OpenCvSharp.Scalar.All(0)))
+            {
+                object[] cropArgs = { canvas, rot90, 20.0, 10.0, null, null };
+                check((bool)tryRotCrop.Invoke(null, cropArgs), "C# 旋转裁图失败");
+                using (var roi = (OpenCvSharp.Mat)cropArgs[4])
+                {
+                    var fullToCrop = (double[])cropArgs[5];
+                    check(roi.Cols == 240 && roi.Rows == 120, "C# 外扩后裁图尺寸错误");
+                    int rem = (int)computeRemAngle.Invoke(null, new object[] { 0, true, rot90 });
+                    using (var norm = (OpenCvSharp.Mat)rotRight.Invoke(null, new object[] { roi, rem }))
+                    {
+                        check(norm.Cols == 120 && norm.Rows == 240, "C# 纠偏后尺寸错误");
+                        object[] raArgs = { roi.Cols, roi.Rows, rem, 0, 0 };
+                        var cropToNorm = (double[])buildRightAffine.Invoke(null, raArgs);
+                        var fullToNorm = (double[])composeAffine.Invoke(null, new object[] { cropToNorm, fullToCrop });
+                        var normToFull = (double[])composeAffine.Invoke(null, new object[] { invertAffine.Invoke(null, new object[] { fullToCrop }), invertAffine.Invoke(null, new object[] { cropToNorm }) });
+                        var origPt = new OpenCvSharp.Point2d(520.0, 360.0);
+                        var normPt = (OpenCvSharp.Point2d)applyAffine.Invoke(null, new object[] { fullToNorm, origPt });
+                        var localBox = new Utils.CSharpObjectResult(0, "pin", 0.9f, 400f, new System.Collections.Generic.List<double> { normPt.X - 10, normPt.Y - 10, 20, 20 }, false, new OpenCvSharp.Mat(), true, false, -100f);
+                        object[] mapArgs = { localBox, normToFull, default(Utils.CSharpObjectResult) };
+                        check((bool)tryMapFull.Invoke(null, mapArgs), "C# 回映射失败");
+                        var mapped = (Utils.CSharpObjectResult)mapArgs[2];
+                        check(near(mapped.Bbox[0] + mapped.Bbox[2] / 2.0, origPt.X, 1e-3) && near(mapped.Bbox[1] + mapped.Bbox[3] / 2.0, origPt.Y, 1e-3), "C# 回映射坐标偏移");
+                    }
+                }
+            }
+            Console.WriteLine("C# 测试程序2合并与裁图几何自测通过");
+            return 0;
         }
 
         private static int RunWindow(JObject config)
