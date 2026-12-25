@@ -33,7 +33,7 @@ private:
         QStringList logs;
         int detectCount = 0;
         int cropCount = 0;
-        int recognizeCount = 0;
+        int retainedCount = 0;
         double detectMs = 0;
         double recognizeMs = 0;
     };

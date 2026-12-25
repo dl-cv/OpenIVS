@@ -83,52 +83,52 @@ namespace DlcvCSharpTest
                 images[1] = Images(other)[0];
                 Check(JToken.DeepEquals(op.Process(images, repeated).ResultList, repeated), "distinct original");
             }
+        }
 
-            // 模拟上游过滤丢弃 origin=0 并经 MergeResults 重排下标后的多图批次：不得按错位 origin_index 串图去重。
-            using (var matA = new Mat(64, 64, MatType.CV_8UC3, new Scalar(10, 20, 30)))
-            using (var matB = new Mat(64, 64, MatType.CV_8UC3, new Scalar(200, 150, 100)))
+        private static void ShiftedBatch(Mat mat)
+        {
+            // 过滤掉原图 0 后，槽位 0、1 分别来自原图 1、2。原图 2 的第二个分支仍要去重。
+            using (var other = new Mat(mat.Size(), mat.Type(), Scalar.Black))
             {
-                var imgOrig1 = new ModuleImage(matA, matA, new TransformationState(64, 64), 1);
-                var imgOrig2 = new ModuleImage(matB, matB, new TransformationState(64, 64), 2);
-                var imgOrig2Branch2 = new ModuleImage(matB, matB, new TransformationState(64, 64), 2);
-                var imgOrig0 = new ModuleImage(mat, mat, new TransformationState(mat.Width, mat.Height), 0);
-                Func<int, int, long?, JObject> mkEntry = (slotIdx, origIdx, imgId) =>
-                {
-                    var e = new JObject
-                    {
-                        ["type"] = "local",
-                        ["index"] = slotIdx,
-                        ["origin_index"] = origIdx,
-                        ["sample_results"] = new JArray(Det(10, 10, 40, 40, 0.9))
-                    };
-                    if (imgId.HasValue) e["image_id"] = imgId.Value;
-                    return e;
-                };
-
-                // (a) 携带 image_id 时按图像编号分组，不同裁图不得互相误删。
-                var shiftedWithId = new JArray(mkEntry(0, 1, imgOrig1.ImageId), mkEntry(1, 2, imgOrig2.ImageId));
-                Check(JToken.DeepEquals(op.Process(new List<ModuleImage> { imgOrig1, imgOrig2 }, shiftedWithId).ResultList, shiftedWithId),
-                    "shifted batch with image_id");
-
-                // (b) 缺失 image_id 时按无歧义 origin_index 分组，不同裁图不得互相误删。
-                var shiftedNoId = new JArray(mkEntry(0, 1, null), mkEntry(1, 2, null));
-                Check(JToken.DeepEquals(op.Process(new List<ModuleImage> { imgOrig1, imgOrig2 }, shiftedNoId).ResultList, shiftedNoId),
-                    "shifted batch without image_id");
-
-                // (c) 同原图第二分支（不同 ImageId）仍须跨分支去重，且不影响 slot 0。
-                var shiftedCrossBranch = new JArray(
-                    mkEntry(0, 1, imgOrig1.ImageId),
-                    mkEntry(1, 2, imgOrig2.ImageId),
-                    mkEntry(2, 2, imgOrig2Branch2.ImageId));
-                var crossOut = op.Process(new List<ModuleImage> { imgOrig1, imgOrig2, imgOrig2Branch2 }, shiftedCrossBranch).ResultList;
-                Check(crossOut[0]["sample_results"].Count() == 1 &&
-                      crossOut[1]["sample_results"].Count() == 1 &&
-                      !crossOut[2]["sample_results"].HasValues, "shifted batch cross-branch dedup");
-
-                // (d) 重排后 origin=0 位于 slot 1，已丢弃的孤立条目 origin=1 不得与 slot 1 碰撞。
-                var reordered = new JArray(mkEntry(1, 0, null), mkEntry(1, 1, null));
-                Check(JToken.DeepEquals(op.Process(new List<ModuleImage> { imgOrig2, imgOrig0 }, reordered).ResultList, reordered),
-                    "reordered orphan no collision");
+                var state = new TransformationState(mat.Width, mat.Height);
+                var a = new ModuleImage(mat, mat, state, 1);
+                var b = new ModuleImage(other, other, state, 2);
+                var branch = new ModuleImage(other, other, state, 2);
+                var images = new List<ModuleImage> { a, b };
+                var op = new BBoxIoUDedup(1);
+                var first = Entry(new JArray(Det(7, 9, 10, 11)));
+                var second = Entry(new JArray(Det(7, 9, 10, 11)), 1);
+                first["origin_index"] = 1;
+                second["origin_index"] = 2;
+                var input = new JArray(first, second);
+                Check(JToken.DeepEquals(op.Process(images, input).ResultList, input), "shifted origins");
+                first.Remove("origin_index");
+                second.Remove("origin_index");
+                Check(JToken.DeepEquals(op.Process(images, input).ResultList, input), "slots only");
+                first["image_id"] = a.ImageId;
+                second["image_id"] = b.ImageId;
+                second["index"] = 0;
+                var duplicate = Entry(new JArray(Det(7, 9, 10, 11)), 2);
+                duplicate["image_id"] = branch.ImageId;
+                duplicate["origin_index"] = 2;
+                input.Add(duplicate);
+                images.Add(branch);
+                var output = op.Process(images, input).ResultList;
+                Check(JToken.DeepEquals(output[0], first) && JToken.DeepEquals(output[1], second) &&
+                    !output[2]["sample_results"].HasValues, "image id before stale slot and same original across branches");
+                second["index"] = 1;
+                second["image_id"] = a.ImageId;
+                var copiedIds = new JArray(first, second);
+                var copy = new ModuleImage(other, other, state, 2, a.ImageId);
+                Check(JToken.DeepEquals(op.Process(new List<ModuleImage> { a, copy }, copiedIds).ResultList, copiedIds),
+                    "copied image id");
+                var orphan = new JArray(Entry(new JArray(Det(7, 9, 10, 11))), Entry(new JArray(Det(7, 9, 10, 11))));
+                orphan[1]["origin_index"] = 1;
+                var original = Images(mat);
+                Check(JToken.DeepEquals(op.Process(original, orphan).ResultList, orphan), "filtered original");
+                original.Insert(0, b);
+                orphan[0]["index"] = orphan[1]["index"] = 1;
+                Check(JToken.DeepEquals(op.Process(original, orphan).ResultList, orphan), "reordered orphan");
             }
         }
 
@@ -1105,6 +1105,7 @@ namespace DlcvCSharpTest
             using (var mat = new Mat(317, 509, MatType.CV_8UC3))
             {
                 Cv2.Randu(mat, Scalar.All(0), Scalar.All(255));
+                ShiftedBatch(mat);
                 Grid(mat, 32, .2);
                 Grid(mat, 900, .2);
                 Grid(mat, 300, .9999);
