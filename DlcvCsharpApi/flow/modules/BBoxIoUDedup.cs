@@ -11,7 +11,7 @@ namespace DlcvModules
 {
     /// <summary>
     /// 模块名称：BBox 重叠去重
-    /// 对齐 Python: post_process/bbox_iou_dedup
+    /// Python 模块名称为 post_process/bbox_iou_dedup
     /// - 仅处理 type == "local" 的条目
     /// - 支持普通框 bbox=[x,y,w,h]（内部转为 xyxy）、5 元素旋转框 [cx,cy,w,h,angle_rad]、
     ///   带 with_angle/angle 的 4 元素旋转框及字典 {cx,cy,w,h,angle/theta}，按分组与保留策略（keep_strategy）排序去重
@@ -78,17 +78,9 @@ namespace DlcvModules
             string keepStrategy = NormalizeKeepStrategy(GetPropertyString("keep_strategy", "large_area"));
             bool perCategory = GetPropertyBool("per_category", true);
             bool crossModel = GetPropertyBool("cross_model", true);
-            var imageGroups = crossModel ? BuildImageGroupsByIndex(images) : new Dictionary<int, string>();
-            string singleImageGroup = null;
-            if (imageGroups.Count > 0)
-            {
-                var uniqueGroups = new List<string>();
-                foreach (string group in imageGroups.Values)
-                {
-                    if (!uniqueGroups.Contains(group)) uniqueGroups.Add(group);
-                }
-                if (uniqueGroups.Count == 1) singleImageGroup = uniqueGroups[0];
-            }
+            var matcher = crossModel ? MatchChannel(images) : null;
+            var cache = new Dictionary<IntPtr, string>();
+            var imageGroups = matcher?.Wrappers.Select(im => ImageFingerprint(im, cache)).ToArray();
 
             var keepFlags = new Dictionary<int, List<bool>>();
             var grouped = new Dictionary<string, List<Candidate>>(StringComparer.Ordinal);
@@ -111,9 +103,10 @@ namespace DlcvModules
                 double[] t = null;
                 if (crossModel && entry["transform"] is JObject transform && !IsIdentityTransform(transform))
                     TryBuildCurrentToOriginal(transform, out t);
-                string entryGroupKey = crossModel
-                    ? BuildCrossModelGroupKey(entry, imageGroups, singleImageGroup)
-                    : BuildStrictGroupKey(idx, originIdx, TransformGroupKey(entry["transform"]));
+                string group = crossModel ? ImageGroup(entry, matcher, imageGroups) : null;
+                string entryGroupKey = string.IsNullOrEmpty(group)
+                    ? BuildStrictGroupKey(idx, originIdx, TransformGroupKey(entry["transform"]))
+                    : "image|" + group;
 
                 for (int detIdx = 0; detIdx < dets.Count; detIdx++)
                 {
@@ -316,38 +309,29 @@ namespace DlcvModules
             return defaultValue;
         }
 
-        private static Dictionary<int, string> BuildImageGroupsByIndex(List<ModuleImage> images)
+        private static string ImageGroup(JObject entry, ChannelMatcher matcher, string[] groups)
         {
-            var groups = new Dictionary<int, string>();
-            if (images == null) return groups;
-            var cache = new Dictionary<IntPtr, string>();
+            // 过滤和合并会重排位置，原图编号不能用作当前图像列表的下标。
+            long id = FlowIndex.ParsePositiveImageId(entry["image_id"]);
+            int slot = SafeInt(entry["index"], -1);
+            int origin = SafeInt(entry["origin_index"], -1);
+            // 复制图像时可能沿用编号，优先用编号和位置都匹配的图像。
+            if (id > 0 && matcher.SourceIdxToPos.TryGetValue(slot, out int pos) && matcher.Wrappers[pos].ImageId == id)
+                return groups[pos];
+            pos = matcher.MatchPos(entry);
+            if (pos >= 0 && (origin < 0 || matcher.Wrappers[pos].OriginalIndex == origin ||
+                (id > 0 && matcher.Wrappers[pos].ImageId == id)))
+                return groups[pos];
 
-            for (int i = 0; i < images.Count; i++)
-            {
-                string fingerprint = ImageFingerprint(images[i], cache);
-                if (!string.IsNullOrEmpty(fingerprint))
-                {
-                    groups[i] = fingerprint;
-                }
-            }
-            return groups;
-        }
+            if (matcher.OriginToPos.TryGetValue(origin, out var candidates) &&
+                candidates.All(i => groups[i] == groups[candidates[0]]))
+                return groups[candidates[0]];
 
-        private static string BuildCrossModelGroupKey(JObject entry, Dictionary<int, string> imageGroups, string singleImageGroup)
-        {
-            int idx = SafeInt(entry["index"], -1);
-            int originIdx = SafeInt(entry["origin_index"], idx);
-
-            string group;
-            if (imageGroups != null)
-            {
-                if (imageGroups.TryGetValue(originIdx, out group)) return "image|" + group;
-                if (imageGroups.TryGetValue(idx, out group)) return "image|" + group;
-            }
-
-            if (!string.IsNullOrEmpty(singleImageGroup)) return "image|" + singleImageGroup;
-            string transformSig = TransformGroupKey(entry["transform"]);
-            return BuildStrictGroupKey(idx, originIdx, transformSig);
+            // 旧流程可把同一张原图的分支分别编号，图像本身仍用默认编号 0。
+            if (id == 0 && origin > 0 && groups.Length > 0 && (groups.Length > 1 || slot == origin) &&
+                matcher.Wrappers.All(im => im.OriginalIndex == 0) && groups.All(group => group == groups[0]))
+                return groups[0];
+            return null;
         }
 
         private static string BuildStrictGroupKey(int idx, int originIdx, string transformSig)

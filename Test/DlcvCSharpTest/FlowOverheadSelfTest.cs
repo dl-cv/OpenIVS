@@ -85,6 +85,53 @@ namespace DlcvCSharpTest
             }
         }
 
+        private static void ShiftedBatch(Mat mat)
+        {
+            // 过滤掉原图 0 后，槽位 0、1 分别来自原图 1、2。原图 2 的第二个分支仍要去重。
+            using (var other = new Mat(mat.Size(), mat.Type(), Scalar.Black))
+            {
+                var state = new TransformationState(mat.Width, mat.Height);
+                var a = new ModuleImage(mat, mat, state, 1);
+                var b = new ModuleImage(other, other, state, 2);
+                var branch = new ModuleImage(other, other, state, 2);
+                var images = new List<ModuleImage> { a, b };
+                var op = new BBoxIoUDedup(1);
+                var first = Entry(new JArray(Det(7, 9, 10, 11)));
+                var second = Entry(new JArray(Det(7, 9, 10, 11)), 1);
+                first["origin_index"] = 1;
+                second["origin_index"] = 2;
+                var input = new JArray(first, second);
+                Check(JToken.DeepEquals(op.Process(images, input).ResultList, input), "shifted origins");
+                first.Remove("origin_index");
+                second.Remove("origin_index");
+                Check(JToken.DeepEquals(op.Process(images, input).ResultList, input), "slots only");
+                first["image_id"] = a.ImageId;
+                second["image_id"] = b.ImageId;
+                second["index"] = 0;
+                var duplicate = Entry(new JArray(Det(7, 9, 10, 11)), 2);
+                duplicate["image_id"] = branch.ImageId;
+                duplicate["origin_index"] = 2;
+                input.Add(duplicate);
+                images.Add(branch);
+                var output = op.Process(images, input).ResultList;
+                Check(JToken.DeepEquals(output[0], first) && JToken.DeepEquals(output[1], second) &&
+                    !output[2]["sample_results"].HasValues, "image id before stale slot and same original across branches");
+                second["index"] = 1;
+                second["image_id"] = a.ImageId;
+                var copiedIds = new JArray(first, second);
+                var copy = new ModuleImage(other, other, state, 2, a.ImageId);
+                Check(JToken.DeepEquals(op.Process(new List<ModuleImage> { a, copy }, copiedIds).ResultList, copiedIds),
+                    "copied image id");
+                var orphan = new JArray(Entry(new JArray(Det(7, 9, 10, 11))), Entry(new JArray(Det(7, 9, 10, 11))));
+                orphan[1]["origin_index"] = 1;
+                var original = Images(mat);
+                Check(JToken.DeepEquals(op.Process(original, orphan).ResultList, orphan), "filtered original");
+                original.Insert(0, b);
+                orphan[0]["index"] = orphan[1]["index"] = 1;
+                Check(JToken.DeepEquals(op.Process(original, orphan).ResultList, orphan), "reordered orphan");
+            }
+        }
+
         private static void Branches(Mat mat)
         {
             var images = Images(mat);
@@ -1058,6 +1105,7 @@ namespace DlcvCSharpTest
             using (var mat = new Mat(317, 509, MatType.CV_8UC3))
             {
                 Cv2.Randu(mat, Scalar.All(0), Scalar.All(255));
+                ShiftedBatch(mat);
                 Grid(mat, 32, .2);
                 Grid(mat, 900, .2);
                 Grid(mat, 300, .9999);

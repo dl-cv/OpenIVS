@@ -258,6 +258,37 @@ static int RunFlowOverheadSelfTest() {
     require(dedup->Process({image, image}, input).ResultList.at(1).at("sample_results").empty(), "shared image");
     require(dedup->Process({image, other}, input).ResultList == input, "distinct images");
 
+    // 过滤掉原图 0 后，槽位 0、1 分别来自原图 1、2。原图 2 的第二个分支仍要去重。
+    ModuleImage a(src, src, image.TransformState, 1);
+    ModuleImage b(other.OriginalImage, other.OriginalImage, image.TransformState, 2);
+    ModuleImage branch(b.OriginalImage, b.OriginalImage, image.TransformState, 2);
+    auto firstBox = SlidingMergeSelfTestEntry(0, a, repeated.at("sample_results"));
+    auto nextBox = SlidingMergeSelfTestEntry(1, b, repeated.at("sample_results"));
+    const Json shifted = Json::array({firstBox, nextBox});
+    require(dedup->Process({a, b}, shifted).ResultList == shifted, "shifted origins");
+    firstBox.erase("origin_index");
+    nextBox.erase("origin_index");
+    const Json slots = Json::array({firstBox, nextBox});
+    require(dedup->Process({a, b}, slots).ResultList == slots, "slots only");
+    firstBox["image_id"] = a.ImageId;
+    nextBox["image_id"] = b.ImageId;
+    nextBox["index"] = 0;
+    auto duplicate = SlidingMergeSelfTestEntry(2, branch, repeated.at("sample_results"));
+    duplicate["image_id"] = branch.ImageId;
+    auto out = dedup->Process({a, b, branch}, Json::array({firstBox, nextBox, duplicate})).ResultList;
+    require(out.at(0) == firstBox && out.at(1) == nextBox && out.at(2).at("sample_results").empty(),
+        "image id before stale slot and same original across branches");
+    require(dedup->Process({image}, input).ResultList == input, "filtered original");
+    auto reordered = input;
+    reordered[0]["index"] = reordered[1]["index"] = 1;
+    require(dedup->Process({b, image}, reordered).ResultList == reordered, "reordered orphan");
+    require(dedup->Process({image}, Json::array({repeated, reordered[1]})).ResultList[1]["sample_results"].empty(),
+        "single original with separate branch indices");
+    nextBox["index"] = 1;
+    nextBox["image_id"] = b.ImageId = a.ImageId;
+    const Json copiedIds = Json::array({firstBox, nextBox});
+    require(dedup->Process({a, b}, copiedIds).ResultList == copiedIds, "copied image id");
+
     Json crops = Json::array();
     std::vector<cv::Mat> reference;
     auto addCrop = [&](double x, double y, double w, double h, double angle) {

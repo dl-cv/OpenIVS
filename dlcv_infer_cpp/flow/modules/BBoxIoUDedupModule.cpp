@@ -11,12 +11,12 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <memory>
 #include <tuple>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -79,16 +79,11 @@ public:
         const std::string keepStrategy = NormalizeKeepStrategy(ReadString("keep_strategy", "large_area"));
         const bool perCategory = ReadBool("per_category", true);
         const bool crossModel = ReadBool("cross_model", true);
-        const std::unordered_map<int, std::string> imageGroups = crossModel ? BuildImageGroupsByIndex(images) : std::unordered_map<int, std::string>();
-        std::string singleImageGroup;
-        if (!imageGroups.empty()) {
-            std::vector<std::string> uniqueGroups;
-            for (const auto& kv : imageGroups) {
-                if (std::find(uniqueGroups.begin(), uniqueGroups.end(), kv.second) == uniqueGroups.end()) {
-                    uniqueGroups.push_back(kv.second);
-                }
-            }
-            if (uniqueGroups.size() == 1) singleImageGroup = uniqueGroups.front();
+        std::unique_ptr<ChannelMatcher> matcher;
+        std::vector<std::string> imageGroups;
+        if (crossModel) {
+            matcher = std::make_unique<ChannelMatcher>(MatchChannel(images));
+            imageGroups = BuildImageGroups(images);
         }
 
         std::unordered_map<int, std::vector<bool>> keepFlags;
@@ -103,12 +98,10 @@ public:
             const Json& dets = entry.at("sample_results");
             keepFlags[entryIdx] = std::vector<bool>(dets.size(), true);
 
-            const int idx = entry.contains("index") ? SafeIntFromJson(entry.at("index"), -1) : -1;
-            const int originIdx = entry.contains("origin_index") ? SafeIntFromJson(entry.at("origin_index"), idx) : idx;
-            const std::string transformSig = TransformGroupKey(entry.contains("transform") ? &entry.at("transform") : nullptr);
-            const std::string entryGroupKey = crossModel
-                ? BuildCrossModelGroupKey(entry, imageGroups, singleImageGroup)
-                : BuildStrictGroupKey(idx, originIdx, transformSig);
+            const auto group = crossModel ? ImageGroup(entry, *matcher, imageGroups) : std::string();
+            const std::string entryGroupKey = group.empty()
+                ? BuildStrictGroupKey(entry)
+                : "image|" + group;
 
             for (int detIdx = 0; detIdx < static_cast<int>(dets.size()); detIdx++) {
                 const Json& det = dets.at(static_cast<size_t>(detIdx));
@@ -276,41 +269,53 @@ public:
     }
 
 private:
-    static std::unordered_map<int, std::string> BuildImageGroupsByIndex(const std::vector<ModuleImage>& images) {
-        std::unordered_map<int, std::string> groups;
+    static std::vector<std::string> BuildImageGroups(const std::vector<ModuleImage>& images) {
+        std::vector<std::string> groups(images.size());
         std::map<std::tuple<uintptr_t, int, int, size_t, int>, std::string> cache;
-        for (int i = 0; i < static_cast<int>(images.size()); ++i) {
+        for (size_t i = 0; i < images.size(); ++i) {
             const auto& image = images[i];
             const auto& mat = image.OriginalImage.empty() ? image.ImageObject : image.OriginalImage;
             if (mat.empty()) continue;
             auto key = std::make_tuple(reinterpret_cast<uintptr_t>(mat.data), mat.cols, mat.rows, mat.step[0], mat.type());
             auto inserted = cache.try_emplace(key);
             if (inserted.second) inserted.first->second = ImageFingerprint(image);
-            const auto& fingerprint = inserted.first->second;
-            if (!fingerprint.empty()) {
-                groups[i] = fingerprint;
-            }
+            groups[i] = inserted.first->second;
         }
         return groups;
     }
 
-    static std::string BuildCrossModelGroupKey(const Json& entry,
-                                               const std::unordered_map<int, std::string>& imageGroups,
-                                               const std::string& singleImageGroup) {
-        const int idx = entry.contains("index") ? SafeIntFromJson(entry.at("index"), -1) : -1;
-        const int originIdx = entry.contains("origin_index") ? SafeIntFromJson(entry.at("origin_index"), idx) : idx;
+    static std::string ImageGroup(const Json& entry, const ChannelMatcher& matcher,
+                                  const std::vector<std::string>& groups) {
+        // 过滤和合并会重排位置，原图编号不能用作当前图像列表的下标。
+        const auto& images = matcher.Wrappers();
+        const auto id = ParseEntryImageId(entry);
+        const int slot = ParseEntryIndex(entry);
+        const int origin = ParseEntryOriginIndex(entry);
+        // 复制图像时可能沿用编号，优先用编号和位置都匹配的图像。
+        if (id > 0 && slot >= 0 && slot < static_cast<int>(images.size()) && images[slot].ImageId == id)
+            return groups[slot];
+        const int pos = matcher.MatchPos(entry);
+        if (pos >= 0 && (origin < 0 || images[pos].OriginalIndex == origin || (id > 0 && images[pos].ImageId == id)))
+            return groups[pos];
 
-        auto it = imageGroups.find(originIdx);
-        if (it != imageGroups.end()) return std::string("image|") + it->second;
-        it = imageGroups.find(idx);
-        if (it != imageGroups.end()) return std::string("image|") + it->second;
-
-        if (!singleImageGroup.empty()) return std::string("image|") + singleImageGroup;
-        const std::string transformSig = TransformGroupKey(entry.contains("transform") ? &entry.at("transform") : nullptr);
-        return BuildStrictGroupKey(idx, originIdx, transformSig);
+        const auto candidates = matcher.MatchPositions(Json{{"origin_index", origin}});
+        if (!candidates.empty() && std::all_of(candidates.begin(), candidates.end(),
+                [&](int i) { return groups[i] == groups[candidates.front()]; })) {
+            return groups[candidates.front()];
+        }
+        // 旧流程可把同一张原图的分支分别编号，图像本身仍用默认编号 0。
+        if (id == 0 && origin > 0 && !groups.empty() && (groups.size() > 1 || slot == origin) &&
+            std::all_of(images.begin(), images.end(), [](const auto& im) { return im.OriginalIndex == 0; }) &&
+            std::all_of(groups.begin(), groups.end(), [&](const auto& group) { return group == groups.front(); })) {
+            return groups.front();
+        }
+        return {};
     }
 
-    static std::string BuildStrictGroupKey(int idx, int originIdx, const std::string& transformSig) {
+    static std::string BuildStrictGroupKey(const Json& entry) {
+        const int idx = entry.contains("index") ? SafeIntFromJson(entry.at("index"), -1) : -1;
+        const int originIdx = entry.contains("origin_index") ? SafeIntFromJson(entry.at("origin_index"), idx) : idx;
+        const std::string transformSig = TransformGroupKey(entry.contains("transform") ? &entry.at("transform") : nullptr);
         return std::to_string(idx) + "|" + std::to_string(originIdx) + "|" + transformSig;
     }
 

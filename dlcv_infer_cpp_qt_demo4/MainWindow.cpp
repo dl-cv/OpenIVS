@@ -455,7 +455,7 @@ void MainWindow::showResult(const cv::Mat& bgr, const PipelineResult& result, do
     text += "外扩最大值: " + spinExpandMax_->text() + "\n";
     text += QString("元件检测模型目标数: %1\n有效裁图数: %2\n").arg(result.detectCount).arg(result.cropCount);
     text += QString("元件识别模型结果数: %1\n保留检测框数: %2\n最终结果数: %3\n")
-        .arg(result.objects.size() - result.fallbackCount).arg(result.fallbackCount).arg(result.objects.size());
+        .arg(result.objects.size() - result.retainedCount).arg(result.retainedCount).arg(result.objects.size());
     text += QString("元件检测耗时: %1 ms\n元件识别耗时: %2 ms\n总推理耗时: %3 ms\n\n")
         .arg(result.detectMs, 0, 'f', 2).arg(result.recognizeMs, 0, 'f', 2).arg(totalMs, 0, 'f', 2);
     if (result.objects.empty()) text += "未检测到结果。\n";
@@ -506,13 +506,16 @@ MainWindow::PipelineResult MainWindow::runPipeline(const cv::Mat& fullImageRgb, 
     for (auto& target : targets) {
         cv::Matx23d toFull;
         auto roi = cropTargetRoi(fullImageRgb, target, expandPercent, expandMax, toFull);
+        // 模型 1 的可见框只输出一次，即使裁图太小或模型 2 没有结果也保留。
+        if (!target.withBbox || !mapBoxToImage(target, cv::Matx23d::eye(), imageRect)) continue;
+        result.objects.push_back(target);
         if (roi.empty()) continue;
-        if (!mapBoxToImage(target, cv::Matx23d::eye(), imageRect)) continue;
         if (batches.empty() || batches.back().images.size() == batchSize) batches.emplace_back();
         batches.back().images.push_back(std::move(roi));
         batches.back().crops.push_back({&target, toFull});
         ++result.cropCount;
     }
+    result.retainedCount = int(result.objects.size());
     if (result.cropCount < result.detectCount) {
         result.logs << QString("跳过无效框或空裁图 %1 个。").arg(result.detectCount - result.cropCount);
     }
@@ -549,7 +552,7 @@ MainWindow::PipelineResult MainWindow::runPipeline(const cv::Mat& fullImageRgb, 
         for (size_t i = 0; i < batch.crops.size(); ++i) {
             const auto& crop = batch.crops[i];
             const auto& target = *crop.target;
-            const size_t before = result.objects.size();
+            // 将模型 2 的结果映射到原图，追加到模型 1 的检测框之后。
             for (auto& obj : batch.samples[i].results) {
                 if (obj.withBbox) {
                     if (!mapBoxToImage(obj, crop.toFull, imageRect)) continue;
@@ -563,11 +566,6 @@ MainWindow::PipelineResult MainWindow::runPipeline(const cv::Mat& fullImageRgb, 
                     obj.area = target.area;
                 }
                 result.objects.push_back(std::move(obj));
-            }
-            // 批次失败、缺少样本或没有有效结果时，每个目标只保留一次检测框。
-            if (result.objects.size() == before) {
-                result.objects.push_back(target);
-                ++result.fallbackCount;
             }
         }
     }
