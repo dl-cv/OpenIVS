@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using DLCV;
 using DlcvModules;
@@ -59,12 +61,6 @@ namespace DlcvCSharpTest
 
             check("CreateVisualizationBitmap 渲染旋转框标签与 LabelFontScale 生效", () =>
             {
-                using (var bmp = new Bitmap(800, 800))
-                using (var g = Graphics.FromImage(bmp))
-                {
-                    g.Clear(Color.White);
-                }
-
                 // 在 800x800 白色背景上放置一个中心 (400, 400)、宽 300、高 40、旋转 90° 的框
                 var obj = new Utils.CSharpObjectResult
                 {
@@ -268,219 +264,157 @@ namespace DlcvCSharpTest
                 }
             });
 
-            check("SaveVisualizationJpeg 输出 80+95 4:4:4 且红字清晰、原图不变、异常无泄漏", () =>
+            check("空图和空路径拒绝 JPEG 导出", () =>
             {
-                string tempDir = Path.Combine(Path.GetTempPath(), "OpenIVS-VisJpegTest-" + Guid.NewGuid().ToString("N"));
-                Directory.CreateDirectory(tempDir);
+                using (var viewer = new TestViewer())
+                {
+                    try { viewer.EncodeVisualizationJpeg(); throw new Exception("无图导出未报错"); }
+                    catch (InvalidOperationException) { }
+                    try { viewer.SaveVisualizationJpeg(" "); throw new Exception("空路径未报错"); }
+                    catch (ArgumentException) { }
+                }
+            });
+
+            check("先压缩底图到 80 再叠加，按 95 4:4:4 写出且不改原图", () =>
+            {
+                const int width = 321, height = 240;
+                var raw = new byte[width * height * 3];
+                new Random(12345).NextBytes(raw);
+                var before = (byte[])raw.Clone();
+                var pin = GCHandle.Alloc(raw, GCHandleType.Pinned);
                 try
                 {
-                    // 1) 空图像与空路径异常路径
-                    using (var emptyViewer = new TestViewer())
+                    using (var source = Mat.FromPixelData(height, width, MatType.CV_8UC3, pin.AddrOfPinnedObject()))
+                    using (var viewer = new TestViewer())
                     {
-                        bool threwEmpty = false;
-                        try { emptyViewer.EncodeVisualizationJpeg(); }
-                        catch (InvalidOperationException) { threwEmpty = true; }
-                        if (!threwEmpty) throw new InvalidOperationException("无图导出应抛出 InvalidOperationException");
-
-                        bool threwPath = false;
-                        try { emptyViewer.SaveVisualizationJpeg(" "); }
-                        catch (ArgumentException) { threwPath = true; }
-                        if (!threwPath) throw new InvalidOperationException("空路径应抛出 ArgumentException");
-                    }
-
-                    // 2) 高频噪声底图：80+95 4:4:4 体积严格小于单次 95 4:4:4，且 SOF0 三分量采样因子均为 0x11
-                    int w = 640, h = 480;
-                    using (var noiseMat = new Mat(h, w, MatType.CV_8UC3))
-                    {
-                        var rng = new Random(12345);
-                        var raw = new byte[w * h * 3];
-                        rng.NextBytes(raw);
-                        System.Runtime.InteropServices.Marshal.Copy(raw, 0, noiseMat.Data, raw.Length);
-                        Color sampleBefore;
-                        using (var noiseBmp = CreateBitmapFromMat(noiseMat))
+                        viewer.LoadBoxes(Box("NG_TEXT", 120, 160, 60));
+                        viewer.UpdateImage(source);
+                        var actual = viewer.EncodeVisualizationJpeg();
+                        using (var decoded = DecodeBase(source))
+                            viewer.UpdateImage(decoded);
+                        using (var overlay = viewer.CreateVisualizationBitmap())
+                        using (var expected = ReadBitmap(overlay))
+                            AssertJpeg(actual, expected);
+                        using (var result = Cv2.ImDecode(actual, ImreadModes.Color))
                         {
-                            sampleBefore = noiseBmp.GetPixel(100, 100);
-                            using (var viewer = new TestViewer { Size = new Size(w, h) })
+                            int red = 0;
+                            for (int y = 120; y < 160; y++)
+                            for (int x = 120; x < 280; x++)
                             {
-                                var obj = new Utils.CSharpObjectResult(0, "NG_TEXT", 0.99f, 10000,
-                                    new List<double> { 120, 160, 200, 120 }, false, null, withBbox: true);
-                                var sample = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> { obj });
-                                viewer.UpdateImageAndResult(noiseBmp, new Utils.CSharpResult(new List<Utils.CSharpSampleResult> { sample }));
-
-                                byte[] twoStageBytes = viewer.EncodeVisualizationJpeg();
-                                AssertJpeg444(twoStageBytes, "ImageViewer.EncodeVisualizationJpeg");
-
-                                string savePath = Path.Combine(tempDir, "noise_vis.jpg");
-                                viewer.SaveVisualizationJpeg(savePath);
-                                AssertJpeg444(File.ReadAllBytes(savePath), "ImageViewer.SaveVisualizationJpeg");
-
-                                // 单次 95 4:4:4 对比
-                                using (var visBmp = viewer.CreateVisualizationBitmap())
-                                using (var visMat = CreateBgrMatFromBitmap24(visBmp))
-                                {
-                                    byte[] single95Bytes;
-                                    Cv2.ImEncode(".jpg", visMat, out single95Bytes, new[] { (int)ImwriteFlags.JpegQuality, 95, 7, 0x111111 });
-                                    AssertJpeg444(single95Bytes, "single-pass 95 4:4:4");
-                                    if (twoStageBytes.Length >= single95Bytes.Length)
-                                        throw new InvalidOperationException($"期望 80+95 4:4:4 体积({twoStageBytes.Length}) < 单次 95 4:4:4({single95Bytes.Length})");
-                                }
-
-                                // 校验红字边缘清晰（黑底区域存在强纯红像素）
-                                using (var decoded = Cv2.ImDecode(twoStageBytes, ImreadModes.Color))
-                                {
-                                    int crispRedPixels = 0;
-                                    for (int y = 120; y < 160; y++)
-                                    for (int x = 120; x < 280; x++)
-                                    {
-                                        var p = decoded.At<Vec3b>(y, x);
-                                        if (p.Item2 >= 200 && p.Item1 <= 60 && p.Item0 <= 60) crispRedPixels++;
-                                    }
-                                    if (crispRedPixels < 30)
-                                        throw new InvalidOperationException($"红字清晰像素过少: {crispRedPixels}");
-                                }
+                                var p = result.At<Vec3b>(y, x);
+                                if (p.Item2 >= 200 && p.Item1 <= 60 && p.Item0 <= 60) red++;
                             }
-                            if (noiseBmp.GetPixel(100, 100) != sampleBefore)
-                                throw new InvalidOperationException("调用后输入 Bitmap 像素被修改");
-                        }
-                    }
-
-                    // 3) 兼容 1/3/4 通道输入且原图不变
-                    foreach (var matType in new[] { MatType.CV_8UC1, MatType.CV_8UC3, MatType.CV_8UC4 })
-                    using (var mat = new Mat(120, 160, matType, matType == MatType.CV_8UC1 ? Scalar.All(128) : new Scalar(40, 120, 200, 255)))
-                    using (var bmp = CreateBitmapFromMat(mat))
-                    using (var viewer = new TestViewer { Size = new Size(160, 120) })
-                    {
-                        var before = bmp.GetPixel(10, 10);
-                        viewer.UpdateImage(bmp);
-                        AssertJpeg444(viewer.EncodeVisualizationJpeg(), "channel=" + mat.Channels());
-                        if (bmp.GetPixel(10, 10) != before)
-                            throw new InvalidOperationException($"通道 {mat.Channels()} 原图像素被修改");
-                    }
-
-                    // 4) flow output/save_image 在 format=jpg/jpeg 时输出 4:4:4
-                    foreach (var fmt in new[] { "jpg", "JPEG", "png" })
-                    {
-                        var props = new Dictionary<string, object>
-                        {
-                            { "save_path", tempDir },
-                            { "suffix", "_flow_" + fmt.ToLowerInvariant() },
-                            { "format", fmt }
-                        };
-                        var saver = new SaveImage(1, "save", props);
-                        using (var img = new Mat(64, 64, MatType.CV_8UC3, new Scalar(255, 0, 0)))
-                        {
-                            var wrapped = new ModuleImage(img, img, new TransformationState(img.Width, img.Height));
-                            var res = new JArray(new JObject { ["filename"] = "sample.png" });
-                            saver.Process(new List<ModuleImage> { wrapped }, res);
-                        }
-                        string outPath = Path.Combine(tempDir, "sample_flow_" + fmt.ToLowerInvariant() + "." + fmt);
-                        if (!File.Exists(outPath))
-                            throw new InvalidOperationException("SaveImage 未写出文件: " + outPath);
-                        byte[] bytes = File.ReadAllBytes(outPath);
-                        if (fmt.Equals("png", StringComparison.OrdinalIgnoreCase))
-                        {
-                            if (bytes.Length < 8 || bytes[0] != 0x89 || bytes[1] != 0x50)
-                                throw new InvalidOperationException("SaveImage PNG 输出无效");
-                        }
-                        else
-                        {
-                            AssertJpeg444(bytes, "SaveImage format=" + fmt);
+                            if (red < 30) throw new InvalidOperationException("红字清晰像素过少");
                         }
                     }
                 }
                 finally
                 {
-                    try { Directory.Delete(tempDir, true); } catch { }
+                    pin.Free();
+                }
+                if (!raw.SequenceEqual(before)) throw new InvalidOperationException("输入 Mat 被修改");
+            });
+
+            check("灰度、彩色和半透明位图导出保持原绘制效果", () =>
+            {
+                foreach (var format in new[] { PixelFormat.Format8bppIndexed, PixelFormat.Format24bppRgb, PixelFormat.Format32bppArgb })
+                using (var bmp = new Bitmap(161, 120, format))
+                using (var viewer = new TestViewer())
+                {
+                    if (format == PixelFormat.Format8bppIndexed)
+                    {
+                        var palette = bmp.Palette;
+                        palette.Entries[0] = Color.Gray;
+                        bmp.Palette = palette;
+                    }
+                    else
+                    {
+                        using (var g = Graphics.FromImage(bmp)) g.Clear(Color.FromArgb(100, 200, 120, 40));
+                    }
+                    var before = bmp.GetPixel(10, 10);
+                    viewer.UpdateImage(bmp);
+                    using (var rendered = viewer.CreateVisualizationBitmap())
+                    using (var bgr = ReadBitmap(rendered))
+                    using (var expected = DecodeBase(bgr))
+                        AssertJpeg(viewer.EncodeVisualizationJpeg(), expected);
+                    if (bmp.GetPixel(10, 10) != before) throw new InvalidOperationException("输入位图被修改");
+                }
+            });
+
+            check("可视化保存与流程 JPG、JPEG、PNG 写盘", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "OpenIVS-VisJpeg-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    using (var viewer = new TestViewer())
+                    {
+                        viewer.LoadOverlappingLabels();
+                        string path = Path.Combine(dir, "vis.jpg");
+                        viewer.SaveVisualizationJpeg(path);
+                        if (!File.ReadAllBytes(path).SequenceEqual(viewer.EncodeVisualizationJpeg()))
+                            throw new InvalidOperationException("保存内容与编码结果不一致");
+                    }
+                    foreach (var fmt in new[] { "jpg", "JPEG", "png" })
+                    foreach (var type in new[] { MatType.CV_8UC1, MatType.CV_8UC3, MatType.CV_8UC4 })
+                    using (var img = new Mat(64, 65, type, new Scalar(255, 40, 10, 128)))
+                    using (var expected = new Mat(64, 65, MatType.CV_8UC3, img.Channels() == 1 ? Scalar.All(255) : new Scalar(10, 40, 255)))
+                    {
+                        string suffix = "_" + img.Channels();
+                        var saver = new SaveImage(1, "save", new Dictionary<string, object>
+                        {
+                            { "save_path", dir }, { "suffix", suffix }, { "format", fmt }
+                        });
+                        var wrapped = new ModuleImage(img, img, new TransformationState(img.Width, img.Height));
+                        saver.Process(new List<ModuleImage> { wrapped }, new JArray(new JObject { ["filename"] = "sample.png" }));
+                        var bytes = File.ReadAllBytes(Path.Combine(dir, "sample" + suffix + "." + fmt));
+                        if (fmt != "png") AssertJpeg(bytes, expected);
+                        else if (!bytes.SequenceEqual(expected.ImEncode(".png")))
+                            throw new InvalidOperationException("PNG 内容不一致");
+                    }
+                }
+                finally
+                {
+                    Directory.Delete(dir, true);
                 }
             });
 
             return failures == 0 ? 0 : 1;
         }
 
-        private static Bitmap CreateBitmapFromMat(Mat mat)
+        private static Mat DecodeBase(Mat source)
         {
-            var pixelFormat = mat.Channels() == 1
-                ? PixelFormat.Format8bppIndexed
-                : (mat.Channels() == 4 ? PixelFormat.Format32bppArgb : PixelFormat.Format24bppRgb);
-            var bmp = new Bitmap(mat.Width, mat.Height, pixelFormat);
-            if (mat.Channels() == 1)
-            {
-                var palette = bmp.Palette;
-                for (int i = 0; i < 256; i++) palette.Entries[i] = Color.FromArgb(i, i, i);
-                bmp.Palette = palette;
-            }
-            var data = bmp.LockBits(new Rectangle(0, 0, mat.Width, mat.Height), ImageLockMode.WriteOnly, pixelFormat);
-            try
-            {
-                int rowBytes = mat.Width * mat.Channels();
-                byte[] buf = new byte[rowBytes];
-                for (int y = 0; y < mat.Height; y++)
-                {
-                    System.Runtime.InteropServices.Marshal.Copy(IntPtr.Add(mat.Data, (int)(y * mat.Step())), buf, 0, rowBytes);
-                    System.Runtime.InteropServices.Marshal.Copy(buf, 0, IntPtr.Add(data.Scan0, y * data.Stride), rowBytes);
-                }
-            }
-            finally
-            {
-                bmp.UnlockBits(data);
-            }
-            return bmp;
+            Cv2.ImEncode(".jpg", source, out var first, new[] { (int)ImwriteFlags.JpegQuality, 80 });
+            return Cv2.ImDecode(first, ImreadModes.Color);
         }
 
-        private static Mat CreateBgrMatFromBitmap24(Bitmap bmp)
+        private static Mat ReadBitmap(Bitmap bitmap)
         {
-            var mat = new Mat(bmp.Height, bmp.Width, MatType.CV_8UC3);
-            var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-            try
+            using (var stream = new MemoryStream())
             {
-                int rowBytes = bmp.Width * 3;
-                byte[] buf = new byte[rowBytes];
-                for (int y = 0; y < bmp.Height; y++)
-                {
-                    System.Runtime.InteropServices.Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), buf, 0, rowBytes);
-                    System.Runtime.InteropServices.Marshal.Copy(buf, 0, IntPtr.Add(mat.Data, (int)(y * mat.Step())), rowBytes);
-                }
+                bitmap.Save(stream, ImageFormat.Png);
+                return Cv2.ImDecode(stream.ToArray(), ImreadModes.Color);
             }
-            finally
-            {
-                bmp.UnlockBits(data);
-            }
-            return mat;
         }
 
-        internal static void AssertJpeg444(byte[] bytes, string label)
+        private static void AssertJpeg(byte[] actual, Mat expected)
         {
-            if (bytes == null || bytes.Length < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8)
-                throw new InvalidOperationException(label + " 不是有效 JPEG");
-            int i = 2;
-            while (i + 3 < bytes.Length)
+            Cv2.ImEncode(".jpg", expected, out var reference, new[] { (int)ImwriteFlags.JpegQuality, 95, 7, 0x111111 });
+            if (!actual.SequenceEqual(reference)) throw new InvalidOperationException("JPEG 与质量 95 的参考编码不一致");
+            // OpenCV 基线 JPEG 的 SOF0 包含三个分量，各分量的水平和垂直采样因子均为 1。
+            for (int i = 2; i <= actual.Length - 4 && actual[i] == 0xff;)
             {
-                if (bytes[i] != 0xFF)
-                    throw new InvalidOperationException(label + " JPEG 标记偏移异常");
-                while (i < bytes.Length && bytes[i] == 0xFF) i++;
-                if (i >= bytes.Length) break;
-                byte marker = bytes[i++];
-                if (marker == 0xD9 || marker == 0xDA) break;
-                if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
-                if (i + 1 >= bytes.Length) break;
-                int segLen = (bytes[i] << 8) | bytes[i + 1];
-                if (segLen < 2 || i + segLen > bytes.Length) break;
-                if (marker == 0xC0)
+                int length = (actual[i + 2] << 8) | actual[i + 3];
+                if (length < 2 || length > actual.Length - i - 2 || actual[i + 1] == 0xda) break;
+                if (actual[i + 1] == 0xc0)
                 {
-                    int components = bytes[i + 7];
-                    if (components != 3)
-                        throw new InvalidOperationException($"{label} SOF0 分量数应为 3，实际={components}");
-                    for (int c = 0; c < 3; c++)
-                    {
-                        byte sampling = bytes[i + 8 + c * 3 + 1];
-                        if (sampling != 0x11)
-                            throw new InvalidOperationException($"{label} SOF0 分量 {c} 采样因子应为 0x11，实际=0x{sampling:X2}");
-                    }
-                    return;
+                    if (length == 17 && actual[i + 9] == 3 &&
+                        actual[i + 11] == 0x11 && actual[i + 14] == 0x11 && actual[i + 17] == 0x11) return;
+                    break;
                 }
-                i += segLen;
+                i += 2 + length;
             }
-            throw new InvalidOperationException(label + " 未找到 SOF0 标记");
+            throw new InvalidOperationException("JPEG 不符合 4:4:4 采样");
         }
 
         private static void ExpectTopColor(Bitmap frame, bool green)
@@ -537,8 +471,16 @@ namespace DlcvCSharpTest
             public Bitmap Frame()
             {
                 var frame = new Bitmap(Width, Height);
-                DrawToBitmap(frame, ClientRectangle);
-                return frame;
+                try
+                {
+                    DrawToBitmap(frame, ClientRectangle);
+                    return frame;
+                }
+                catch
+                {
+                    frame.Dispose();
+                    throw;
+                }
             }
 
             public void ClickAt(int x, int y, int dx = 0)

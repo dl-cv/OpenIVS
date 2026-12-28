@@ -7,6 +7,7 @@
 #include "flow/utils/ResultPolygon.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cmath>
@@ -171,6 +172,18 @@ public:
         std::string saveDir = ReadString("save_path", std::string());
         std::string suffix = ReadString("suffix", std::string("_out"));
         std::string fmt = ReadString("format", std::string("png"));
+        if (fmt.empty()) fmt = "png";
+        const auto first = fmt.find_first_not_of(" .\t\r\n");
+        const auto last = fmt.find_last_not_of(" \t\r\n");
+        const std::string ext = first == std::string::npos ? "" : fmt.substr(first, last - first + 1);
+        std::string lower = ext;
+        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        std::vector<int> parameters;
+        if (lower == "jpg" || lower == "jpeg") {
+            fmt = ext;
+            parameters = { cv::IMWRITE_JPEG_QUALITY, 95,
+                           cv::IMWRITE_JPEG_SAMPLING_FACTOR, cv::IMWRITE_JPEG_SAMPLING_FACTOR_444 };
+        }
         const bool saveAffineImage = ReadBool("save_affine_img", true);
         if (!saveDir.empty()) {
             try { EnsureDirExists(saveDir); } catch (...) {}
@@ -201,18 +214,7 @@ public:
             std::string baseName = baseNameByImage[i];
             if (baseName.empty()) baseName = NowTimestamp();
 
-            std::string effectiveFmt = fmt.empty() ? "png" : fmt;
-            while (!effectiveFmt.empty() && std::isspace(static_cast<unsigned char>(effectiveFmt.front()))) effectiveFmt.erase(effectiveFmt.begin());
-            while (!effectiveFmt.empty() && std::isspace(static_cast<unsigned char>(effectiveFmt.back()))) effectiveFmt.pop_back();
-            if (!effectiveFmt.empty() && effectiveFmt.front() == '.') effectiveFmt.erase(effectiveFmt.begin());
-            if (effectiveFmt.empty()) effectiveFmt = "png";
-            std::string lowerFmt = effectiveFmt;
-            std::transform(lowerFmt.begin(), lowerFmt.end(), lowerFmt.begin(), [](unsigned char c) {
-                return static_cast<char>(std::tolower(c));
-            });
-            const bool isJpeg = (lowerFmt == "jpg" || lowerFmt == "jpeg");
-
-            const std::string fileName = baseName + suffix + "." + effectiveFmt;
+            const std::string fileName = baseName + suffix + "." + fmt;
             if (!saveDir.empty()) {
                 const std::string full = JoinPath(saveDir, fileName);
                 try {
@@ -222,13 +224,7 @@ public:
                         : (ch == 1 ? cv::COLOR_GRAY2BGR : cv::COLOR_RGB2BGR);
                     cv::Mat bgr;
                     cv::cvtColor(mat, bgr, code);
-                    if (isJpeg) {
-                        // 7 = IMWRITE_JPEG_SAMPLING_FACTOR, 0x111111 = 4:4:4
-                        static const std::vector<int> kJpegParams = { cv::IMWRITE_JPEG_QUALITY, 95, 7, 0x111111 };
-                        cv::imwrite(full, bgr, kJpegParams);
-                    } else {
-                        cv::imwrite(full, bgr);
-                    }
+                    cv::imwrite(full, bgr, parameters);
                 } catch (...) {
                 }
             }

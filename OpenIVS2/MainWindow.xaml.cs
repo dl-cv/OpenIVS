@@ -472,10 +472,7 @@ namespace OpenIVS2
         private Dictionary<string, BitmapSource> GetVisualizationSnapshot(CycleEvaluation evaluation)
         {
             var images = new Dictionary<string, BitmapSource>(StringComparer.OrdinalIgnoreCase);
-            var isJpegVisualization = string.Equals(
-                ImageSaveService.NormalizeVisualizationExtension(_settings.VisualizationImageFormat),
-                "jpg",
-                StringComparison.Ordinal);
+            var isJpegVisualization = ImageSaveService.NormalizeVisualizationExtension(_settings.VisualizationImageFormat) == "jpg";
             var detectedSlots = new HashSet<string>(
                 (evaluation.Cameras ?? new List<CameraCycleResult>())
                     .Where(x => x.DetectionCount > 0)

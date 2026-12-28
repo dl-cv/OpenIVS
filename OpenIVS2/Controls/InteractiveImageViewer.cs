@@ -129,24 +129,16 @@ namespace OpenIVS2.Controls
             ApplyTransform();
         }
 
-        public BitmapSource RenderVisualization()
+        public BitmapSource RenderVisualization() => RenderVisualizationCore(false);
+
+        public BitmapSource RenderVisualizationForJpeg() => RenderVisualizationCore(true);
+
+        private BitmapSource RenderVisualizationCore(bool compressBase)
         {
             var source = _image.Source as BitmapSource;
             if (source == null) return null;
-            return RenderVisualizationCore(source);
-        }
+            if (compressBase) source = Services.ImageSaveService.PrecompressBaseJpeg(source);
 
-        public BitmapSource RenderVisualizationForJpeg()
-        {
-            var source = _image.Source as BitmapSource;
-            if (source == null) return null;
-            var precompressed = Services.ImageSaveService.PrecompressBaseJpeg(
-                source, Services.ImageSaveService.VisualizationBaseJpegQuality);
-            return RenderVisualizationCore(precompressed);
-        }
-
-        private BitmapSource RenderVisualizationCore(BitmapSource source)
-        {
             var size = new Size(source.PixelWidth, source.PixelHeight);
             var scene = new Canvas { Width = size.Width, Height = size.Height };
             scene.Children.Add(new System.Windows.Controls.Image

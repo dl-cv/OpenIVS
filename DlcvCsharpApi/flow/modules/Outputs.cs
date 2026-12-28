@@ -33,6 +33,13 @@ namespace DlcvModules
 			string saveDir = ReadStringOrDefault("save_path", null);
 			string suffix = ReadStringOrDefault("suffix", "_out");
 			string fmt = ReadStringOrDefault("format", "png");
+			if (string.IsNullOrWhiteSpace(fmt)) fmt = "png";
+			string extension = fmt.Trim().TrimStart('.');
+			bool isJpeg = extension.Equals("jpg", StringComparison.OrdinalIgnoreCase) ||
+				extension.Equals("jpeg", StringComparison.OrdinalIgnoreCase);
+			if (isJpeg) fmt = extension;
+			// OpenCvSharp 4.11 中用 OpenCV 的参数值指定 JPEG 4:4:4。
+			var parameters = isJpeg ? new[] { (int)ImwriteFlags.JpegQuality, 95, 7, 0x111111 } : Array.Empty<int>();
 			bool saveAffineImage = ReadBoolProperty("save_affine_img", true);
 			if (!string.IsNullOrWhiteSpace(saveDir))
 			{
@@ -49,8 +56,7 @@ namespace DlcvModules
 					baseName = Path.GetFileNameWithoutExtension(((JObject)results[i])["filename"].ToString());
 				}
 				if (string.IsNullOrWhiteSpace(baseName)) baseName = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
-				string effectiveFmt = string.IsNullOrWhiteSpace(fmt) ? "png" : fmt.Trim().TrimStart('.');
-				string fileName = baseName + suffix + "." + effectiveFmt;
+				string fileName = baseName + suffix + "." + fmt;
                 if (!string.IsNullOrWhiteSpace(saveDir))
                 {
                     string full = Path.Combine(saveDir, fileName);
@@ -65,15 +71,7 @@ namespace DlcvModules
                         using (var matBgr = new Mat())
                         {
                             Cv2.CvtColor(matRgb, matBgr, code);
-                            if (IsJpegFormat(effectiveFmt))
-                            {
-                                // 7 = IMWRITE_JPEG_SAMPLING_FACTOR, 0x111111 = 4:4:4
-                                Cv2.ImWrite(full, matBgr, new[] { (int)ImwriteFlags.JpegQuality, 95, 7, 0x111111 });
-                            }
-                            else
-                            {
-                                Cv2.ImWrite(full, matBgr);
-                            }
+                            Cv2.ImWrite(full, matBgr, parameters);
                         }
                     } catch { }
                 }
@@ -82,13 +80,6 @@ namespace DlcvModules
 			// 透传
 			return new ModuleIO(images, results);
 		}
-
-        private static bool IsJpegFormat(string format)
-        {
-            if (string.IsNullOrWhiteSpace(format)) return false;
-            string normalized = format.Trim().TrimStart('.').ToLowerInvariant();
-            return normalized == "jpg" || normalized == "jpeg";
-        }
 
         private static Tuple<ModuleImage, Mat> Unwrap(ModuleImage obj, bool saveAffineImage)
 		{

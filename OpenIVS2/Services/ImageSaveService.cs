@@ -11,10 +11,8 @@ namespace OpenIVS2.Services
 {
     public sealed class ImageSaveService
     {
-        internal const int VisualizationBaseJpegQuality = 80;
-        internal const int VisualizationOutputJpegQuality = 95;
         private const int ImwriteJpegSamplingFactor = 7;
-        private const int ImwriteJpegSamplingFactor444 = 0x111111;
+        private const int JpegSampling444 = 0x111111;
 
         public List<string> SaveCycle(
             AppSettings settings,
@@ -51,17 +49,14 @@ namespace OpenIVS2.Services
                             stamp + "_" + slot + "_" + status + "_vis." + visualizationExtension);
                         if (visualizationExtension == "jpg")
                         {
-                            var jpgBytes = EncodeJpeg444(visualization, VisualizationOutputJpegQuality);
-                            File.WriteAllBytes(visualizationPath, jpgBytes);
+                            File.WriteAllBytes(visualizationPath, EncodeJpeg(visualization,
+                                (int)ImwriteFlags.JpegQuality, 95, ImwriteJpegSamplingFactor, JpegSampling444));
                         }
-                        else
+                        else using (var stream = File.Create(visualizationPath))
                         {
-                            using (var stream = File.Create(visualizationPath))
-                            {
-                                var encoder = CreateEncoder(visualizationExtension, settings.JpegQuality);
-                                encoder.Frames.Add(BitmapFrame.Create(visualization));
-                                encoder.Save(stream);
-                            }
+                            var encoder = CreateEncoder(visualizationExtension, settings.JpegQuality);
+                            encoder.Frames.Add(BitmapFrame.Create(visualization));
+                            encoder.Save(stream);
                         }
                         paths.Add(visualizationPath);
                     }
@@ -70,125 +65,32 @@ namespace OpenIVS2.Services
             return paths;
         }
 
-        internal static BitmapSource PrecompressBaseJpeg(BitmapSource source, int quality = VisualizationBaseJpegQuality)
+        internal static BitmapSource PrecompressBaseJpeg(BitmapSource source)
         {
-            if (source == null) return null;
-            int clampedQuality = Math.Max(1, Math.Min(100, quality));
-            using (var bgr = BitmapSourceToBgrMat(source))
+            var jpeg = EncodeJpeg(source, (int)ImwriteFlags.JpegQuality, 80);
+            using (var decoded = Cv2.ImDecode(jpeg, ImreadModes.Color))
             {
-                byte[] jpgBytes;
-                if (!Cv2.ImEncode(".jpg", bgr, out jpgBytes, new[] { (int)ImwriteFlags.JpegQuality, clampedQuality }) ||
-                    jpgBytes == null || jpgBytes.Length == 0)
-                {
-                    throw new InvalidOperationException("底图 JPEG 预压缩失败。");
-                }
-                using (var decoded = Cv2.ImDecode(jpgBytes, ImreadModes.Color))
-                {
-                    if (decoded == null || decoded.Empty())
-                        throw new InvalidOperationException("底图 JPEG 预压缩解码失败。");
-                    return BgrMatToBitmapSource(decoded);
-                }
+                if (decoded.Empty()) throw new InvalidOperationException("底图 JPEG 解码失败。");
+                int stride = checked((int)decoded.Step());
+                var result = BitmapSource.Create(decoded.Width, decoded.Height, 96, 96, PixelFormats.Bgr24,
+                    null, decoded.Data, checked(stride * decoded.Height), stride);
+                result.Freeze();
+                return result;
             }
         }
 
-        internal static byte[] EncodeJpeg444(BitmapSource source, int quality = VisualizationOutputJpegQuality)
+        private static byte[] EncodeJpeg(BitmapSource source, params int[] parameters)
         {
-            if (source == null) throw new ArgumentNullException(nameof(source));
-            int clampedQuality = Math.Max(1, Math.Min(100, quality));
-            using (var bgr = BitmapSourceToBgrMat(source))
+            if (source.Format != PixelFormats.Bgr24)
+                source = new FormatConvertedBitmap(source, PixelFormats.Bgr24, null, 0);
+
+            using (var bgr = new Mat(source.PixelHeight, source.PixelWidth, MatType.CV_8UC3))
             {
-                byte[] jpgBytes;
-                if (!Cv2.ImEncode(".jpg", bgr, out jpgBytes, new[]
-                    {
-                        (int)ImwriteFlags.JpegQuality, clampedQuality,
-                        ImwriteJpegSamplingFactor, ImwriteJpegSamplingFactor444
-                    }) || jpgBytes == null || jpgBytes.Length == 0)
-                {
-                    throw new InvalidOperationException("可视化图像 JPEG 4:4:4 编码失败。");
-                }
-                return jpgBytes;
-            }
-        }
-
-        private static Mat BitmapSourceToBgrMat(BitmapSource source)
-        {
-            if (source == null) throw new ArgumentNullException(nameof(source));
-            int width = source.PixelWidth;
-            int height = source.PixelHeight;
-            if (width <= 0 || height <= 0)
-                throw new ArgumentException("图像尺寸无效。", nameof(source));
-
-            BitmapSource bgrSource = source.Format == PixelFormats.Bgr24
-                ? source
-                : new FormatConvertedBitmap(source, PixelFormats.Bgr24, null, 0);
-
-            int rowBytes = checked(width * 3);
-            var mat = new Mat(height, width, MatType.CV_8UC3);
-            try
-            {
-                long step = mat.Step();
-                if (mat.IsContinuous() && step == rowBytes && (long)rowBytes * height <= int.MaxValue)
-                {
-                    bgrSource.CopyPixels(Int32Rect.Empty, mat.Data, rowBytes * height, rowBytes);
-                }
-                else
-                {
-                    for (int y = 0; y < height; y++)
-                    {
-                        var rowPtr = IntPtr.Add(mat.Data, checked((int)(y * step)));
-                        bgrSource.CopyPixels(new Int32Rect(0, y, width, 1), rowPtr, rowBytes, rowBytes);
-                    }
-                }
-                return mat;
-            }
-            catch
-            {
-                mat.Dispose();
-                throw;
-            }
-        }
-
-        private static BitmapSource BgrMatToBitmapSource(Mat mat)
-        {
-            if (mat == null || mat.Empty())
-                throw new ArgumentException("图像数据为空。", nameof(mat));
-            Mat bgr = mat;
-            Mat converted = null;
-            try
-            {
-                if (mat.Type() != MatType.CV_8UC3)
-                {
-                    converted = new Mat();
-                    if (mat.Channels() == 1)
-                        Cv2.CvtColor(mat, converted, ColorConversionCodes.GRAY2BGR);
-                    else if (mat.Channels() == 4)
-                        Cv2.CvtColor(mat, converted, ColorConversionCodes.BGRA2BGR);
-                    else
-                        throw new NotSupportedException("不支持的图像通道格式：" + mat.Type());
-                    bgr = converted;
-                }
-
-                long step = bgr.Step();
-                long totalBytes = checked(step * bgr.Height);
-                if (totalBytes > int.MaxValue || step > int.MaxValue)
-                    throw new NotSupportedException("图像尺寸超出 BitmapSource 缓冲区限制。");
-
-                var bitmap = BitmapSource.Create(
-                    bgr.Width,
-                    bgr.Height,
-                    96,
-                    96,
-                    PixelFormats.Bgr24,
-                    null,
-                    bgr.Data,
-                    (int)totalBytes,
-                    (int)step);
-                bitmap.Freeze();
-                return bitmap;
-            }
-            finally
-            {
-                converted?.Dispose();
+                int stride = checked((int)bgr.Step());
+                source.CopyPixels(Int32Rect.Empty, bgr.Data, checked(stride * bgr.Height), stride);
+                if (!Cv2.ImEncode(".jpg", bgr, out var jpeg, parameters) || jpeg == null || jpeg.Length == 0)
+                    throw new InvalidOperationException("JPEG 编码失败。");
+                return jpeg;
             }
         }
 
