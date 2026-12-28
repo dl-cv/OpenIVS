@@ -1861,10 +1861,7 @@ namespace DlcvDemo
                     return;
                 }
 
-                using (var bitmap = imagePanel1.CreateVisualizationBitmap())
-                {
-                    bitmap.Save(saveFileDialog.FileName, System.Drawing.Imaging.ImageFormat.Jpeg);
-                }
+                imagePanel1.SaveVisualizationJpeg(saveFileDialog.FileName);
 
                 richTextBox1.Text = I18n.T("图像已保存：") + "\n" + saveFileDialog.FileName;
             }

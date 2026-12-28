@@ -201,22 +201,32 @@ public:
             std::string baseName = baseNameByImage[i];
             if (baseName.empty()) baseName = NowTimestamp();
 
-            const std::string fileName = baseName + suffix + "." + (fmt.empty() ? "png" : fmt);
+            std::string effectiveFmt = fmt.empty() ? "png" : fmt;
+            while (!effectiveFmt.empty() && std::isspace(static_cast<unsigned char>(effectiveFmt.front()))) effectiveFmt.erase(effectiveFmt.begin());
+            while (!effectiveFmt.empty() && std::isspace(static_cast<unsigned char>(effectiveFmt.back()))) effectiveFmt.pop_back();
+            if (!effectiveFmt.empty() && effectiveFmt.front() == '.') effectiveFmt.erase(effectiveFmt.begin());
+            if (effectiveFmt.empty()) effectiveFmt = "png";
+            std::string lowerFmt = effectiveFmt;
+            std::transform(lowerFmt.begin(), lowerFmt.end(), lowerFmt.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            const bool isJpeg = (lowerFmt == "jpg" || lowerFmt == "jpeg");
+
+            const std::string fileName = baseName + suffix + "." + effectiveFmt;
             if (!saveDir.empty()) {
                 const std::string full = JoinPath(saveDir, fileName);
                 try {
                     const int ch = mat.channels();
-                    if (ch == 4) {
-                        cv::Mat bgr;
-                        cv::cvtColor(mat, bgr, cv::COLOR_RGBA2BGR);
-                        cv::imwrite(full, bgr);
-                    } else if (ch == 1) {
-                        cv::Mat bgr;
-                        cv::cvtColor(mat, bgr, cv::COLOR_GRAY2BGR);
-                        cv::imwrite(full, bgr);
+                    const int code = (ch == 4)
+                        ? cv::COLOR_RGBA2BGR
+                        : (ch == 1 ? cv::COLOR_GRAY2BGR : cv::COLOR_RGB2BGR);
+                    cv::Mat bgr;
+                    cv::cvtColor(mat, bgr, code);
+                    if (isJpeg) {
+                        // 7 = IMWRITE_JPEG_SAMPLING_FACTOR, 0x111111 = 4:4:4
+                        static const std::vector<int> kJpegParams = { cv::IMWRITE_JPEG_QUALITY, 95, 7, 0x111111 };
+                        cv::imwrite(full, bgr, kJpegParams);
                     } else {
-                        cv::Mat bgr;
-                        cv::cvtColor(mat, bgr, cv::COLOR_RGB2BGR);
                         cv::imwrite(full, bgr);
                     }
                 } catch (...) {

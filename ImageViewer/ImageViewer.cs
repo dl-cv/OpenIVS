@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -20,6 +21,10 @@ namespace DLCV
     {
         private const float NormalizedDpi = 96.0f;
         private const float LabelClickMaxMovePx = 4.0f;
+        private const int VisualizationBaseJpegQuality = 80;
+        private const int VisualizationOutputJpegQuality = 95;
+        private const int ImwriteJpegSamplingFactor = 7;
+        private const int ImwriteJpegSamplingFactor444 = 0x111111;
         private Image _image;
         private float _scale = 1.0f;
         private System.Drawing.PointF _imagePosition = new PointF(0, 0);
@@ -765,27 +770,246 @@ namespace DLCV
                 }
 
                 Bitmap output = new Bitmap(_image.Width, _image.Height, PixelFormat.Format24bppRgb);
-                using (Graphics graphics = Graphics.FromImage(output))
+                try
                 {
-                    graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
+                    DrawVisualizationOnBitmapUnsafe(output, drawBaseImage: true);
+                    return output;
+                }
+                catch
+                {
+                    output.Dispose();
+                    throw;
+                }
+            }
+        }
 
-                    float originalScale = _scale;
+        public byte[] EncodeVisualizationJpeg()
+        {
+            lock (_Lock)
+            {
+                if (_image == null)
+                {
+                    throw new InvalidOperationException("当前没有可导出的图像。");
+                }
+
+                using (var baseBgr = ImageToBgrMat(_image))
+                {
+                    byte[] baseJpg;
+                    if (!Cv2.ImEncode(".jpg", baseBgr, out baseJpg, new[] { (int)ImwriteFlags.JpegQuality, VisualizationBaseJpegQuality }) ||
+                        baseJpg == null || baseJpg.Length == 0)
+                    {
+                        throw new InvalidOperationException("底图 JPEG 预压缩失败。");
+                    }
+
+                    using (var precompressed = Cv2.ImDecode(baseJpg, ImreadModes.Color))
+                    {
+                        if (precompressed == null || precompressed.Empty())
+                        {
+                            throw new InvalidOperationException("底图 JPEG 预压缩解码失败。");
+                        }
+
+                        using (var output = BgrMatToBitmap24(precompressed))
+                        {
+                            DrawVisualizationOnBitmapUnsafe(output, drawBaseImage: false);
+                            using (var outMat = Bitmap24ToBgrMat(output))
+                            {
+                                byte[] outJpg;
+                                if (!Cv2.ImEncode(".jpg", outMat, out outJpg, new[]
+                                    {
+                                        (int)ImwriteFlags.JpegQuality, VisualizationOutputJpegQuality,
+                                        ImwriteJpegSamplingFactor, ImwriteJpegSamplingFactor444
+                                    }) || outJpg == null || outJpg.Length == 0)
+                                {
+                                    throw new InvalidOperationException("可视化图像 JPEG 4:4:4 编码失败。");
+                                }
+                                return outJpg;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        public void SaveVisualizationJpeg(string fileName)
+        {
+            if (string.IsNullOrWhiteSpace(fileName))
+            {
+                throw new ArgumentException("保存路径不能为空。", nameof(fileName));
+            }
+
+            byte[] jpgBytes = EncodeVisualizationJpeg();
+            File.WriteAllBytes(fileName, jpgBytes);
+        }
+
+        private void DrawVisualizationOnBitmapUnsafe(Bitmap output, bool drawBaseImage)
+        {
+            using (Graphics graphics = Graphics.FromImage(output))
+            {
+                graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
+
+                float originalScale = _scale;
+                try
+                {
+                    _scale = 1.0f;
+                    if (drawBaseImage)
+                    {
+                        DrawBaseImage(graphics);
+                    }
+                    using (PaintEventArgs paintArgs = new PaintEventArgs(graphics, new Rectangle(0, 0, output.Width, output.Height)))
+                    {
+                        DrawResultsInternal(paintArgs, recordHitItems: false);
+                    }
+                }
+                finally
+                {
+                    _scale = originalScale;
+                }
+            }
+        }
+
+        private static unsafe Mat ImageToBgrMat(Image image)
+        {
+            if (image is Bitmap bitmap)
+            {
+                if (bitmap.PixelFormat == PixelFormat.Format24bppRgb)
+                {
+                    return Bitmap24ToBgrMat(bitmap);
+                }
+
+                if (bitmap.PixelFormat == PixelFormat.Format32bppArgb ||
+                    bitmap.PixelFormat == PixelFormat.Format32bppRgb)
+                {
+                    int width = bitmap.Width;
+                    int height = bitmap.Height;
+                    var bgra = new Mat(height, width, MatType.CV_8UC4);
                     try
                     {
-                        _scale = 1.0f;
-                        DrawBaseImage(graphics);
-                        using (PaintEventArgs paintArgs = new PaintEventArgs(graphics, new Rectangle(0, 0, output.Width, output.Height)))
+                        var rect = new Rectangle(0, 0, width, height);
+                        var data = bitmap.LockBits(rect, ImageLockMode.ReadOnly, bitmap.PixelFormat);
+                        try
                         {
-                            DrawResultsInternal(paintArgs, recordHitItems: false);
+                            long rowBytes = (long)width * 4;
+                            long dstStep = bgra.Step();
+                            byte* srcBase = (byte*)data.Scan0;
+                            byte* dstBase = (byte*)bgra.Data;
+                            for (int y = 0; y < height; y++)
+                            {
+                                Buffer.MemoryCopy(
+                                    srcBase + (long)y * data.Stride,
+                                    dstBase + (long)y * dstStep,
+                                    dstStep,
+                                    rowBytes);
+                            }
+                        }
+                        finally
+                        {
+                            bitmap.UnlockBits(data);
+                        }
+
+                        var bgr = new Mat();
+                        try
+                        {
+                            Cv2.CvtColor(bgra, bgr, ColorConversionCodes.BGRA2BGR);
+                            return bgr;
+                        }
+                        catch
+                        {
+                            bgr.Dispose();
+                            throw;
                         }
                     }
                     finally
                     {
-                        _scale = originalScale;
+                        bgra.Dispose();
                     }
                 }
+            }
 
-                return output;
+            using (var rgb24 = new Bitmap(image.Width, image.Height, PixelFormat.Format24bppRgb))
+            {
+                rgb24.SetResolution(NormalizedDpi, NormalizedDpi);
+                using (var graphics = Graphics.FromImage(rgb24))
+                {
+                    graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
+                    graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+                    graphics.DrawImage(image, 0, 0, image.Width, image.Height);
+                }
+                return Bitmap24ToBgrMat(rgb24);
+            }
+        }
+
+        private static unsafe Mat Bitmap24ToBgrMat(Bitmap bitmap)
+        {
+            int width = bitmap.Width;
+            int height = bitmap.Height;
+            var mat = new Mat(height, width, MatType.CV_8UC3);
+            try
+            {
+                var rect = new Rectangle(0, 0, width, height);
+                var data = bitmap.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                try
+                {
+                    long rowBytes = (long)width * 3;
+                    long dstStep = mat.Step();
+                    byte* srcBase = (byte*)data.Scan0;
+                    byte* dstBase = (byte*)mat.Data;
+                    for (int y = 0; y < height; y++)
+                    {
+                        Buffer.MemoryCopy(
+                            srcBase + (long)y * data.Stride,
+                            dstBase + (long)y * dstStep,
+                            dstStep,
+                            rowBytes);
+                    }
+                }
+                finally
+                {
+                    bitmap.UnlockBits(data);
+                }
+                return mat;
+            }
+            catch
+            {
+                mat.Dispose();
+                throw;
+            }
+        }
+
+        private static unsafe Bitmap BgrMatToBitmap24(Mat mat)
+        {
+            int width = mat.Width;
+            int height = mat.Height;
+            var bitmap = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+            try
+            {
+                bitmap.SetResolution(NormalizedDpi, NormalizedDpi);
+                var rect = new Rectangle(0, 0, width, height);
+                var data = bitmap.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+                try
+                {
+                    long rowBytes = (long)width * 3;
+                    long srcStep = mat.Step();
+                    byte* srcBase = (byte*)mat.Data;
+                    byte* dstBase = (byte*)data.Scan0;
+                    for (int y = 0; y < height; y++)
+                    {
+                        Buffer.MemoryCopy(
+                            srcBase + (long)y * srcStep,
+                            dstBase + (long)y * data.Stride,
+                            data.Stride,
+                            rowBytes);
+                    }
+                }
+                finally
+                {
+                    bitmap.UnlockBits(data);
+                }
+                return bitmap;
+            }
+            catch
+            {
+                bitmap.Dispose();
+                throw;
             }
         }
 

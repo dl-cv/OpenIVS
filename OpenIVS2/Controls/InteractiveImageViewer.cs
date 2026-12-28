@@ -133,6 +133,20 @@ namespace OpenIVS2.Controls
         {
             var source = _image.Source as BitmapSource;
             if (source == null) return null;
+            return RenderVisualizationCore(source);
+        }
+
+        public BitmapSource RenderVisualizationForJpeg()
+        {
+            var source = _image.Source as BitmapSource;
+            if (source == null) return null;
+            var precompressed = Services.ImageSaveService.PrecompressBaseJpeg(
+                source, Services.ImageSaveService.VisualizationBaseJpegQuality);
+            return RenderVisualizationCore(precompressed);
+        }
+
+        private BitmapSource RenderVisualizationCore(BitmapSource source)
+        {
             var size = new Size(source.PixelWidth, source.PixelHeight);
             var scene = new Canvas { Width = size.Width, Height = size.Height };
             scene.Children.Add(new System.Windows.Controls.Image

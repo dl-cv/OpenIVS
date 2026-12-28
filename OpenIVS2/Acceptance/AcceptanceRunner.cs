@@ -330,6 +330,9 @@ namespace OpenIVS2.Acceptance
                     success &= Check(checks, "visualization_png_save",
                         VisualizationPngSaveWorks(output, settings, viewer),
                         "ImageViewer 可视化支持压缩 PNG 保存");
+                    success &= Check(checks, "visualization_jpg_two_stage_444",
+                        VisualizationJpegTwoStage444Works(output, settings, viewer),
+                        "ImageViewer 可视化 JPG 使用底图 80 加叠加 95 的 4:4:4 编码");
                 }
 
                 await Task.Delay(250);
@@ -419,9 +422,82 @@ namespace OpenIVS2.Acceptance
             foreach (var path in Directory.GetFiles(directory, "*_vis.jpg", SearchOption.AllDirectories))
             {
                 var bytes = File.ReadAllBytes(path);
-                if (bytes.Length > 2 && bytes[0] == 0xFF && bytes[1] == 0xD8) valid++;
+                if (HasJpeg444Sampling(bytes)) valid++;
             }
             return valid;
+        }
+
+        private static bool HasJpeg444Sampling(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) return false;
+            var i = 2;
+            while (i + 3 < bytes.Length)
+            {
+                if (bytes[i] != 0xFF) return false;
+                while (i < bytes.Length && bytes[i] == 0xFF) i++;
+                if (i >= bytes.Length) break;
+                var marker = bytes[i++];
+                if (marker == 0xD9 || marker == 0xDA) break;
+                if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
+                if (i + 1 >= bytes.Length) break;
+                var segLen = (bytes[i] << 8) | bytes[i + 1];
+                if (segLen < 2 || i + segLen > bytes.Length) break;
+                if (marker == 0xC0)
+                {
+                    if (bytes[i + 7] != 3) return false;
+                    return bytes[i + 9] == 0x11 && bytes[i + 12] == 0x11 && bytes[i + 15] == 0x11;
+                }
+                i += segLen;
+            }
+            return false;
+        }
+
+        private static bool VisualizationJpegTwoStage444Works(
+            string output,
+            AppSettings settings,
+            OpenIVS2.Controls.InteractiveImageViewer viewer)
+        {
+            // 1) 传入低 JpegQuality=40 仍输出 4:4:4 可视化 JPG
+            var vis = viewer.RenderVisualizationForJpeg();
+            if (vis == null) return false;
+            var jpgSettings = settings.Clone();
+            jpgSettings.SaveDirectory = Path.Combine(output, "visualization-jpg-444");
+            jpgSettings.ImageFormat = "PNG";
+            jpgSettings.VisualizationImageFormat = "JPG";
+            jpgSettings.JpegQuality = 40;
+            jpgSettings.SaveVisualizationImages = true;
+            var images = new Dictionary<string, System.Windows.Media.Imaging.BitmapSource>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "B", vis }
+            };
+            var paths = new ImageSaveService().SaveCycle(jpgSettings, false, images, images);
+            var visPath = paths.FirstOrDefault(x => x.EndsWith("_vis.jpg", StringComparison.OrdinalIgnoreCase));
+            if (visPath == null || !File.Exists(visPath)) return false;
+            if (!HasJpeg444Sampling(File.ReadAllBytes(visPath))) return false;
+
+            // 2) 高频噪声底图：80+95 4:4:4 体积小于单次 95 4:4:4，且输入像素不变
+            const int width = 320;
+            const int height = 240;
+            var raw = new byte[width * height * 3];
+            new Random(42).NextBytes(raw);
+            var beforeB = raw[(10 * width + 10) * 3];
+            var noise = System.Windows.Media.Imaging.BitmapSource.Create(
+                width, height, 96, 96, System.Windows.Media.PixelFormats.Bgr24, null, raw, width * 3);
+            noise.Freeze();
+            var precompressed = ImageSaveService.PrecompressBaseJpeg(noise, 80);
+            var twoStage = ImageSaveService.EncodeJpeg444(precompressed, 95);
+            var single95 = ImageSaveService.EncodeJpeg444(noise, 95);
+            if (!HasJpeg444Sampling(twoStage) || !HasJpeg444Sampling(single95)) return false;
+            if (twoStage.Length >= single95.Length) return false;
+            var checkPixel = new byte[3];
+            noise.CopyPixels(new System.Windows.Int32Rect(10, 10, 1, 1), checkPixel, 3, 0);
+            if (checkPixel[0] != beforeB) return false;
+
+            // 3) 空输入异常路径
+            var threw = false;
+            try { ImageSaveService.EncodeJpeg444(null, 95); }
+            catch (ArgumentNullException) { threw = true; }
+            return threw;
         }
 
         private static bool ProductionCsvIsValid(string directory)

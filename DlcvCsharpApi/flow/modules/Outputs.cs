@@ -49,7 +49,8 @@ namespace DlcvModules
 					baseName = Path.GetFileNameWithoutExtension(((JObject)results[i])["filename"].ToString());
 				}
 				if (string.IsNullOrWhiteSpace(baseName)) baseName = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
-				string fileName = baseName + suffix + "." + (string.IsNullOrWhiteSpace(fmt) ? "png" : fmt);
+				string effectiveFmt = string.IsNullOrWhiteSpace(fmt) ? "png" : fmt.Trim().TrimStart('.');
+				string fileName = baseName + suffix + "." + effectiveFmt;
                 if (!string.IsNullOrWhiteSpace(saveDir))
                 {
                     string full = Path.Combine(saveDir, fileName);
@@ -58,27 +59,19 @@ namespace DlcvModules
                         // 写盘统一使用 OpenCV BGR 语义：
                         // Flow 内部三通道当前约定为 RGB，因此三通道需要先 RGB2BGR 再写盘。
                         int ch = matRgb.Channels();
-                        if (ch == 4)
+                        var code = ch == 4
+                            ? ColorConversionCodes.RGBA2BGR
+                            : (ch == 1 ? ColorConversionCodes.GRAY2BGR : ColorConversionCodes.RGB2BGR);
+                        using (var matBgr = new Mat())
                         {
-                            using (var matBgr = new Mat())
+                            Cv2.CvtColor(matRgb, matBgr, code);
+                            if (IsJpegFormat(effectiveFmt))
                             {
-                                Cv2.CvtColor(matRgb, matBgr, ColorConversionCodes.RGBA2BGR);
-                                Cv2.ImWrite(full, matBgr);
+                                // 7 = IMWRITE_JPEG_SAMPLING_FACTOR, 0x111111 = 4:4:4
+                                Cv2.ImWrite(full, matBgr, new[] { (int)ImwriteFlags.JpegQuality, 95, 7, 0x111111 });
                             }
-                        }
-                        else if (ch == 1)
-                        {
-                            using (var matBgr = new Mat())
+                            else
                             {
-                                Cv2.CvtColor(matRgb, matBgr, ColorConversionCodes.GRAY2BGR);
-                                Cv2.ImWrite(full, matBgr);
-                            }
-                        }
-                        else
-                        {
-                            using (var matBgr = new Mat())
-                            {
-                                Cv2.CvtColor(matRgb, matBgr, ColorConversionCodes.RGB2BGR);
                                 Cv2.ImWrite(full, matBgr);
                             }
                         }
@@ -89,6 +82,13 @@ namespace DlcvModules
 			// 透传
 			return new ModuleIO(images, results);
 		}
+
+        private static bool IsJpegFormat(string format)
+        {
+            if (string.IsNullOrWhiteSpace(format)) return false;
+            string normalized = format.Trim().TrimStart('.').ToLowerInvariant();
+            return normalized == "jpg" || normalized == "jpeg";
+        }
 
         private static Tuple<ModuleImage, Mat> Unwrap(ModuleImage obj, bool saveAffineImage)
 		{

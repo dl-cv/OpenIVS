@@ -472,6 +472,10 @@ namespace OpenIVS2
         private Dictionary<string, BitmapSource> GetVisualizationSnapshot(CycleEvaluation evaluation)
         {
             var images = new Dictionary<string, BitmapSource>(StringComparer.OrdinalIgnoreCase);
+            var isJpegVisualization = string.Equals(
+                ImageSaveService.NormalizeVisualizationExtension(_settings.VisualizationImageFormat),
+                "jpg",
+                StringComparison.Ordinal);
             var detectedSlots = new HashSet<string>(
                 (evaluation.Cameras ?? new List<CameraCycleResult>())
                     .Where(x => x.DetectionCount > 0)
@@ -480,7 +484,9 @@ namespace OpenIVS2
             foreach (var pair in _cameraCards)
             {
                 if (!detectedSlots.Contains(pair.Key)) continue;
-                var visualization = pair.Value.Viewer.RenderVisualization();
+                var visualization = isJpegVisualization
+                    ? pair.Value.Viewer.RenderVisualizationForJpeg()
+                    : pair.Value.Viewer.RenderVisualization();
                 if (visualization != null) images[pair.Key] = visualization;
             }
             return images;
