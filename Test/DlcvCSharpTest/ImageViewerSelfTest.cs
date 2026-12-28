@@ -1,9 +1,17 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using DLCV;
+using DlcvModules;
 using dlcv_infer_csharp;
+using Newtonsoft.Json.Linq;
+using OpenCvSharp;
+using Size = System.Drawing.Size;
 
 namespace DlcvCSharpTest
 {
@@ -53,12 +61,6 @@ namespace DlcvCSharpTest
 
             check("CreateVisualizationBitmap 渲染旋转框标签与 LabelFontScale 生效", () =>
             {
-                using (var bmp = new Bitmap(800, 800))
-                using (var g = Graphics.FromImage(bmp))
-                {
-                    g.Clear(Color.White);
-                }
-
                 // 在 800x800 白色背景上放置一个中心 (400, 400)、宽 300、高 40、旋转 90° 的框
                 var obj = new Utils.CSharpObjectResult
                 {
@@ -262,7 +264,157 @@ namespace DlcvCSharpTest
                 }
             });
 
+            check("空图和空路径拒绝 JPEG 导出", () =>
+            {
+                using (var viewer = new TestViewer())
+                {
+                    try { viewer.EncodeVisualizationJpeg(); throw new Exception("无图导出未报错"); }
+                    catch (InvalidOperationException) { }
+                    try { viewer.SaveVisualizationJpeg(" "); throw new Exception("空路径未报错"); }
+                    catch (ArgumentException) { }
+                }
+            });
+
+            check("先压缩底图到 80 再叠加，按 95 4:4:4 写出且不改原图", () =>
+            {
+                const int width = 321, height = 240;
+                var raw = new byte[width * height * 3];
+                new Random(12345).NextBytes(raw);
+                var before = (byte[])raw.Clone();
+                var pin = GCHandle.Alloc(raw, GCHandleType.Pinned);
+                try
+                {
+                    using (var source = Mat.FromPixelData(height, width, MatType.CV_8UC3, pin.AddrOfPinnedObject()))
+                    using (var viewer = new TestViewer())
+                    {
+                        viewer.LoadBoxes(Box("NG_TEXT", 120, 160, 60));
+                        viewer.UpdateImage(source);
+                        var actual = viewer.EncodeVisualizationJpeg();
+                        using (var decoded = DecodeBase(source))
+                            viewer.UpdateImage(decoded);
+                        using (var overlay = viewer.CreateVisualizationBitmap())
+                        using (var expected = ReadBitmap(overlay))
+                            AssertJpeg(actual, expected);
+                        using (var result = Cv2.ImDecode(actual, ImreadModes.Color))
+                        {
+                            int red = 0;
+                            for (int y = 120; y < 160; y++)
+                            for (int x = 120; x < 280; x++)
+                            {
+                                var p = result.At<Vec3b>(y, x);
+                                if (p.Item2 >= 200 && p.Item1 <= 60 && p.Item0 <= 60) red++;
+                            }
+                            if (red < 30) throw new InvalidOperationException("红字清晰像素过少");
+                        }
+                    }
+                }
+                finally
+                {
+                    pin.Free();
+                }
+                if (!raw.SequenceEqual(before)) throw new InvalidOperationException("输入 Mat 被修改");
+            });
+
+            check("灰度、彩色和半透明位图导出保持原绘制效果", () =>
+            {
+                foreach (var format in new[] { PixelFormat.Format8bppIndexed, PixelFormat.Format24bppRgb, PixelFormat.Format32bppArgb })
+                using (var bmp = new Bitmap(161, 120, format))
+                using (var viewer = new TestViewer())
+                {
+                    if (format == PixelFormat.Format8bppIndexed)
+                    {
+                        var palette = bmp.Palette;
+                        palette.Entries[0] = Color.Gray;
+                        bmp.Palette = palette;
+                    }
+                    else
+                    {
+                        using (var g = Graphics.FromImage(bmp)) g.Clear(Color.FromArgb(100, 200, 120, 40));
+                    }
+                    var before = bmp.GetPixel(10, 10);
+                    viewer.UpdateImage(bmp);
+                    using (var rendered = viewer.CreateVisualizationBitmap())
+                    using (var bgr = ReadBitmap(rendered))
+                    using (var expected = DecodeBase(bgr))
+                        AssertJpeg(viewer.EncodeVisualizationJpeg(), expected);
+                    if (bmp.GetPixel(10, 10) != before) throw new InvalidOperationException("输入位图被修改");
+                }
+            });
+
+            check("可视化保存与流程 JPG、JPEG、PNG 写盘", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "OpenIVS-VisJpeg-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    using (var viewer = new TestViewer())
+                    {
+                        viewer.LoadOverlappingLabels();
+                        string path = Path.Combine(dir, "vis.jpg");
+                        viewer.SaveVisualizationJpeg(path);
+                        if (!File.ReadAllBytes(path).SequenceEqual(viewer.EncodeVisualizationJpeg()))
+                            throw new InvalidOperationException("保存内容与编码结果不一致");
+                    }
+                    foreach (var fmt in new[] { "jpg", "JPEG", "png" })
+                    foreach (var type in new[] { MatType.CV_8UC1, MatType.CV_8UC3, MatType.CV_8UC4 })
+                    using (var img = new Mat(64, 65, type, new Scalar(255, 40, 10, 128)))
+                    using (var expected = new Mat(64, 65, MatType.CV_8UC3, img.Channels() == 1 ? Scalar.All(255) : new Scalar(10, 40, 255)))
+                    {
+                        string suffix = "_" + img.Channels();
+                        var saver = new SaveImage(1, "save", new Dictionary<string, object>
+                        {
+                            { "save_path", dir }, { "suffix", suffix }, { "format", fmt }
+                        });
+                        var wrapped = new ModuleImage(img, img, new TransformationState(img.Width, img.Height));
+                        saver.Process(new List<ModuleImage> { wrapped }, new JArray(new JObject { ["filename"] = "sample.png" }));
+                        var bytes = File.ReadAllBytes(Path.Combine(dir, "sample" + suffix + "." + fmt));
+                        if (fmt != "png") AssertJpeg(bytes, expected);
+                        else if (!bytes.SequenceEqual(expected.ImEncode(".png")))
+                            throw new InvalidOperationException("PNG 内容不一致");
+                    }
+                }
+                finally
+                {
+                    Directory.Delete(dir, true);
+                }
+            });
+
             return failures == 0 ? 0 : 1;
+        }
+
+        private static Mat DecodeBase(Mat source)
+        {
+            Cv2.ImEncode(".jpg", source, out var first, new[] { (int)ImwriteFlags.JpegQuality, 80 });
+            return Cv2.ImDecode(first, ImreadModes.Color);
+        }
+
+        private static Mat ReadBitmap(Bitmap bitmap)
+        {
+            using (var stream = new MemoryStream())
+            {
+                bitmap.Save(stream, ImageFormat.Png);
+                return Cv2.ImDecode(stream.ToArray(), ImreadModes.Color);
+            }
+        }
+
+        private static void AssertJpeg(byte[] actual, Mat expected)
+        {
+            Cv2.ImEncode(".jpg", expected, out var reference, new[] { (int)ImwriteFlags.JpegQuality, 95, 7, 0x111111 });
+            if (!actual.SequenceEqual(reference)) throw new InvalidOperationException("JPEG 与质量 95 的参考编码不一致");
+            // OpenCV 基线 JPEG 的 SOF0 包含三个分量，各分量的水平和垂直采样因子均为 1。
+            for (int i = 2; i <= actual.Length - 4 && actual[i] == 0xff;)
+            {
+                int length = (actual[i + 2] << 8) | actual[i + 3];
+                if (length < 2 || length > actual.Length - i - 2 || actual[i + 1] == 0xda) break;
+                if (actual[i + 1] == 0xc0)
+                {
+                    if (length == 17 && actual[i + 9] == 3 &&
+                        actual[i + 11] == 0x11 && actual[i + 14] == 0x11 && actual[i + 17] == 0x11) return;
+                    break;
+                }
+                i += 2 + length;
+            }
+            throw new InvalidOperationException("JPEG 不符合 4:4:4 采样");
         }
 
         private static void ExpectTopColor(Bitmap frame, bool green)
@@ -319,8 +471,16 @@ namespace DlcvCSharpTest
             public Bitmap Frame()
             {
                 var frame = new Bitmap(Width, Height);
-                DrawToBitmap(frame, ClientRectangle);
-                return frame;
+                try
+                {
+                    DrawToBitmap(frame, ClientRectangle);
+                    return frame;
+                }
+                catch
+                {
+                    frame.Dispose();
+                    throw;
+                }
             }
 
             public void ClickAt(int x, int y, int dx = 0)

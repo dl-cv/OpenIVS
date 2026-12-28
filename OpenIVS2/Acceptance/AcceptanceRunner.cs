@@ -7,12 +7,14 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows.Media.Imaging;
 using DLCV.SequenceGraph;
 using Microsoft.Win32;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using OpenIVS2.Models;
 using OpenIVS2.Services;
+using OpenCvSharp;
 
 namespace OpenIVS2.Acceptance
 {
@@ -330,6 +332,9 @@ namespace OpenIVS2.Acceptance
                     success &= Check(checks, "visualization_png_save",
                         VisualizationPngSaveWorks(output, settings, viewer),
                         "ImageViewer 可视化支持压缩 PNG 保存");
+                    success &= Check(checks, "visualization_jpg_two_stage_444",
+                        VisualizationJpegTwoStage444Works(output, settings),
+                        "ImageViewer 可视化 JPG 使用底图 80 加叠加 95 的 4:4:4 编码");
                 }
 
                 await Task.Delay(250);
@@ -419,9 +424,63 @@ namespace OpenIVS2.Acceptance
             foreach (var path in Directory.GetFiles(directory, "*_vis.jpg", SearchOption.AllDirectories))
             {
                 var bytes = File.ReadAllBytes(path);
-                if (bytes.Length > 2 && bytes[0] == 0xFF && bytes[1] == 0xD8) valid++;
+                if (HasJpeg444Sampling(bytes)) valid++;
             }
             return valid;
+        }
+
+        private static bool HasJpeg444Sampling(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) return false;
+            // 只检查当前编码器输出的基线 JPEG。三分量 SOF0 段长必须为 17。
+            for (int i = 2; i <= bytes.Length - 4 && bytes[i] == 0xff;)
+            {
+                int length = (bytes[i + 2] << 8) | bytes[i + 3];
+                if (length < 2 || length > bytes.Length - i - 2 || bytes[i + 1] == 0xda) break;
+                if (bytes[i + 1] == 0xc0)
+                    return length == 17 && bytes[i + 9] == 3 &&
+                        bytes[i + 11] == 0x11 && bytes[i + 14] == 0x11 && bytes[i + 17] == 0x11;
+                i += 2 + length;
+            }
+            return false;
+        }
+
+        private static bool VisualizationJpegTwoStage444Works(string output, AppSettings settings)
+        {
+            const int width = 321, height = 240;
+            var raw = new byte[width * height * 3];
+            new Random(42).NextBytes(raw);
+            var source = BitmapSource.Create(width, height, 96, 96, System.Windows.Media.PixelFormats.Bgr24,
+                null, raw, width * 3);
+            source.Freeze();
+            var viewer = new Controls.InteractiveImageViewer();
+            viewer.SetFrame(source, null);
+
+            var options = settings.Clone();
+            options.SaveDirectory = Path.Combine(output, "visualization-jpg-444");
+            options.VisualizationImageFormat = "JPG";
+            options.ImageFormat = "PNG";
+            options.JpegQuality = 40;
+            options.SaveVisualizationImages = true;
+            var paths = new ImageSaveService().SaveCycle(options, false,
+                new Dictionary<string, BitmapSource> { { "B", source } },
+                new Dictionary<string, BitmapSource> { { "B", viewer.RenderVisualizationForJpeg() } });
+            var saved = File.ReadAllBytes(paths.Single(x => x.EndsWith("_vis.jpg", StringComparison.OrdinalIgnoreCase)));
+            var after = new byte[raw.Length];
+            source.CopyPixels(after, width * 3, 0);
+            if (!raw.SequenceEqual(after) || !HasJpeg444Sampling(saved)) return false;
+
+            // 无叠加时，实际文件必须与独立执行的两次指定质量编码逐字节一致。
+            using (var bgr = new Mat(height, width, MatType.CV_8UC3))
+            {
+                System.Runtime.InteropServices.Marshal.Copy(raw, 0, bgr.Data, raw.Length);
+                Cv2.ImEncode(".jpg", bgr, out var first, new[] { (int)ImwriteFlags.JpegQuality, 80 });
+                using (var decoded = Cv2.ImDecode(first, ImreadModes.Color))
+                {
+                    Cv2.ImEncode(".jpg", decoded, out var expected, new[] { (int)ImwriteFlags.JpegQuality, 95, 7, 0x111111 });
+                    return saved.SequenceEqual(expected);
+                }
+            }
         }
 
         private static bool ProductionCsvIsValid(string directory)
@@ -452,7 +511,7 @@ namespace OpenIVS2.Acceptance
             pngSettings.ImageFormat = "PNG";
             pngSettings.VisualizationImageFormat = "PNG";
             pngSettings.SaveVisualizationImages = true;
-            var images = new Dictionary<string, System.Windows.Media.Imaging.BitmapSource>(StringComparer.OrdinalIgnoreCase)
+            var images = new Dictionary<string, BitmapSource>(StringComparer.OrdinalIgnoreCase)
             {
                 { "B", visualization }
             };

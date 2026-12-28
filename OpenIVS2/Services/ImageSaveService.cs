@@ -1,13 +1,19 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Windows;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using OpenCvSharp;
 using OpenIVS2.Models;
 
 namespace OpenIVS2.Services
 {
     public sealed class ImageSaveService
     {
+        private const int ImwriteJpegSamplingFactor = 7;
+        private const int JpegSampling444 = 0x111111;
+
         public List<string> SaveCycle(
             AppSettings settings,
             bool ok,
@@ -41,7 +47,12 @@ namespace OpenIVS2.Services
                         var visualizationExtension = NormalizeVisualizationExtension(settings.VisualizationImageFormat);
                         var visualizationPath = Path.Combine(directory,
                             stamp + "_" + slot + "_" + status + "_vis." + visualizationExtension);
-                        using (var stream = File.Create(visualizationPath))
+                        if (visualizationExtension == "jpg")
+                        {
+                            File.WriteAllBytes(visualizationPath, EncodeJpeg(visualization,
+                                (int)ImwriteFlags.JpegQuality, 95, ImwriteJpegSamplingFactor, JpegSampling444));
+                        }
+                        else using (var stream = File.Create(visualizationPath))
                         {
                             var encoder = CreateEncoder(visualizationExtension, settings.JpegQuality);
                             encoder.Frames.Add(BitmapFrame.Create(visualization));
@@ -52,6 +63,35 @@ namespace OpenIVS2.Services
                 }
             }
             return paths;
+        }
+
+        internal static BitmapSource PrecompressBaseJpeg(BitmapSource source)
+        {
+            var jpeg = EncodeJpeg(source, (int)ImwriteFlags.JpegQuality, 80);
+            using (var decoded = Cv2.ImDecode(jpeg, ImreadModes.Color))
+            {
+                if (decoded.Empty()) throw new InvalidOperationException("底图 JPEG 解码失败。");
+                int stride = checked((int)decoded.Step());
+                var result = BitmapSource.Create(decoded.Width, decoded.Height, 96, 96, PixelFormats.Bgr24,
+                    null, decoded.Data, checked(stride * decoded.Height), stride);
+                result.Freeze();
+                return result;
+            }
+        }
+
+        private static byte[] EncodeJpeg(BitmapSource source, params int[] parameters)
+        {
+            if (source.Format != PixelFormats.Bgr24)
+                source = new FormatConvertedBitmap(source, PixelFormats.Bgr24, null, 0);
+
+            using (var bgr = new Mat(source.PixelHeight, source.PixelWidth, MatType.CV_8UC3))
+            {
+                int stride = checked((int)bgr.Step());
+                source.CopyPixels(Int32Rect.Empty, bgr.Data, checked(stride * bgr.Height), stride);
+                if (!Cv2.ImEncode(".jpg", bgr, out var jpeg, parameters) || jpeg == null || jpeg.Length == 0)
+                    throw new InvalidOperationException("JPEG 编码失败。");
+                return jpeg;
+            }
         }
 
         private static string NormalizeExtension(string format)
@@ -69,7 +109,7 @@ namespace OpenIVS2.Services
             return new PngBitmapEncoder();
         }
 
-        private static string NormalizeVisualizationExtension(string format)
+        internal static string NormalizeVisualizationExtension(string format)
         {
             var value = (format ?? "JPG").Trim().ToUpperInvariant();
             return value == "PNG" ? "png" : "jpg";

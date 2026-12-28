@@ -33,6 +33,13 @@ namespace DlcvModules
 			string saveDir = ReadStringOrDefault("save_path", null);
 			string suffix = ReadStringOrDefault("suffix", "_out");
 			string fmt = ReadStringOrDefault("format", "png");
+			if (string.IsNullOrWhiteSpace(fmt)) fmt = "png";
+			string extension = fmt.Trim().TrimStart('.');
+			bool isJpeg = extension.Equals("jpg", StringComparison.OrdinalIgnoreCase) ||
+				extension.Equals("jpeg", StringComparison.OrdinalIgnoreCase);
+			if (isJpeg) fmt = extension;
+			// OpenCvSharp 4.11 中用 OpenCV 的参数值指定 JPEG 4:4:4。
+			var parameters = isJpeg ? new[] { (int)ImwriteFlags.JpegQuality, 95, 7, 0x111111 } : Array.Empty<int>();
 			bool saveAffineImage = ReadBoolProperty("save_affine_img", true);
 			if (!string.IsNullOrWhiteSpace(saveDir))
 			{
@@ -49,7 +56,7 @@ namespace DlcvModules
 					baseName = Path.GetFileNameWithoutExtension(((JObject)results[i])["filename"].ToString());
 				}
 				if (string.IsNullOrWhiteSpace(baseName)) baseName = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
-				string fileName = baseName + suffix + "." + (string.IsNullOrWhiteSpace(fmt) ? "png" : fmt);
+				string fileName = baseName + suffix + "." + fmt;
                 if (!string.IsNullOrWhiteSpace(saveDir))
                 {
                     string full = Path.Combine(saveDir, fileName);
@@ -58,29 +65,13 @@ namespace DlcvModules
                         // 写盘统一使用 OpenCV BGR 语义：
                         // Flow 内部三通道当前约定为 RGB，因此三通道需要先 RGB2BGR 再写盘。
                         int ch = matRgb.Channels();
-                        if (ch == 4)
+                        var code = ch == 4
+                            ? ColorConversionCodes.RGBA2BGR
+                            : (ch == 1 ? ColorConversionCodes.GRAY2BGR : ColorConversionCodes.RGB2BGR);
+                        using (var matBgr = new Mat())
                         {
-                            using (var matBgr = new Mat())
-                            {
-                                Cv2.CvtColor(matRgb, matBgr, ColorConversionCodes.RGBA2BGR);
-                                Cv2.ImWrite(full, matBgr);
-                            }
-                        }
-                        else if (ch == 1)
-                        {
-                            using (var matBgr = new Mat())
-                            {
-                                Cv2.CvtColor(matRgb, matBgr, ColorConversionCodes.GRAY2BGR);
-                                Cv2.ImWrite(full, matBgr);
-                            }
-                        }
-                        else
-                        {
-                            using (var matBgr = new Mat())
-                            {
-                                Cv2.CvtColor(matRgb, matBgr, ColorConversionCodes.RGB2BGR);
-                                Cv2.ImWrite(full, matBgr);
-                            }
+                            Cv2.CvtColor(matRgb, matBgr, code);
+                            Cv2.ImWrite(full, matBgr, parameters);
                         }
                     } catch { }
                 }

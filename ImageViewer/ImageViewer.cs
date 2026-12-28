@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -20,6 +21,9 @@ namespace DLCV
     {
         private const float NormalizedDpi = 96.0f;
         private const float LabelClickMaxMovePx = 4.0f;
+        // OpenCvSharp 4.11 未公开 IMWRITE_JPEG_SAMPLING_FACTOR 枚举。
+        private const int ImwriteJpegSamplingFactor = 7;
+        private const int JpegSampling444 = 0x111111;
         private Image _image;
         private float _scale = 1.0f;
         private System.Drawing.PointF _imagePosition = new PointF(0, 0);
@@ -41,15 +45,20 @@ namespace DLCV
             }
             set
             {
-                Image clonedImage = value == null ? null : (Image)value.Clone();
-                if (clonedImage is Bitmap bitmap)
+                Image clonedImage = (Image)value?.Clone();
+                try
                 {
-                    NormalizeBitmapDpi(bitmap);
+                    if (clonedImage is Bitmap bitmap) NormalizeBitmapDpi(bitmap);
+                }
+                catch
+                {
+                    clonedImage?.Dispose();
+                    throw;
                 }
 
                 lock (_Lock)
+                using (var oldImage = _image)
                 {
-                    Image oldImage = _image;
                     _image = clonedImage;
 
                     if (_image != null)
@@ -64,11 +73,15 @@ namespace DLCV
                     }
 
                     ResetLabelOrderUnsafe();
-                    oldImage?.Dispose();
                 }
             }
         }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) image = null;
+            base.Dispose(disposing);
+        }
 
         public float MaxScale { get; set; } = 100.0f;
         public float MinScale { get; set; } = 0.5f;
@@ -755,37 +768,84 @@ namespace DLCV
             }
         }
 
-        public Bitmap CreateVisualizationBitmap()
+        public Bitmap CreateVisualizationBitmap() => CreateVisualizationBitmap(false);
+
+        private Bitmap CreateVisualizationBitmap(bool compressBase)
         {
             lock (_Lock)
             {
                 if (_image == null)
-                {
                     throw new InvalidOperationException("当前没有可导出的图像。");
-                }
 
-                Bitmap output = new Bitmap(_image.Width, _image.Height, PixelFormat.Format24bppRgb);
-                using (Graphics graphics = Graphics.FromImage(output))
+                var output = new Bitmap(_image.Width, _image.Height, PixelFormat.Format24bppRgb);
+                float originalScale = _scale;
+                try
                 {
-                    graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
-
-                    float originalScale = _scale;
-                    try
+                    _scale = 1.0f;
+                    using (var graphics = Graphics.FromImage(output))
                     {
-                        _scale = 1.0f;
+                        graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
                         DrawBaseImage(graphics);
-                        using (PaintEventArgs paintArgs = new PaintEventArgs(graphics, new Rectangle(0, 0, output.Width, output.Height)))
+                    }
+                    if (compressBase)
+                    {
+                        var jpeg = EncodeJpeg(output, (int)ImwriteFlags.JpegQuality, 80);
+                        using (var decoded = Cv2.ImDecode(jpeg, ImreadModes.Color))
                         {
-                            DrawResultsInternal(paintArgs, recordHitItems: false);
+                            if (decoded.Empty()) throw new InvalidOperationException("底图 JPEG 解码失败。");
+                            BitmapConverter.ToBitmap(decoded, output);
                         }
                     }
-                    finally
+                    using (var graphics = Graphics.FromImage(output))
+                    using (var args = new PaintEventArgs(graphics, new Rectangle(0, 0, output.Width, output.Height)))
                     {
-                        _scale = originalScale;
+                        graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
+                        DrawResultsInternal(args, recordHitItems: false);
                     }
+                    return output;
                 }
+                catch
+                {
+                    output.Dispose();
+                    throw;
+                }
+                finally
+                {
+                    _scale = originalScale;
+                }
+            }
+        }
 
-                return output;
+        public byte[] EncodeVisualizationJpeg()
+        {
+            using (var output = CreateVisualizationBitmap(true))
+                return EncodeJpeg(output, (int)ImwriteFlags.JpegQuality, 95, ImwriteJpegSamplingFactor, JpegSampling444);
+        }
+
+        public void SaveVisualizationJpeg(string fileName)
+        {
+            if (string.IsNullOrWhiteSpace(fileName))
+                throw new ArgumentException("保存路径不能为空。", nameof(fileName));
+
+            File.WriteAllBytes(fileName, EncodeVisualizationJpeg());
+        }
+
+        private static byte[] EncodeJpeg(Bitmap bitmap, params int[] parameters)
+        {
+            var bounds = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
+            var data = bitmap.LockBits(bounds, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                using (var bgr = Mat.FromPixelData(bounds.Height, bounds.Width, MatType.CV_8UC3, data.Scan0, data.Stride))
+                {
+                    if (!Cv2.ImEncode(".jpg", bgr, out var jpeg, parameters) || jpeg == null || jpeg.Length == 0)
+                        throw new InvalidOperationException("JPEG 编码失败。");
+                    return jpeg;
+                }
+            }
+            finally
+            {
+                bitmap.UnlockBits(data);
             }
         }
 
@@ -843,10 +903,11 @@ namespace DLCV
                         Math.Min(width, Math.Max(1, (int)Math.Ceiling(width * scaleX))),
                         Math.Min(height, Math.Max(1, (int)Math.Ceiling(height * scaleY))));
                     Cv2.Resize(region, display, size, 0, 0, InterpolationFlags.Nearest);
-                    using (Bitmap layer = sourceBitmap == null
-                        ? CreateTransparentMaskDirect(display)
-                        : BitmapConverter.ToBitmap(display, sourceBitmap.PixelFormat))
+                    using (var layer = new Bitmap(display.Width, display.Height,
+                        sourceBitmap?.PixelFormat ?? PixelFormat.Format32bppArgb))
                     {
+                        if (sourceBitmap == null) DrawTransparentMask(display, layer);
+                        else BitmapConverter.ToBitmap(display, layer);
                         if (sourceBitmap != null && sourceBitmap.PixelFormat == PixelFormat.Format8bppIndexed)
                             layer.Palette = sourceBitmap.Palette;
                         graphics.DrawImage(layer, new RectangleF(bounds.X + x * unitX, bounds.Y + y * unitY,
@@ -857,13 +918,11 @@ namespace DLCV
         }
 
         // 操作Mat数据创建透明蒙版
-        private unsafe Bitmap CreateTransparentMaskDirect(Mat mask)
+        private static unsafe void DrawTransparentMask(Mat mask, Bitmap result)
         {
             int width = mask.Width;
             int height = mask.Height;
 
-            // 创建目标Bitmap
-            Bitmap result = new Bitmap(width, height, PixelFormat.Format32bppArgb);
             BitmapData bmpData = result.LockBits(
                 new Rectangle(0, 0, width, height),
                 ImageLockMode.WriteOnly,
@@ -908,8 +967,6 @@ namespace DLCV
             {
                 result.UnlockBits(bmpData);
             }
-
-            return result;
         }
 
         private static void NormalizeBitmapDpi(Bitmap bitmap)
