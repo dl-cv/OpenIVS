@@ -150,42 +150,10 @@ struct FixedStretchResizeSpec {
     bool Prepare(std::vector<cv::Mat>& chunk) const {
         if (!IsValid() || chunk.size() < 2 || std::all_of(chunk.begin(), chunk.end(),
             [&](const cv::Mat& m) { return m.size() == chunk.front().size(); })) return false;
-        std::vector<int> resize;
-        for (int i = 0; i < static_cast<int>(chunk.size()); ++i)
-            if (chunk[i].size() != Target) resize.push_back(i);
-        auto run = [&](const cv::Range& range) {
-            for (int i = range.start; i < range.end; ++i) {
-                auto& m = chunk[resize[i]];
-                cv::Mat resized;
-                cv::resize(m, resized, Target, 0, 0, cv::INTER_LINEAR);
-                m = std::move(resized);
-            }
-        };
-        const cv::Range range(0, static_cast<int>(resize.size()));
-        if (chunk.size() >= 4 && resize.size() > 1) cv::parallel_for_(range, run);
-        else run(range);
+        for (auto& m : chunk) if (m.size() != Target) cv::resize(m, m, Target, 0, 0, cv::INTER_LINEAR);
         return true;
     }
 
-    enum class MaskValues { Binary, Unit, Gray };
-
-    static MaskValues ClassifyMask(const cv::Mat& mask) {
-        CV_Assert(mask.dims == 2 && !mask.empty() && mask.type() == CV_8UC1 &&
-                  mask.step[0] >= static_cast<size_t>(mask.cols));
-        bool one = false, full = false;
-        for (int y = 0; y < mask.rows; ++y) {
-            const auto* row = mask.ptr<unsigned char>(y);
-            for (int x = 0; x < mask.cols; ++x) {
-                const auto value = row[x];
-                if (value == 0) continue;
-                if (value == 255) full = true;
-                else if (value == 1) one = true;
-                else return MaskValues::Gray;
-                if (one && full) return MaskValues::Gray;
-            }
-        }
-        return one ? MaskValues::Unit : MaskValues::Binary;
-    }
     bool TryRestoreSample(SampleResult& sample, cv::Size original, bool preserveMask = true) const {
         double sx = double(original.width) / Target.width, sy = double(original.height) / Target.height;
         auto polygon = [](const Json& e) { return e.contains("polygon") || e.contains("poly") || e.contains("polyline"); };
@@ -233,12 +201,10 @@ struct FixedStretchResizeSpec {
                         int64_t(mw) * mh > 16777216 || int64_t(o.mask.cols) * o.mask.rows > 16777216 || synthesized ||
                         (o.mask.size() == Target && (std::abs(x) > eps || std::abs(y) > eps ||
                          std::abs(w - Target.width) > eps || std::abs(h - Target.height) > eps))) return false;
-                    cv::Mat tmp;
-                    const auto values = ClassifyMask(o.mask);
-                    cv::resize(o.mask, tmp, {mw, mh}, 0, 0,
-                               values == MaskValues::Gray ? cv::INTER_LINEAR : cv::INTER_NEAREST);
-                    if (values != MaskValues::Binary)
-                        cv::threshold(tmp, tmp, values == MaskValues::Unit ? 0 : 127, 255, cv::THRESH_BINARY);
+                    cv::Mat tmp; double maxVal = 0;
+                    cv::minMaxLoc(o.mask, nullptr, &maxVal); cv::inRange(o.mask, cv::Scalar(1), cv::Scalar(254), tmp);
+                    cv::resize(o.mask, tmp, {mw, mh}, 0, 0, maxVal <= 1 || cv::countNonZero(tmp) == 0 ? cv::INTER_NEAREST : cv::INTER_LINEAR);
+                    cv::threshold(tmp, tmp, maxVal <= 1 ? 0 : 127, 255, cv::THRESH_BINARY);
                     area = cv::countNonZero(tmp);
                     if (preserveMask) o.mask = std::move(tmp); else o.mask.release();
                 }
@@ -258,26 +224,13 @@ struct FixedStretchResizeSpec {
             for (size_t k = 0; k < count; ++k) chunk.push_back(inputs[ids[start + k]]);
             bool mixed = Prepare(chunk);
             auto samples = infer(chunk, false);
-            count = std::min(count, samples.size());
-            std::vector<unsigned char> retry(mixed ? count : 0);
-            if (mixed) {
-                auto restore = [&](const cv::Range& range) {
-                    for (int k = range.start; k < range.end; ++k) {
-                        const auto size = inputs[ids[start + k]].size();
-                        retry[k] = size != Target && !TryRestoreSample(samples[k], size, preserveMask);
-                    }
-                };
-                const cv::Range range(0, static_cast<int>(count));
-                if (count > 1) cv::parallel_for_(range, restore);
-                else restore(range);
-            }
-            for (size_t k = 0; k < count; ++k) {
+            for (size_t k = 0; k < count && k < samples.size(); ++k) {
                 int id = ids[start + k];
-                if (mixed && retry[k]) {
-                    const auto& original = inputs[id];
+                const auto& original = inputs[id];
+                if (mixed && original.size() != Target && !TryRestoreSample(samples[k], original.size(), preserveMask)) {
                     auto single = infer(std::vector<cv::Mat>{original}, true);
-                    if (!single.empty()) store(id, single.front(), false);
-                } else store(id, samples[k], mixed && preserveMask && inputs[id].size() != Target);
+                    if (!single.empty()) store(id, single.front());
+                } else store(id, samples[k]);
             }
         }
     }

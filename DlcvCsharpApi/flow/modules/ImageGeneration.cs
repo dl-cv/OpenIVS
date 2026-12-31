@@ -20,8 +20,8 @@ namespace DlcvModules
     {
         protected virtual bool KeepInstanceMask => false;
 
-        private bool _resultOutputConsumed = true;
-        internal void SetResultOutputConsumed(bool consumed) => _resultOutputConsumed = consumed;
+        internal bool ResultOutputConsumed { get; set; } = true;
+
         static ImageGeneration()
         {
             ModuleRegistry.Register("pre_process/image_generation", typeof(ImageGeneration));
@@ -186,7 +186,7 @@ namespace DlcvModules
                 var crops = new Mat[sampleResults.Count];
                 pending.Add(crops);
                 var transforms = new double[sampleResults.Count][];
-                var detections = _resultOutputConsumed ? new JObject[sampleResults.Count] : null;
+                var detections = ResultOutputConsumed ? new JObject[sampleResults.Count] : null;
                 void Generate(int slot)
                 {
                     if (!(sampleResults[slot] is JObject srObj)) return;
@@ -362,7 +362,7 @@ namespace DlcvModules
                     if (cropped == null) return;
 
                     transforms[slot] = childA2x3;
-                    if (!_resultOutputConsumed) return;
+                    if (!ResultOutputConsumed) return;
                     var outDet = (JObject)srObj.DeepClone();
                     if (outDet["mask_array"] != null) outDet.Remove("mask_array");
                     bool keepMask = keepInstanceMask && !withAngle && outDet["mask_rle"] is JObject;
@@ -413,7 +413,7 @@ namespace DlcvModules
                     var childState = parentState.DeriveChild(transforms[i], cropped.Width, cropped.Height);
                     var childWrap = parentWrap.DeriveCrop(cropped, childState, uniqueId: Guid.NewGuid().ToString());
                     imagesOut.Add(childWrap);
-                    if (!_resultOutputConsumed) continue;
+                    if (!ResultOutputConsumed) continue;
                     var outDet = detections[i];
                     var outEntry = MakeLocalResult(
                         childWrap,

@@ -685,7 +685,8 @@ double ComputeFlowArea(const Json& entry, const cv::Mat& mask, const std::vector
     return 0.0;
 }
 
-std::vector<dlcv_infer::ObjectResult> ConvertFlowResultListToObjects(const Json& flowResultList, bool emitMaskOutput) {
+std::vector<dlcv_infer::ObjectResult> ConvertFlowResultListToObjects(
+    const Json& flowResultList, bool emitMaskOutput, const std::vector<cv::Mat>& masks) {
     std::vector<dlcv_infer::ObjectResult> out;
     if (!flowResultList.is_array()) return out;
     std::unordered_map<std::string, std::string> categoryNameCache;
@@ -711,7 +712,9 @@ std::vector<dlcv_infer::ObjectResult> ConvertFlowResultListToObjects(const Json&
 
         cv::Mat mask;
         if (emitMaskOutput) {
-            mask = BuildMaskFromFlowEntry(entry, bbox, isRotated, angle);
+            const auto index = entry.find("_flow_mask_index");
+            mask = index != entry.end() && index->is_number_unsigned() && index->get<size_t>() < masks.size()
+                ? masks[index->get<size_t>()].clone() : BuildMaskFromFlowEntry(entry, bbox, isRotated, angle);
         }
         const bool withMask = emitMaskOutput && !mask.empty();
         const float area = static_cast<float>(ComputeFlowArea(entry, mask, bbox, emitMaskOutput));
@@ -904,7 +907,7 @@ std::vector<dlcv_infer::SampleResult> ConvertFlowResultListTokenToSampleResults(
     const Json& resultListToken,
     size_t expectedImageCount,
     bool emitMaskOutput,
-    const Json& root) {
+    const Json& root, const std::vector<cv::Mat>& masks) {
 
     std::vector<dlcv_infer::SampleResult> sampleResults;
     if (!resultListToken.is_array()) {
@@ -931,14 +934,14 @@ std::vector<dlcv_infer::SampleResult> ConvertFlowResultListTokenToSampleResults(
         sampleResults.reserve(std::max(expectedImageCount, resultListToken.size()));
         for (const auto& token : resultListToken) {
             if (token.is_object() && token.contains("result_list") && token.at("result_list").is_array()) {
-                sampleResults.emplace_back(ConvertFlowResultListToObjects(token.at("result_list"), emitMaskOutput),
+                sampleResults.emplace_back(ConvertFlowResultListToObjects(token.at("result_list"), emitMaskOutput, masks),
                     token.contains("extra_info") && token.at("extra_info").is_object() ? token.at("extra_info") : Json());
             } else {
                 sampleResults.emplace_back(std::vector<dlcv_infer::ObjectResult>{});
             }
         }
     } else {
-        sampleResults.emplace_back(ConvertFlowResultListToObjects(resultListToken, emitMaskOutput),
+        sampleResults.emplace_back(ConvertFlowResultListToObjects(resultListToken, emitMaskOutput, masks),
             root.contains("extra_info") && root.at("extra_info").is_object() ? root.at("extra_info") : Json());
     }
 
@@ -3211,7 +3214,8 @@ namespace dlcv_infer {
             }
 
             const auto begin = std::chrono::steady_clock::now();
-            json flowRoot = _flowModel->InferInternal(prepared, params_json);
+            std::vector<cv::Mat> masks;
+            json flowRoot = _flowModel->InferInternalCore(prepared, params_json, &masks);
             SetLastInspectionStatusesFromFlowRoot(flowRoot, prepared.size());
             const auto end = std::chrono::steady_clock::now();
 
@@ -3230,7 +3234,7 @@ namespace dlcv_infer {
             const bool emitMaskOutput = ResolveWithMaskOutputFlag(params_json, true);
             const Json resultListToken = ExtractFlowResultListToken(flowRoot);
             std::vector<SampleResult> sampleResults =
-                ConvertFlowResultListTokenToSampleResults(resultListToken, 1, emitMaskOutput, flowRoot);
+                ConvertFlowResultListTokenToSampleResults(resultListToken, 1, emitMaskOutput, flowRoot, masks);
             return Result(std::move(sampleResults));
         }
 
@@ -3296,7 +3300,8 @@ namespace dlcv_infer {
             }
 
             const auto begin = std::chrono::steady_clock::now();
-            json flowRoot = _flowModel->InferInternal(prepared, params_json);
+            std::vector<cv::Mat> masks;
+            json flowRoot = _flowModel->InferInternalCore(prepared, params_json, &masks);
             SetLastInspectionStatusesFromFlowRoot(flowRoot, prepared.size());
             const auto end = std::chrono::steady_clock::now();
 
@@ -3315,7 +3320,7 @@ namespace dlcv_infer {
             const bool emitMaskOutput = ResolveWithMaskOutputFlag(params_json, true);
             const Json resultListToken = ExtractFlowResultListToken(flowRoot);
             std::vector<SampleResult> sampleResults =
-                ConvertFlowResultListTokenToSampleResults(resultListToken, image_list.size(), emitMaskOutput, flowRoot);
+                ConvertFlowResultListTokenToSampleResults(resultListToken, image_list.size(), emitMaskOutput, flowRoot, masks);
             return Result(std::move(sampleResults));
         }
 

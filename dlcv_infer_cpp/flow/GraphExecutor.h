@@ -167,7 +167,7 @@ struct FlowMaskPolicy final {
     bool EmitMask = true;
     std::unordered_map<int, Need> Models;
     std::vector<cv::Mat> Deferred;
-    std::unordered_set<int> ContourMaskProducers;
+    std::unordered_set<int> NativeProducers;
     size_t DeferredBytes = 0;
 
     static bool IsDisabled(const Json& v) {
@@ -183,10 +183,14 @@ struct FlowMaskPolicy final {
         return !params.is_object() || !params.contains("with_mask") || !IsDisabled(params.at("with_mask"));
     }
 
-    // 仅在离开平滑链时转换当前分支。进入平滑链时不采信外部节点提供的索引。
-    void RouteContourMasks(Json& results, int sourceId, bool smooth) const {
-        const bool native = ContourMaskProducers.count(sourceId) != 0;
-        if (native == smooth || !results.is_array()) return;
+    // 仅对需要标准掩膜的分支编码。内置节点不采信外部节点提供的索引。
+    void RouteMasks(Json& results, int sourceId, bool acceptNative) const {
+        const bool native = NativeProducers.count(sourceId) != 0;
+        if (native != acceptNative) Materialize(results, native);
+    }
+
+    void Materialize(Json& results, bool native = true) const {
+        if (!results.is_array()) return;
         for (auto& entry : results) {
             auto samples = entry.find("sample_results");
             if (samples == entry.end() || !samples->is_array()) continue;

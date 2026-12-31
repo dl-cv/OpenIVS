@@ -70,7 +70,6 @@ namespace DlcvModules
 		public ScalarOutputBinding[] ScalarOutputs;
 		public bool DownstreamNeedsMaskAlways;
 		public bool DownstreamReachesOutput;
-		public bool DownstreamConsumersNeedMask;
 		public bool HasResultOutputConsumer;
 	}
 
@@ -558,12 +557,17 @@ namespace DlcvModules
 			var reqAlways = new bool[n];
 			var reachesOut = new bool[n];
 
+			for (int i = 0; i < n; i++)
+			{
+				var access = GetMaskAccess(nodes[i].ModuleType, nodes[i].BaseProperties);
+				reqAlways[i] = access == MaskAccess.Native || access == MaskAccess.Standard;
+				reachesOut[i] = access == MaskAccess.Output;
+			}
+
 			for (int i = n - 1; i >= 0; i--)
 			{
-				nodes[i].DownstreamConsumersNeedMask = reqAlways[i] || reachesOut[i];
-				var access = GetMaskAccess(nodes[i].ModuleType, nodes[i].BaseProperties);
-				bool selfAlways = reqAlways[i] || access == MaskAccess.Native || access == MaskAccess.Standard;
-				bool selfOut = reachesOut[i] || access == MaskAccess.Output;
+				bool selfAlways = reqAlways[i];
+				bool selfOut = reachesOut[i];
 				nodes[i].DownstreamNeedsMaskAlways = selfAlways;
 				nodes[i].DownstreamReachesOutput = selfOut;
 
@@ -608,21 +612,18 @@ namespace DlcvModules
 			CompiledGraphPlan plan,
 			GraphExecutionSession session,
 			ExecutionContext context,
-			bool buildPublicOutputs,
-			FlowMaskStore outputMasks = null)
+			bool buildPublicOutputs)
 		{
 			// 公开执行会保留所有中间通道，直接沿用标准掩膜格式。
 			context = context ?? new ExecutionContext();
-			using (var store = buildPublicOutputs || outputMasks != null ? null : new FlowMaskStore())
+			using (var store = buildPublicOutputs ? null : new FlowMaskStore())
 			{
-				context.Masks = buildPublicOutputs ? null : outputMasks ?? store;
-				context.KeepNativeOutputMasks = !buildPublicOutputs && outputMasks != null;
+				context.Masks = store;
 				context.DetachPublishedMasks = true;
 				try { return RunNodes(plan, session, context, buildPublicOutputs); }
 				finally
 				{
 					context.Masks = null;
-					context.KeepNativeOutputMasks = false;
 					context.OwnsResults = false;
 					context.OwnedInputs = null;
 					context.DetachPublishedMasks = false;
@@ -650,10 +651,8 @@ namespace DlcvModules
 
 				long nodeSetupStart = Stopwatch.GetTimestamp();
 				module.BindExecutionContext(context);
-				if (module is SlidingMergeResults slidingMerge && module.GetType() == typeof(SlidingMergeResults))
-					slidingMerge.SetDownstreamNeedsMask(buildPublicOutputs || node.DownstreamConsumersNeedMask);
-				if (module is ImageGeneration imgGen && module.GetType() == typeof(ImageGeneration))
-					imgGen.SetResultOutputConsumed(buildPublicOutputs || node.HasResultOutputConsumer);
+				bool imageOnly = !buildPublicOutputs && !node.HasResultOutputConsumer && module.GetType() == typeof(ImageGeneration);
+				if (module is ImageGeneration crop) crop.ResultOutputConsumed = !imageOnly;
 				if (module is BaseModelModule modelModule)
 				{
 					if (buildPublicOutputs && !(modelModule is InstanceSegModel))
@@ -692,15 +691,11 @@ namespace DlcvModules
 				}
 
 				bool materialize = GetMaskAccess(module.GetType(), node.BaseProperties) == MaskAccess.Standard;
-				// 只读共享输入。透传的 ReturnJson 另在发布时禁止所有权转移。
-				// 有下游的 ReturnJson 透传输入，与兄弟分支共享时沿用拷贝隔离。
-				bool sharedOutput = module.GetType() == typeof(ReturnJson) && !node.HasResultOutputConsumer &&
-					!buildPublicOutputs && !context.OwnsResults;
+				// 这些模块在共享模式下自行构造独立输出，无需先复制完整输入。
 				bool readsShared = !materialize && (module is BBoxIoUDedup || module is MaskToRBox ||
 					module is MergeResults || module is PadPostProcess || module is TextReplacement ||
 					module is ResultFilter || module is MultiCategoryFilter || module is SlidingMergeResults ||
-					module is ForegroundBackgroundStatistics || module.GetType() == typeof(ContourSmooth) ||
-					sharedOutput || (module.GetType() == typeof(ImageGeneration) && !node.HasResultOutputConsumer));
+					module is ForegroundBackgroundStatistics || module.GetType() == typeof(ContourSmooth) || imageOnly);
 				JArray ReadResults(JArray input)
 				{
 					if (input == null) return new JArray();
@@ -884,7 +879,7 @@ namespace DlcvModules
 				long publishStart = Stopwatch.GetTimestamp();
 				var nodeOut = session.NodeOutputs[i];
 				// 白名单外的生产者可能在图外保留主通道或附加通道的结果引用。
-				nodeOut.CanTransferResults = !materialize && !buildPublicOutputs && !sharedOutput;
+				nodeOut.CanTransferResults = !materialize && !buildPublicOutputs;
 				var publishedMainResults = materialize && io.ResultList != null ? (JArray)io.ResultList.DeepClone() : io.ResultList;
 				nodeOut.Main = new ModuleChannel(io.ImageList, publishedMainResults, io.TemplateList);
 				nodeOut.Extra.Clear();
@@ -902,8 +897,7 @@ namespace DlcvModules
 
 				// 扩展模块返回的编号不可信，不能用于读取本次请求的掩膜；先复制再清理，避免修改扩展模块保留的原始对象。
 				if (materialize || buildPublicOutputs) FlowMaskStore.Normalize(nodeOut.Main.ResultList);
-				if (!sharedOutput)
-					flowRelations.StampChannelOutputs(nodeOut.Main.ImageList, nodeOut.Main.ResultList, syncIndex: false);
+				flowRelations.StampChannelOutputs(nodeOut.Main.ImageList, nodeOut.Main.ResultList, syncIndex: false);
 				for (int ei = 0; ei < nodeOut.Extra.Count; ei++)
 				{
 					var extraCh = nodeOut.Extra[ei];

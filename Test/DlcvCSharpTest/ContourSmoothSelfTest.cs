@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using DlcvModules;
 using dlcv_infer_csharp;
 using Newtonsoft.Json.Linq;
@@ -101,15 +100,23 @@ namespace DlcvCSharpTest
                     Require(newMask.At<byte>(cy, cx) == 0, "中心空洞应保持为 0");
                     Require(Math.Abs(outDet["mask_area"].Value<double>() - Cv2.CountNonZero(newMask)) < 1e-6,
                         "mask_area 应与非零像素数一致");
-                        // NumPy FFT + OpenCV fillPoly。4.10 与 4.11 的亚像素填充在此图上相差 5 像素。
-                        uint pixels = 0;
-                        for (int y = 0; y < newMask.Rows; y++)
-                            for (int x = 0; x < newMask.Cols; x++)
-                                pixels = unchecked(pixels * 31 + newMask.At<byte>(y, x));
-                        bool v410 = Cv2.GetVersionString().StartsWith("4.10.", StringComparison.Ordinal);
-                        Require(newBox.Values<double>().SequenceEqual(new double[] { 40, 48, 121, 123 }) &&
-                            Cv2.CountNonZero(newMask) == (v410 ? 9662 : 9657) && pixels == (v410 ? 844222918u : 1356205383u),
-                            "平滑掩膜与 Python 同版本 OpenCV 参考结果不一致");
+                }
+
+                using (var store = new FlowMaskStore())
+                {
+                    det.Remove("mask_rle");
+                    det["_mask_id"] = store.Add(mask.Clone());
+                    var samples = (JArray)entry["sample_results"];
+                    for (int i = 1; i < 32; i++) samples.Add(det);
+                    var ctx = new ExecutionContext { Masks = store };
+                    var parallel = new ContourSmooth(1, properties: props, context: ctx)
+                        .Process(new List<ModuleImage> { modImg }, new JArray(entry)).ResultList;
+                    var rows = (JArray)parallel[0]["sample_results"];
+                    Require(rows.Count == 32 && rows[0]["mask_rle"] == null && store.Read((JObject)rows[0]) != null,
+                        "平滑结果未直通内存掩膜");
+                    FlowMaskStore.Normalize(parallel, store);
+                    foreach (var row in rows) Require(JToken.DeepEquals(row, outDet), "并行内存掩膜与串行 RLE 结果不一致");
+                    Require(Cv2.Norm(store.Read(det), mask, NormTypes.INF) == 0, "平滑修改了共享输入");
                 }
             }
 

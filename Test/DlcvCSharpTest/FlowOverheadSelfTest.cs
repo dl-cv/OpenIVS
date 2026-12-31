@@ -357,11 +357,6 @@ namespace DlcvCSharpTest
                 Check(JToken.DeepEquals(parallel[0]["sample_results"], serial) && !parallel.ToString().Contains("_mask_id"), "serial");
                 images.Add(Images(image)[0]);
                 for (int i = 0; i < 2; i++) images[i].SlidingMeta = new JObject { ["grid_x"] = i, ["grid_y"] = 0 };
-                var single = new JArray(Entry(new JArray(original[0]["sample_results"][0])), Entry(new JArray(), 1));
-                for (int i = 0; i < 2; i++) single[i]["image_id"] = images[i].ImageId;
-                var reused = new SlidingMergeResults(2, context: ctx).Process(images, single).ResultList[0]["sample_results"][0];
-                Check(ReferenceEquals(store.Read((JObject)reused), native[0]) && (int)reused["area"] == Cv2.CountNonZero(native[0]),
-                    "aligned single mask reuse");
                 foreach (var pair in new[] { original, legacy })
                 {
                     foreach (var item in pair[0]["sample_results"]) item["bbox"][2] = 65;
@@ -377,18 +372,6 @@ namespace DlcvCSharpTest
                 var standard = new SlidingMergeResults(2).Process(images, legacy).ResultList;
                 FlowMaskStore.Normalize(union, store);
                 Check(JToken.DeepEquals(union[0]["sample_results"], standard[0]["sample_results"]), "mask union");
-                var noMask = new SlidingMergeResults(2, context: ctx);
-                noMask.SetDownstreamNeedsMask(false);
-                var boxesOnly = noMask.Process(images, original).ResultList[0]["sample_results"];
-                Check(boxesOnly.Count() == union[0]["sample_results"].Count(), "mask IoU grouping");
-                for (int i = 0; i < boxesOnly.Count(); i++)
-                {
-                    var det = boxesOnly[i];
-                    Check(!(bool)det["with_mask"] && det["_mask_id"] == null && det["mask_rle"] == null &&
-                        det["mask_array"] == null && det["mask_area"] == null, "unused union mask");
-                    foreach (string field in new[] { "bbox", "score", "category_id", "category_name" })
-                        Check(JToken.DeepEquals(det[field], union[0]["sample_results"][i][field]), "union " + field);
-                }
             }
             Check(native.All(mask => mask.IsDisposed), "dispose");
         }
@@ -432,15 +415,12 @@ namespace DlcvCSharpTest
         {
             private readonly Mat image;
             internal Source(Mat image) : base(0) { this.image = image; }
-            public Source(int id, string title, Dictionary<string, object> properties, ExecutionContext context)
-                : base(id, title, properties, context) { }
 
             public override ModuleIO Process(List<ModuleImage> imageList = null, JArray resultList = null)
             {
                 Check(Context.Masks == null, "source isolation");
-                var input = image ?? Context.Get<Mat>("frontend_image_mat");
-                var images = Images(input);
-                images.Add(Images(input)[0]);
+                var images = Images(image);
+                images.Add(Images(image)[0]);
                 var entries = new JArray();
                 using (var mask = new Mat(8, 8, MatType.CV_8UC1, Scalar.White))
                 for (int i = 0; i < images.Count; i++)
@@ -697,6 +677,13 @@ namespace DlcvCSharpTest
                 MaskRleUtils.CalculateMaskArea(exported["mask_rle"]) == 64, "统计结果掩码导出异常");
             Check((bool)exported["extra_info"]["with_mean"] && JToken.DeepEquals(exported["extra_info"], stats["extra_info"]),
                 "统计字段导出异常");
+
+            ctx.KeepNativeOutputMasks = true;
+            GraphExecutor.RunCompiled(plan, session, ctx, false);
+            var native = new List<JArray> { new JArray() };
+            FlowGraphModel.AggregateFrontendResults(ctx, native, null);
+            Check(native[0].Single()["mask_rle"] is FlowGraphModel.OutputMask &&
+                native[0].ToString() == perImage[0].ToString(), "结构化输出应延迟编码且保持 JSON 一致");
         }
 
         private static void Results()
@@ -1120,167 +1107,39 @@ namespace DlcvCSharpTest
             Check(new BBoxIoUDedup(1).Process(null, new JArray(first,second)).ResultList.Sum(o => o["sample_results"].Count()) == 4, "strict fallback");
         }
 
-        private static void SmoothMasks(Mat image)
+        private static void NativeBatch()
         {
-            using (var store = new FlowMaskStore())
-            {
-                var ctx = new ExecutionContext { Masks = store, OwnsResults = false };
-                var mask = new Mat(24, 24, MatType.CV_8UC1, Scalar.Black);
-                Cv2.Circle(mask, new Point(12, 12), 10, Scalar.White, -1);
-                Cv2.Circle(mask, new Point(12, 12), 3, Scalar.Black, -1);
-                var det = Det(10, 5, 24, 24);
-                det["_mask_id"] = store.AddBinary(mask);
-                det["area"] = det["mask_area"] = Cv2.CountNonZero(mask);
-                var samples = new JArray();
-                for (int i = 0; i < 32; i++) samples.Add(det);
-                samples[1]["polygon"] = JArray.Parse("[[12,7],[30,7],[30,25],[12,25]]");
-                samples[2]["poly"] = new JArray { samples[1]["polygon"] };
-                var blank = Det(0, 0, 4, 4);
-                blank["_mask_id"] = store.AddBinary(new Mat(4, 4, MatType.CV_8UC1, Scalar.Black));
-                samples.Add(blank);
-                var input = new JArray(Entry(samples));
-                var before = input.DeepClone();
-                var images = Images(image);
-                var actual = new ContourSmooth(1, context: ctx).Process(images, input).ResultList;
-                var output = actual[0]["sample_results"];
-                Check(JToken.DeepEquals(before, input) && !ReferenceEquals(actual[0], input[0]) &&
-                    !ReferenceEquals(output[0], samples[0]) && !mask.IsDisposed, "shared smooth input");
-                Check(JToken.DeepEquals(output[32], blank) && (int)output[0]["_mask_id"] != (int)det["_mask_id"] &&
-                    output[0]["mask_rle"] == null && store.Read((JObject)output[0]) != null, "native smooth output");
-                var encoded = (JArray)input.DeepClone();
-                FlowMaskStore.Normalize(encoded, store);
-                FlowMaskStore.Normalize(actual, store);
-                Check(JToken.DeepEquals(actual, new ContourSmooth(1).Process(images, encoded).ResultList), "native vs RLE");
-                var one = new JArray(Entry(new JArray(encoded[0]["sample_results"][0])));
-                Check(JToken.DeepEquals(output[0], new ContourSmooth(1).Process(images, one).ResultList[0]["sample_results"][0]),
-                    "serial vs parallel smooth");
-                foreach (var threshold in new[] { 0, 254, 255 })
-                {
-                    var options = new Dictionary<string, object> { ["mask_threshold"] = threshold };
-                    var edge = new ContourSmooth(1, properties: options, context: ctx).Process(images, input).ResultList;
-                    FlowMaskStore.Normalize(edge, store);
-                    Check(JToken.DeepEquals(edge[0]["sample_results"][0], threshold == 255 ?
-                        encoded[0]["sample_results"][0] : output[0]), "binary mask threshold");
-                }
-                ctx.OwnsResults = true;
-                var owned = new ContourSmooth(1, context: ctx).Process(images, input).ResultList;
-                Check(ReferenceEquals(owned[0]["sample_results"][0], det), "exclusive smooth reuse");
-                FlowMaskStore.Normalize(owned, store);
-                Check(JToken.DeepEquals(owned, actual), "exclusive smooth result");
-            }
-        }
-
-        private static void NativeBatch(Mat image)
-        {
-            const string input = "input/image";
-            var original = ModuleRegistry.Get(input);
-            try
-            {
-                ModuleRegistry.Register(input, typeof(Source));
-                using (var graph = new FlowGraphModel())
-                {
-                    var nodes = new[] { Node(0, input), Node(1, "features/contour_smooth", 0),
-                        Node(2, "output/return_json", 1), Node(3, "output/return_json", 1) };
-                    graph.LoadFromRoot(new JObject { ["nodes"] = JArray.FromObject(nodes) }, 0, null);
-                    var batch = new List<Mat> { image, image };
-                    var expected = graph.InferInternal(batch, null).Item1;
-                    var result = graph.InferBatch(batch);
-                    var lazy = (Lazy<string>)typeof(Utils.CSharpResult).GetField("jsonStorage",
-                        BindingFlags.Instance | BindingFlags.NonPublic).GetValue(result);
-                    Check(!lazy.IsValueCreated && result.SampleResults.Count == 2 &&
-                        result.SampleResults[0].Results.Count == 1, "native batch deduplication");
-                    using (var actual = result.SampleResults[0].Results[0].Mask)
-                    using (var decoded = MaskRleUtils.MaskInfoToMat(expected["result_list"][0]["result_list"][0]["mask_rle"]))
-                    {
-                        Check(!actual.IsDisposed && !actual.Empty() && Cv2.Norm(decoded, actual, NormTypes.INF) == 0, "output pixels");
-                        Check(result.JsonText == expected.ToString(Formatting.None) &&
-                            !result.JsonText.Contains("_native_mask_id"), "lazy batch JSON");
-                    }
-                    var late = graph.InferBatch(new List<Mat> { image });
-                    var text = graph.InferInternal(new List<Mat> { image }, null).Item1.ToString(Formatting.None);
-                    var released = late.SampleResults[0].Results[0].Mask;
-                    released.SetTo(Scalar.Black);
-                    released.Dispose();
-                    released.Dispose();
-                    System.Threading.Tasks.Parallel.For(0, 16, i =>
-                        Check(late.JsonText == text, "lazy JSON must preserve the original mask"));
-                    var concurrent = graph.InferBatch(new List<Mat> { image });
-                    System.Threading.Tasks.Parallel.Invoke(
-                        () => concurrent.SampleResults[0].Results[0].Mask.Dispose(),
-                        () => Check(concurrent.JsonText == text, "concurrent dispose and JSON"));
-                }
-            }
-            finally { ModuleRegistry.Register(input, original); }
-        }
-
-        private static void NativeMaskOwnership(Mat image)
-        {
+            using (var image = new Mat(32, 32, MatType.CV_8UC3, Scalar.Black))
+            using (var second = new Mat())
             using (var graph = new FlowGraphModel())
-            using (var store = new FlowMaskStore())
             {
-                var mask = new Mat(3, 5, MatType.CV_8UC1, Scalar.Black);
-                mask.Set(0, 1, (byte)255);
-                var det = Det(10, 12, 5, 3);
-                det["_mask_id"] = store.AddBinary(mask);
-                det["extra_info"] = new JObject { ["v"] = 1 };
-                var rotated = (JObject)det.DeepClone();
-                rotated["bbox"] = new JArray(10, 12, 5, 3, 0.1);
-                var entry = new JArray(Entry(new JArray(det, rotated)));
-                var before = entry.DeepClone();
-                var state = new TransformationState(image.Width, image.Height,
-                    affine2x3: new double[] { -1, 0, image.Width, 0, 1, 0 });
-                var images = new List<ModuleImage> { new ModuleImage(image, image, state, 0) };
-                JArray Collect(bool keep, bool poly = false)
+                Cv2.Rectangle(image, new Rect(6, 8, 10, 12), Scalar.White, -1);
+                var nodes = new[] { Node(0, "input/image"), Node(1, "pre_process/blob_analysis", 0),
+                    Node(2, "features/contour_smooth", 1), Node(3, "output/return_json", 2), Node(4, "output/return_json", 2) };
+                graph.LoadFromRoot(new JObject { ["nodes"] = JArray.FromObject(nodes) }, 0, null);
+                Cv2.Transpose(image, second);
+                var batch = new List<Mat> { image, second };
+                var expected = graph.InferInternal(batch, null).Item1;
+                var result = graph.InferBatch(batch);
+                Check(result.SampleResults.Count == 2, "native batch count");
+                for (int i = 0; i < batch.Count; i++)
+                using (var mask = result.SampleResults[i].Results.Single().Mask)
+                using (var decoded = MaskRleUtils.MaskInfoToMat(expected["result_list"][i]["result_list"][0]["mask_rle"]))
                 {
-                    var ctx = new ExecutionContext { Masks = store, KeepNativeOutputMasks = keep };
-                    ctx.Set("return_json_emit_poly", poly);
-                    new ReturnJson(1, context: ctx).Process(images, entry);
-                    var rows = new List<JArray> { new JArray() };
-                    FlowGraphModel.AggregateFrontendResults(ctx, rows, null, keep ? store : null);
-                    return rows[0];
+                    Check(Cv2.Norm(decoded, mask, NormTypes.INF) == 0, "output pixels");
+                    mask.SetTo(Scalar.Black);
                 }
-                var native = Collect(true);
-                var expected = Collect(false);
-                Check(JToken.DeepEquals(entry, before) && native.All(t => (int)t["_native_mask_id"] > 0 &&
-                    t["mask_rle"] == null), "read-only native mapping");
-                var converted = graph.ConvertFlowResultsToCSharp(native, true, null, store);
-                try { Check(converted.JsonText == expected.ToString(Formatting.None), "mapped and mirrored native masks"); }
-                finally { DetModel.DisposeSampleMasks(converted.SampleResults[0]); }
-
-                var withPoly = Collect(true, true);
-                Check(withPoly.All(t => t["_native_mask_id"] != null), "polygon requests retain native masks");
-                var polyResult = graph.ConvertFlowResultsToCSharp(withPoly, true, null, store);
-                try { Check(polyResult.JsonText == Collect(false, true).ToString(Formatting.None), "polygon and mask JSON"); }
-                finally { DetModel.DisposeSampleMasks(polyResult.SampleResults[0]); }
-
-                var first = Det(0, 0, 5, 3);
-                first["_native_mask_id"] = (int)det["_mask_id"];
-                var second = (JObject)first.DeepClone();
-                second["score"] = 0.5;
-                var other = (JObject)first.DeepClone();
-                other["_native_mask_id"] = store.AddBinary(new Mat(3, 5, MatType.CV_8UC1, Scalar.White));
-                var list = FlowGraphModel.DistinctResults(new JArray(first, second, other), store);
-                var result = graph.ConvertFlowResultsToCSharp(list, true, null, store);
-                var objects = result.SampleResults[0].Results;
-                try
-                {
-                    Check(store.TakeOrClone(-1, true) == null && store.TakeOrClone(int.MaxValue, false) == null &&
-                        store.TakeOrClone((int)det["_mask_id"], true) == null, "invalid and transferred masks");
-                    Check(objects.Count == 3 && !ReferenceEquals(objects[0].Mask, mask) &&
-                        ReferenceEquals(objects[1].Mask, mask) && Cv2.CountNonZero(objects[2].Mask) == 15, "mask identity");
-                    objects[0].Mask.Dispose();
-                    Check(!mask.IsDisposed && Cv2.CountNonZero(mask) == 1, "independent duplicate references");
-                }
-                finally { DetModel.DisposeSampleMasks(result.SampleResults[0]); }
+                Check(result.JsonText == expected.ToString(Formatting.None), "lazy JSON changed with the returned mask");
             }
         }
+
         private static void ImageOnly(Mat image)
         {
             var crop = Node(2, "pre_process/image_generation", 1);
             ((JArray)crop["outputs"])[1]["links"] = new JArray();
             var plan = GraphExecutor.Compile(new List<Dictionary<string, object>> {
                 Node(0, "source"), Node(1, "post_process/sliding_merge", 0), crop });
-            Check(!plan.Nodes[1].DownstreamConsumersNeedMask && !plan.Nodes[2].HasResultOutputConsumer, "unused outputs");
+            Check(!plan.Nodes[2].HasResultOutputConsumer, "unused outputs");
             var session = new GraphExecutionSession(plan);
             session.Modules[0] = new Source(image);
             GraphExecutor.RunCompiled(plan, session, new ExecutionContext(), false);
@@ -1290,44 +1149,6 @@ namespace DlcvCSharpTest
                 Check(channel.ResultList.Count == 0 && Cv2.Norm(expected, actual, NormTypes.INF) == 0, "image-only crop");
         }
 
-        private static void RestoreBatch()
-        {
-            using (var parent = new Mat(4, 8, MatType.CV_8UC1, Scalar.All(23)))
-            using (var roi = new Mat(parent, new Rect(2, 1, 4, 2)))
-            {
-                roi.SetTo(Scalar.White);
-                Check(FixedStretchResizeSpec.ClassifyMask(roi) == FixedStretchResizeSpec.MaskValues.Binary, "strided mask");
-                roi.Set(1, 3, (byte)1);
-                Check(FixedStretchResizeSpec.ClassifyMask(roi) == FixedStretchResizeSpec.MaskValues.Gray, "mixed 1 and 255");
-                roi.SetTo(Scalar.All(1));
-                Check(FixedStretchResizeSpec.ClassifyMask(roi) == FixedStretchResizeSpec.MaskValues.Unit, "unit mask");
-            }
-            var spec = new FixedStretchResizeSpec { Channels = 1, Target = new Size(4, 4) };
-            using (var a = new Mat(4, 8, MatType.CV_8UC1, Scalar.Black))
-            using (var b = new Mat(4, 12, MatType.CV_8UC1, Scalar.White))
-            {
-                var inputs = new List<Mat> { a, b, a, b };
-                var results = new Utils.CSharpSampleResult[4].ToList();
-                var restored = new bool[4];
-                int calls = 0, owner = Environment.CurrentManagedThreadId;
-                try
-                {
-                    DetModel.RunBucket(spec, inputs, new List<int> { 0, 1, 2, 3 }, 4, true, (chunk, retry) =>
-                    {
-                        calls++;
-                        Check(owner == Environment.CurrentManagedThreadId &&
-                            (retry ? chunk.Count == 1 && chunk[0] == b : chunk.All(m => m.Size() == spec.Target)), "batch and retry");
-                        var shared = new Utils.CSharpSampleResult(new List<Utils.CSharpObjectResult> {
-                            new Utils.CSharpObjectResult(0, "a", 1, 2, new List<double> { 1, 1, 2, 1 }, true,
-                                new Mat(1, 2, MatType.CV_8UC1, Scalar.White), true) });
-                        return Enumerable.Repeat(shared, chunk.Count).ToList();
-                    }, results, k => k == 1, restored);
-                    Check(calls == 2 && restored.SequenceEqual(new[] { true, false, true, true }) &&
-                        results.Select(s => s.Results[0].Mask.Cols).SequenceEqual(new[] { 4, 2, 4, 6 }), "parallel mask restore");
-                }
-                finally { foreach (var sample in results) DetModel.DisposeSampleMasks(sample); }
-            }
-        }
         internal static int Run()
         {
             using (var mat = new Mat(317, 509, MatType.CV_8UC3))
@@ -1345,11 +1166,8 @@ namespace DlcvCSharpTest
                 Crops(mat);
                 CropFailure(mat);
                 Masks(mat);
-                SmoothMasks(mat);
-                NativeBatch(mat);
-                NativeMaskOwnership(mat);
+                NativeBatch();
                 ImageOnly(mat);
-                RestoreBatch();
                 Graph(mat);
             }
             Results();

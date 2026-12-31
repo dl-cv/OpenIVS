@@ -16,8 +16,6 @@ namespace DlcvModules
 	/// </summary>
 	public class SlidingMergeResults : BaseModule
 	{
-		private bool _downstreamNeedsMask = true;
-		internal void SetDownstreamNeedsMask(bool needed) => _downstreamNeedsMask = needed;
 #if DEBUG
 		/// <summary>
 		/// 设为 true 时，在 DEBUG 构建下将各阶段耗时写入 GlobalDebug（仅用于定位热点）。
@@ -858,7 +856,7 @@ namespace DlcvModules
 					string mergedCatName = null;
 					var sliceUnion = new HashSet<string>(StringComparer.Ordinal);
 					var sliceTokens = new List<JToken>();
-					var maskPlacements = _downstreamNeedsMask ? new List<MaskPlacement>() : null;
+					var maskPlacements = new List<MaskPlacement>();
 					JObject seedDet = null;
 
 					foreach (var uid in members)
@@ -878,7 +876,7 @@ namespace DlcvModules
 						}
 						if (mergedCatId == null && det["category_id"] != null) mergedCatId = det["category_id"].DeepClone();
 						if (mergedCatName == null) mergedCatName = det.Value<string>("category_name");
-						if (_downstreamNeedsMask && HasValidMaskPayload(det))
+						if (HasValidMaskPayload(det))
 						{
 							maskPlacements.Add(new MaskPlacement { Det = det, Aabb = (double[])aabb.Clone() });
 						}
@@ -891,8 +889,7 @@ namespace DlcvModules
 						}
 					}
 					if (unionAabb == null || seedDet == null) continue;
-					double area = 0;
-					var mergedMask = _downstreamNeedsMask ? BuildMergedMask(maskPlacements, unionAabb, iouMaskCache, Context.Masks, out area) : null;
+					var mergedMask = BuildMergedMask(maskPlacements, unionAabb, iouMaskCache, Context.Masks, out double area);
 					var merged = mappedAabbDet(seedDet, unionAabb, true, sliceTokens);
 					if (merged != null)
 					{
@@ -2021,18 +2018,6 @@ namespace DlcvModules
 			int uw = ux2 - ux1;
 			int uh = uy2 - uy1;
 			if (uw <= 0 || uh <= 0) return null;
-			if (placements.Count == 1 && store != null && placements[0].Det["mask_array"] == null)
-			{
-				var placement = placements[0];
-				var mask = store.Read(placement.Det);
-				if (mask != null && mask.Cols == uw && mask.Rows == uh &&
-					TryAabbToIntXYXY(placement.Aabb, out int x1, out int y1, out int x2, out int y2) &&
-					x1 == ux1 && y1 == uy1 && x2 == ux2 && y2 == uy2)
-				{
-					area = Cv2.CountNonZero(mask);
-					return area > 0 ? placement.Det["_mask_id"] : null;
-				}
-			}
 
 			using (var mergedMask = new Mat(uh, uw, MatType.CV_8UC1, Scalar.Black))
 			{
@@ -2091,7 +2076,7 @@ namespace DlcvModules
 				if (area <= 0) return null;
 				if (store == null) return MaskRleUtils.MatToMaskInfo(mergedMask);
 				var view = new Mat(mergedMask, new Rect(0, 0, uw, uh));
-				try { return store.AddBinary(view); }
+				try { return store.Add(view); }
 				catch { view.Dispose(); throw; }
 			}
 		}

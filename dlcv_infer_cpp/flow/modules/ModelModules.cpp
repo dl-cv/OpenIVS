@@ -527,8 +527,8 @@ ModuleIO DetModelModule::Process(const std::vector<ModuleImage>& imageList, cons
             activeStretch.RunBucket(rgbInputs, buckets[key], effectiveBatch, mask.includeMask, [&](const std::vector<cv::Mat>& chunkMats, bool retry) {
                 auto res = mask.Infer(*LoadedModel(), chunkMats, _cachedInferParams, retry, addTiming);
                 return std::move(res.sampleResults);
-            }, [&](int localIdx, SampleResult& sample, bool restored) {
-                sampleByLocal[localIdx] = mask.ConvertSampleResultToLocalSamples(sample, restored);
+            }, [&](int localIdx, SampleResult& sample) {
+                sampleByLocal[localIdx] = mask.ConvertSampleResultToLocalSamples(sample);
             });
             continue;
         }

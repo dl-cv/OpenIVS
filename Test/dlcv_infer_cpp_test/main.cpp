@@ -7426,14 +7426,10 @@ static int RunFixedStretchSelfTest() {
         check(calls == 1 ? chunk[0].data == t.data && chunk[1].at<uchar>(0,1) == 25 : chunk[0].data == (retry ? a : tail).data, "linear");
         auto item = box; item.categoryId = calls;
         return calls == 1 ? std::vector<SampleResult>{SampleResult({item}), SampleResult({bad}), SampleResult({item})} : std::vector<SampleResult>{SampleResult({item})};
-    }, [&](int id, SampleResult& s, bool restored) {
-        check(restored == (id == 3), "restore flags after retry");
-        if (id == 3) check(s.results[0].bbox[2] == 4, "restore");
-        output[id] = s.results[0].categoryId;
-    });
+    }, [&](int id, SampleResult& s) { if (id == 3) check(s.results[0].bbox[2] == 4, "restore"); output[id] = s.results[0].categoryId; });
     check(calls == 3 && a.at<uchar>(0,1) == 100 && output == std::vector<int>{3,2,1,1}, "order");
     bool threw = false;
-    try { spec.RunBucket({a, valid}, {0,1}, 2, true, [](const std::vector<cv::Mat>&, bool) -> std::vector<SampleResult> { throw std::runtime_error("boom"); }, [](int, SampleResult&, bool){}); }
+    try { spec.RunBucket({a, valid}, {0,1}, 2, true, [](const std::vector<cv::Mat>&, bool) -> std::vector<SampleResult> { throw std::runtime_error("boom"); }, [](int, SampleResult&){}); }
     catch (const std::runtime_error&) { threw = true; }
     check(threw && a.at<uchar>(0,1) == 100, "throw");
     auto real = Spec::Parse(json::parse(R"({"backend":"tensorrt","input_shapes":{"min_shape":[1,3,336,672],"max_shape":[16,3,336,672],"opt_shape":[8,3,336,672]},

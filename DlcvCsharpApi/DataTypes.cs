@@ -199,15 +199,8 @@ namespace dlcv_infer_csharp
             }
             private object jsonStorage;
 
-            internal static CSharpResult FromOwnedJson(List<CSharpSampleResult> samples, JToken json, Action beforeSerialize = null)
-                => new CSharpResult(samples)
-                {
-                    jsonStorage = json == null ? null : new Lazy<string>(() =>
-                    {
-                        beforeSerialize?.Invoke();
-                        return json.ToString(Formatting.None);
-                    }, System.Threading.LazyThreadSafetyMode.ExecutionAndPublication)
-                };
+            internal static CSharpResult FromOwnedJson(List<CSharpSampleResult> samples, JToken json)
+                => new CSharpResult(samples) { jsonStorage = json == null ? null : new Lazy<string>(() => json.ToString(Formatting.None), System.Threading.LazyThreadSafetyMode.ExecutionAndPublication) };
 
             public override bool Equals(object obj) => obj is CSharpResult o &&
                 Equals(SampleResults, o.SampleResults) && string.Equals(JsonText, o.JsonText, StringComparison.Ordinal);

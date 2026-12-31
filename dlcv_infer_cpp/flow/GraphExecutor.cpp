@@ -18,6 +18,7 @@ namespace dlcv_infer {
 namespace flow {
 
 bool IsContourSmooth(const BaseModule* module);
+bool IsReturnJson(const BaseModule* module);
 
 // Debug 构建默认开启；Release 下由环境变量 DLCV_FLOW_DEBUG=1 打开。
 static bool IsFlowDebugLogEnabled() {
@@ -469,14 +470,16 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
     const Json inferParams = ctx->Get<Json>("infer_params", Json::object());
     const bool internal = ctx->Has("flow_output_payloads");
     auto masks = std::make_shared<FlowMaskPolicy>(plan, inferParams, !internal);
+    const bool nativeOutput = masks->EmitMask && ctx->Has("flow_native_output");
     if (internal) {
         for (size_t i = 0; i < plan.Nodes.size() && i < session.Modules.size(); ++i) {
-            if (!IsContourSmooth(session.Modules[i].get())) continue;
-            masks->ContourMaskProducers.insert(plan.Nodes[i].NodeId);
+            const auto* module = session.Modules[i].get();
+            if (IsContourSmooth(module)) masks->NativeProducers.insert(plan.Nodes[i].NodeId);
+            else if (!nativeOutput || plan.Nodes[i].OutputMask || !IsReturnJson(module)) continue;
             for (const auto& edge : plan.Nodes[i].ChannelInputs) {
                 if (edge.ChannelKind != 1 || edge.SrcNodeIdx < 0 || static_cast<size_t>(edge.SrcNodeIdx) >= i) continue;
                 const auto& src = plan.Nodes[edge.SrcNodeIdx];
-                if (src.IsModelNode) masks->ContourMaskProducers.insert(src.NodeId);
+                if (src.IsModelNode) masks->NativeProducers.insert(src.NodeId);
             }
         }
     }
@@ -568,8 +571,9 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
             } else if (cb.ChannelKind == 1) {
                 if (cb.MoveNow) dst.ResultList = std::move(picked->ResultList);
                 else dst.ResultList = picked->ResultList;
-                if (!masks->ContourMaskProducers.empty())
-                    masks->RouteContourMasks(dst.ResultList, plan.Nodes[cb.SrcNodeIdx].NodeId, IsContourSmooth(module));
+                if (!masks->NativeProducers.empty())
+                    masks->RouteMasks(dst.ResultList, plan.Nodes[cb.SrcNodeIdx].NodeId,
+                        IsContourSmooth(module) || (nativeOutput && !np.OutputMask && IsReturnJson(module)));
             } else if (cb.ChannelKind == 2) {
                 if (cb.MoveNow) dst.TemplateList = std::move(picked->TemplateList);
                 else dst.TemplateList = picked->TemplateList;
