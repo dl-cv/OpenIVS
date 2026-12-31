@@ -139,8 +139,24 @@ static void CheckInstanceMaskRequests() {
     }
 }
 
+static void CheckBatchSizeOverrideIgnored() {
+    using namespace dlcv_infer::flow;
+    const Json overrides = ExtractEffectivePropOverrides(
+        Json{{"batch_size", 1}, {"BATCH_SIZE", 2}, {"with_mask", false}, {"threshold", 0.5}, {"top_k", 3}});
+    CompiledNodePlan node;
+    node.NodeId = 1;
+    node.Type = "model/instance_seg";
+    node.IsModelNode = true;
+    node.RawProperties = {{"batch_size", 128}, {"top_k", 1}};
+    const Json merged = node.PropertiesWithOverrides(overrides);
+    if (overrides != Json{{"top_k", 3}} || merged.at("batch_size") != 128 || merged.at("top_k") != 3) {
+        throw std::runtime_error("infer_params batch_size must not override model node batch_size");
+    }
+}
+
 static int RunFlowOverheadSelfTest() {
     CheckInstanceMaskRequests();
+    CheckBatchSizeOverrideIgnored();
     using namespace dlcv_infer::flow;
     auto require = [](bool ok, const char* message) {
         if (!ok) throw std::runtime_error(message);

@@ -197,25 +197,6 @@ static std::uint64_t BuildOutputChannelKey(int nodeIdx, int srcPairIdx, int chKi
            static_cast<std::uint64_t>(static_cast<unsigned int>(chKind) & 0xFU);
 }
 
-static Json ExtractEffectivePropOverrides(const Json& inferParams) {
-    Json out = Json::object();
-    if (!inferParams.is_object() || inferParams.empty()) return out;
-    for (auto it = inferParams.begin(); it != inferParams.end(); ++it) {
-        std::string keyLower = it.key();
-        std::transform(keyLower.begin(), keyLower.end(), keyLower.begin(), [](unsigned char ch) {
-            return static_cast<char>(std::tolower(ch));
-        });
-        if (keyLower == "with_mask" || keyLower == "threshold") {
-            continue;
-        }
-        const Json& value = it.value();
-        if (value.is_primitive() || value.is_null()) {
-            out[it.key()] = value;
-        }
-    }
-    return out;
-}
-
 static bool IsSingleImageMultiLaneModel(const std::string& nodeType, const std::vector<Json>& inMetaList) {
     auto toLowerCopy = [](std::string s) {
         for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));

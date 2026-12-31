@@ -158,6 +158,25 @@ struct CompiledGraphPlan final {
     std::vector<CompiledNodePlan> Nodes;
 };
 
+inline Json ExtractEffectivePropOverrides(const Json& inferParams) {
+    Json out = Json::object();
+    if (!inferParams.is_object() || inferParams.empty()) return out;
+    for (auto it = inferParams.begin(); it != inferParams.end(); ++it) {
+        std::string keyLower = it.key();
+        std::transform(keyLower.begin(), keyLower.end(), keyLower.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        if (keyLower == "with_mask" || keyLower == "threshold" || keyLower == "batch_size") {
+            continue;
+        }
+        const Json& value = it.value();
+        if (value.is_primitive() || value.is_null()) {
+            out[it.key()] = value;
+        }
+    }
+    return out;
+}
+
 // 每次执行单独持有，避免会话复用时沿用上一次的属性覆盖或掩膜。
 struct FlowMaskPolicy final {
     // Preserve 仅表示输出请求，Required 表示下游计算必须读取掩膜。
