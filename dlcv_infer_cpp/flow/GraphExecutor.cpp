@@ -251,10 +251,9 @@ std::shared_ptr<const CompiledGraphPlan> GraphExecutor::Compile(const std::vecto
 
         try {
             if (node.contains("properties") && node.at("properties").is_object()) {
-                np.RawProperties = node.at("properties");
+                np.BaseProperties = node.at("properties");
             }
-        } catch (...) { np.RawProperties = Json::object(); }
-        np.BaseProperties = np.RawProperties;
+        } catch (...) { np.BaseProperties = Json::object(); }
         try { NormalizeBboxProperties(np.BaseProperties); } catch (...) {}
         try {
             if (np.BaseProperties.is_object() && np.BaseProperties.contains("multi_input")) {
@@ -465,30 +464,6 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
         }
     }
     ctx->Set("flow_mask_policy", masks);
-    Json effectiveOverrides = ExtractEffectivePropOverrides(inferParams);
-    const bool hasOverrides = !effectiveOverrides.empty();
-    if (hasOverrides || session.HasCustomInferParams || session.PropertiesDirty) {
-        const bool needRefresh = session.PropertiesDirty || (!hasOverrides) || (effectiveOverrides != session.LastInferParams);
-        if (needRefresh) {
-            session.PropertiesDirty = true;
-            for (size_t i = 0; i < plan.Nodes.size(); i++) {
-                BaseModule* mod = session.Modules[i].get();
-                if (!mod) continue;
-                const CompiledNodePlan& np = plan.Nodes[i];
-                if (hasOverrides) {
-                    Json merged = np.PropertiesWithOverrides(effectiveOverrides);
-                    try { NormalizeBboxProperties(merged); } catch (...) {}
-                    mod->Properties = std::move(merged);
-                } else {
-                    mod->Properties = np.BaseProperties;
-                }
-                mod->OnPropertiesUpdated();
-            }
-            session.HasCustomInferParams = hasOverrides;
-            session.LastInferParams = std::move(effectiveOverrides);
-            session.PropertiesDirty = false;
-        }
-    }
 
     struct NodeExecOutput final {
         ModuleChannel Main;

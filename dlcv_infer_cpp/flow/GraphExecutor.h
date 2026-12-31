@@ -131,7 +131,6 @@ struct CompiledNodePlan final {
     int Order = 0;
     std::string Type;
     std::string Title;
-    Json RawProperties = Json::object();
     Json BaseProperties = Json::object();
     bool IsModelNode = false;
     bool MultiInputEnabled = false;
@@ -143,41 +142,13 @@ struct CompiledNodePlan final {
     std::vector<CompiledScalarInBinding> ScalarInputs;
     std::vector<CompiledScalarOutMeta> ScalarOutputs;
     std::uint64_t OutputMask = 0;
-
-    Json PropertiesWithOverrides(const Json& overrides) const {
-        Json merged = RawProperties;
-        // 模型属性会透传给底层。入口只能覆盖已有的同名模型参数。
-        for (auto it = overrides.begin(); it != overrides.end(); ++it) {
-            if (!IsModelNode || merged.contains(it.key())) merged[it.key()] = it.value();
-        }
-        return merged;
-    }
 };
 
 struct CompiledGraphPlan final {
     std::vector<CompiledNodePlan> Nodes;
 };
 
-inline Json ExtractEffectivePropOverrides(const Json& inferParams) {
-    Json out = Json::object();
-    if (!inferParams.is_object() || inferParams.empty()) return out;
-    for (auto it = inferParams.begin(); it != inferParams.end(); ++it) {
-        std::string keyLower = it.key();
-        std::transform(keyLower.begin(), keyLower.end(), keyLower.begin(), [](unsigned char ch) {
-            return static_cast<char>(std::tolower(ch));
-        });
-        if (keyLower == "with_mask" || keyLower == "threshold" || keyLower == "batch_size") {
-            continue;
-        }
-        const Json& value = it.value();
-        if (value.is_primitive() || value.is_null()) {
-            out[it.key()] = value;
-        }
-    }
-    return out;
-}
-
-// 每次执行单独持有，避免会话复用时沿用上一次的属性覆盖或掩膜。
+// 每次执行单独持有，避免会话复用时沿用上一次的掩膜策略。
 struct FlowMaskPolicy final {
     // Preserve 仅表示输出请求，Required 表示下游计算必须读取掩膜。
     enum Need { Skip, DedupOnly, Preserve, Required };
@@ -293,9 +264,6 @@ struct FlowMaskPolicy final {
 
 struct GraphExecutionSession final {
     std::vector<std::unique_ptr<BaseModule>> Modules;
-    bool HasCustomInferParams = false;
-    bool PropertiesDirty = false;
-    Json LastInferParams = Json::object();
     std::vector<GraphExecutor::NodeTiming> LastNodeTimings;
     std::vector<GraphExecutor::UnregisteredNodeInfo> LastUnregisteredNodes;
 
