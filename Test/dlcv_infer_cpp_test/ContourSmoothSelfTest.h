@@ -10,7 +10,9 @@
 
 #include "MaskAreaSelfTest.h"
 #include "flow/BaseModule.h"
+#include "flow/modules/ModelMaskInference.h"
 #include "flow/FlowGraphModel.h"
+#include "flow/FlowPayloadTypes.h"
 #include "flow/ModuleRegistry.h"
 #include "flow/utils/MaskRleUtils.h"
 
@@ -102,6 +104,43 @@ inline int RunContourSmoothSelfTest() {
             const int cy = static_cast<int>(std::llround(110.0 - newBox.at(1).get<double>()));
             check(newMask.at<uint8_t>(cy, cx) == 0, "inner hole must remain zero");
             check(outDet.at("mask_area").get<double>() == static_cast<double>(cv::countNonZero(newMask)), "mask_area must match nonzero");
+
+            using namespace dlcv_infer::flow;
+            auto policy = std::make_shared<FlowMaskPolicy>(CompiledGraphPlan{}, Json::object());
+            policy->NativeProducers = {0, 1};
+            ctx.Set("flow_mask_policy", policy);
+            policy->Models[0] = FlowMaskPolicy::Required;
+            bool force = false;
+            dlcv_infer::flow::detail::ModelMaskInference convert(typeid(InstanceSegModelModule),
+                0, &ctx, true, force, [] { return Json::object(); });
+            cv::Mat unit;
+            mask.convertTo(unit, CV_8U, 1.0 / 255);
+            dlcv_infer::SampleResult sample({dlcv_infer::ObjectResult(1, "pad", 1, 0, {20,30,160,160}, true, unit)});
+            entry["sample_results"] = convert.ConvertSampleResultToLocalSamples(sample);
+            const auto first = entry["sample_results"][0];
+            for (int i = 1; i < 32; ++i) entry["sample_results"].push_back(first);
+            Json branch = Json::array({entry});
+            policy->RouteMasks(branch, 0, true);
+            check(branch[0]["sample_results"][0].contains("_flow_mask_index"), "native model mask expected");
+            Json sibling = branch;
+            auto smoothed = mod->ProcessOwned({img}, std::move(branch));
+            policy->RouteMasks(sibling, 0, false);
+            check(sibling[0]["sample_results"][0].at("mask_rle") == det.at("mask_rle"), "borrowed mask changed");
+            const auto& rows = smoothed.ResultList.at(0).at("sample_results");
+            check(rows.size() == 32, "parallel result count");
+            for (const auto& row : rows) {
+                const auto index = row.at("_flow_mask_index").get<size_t>();
+                check(!row.contains("mask_rle") && row.at("bbox") == newBox &&
+                      MatToMaskInfo(policy->Deferred.at(index)) == outDet.at("mask_rle"), "parallel native vs serial RLE");
+            }
+            auto payloads = std::make_shared<std::vector<FlowFrontendByNodePayload>>();
+            ctx.Set("flow_output_payloads", payloads);
+            ctx.Set("flow_native_output", true);
+            ctx.Set("__graph_current_output_mask", uint64_t{0});
+            auto output = ModuleRegistry::Get("output/return_json")(2, "", Json::object(), &ctx);
+            output->ProcessOwned({img}, std::move(smoothed.ResultList));
+            check(payloads->at(0).Payload.ByImage.at(0).Results.at(0).MaskRle.is_number_unsigned(),
+                  "structured output encoded a native mask");
         }
 
         // 2. 测试 polygon 平滑与 target_categories 过滤

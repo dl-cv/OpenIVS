@@ -1,4 +1,5 @@
 #include "flow/BaseModule.h"
+#include "flow/GraphExecutor.h"
 #include "flow/ModuleRegistry.h"
 #include "flow/modules/FlowModuleHelpers.h"
 #include "flow/utils/CategoryBlockText.h"
@@ -35,13 +36,25 @@ public:
     bool UsesFlowItems() const override { return true; }
     bool PreserveInputImages() const override { return true; }
 
+    struct Buffers {
+        cv::Mat signal, padded;
+    };
+
+    static std::vector<double> BuildWeights(int samplePoints, double cutoff) {
+        const int n = std::max(32, std::min(1024, samplePoints));
+        const double effCutoff = std::max(1.0, std::min(cutoff, static_cast<double>(n) * 0.5));
+        std::vector<double> weights(n);
+        for (int k = 0; k < n; ++k) {
+            const int freq = k <= n / 2 ? k : k - n;
+            const double ratio = static_cast<double>(freq) / effCutoff;
+            weights[k] = std::abs(freq) <= 1 ? 1.0 : std::exp(-0.5 * ratio * ratio);
+        }
+        return weights;
+    }
+
     static std::vector<cv::Point2d> FourierSmoothContour(
-        const std::vector<cv::Point2d>& inputPts,
-        int samplePoints = 256,
-        double cutoff = 16.0,
-        bool hasImageSize = false,
-        int imgW = 0,
-        int imgH = 0) {
+        const std::vector<cv::Point2d>& inputPts, const std::vector<double>& weights,
+        Buffers& buffers, bool hasImageSize, int imgW, int imgH) {
         if (inputPts.size() < 3) return inputPts;
 
         std::vector<cv::Point2d> pts;
@@ -77,9 +90,10 @@ public:
         const double totalLen = cum.back();
         if (totalLen <= 1e-6) return pts;
 
-        const int n = std::max(32, std::min(1024, samplePoints));
-        cv::Mat complexIn(1, n, CV_64FC2);
-        cv::Vec2d* inRow = complexIn.ptr<cv::Vec2d>(0);
+        const int n = static_cast<int>(weights.size());
+        auto& signal = buffers.signal;
+        signal.create(1, n, CV_64FC2);
+        auto* row = signal.ptr<cv::Vec2d>();
 
         size_t segIdx = 0;
         for (int i = 0; i < n; ++i) {
@@ -92,32 +106,19 @@ public:
             const double alpha = segLen > 1e-12 ? std::max(0.0, std::min(1.0, (s - segStart) / segLen)) : 0.0;
             const cv::Point2d& p0 = pts[segIdx];
             const cv::Point2d& p1 = pts[(segIdx + 1) % m];
-            inRow[i][0] = p0.x + (p1.x - p0.x) * alpha;
-            inRow[i][1] = p0.y + (p1.y - p0.y) * alpha;
+            row[i][0] = p0.x + (p1.x - p0.x) * alpha;
+            row[i][1] = p0.y + (p1.y - p0.y) * alpha;
         }
 
-        cv::Mat spectrum;
-        cv::dft(complexIn, spectrum, cv::DFT_COMPLEX_OUTPUT);
-        cv::Vec2d* specRow = spectrum.ptr<cv::Vec2d>(0);
-
-        const double effCutoff = std::max(1.0, std::min(cutoff, static_cast<double>(n) * 0.5));
-        for (int k = 0; k < n; ++k) {
-            const int signedFreq = (k <= n / 2) ? k : (k - n);
-            const double ratio = static_cast<double>(signedFreq) / effCutoff;
-            const double weight = std::abs(signedFreq) <= 1 ? 1.0 : std::exp(-0.5 * ratio * ratio);
-            specRow[k][0] *= weight;
-            specRow[k][1] *= weight;
-        }
-
-        cv::Mat smoothed;
-        cv::dft(spectrum, smoothed, cv::DFT_INVERSE | cv::DFT_SCALE | cv::DFT_COMPLEX_OUTPUT);
-        const cv::Vec2d* outRow = smoothed.ptr<cv::Vec2d>(0);
+        cv::dft(signal, signal, cv::DFT_COMPLEX_OUTPUT);
+        for (int k = 0; k < n; ++k) row[k] *= weights[k];
+        cv::dft(signal, signal, cv::DFT_INVERSE | cv::DFT_SCALE | cv::DFT_COMPLEX_OUTPUT);
 
         std::vector<cv::Point2d> out;
         out.reserve(static_cast<size_t>(n));
         for (int i = 0; i < n; ++i) {
-            double x = outRow[i][0];
-            double y = outRow[i][1];
+            double x = row[i][0];
+            double y = row[i][1];
             if (hasImageSize && imgW > 0 && imgH > 0) {
                 x = std::max(0.0, std::min(static_cast<double>(imgW), x));
                 y = std::max(0.0, std::min(static_cast<double>(imgH), y));
@@ -128,53 +129,74 @@ public:
     }
 
     std::vector<FlowItem> ProcessItems(const std::vector<FlowItem>& items) override {
-        const double cutoff = ReadCutoff();
-        const int samplePoints = ReadSamplePoints();
+        auto output = items;
+        SmoothItems(output, nullptr);
+        return output;
+    }
+
+    ModuleIO ProcessOwned(const std::vector<ModuleImage>& images, Json&& results) override {
+        if (typeid(*this) != typeid(ContourSmoothModule)) return BaseModule::ProcessOwned(images, std::move(results));
+        auto policy = Context ? Context->Get<std::shared_ptr<FlowMaskPolicy>>("flow_mask_policy") : nullptr;
+        // 与其他独占结果节点一样，只交给匹配器处理元数据。
+        std::vector<Json> samples;
+        if (results.is_array()) for (auto& entry : results) {
+            if (!entry.is_object() || entry.value("type", "") != "local") continue;
+            auto it = entry.find("sample_results");
+            samples.emplace_back(it != entry.end() && it->is_array() ? std::move(*it) : Json::array());
+        }
+        auto packed = PackItems(images, results, IncludeUnmatchedImages());
+        // 先让统一索引层输出条目，再移入检测数组，避免 ToEntry 深拷贝。
+        auto output = UnpackItems(packed.Items, &packed, PreserveInputImages());
+        for (size_t i = 0; i < samples.size(); ++i) packed.Items.at(i).Results = std::move(samples[i]);
+        SmoothItems(packed.Items, policy && policy->NativeProducers.count(NodeId) ? policy.get() : nullptr);
+        for (size_t i = 0; i < samples.size(); ++i)
+            output.ResultList.at(packed.NonLocalResults.size() + i)["sample_results"] = std::move(packed.Items[i].Results);
+        return output;
+    }
+
+private:
+    void SmoothItems(std::vector<FlowItem>& outItems, FlowMaskPolicy* policy) {
         const int maskThreshold = ReadMaskThreshold();
         const auto targetSet = ParseTargetCategories();
 
-        std::vector<FlowItem> outItems;
-        outItems.reserve(items.size());
-        for (const auto& item : items) {
-            if (!item.HasLocalEntry || !item.Results.is_array() || item.Results.empty()) {
-                outItems.push_back(item);
-                continue;
-            }
-            int imgW = 0, imgH = 0;
-            const bool hasSize = item.HasImage && !item.Image.ImageObject.empty() &&
-                                 item.Image.ImageObject.cols > 0 && item.Image.ImageObject.rows > 0;
-            if (hasSize) {
-                imgW = item.Image.ImageObject.cols;
-                imgH = item.Image.ImageObject.rows;
-            }
-
-            bool anyChanged = false;
-            Json newDets = Json::array();
-            for (const auto& detToken : item.Results) {
-                if (!detToken.is_object()) {
-                    newDets.push_back(detToken);
-                    continue;
-                }
+        const auto weights = BuildWeights(ReadSamplePoints(), ReadCutoff());
+        struct Job { Json* det; int width, height; cv::Mat mask; };
+        std::vector<Job> jobs;
+        for (auto& item : outItems) {
+            if (!item.HasLocalEntry || !item.Results.is_array()) continue;
+            const auto& image = item.Image.ImageObject;
+            const bool hasSize = item.HasImage && !image.empty();
+            for (auto& det : item.Results) {
+                if (!det.is_object()) continue;
                 if (!targetSet.empty()) {
-                    const std::string catKey = detToken.contains("category_name")
-                        ? SafeNormalize(category_block::PythonString(detToken.at("category_name")))
-                        : std::string();
-                    if (catKey.empty() || targetSet.count(catKey) == 0) {
-                        newDets.push_back(detToken);
-                        continue;
-                    }
+                    const auto cat = det.contains("category_name")
+                        ? SafeNormalize(category_block::PythonString(det.at("category_name"))) : std::string();
+                    if (cat.empty() || !targetSet.count(cat)) continue;
                 }
-                Json newDet;
-                if (SmoothDetection(detToken, cutoff, samplePoints, maskThreshold, hasSize, imgW, imgH, newDet)) {
-                    anyChanged = true;
-                    newDets.push_back(std::move(newDet));
-                } else {
-                    newDets.push_back(detToken);
-                }
+                jobs.push_back({&det, hasSize ? image.cols : 0, hasSize ? image.rows : 0, {}});
             }
-            outItems.push_back(anyChanged ? item.WithResults(std::move(newDets)) : item);
         }
-        return outItems;
+        // 所有数组已定长，每个任务只写入自己的检测项。
+        auto run = [&](const cv::Range& range) {
+            Buffers buffers;
+            for (int i = range.start; i < range.end; ++i) {
+                auto& job = jobs[i];
+                SmoothDetection(*job.det, weights, buffers, maskThreshold, job.width > 0 && job.height > 0,
+                                job.width, job.height, policy, job.mask);
+            }
+        };
+        const cv::Range range(0, static_cast<int>(jobs.size()));
+        if (jobs.size() >= 32) cv::parallel_for_(range, run, 2 * cv::getNumThreads());
+        else run(range);
+        // 并行区只读索引表，汇合后才移交新矩阵，避免扩容使引用失效。
+        for (auto& job : jobs) {
+            if (job.mask.empty()) continue;
+            size_t index;
+            job.det->erase("_flow_mask_index");
+            job.det->erase("mask_rle");
+            if (policy && policy->TryDefer(job.mask, index)) (*job.det)["_flow_mask_index"] = index;
+            else (*job.det)["mask_rle"] = MatToMaskInfo(job.mask);
+        }
     }
 
 protected:
@@ -391,22 +413,22 @@ protected:
         return true;
     }
 
-    static bool SmoothDetection(
-        const Json& det,
-        double cutoff,
-        int samplePoints,
+    static void SmoothDetection(
+        Json& det,
+        const std::vector<double>& weights,
+        Buffers& buffers,
         int maskThreshold,
         bool hasSize,
         int imgW,
         int imgH,
-        Json& outDet) {
+        const FlowMaskPolicy* policy, cv::Mat& output) {
         bool hasPolygon = false;
         std::vector<cv::Point2d> smoothedPolygon;
         if (det.contains("polygon") && det.at("polygon").is_array()) {
             std::vector<cv::Point2d> ring;
             if (ParseRing(det.at("polygon"), ring)) {
                 hasPolygon = true;
-                smoothedPolygon = FourierSmoothContour(ring, samplePoints, cutoff, hasSize, imgW, imgH);
+                smoothedPolygon = FourierSmoothContour(ring, weights, buffers, hasSize, imgW, imgH);
             }
         }
 
@@ -418,13 +440,13 @@ protected:
             if (ParseRing(det.at("poly"), singleRing)) {
                 hasPoly = true;
                 smoothedPolyRings.push_back(
-                    FourierSmoothContour(singleRing, samplePoints, cutoff, hasSize, imgW, imgH));
+                    FourierSmoothContour(singleRing, weights, buffers, hasSize, imgW, imgH));
             } else {
                 for (const auto& item : det.at("poly")) {
                     std::vector<cv::Point2d> r;
                     if (ParseRing(item, r)) {
                         smoothedPolyRings.push_back(
-                            FourierSmoothContour(r, samplePoints, cutoff, hasSize, imgW, imgH));
+                            FourierSmoothContour(r, weights, buffers, hasSize, imgW, imgH));
                     }
                 }
                 if (!smoothedPolyRings.empty()) {
@@ -435,45 +457,43 @@ protected:
         }
 
         cv::Mat rawMask;
-        bool hasMaskRle = false;
-        if (det.contains("mask_rle") && det.at("mask_rle").is_object()) {
+        const auto index = det.find("_flow_mask_index");
+        if (policy && index != det.end() && index->is_number_unsigned() && index->get<size_t>() < policy->Deferred.size()) {
+            rawMask = policy->Deferred[index->get<size_t>()];
+        } else if (det.contains("mask_rle") && det.at("mask_rle").is_object()) {
             rawMask = MaskInfoToMat(det.at("mask_rle"));
-            hasMaskRle = !rawMask.empty();
         }
 
-        if (!hasPolygon && !hasPoly && !hasMaskRle) return false;
+        if (!hasPolygon && !hasPoly && rawMask.empty()) return;
 
-        outDet = det;
-        outDet.erase("mask");
-        outDet.erase("mask_min_area_rect");
-
-        std::vector<std::vector<cv::Point2d>> outerForRaster;
-        std::vector<std::vector<cv::Point2d>> holesForRaster;
-
-        if (hasPolygon) {
-            outDet["polygon"] = RingToJson(smoothedPolygon);
-            outerForRaster.push_back(smoothedPolygon);
-        }
-        if (hasPoly) {
-            if (polyIsMulti) {
-                Json polyArr = Json::array();
-                for (const auto& r : smoothedPolyRings) polyArr.push_back(RingToJson(r));
-                outDet["poly"] = std::move(polyArr);
-                if (outerForRaster.empty()) outerForRaster = smoothedPolyRings;
-            } else {
-                outDet["poly"] = RingToJson(smoothedPolyRings[0]);
-                if (outerForRaster.empty()) outerForRaster.push_back(smoothedPolyRings[0]);
+        const bool wasRotated = (det.contains("with_angle") && det.at("with_angle").is_boolean() &&
+                                 det.at("with_angle").get<bool>()) ||
+                                (det.contains("bbox") && det.at("bbox").is_array() && det.at("bbox").size() >= 5);
+        auto apply = [&] {
+            det.erase("mask");
+            det.erase("mask_min_area_rect");
+            if (hasPolygon) det["polygon"] = RingToJson(smoothedPolygon);
+            if (hasPoly) {
+                if (polyIsMulti) {
+                    Json rings = Json::array();
+                    for (const auto& r : smoothedPolyRings) rings.push_back(RingToJson(r));
+                    det["poly"] = std::move(rings);
+                } else det["poly"] = RingToJson(smoothedPolyRings[0]);
             }
-        }
+            if (det.contains("with_bbox")) det["with_bbox"] = true;
+            if (wasRotated) {
+                det["with_angle"] = false;
+                det.erase("angle");
+            }
+        };
+        std::vector<std::vector<cv::Point2d>> outerForRaster, holesForRaster;
+        if (hasPolygon) outerForRaster.push_back(smoothedPolygon);
+        else if (hasPoly) outerForRaster = smoothedPolyRings;
 
-        if (hasMaskRle) {
-            cv::Mat newMask;
+        if (!rawMask.empty()) {
+            auto& newMask = output;
             std::array<double, 4> newBboxXywh{};
-            if (!outerForRaster.empty()) {
-                if (!RasterizeRings(outerForRaster, holesForRaster, hasSize, imgW, imgH, newMask, newBboxXywh)) {
-                    return false;
-                }
-            } else {
+            if (outerForRaster.empty()) {
                 std::array<double, 4> bboxXyxy{};
                 double xOff = 0.0, yOff = 0.0, sx = 1.0, sy = 1.0;
                 if (TryBboxToXyxy(det, bboxXyxy)) {
@@ -488,18 +508,15 @@ protected:
                     }
                 }
 
-                cv::Mat binMask;
-                cv::compare(rawMask, cv::Scalar(static_cast<double>(maskThreshold)), binMask, cv::CMP_GT);
-                cv::Mat padded;
-                cv::copyMakeBorder(binMask, padded, 2, 2, 2, 2, cv::BORDER_CONSTANT, cv::Scalar(0));
+                if (maskThreshold == 255) return;
+                auto& padded = buffers.padded;
+                cv::copyMakeBorder(rawMask, padded, 2, 2, 2, 2, cv::BORDER_CONSTANT | cv::BORDER_ISOLATED, cv::Scalar(0));
 
                 std::vector<std::vector<cv::Point>> contours;
                 std::vector<cv::Vec4i> hierarchy;
                 cv::findContours(padded, contours, hierarchy, cv::RETR_CCOMP, cv::CHAIN_APPROX_NONE);
-                if (contours.empty() || hierarchy.empty()) return false;
+                if (contours.empty() || hierarchy.empty()) return;
 
-                std::vector<std::vector<cv::Point2d>> extRings;
-                std::vector<std::vector<cv::Point2d>> holeRings;
                 for (size_t i = 0; i < contours.size(); ++i) {
                     const auto& cnt = contours[i];
                     if (cnt.size() < 3) continue;
@@ -512,34 +529,20 @@ protected:
                     }
                     const double areaVal = RingArea(globalPts);
                     auto smoothedPts = areaVal >= 4.0
-                        ? FourierSmoothContour(globalPts, samplePoints, cutoff, hasSize, imgW, imgH)
+                        ? FourierSmoothContour(globalPts, weights, buffers, hasSize, imgW, imgH)
                         : std::move(globalPts);
-                    if (hierarchy[i][3] < 0) {
-                        extRings.push_back(std::move(smoothedPts));
-                    } else {
-                        holeRings.push_back(std::move(smoothedPts));
-                    }
-                }
-                if (extRings.empty()) return false;
-                if (!RasterizeRings(extRings, holeRings, hasSize, imgW, imgH, newMask, newBboxXywh)) {
-                    return false;
+                    (hierarchy[i][3] < 0 ? outerForRaster : holesForRaster).push_back(std::move(smoothedPts));
                 }
             }
+            if (!RasterizeRings(outerForRaster, holesForRaster, hasSize, imgW, imgH, newMask, newBboxXywh)) return;
 
-            outDet["mask_rle"] = MatToMaskInfo(newMask);
-            outDet["bbox"] = Json::array({newBboxXywh[0], newBboxXywh[1], newBboxXywh[2], newBboxXywh[3]});
-            outDet["with_mask"] = true;
-            if (outDet.contains("with_bbox")) outDet["with_bbox"] = true;
-            const bool wasWithAngle = det.contains("with_angle") && det.at("with_angle").is_boolean() &&
-                                      det.at("with_angle").get<bool>();
-            if (wasWithAngle || (det.contains("bbox") && det.at("bbox").is_array() && det.at("bbox").size() >= 5)) {
-                outDet["with_angle"] = false;
-                outDet.erase("angle");
-            }
+            apply();
+            det["bbox"] = Json::array({newBboxXywh[0], newBboxXywh[1], newBboxXywh[2], newBboxXywh[3]});
+            det["with_mask"] = true;
             const double nz = static_cast<double>(cv::countNonZero(newMask));
-            if (outDet.contains("mask_area")) outDet["mask_area"] = nz;
-            if (outDet.contains("area")) outDet["area"] = nz;
-            return true;
+            if (det.contains("mask_area")) det["mask_area"] = nz;
+            if (det.contains("area")) det["area"] = nz;
+            return;
         }
 
         if (!outerForRaster.empty()) {
@@ -559,19 +562,16 @@ protected:
             }
             const double bw = std::max(1.0, maxX - minX);
             const double bh = std::max(1.0, maxY - minY);
-            outDet["bbox"] = Json::array({minX, minY, bw, bh});
-            if (outDet.contains("with_bbox")) outDet["with_bbox"] = true;
-            const bool wasWithAngle = det.contains("with_angle") && det.at("with_angle").is_boolean() &&
-                                      det.at("with_angle").get<bool>();
-            if (wasWithAngle || (det.contains("bbox") && det.at("bbox").is_array() && det.at("bbox").size() >= 5)) {
-                outDet["with_angle"] = false;
-                outDet.erase("angle");
-            }
-            if (outDet.contains("area")) outDet["area"] = maxArea;
+            apply();
+            det["bbox"] = Json::array({minX, minY, bw, bh});
+            if (det.contains("area")) det["area"] = maxArea;
         }
-        return true;
     }
 };
+
+bool IsContourSmooth(const BaseModule* module) {
+    return module && typeid(*module) == typeid(ContourSmoothModule);
+}
 
 DLCV_FLOW_REGISTER_MODULE("post_process/contour_smooth", ContourSmoothModule);
 DLCV_FLOW_REGISTER_MODULE("features/contour_smooth", ContourSmoothModule);

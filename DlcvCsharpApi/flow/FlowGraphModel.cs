@@ -671,7 +671,7 @@ namespace DlcvModules
             return InferInternalCore(images, paramsJson, false);
         }
 
-        private Tuple<JObject, IntPtr> InferInternalCore(List<Mat> images, JObject paramsJson, bool emitPoly)
+        private Tuple<JObject, IntPtr> InferInternalCore(List<Mat> images, JObject paramsJson, bool emitPoly, bool keepNativeMasks = false)
         {
             if (images == null || images.Count == 0) throw new ArgumentException("输入图像列表为空", nameof(images));
 
@@ -721,6 +721,7 @@ namespace DlcvModules
                 ctx.Set("frontend_image_mat_list", flowInputBatch);
                 ctx.Set("frontend_image_path", "");
                 ctx.Set("device_id", deviceId);
+                ctx.KeepNativeOutputMasks = keepNativeMasks;
                 ctx.Set("return_json_emit_poly", emitPoly);
                 ctx.Set("infer_params", paramsJson ?? new JObject());
 
@@ -818,7 +819,7 @@ namespace DlcvModules
 
             bool includeMask = ReadWithMaskFlag(paramsJson);
 
-            var tuple = InferInternal(imageList, paramsJson);
+            var tuple = InferInternalCore(imageList, paramsJson, false, keepNativeMasks: includeMask);
             try
             {
                 var resultToken = tuple.Item1["result_list"];
@@ -1062,7 +1063,6 @@ namespace DlcvModules
             }
 
             var payloads = CollectFrontendPayloads(ctx);
-            var perImageSeen = new HashSet<string>[perImageResults.Count];
             foreach (var payload in payloads)
             {
                 if (payload == null || !payload.ContainsKey("by_image"))
@@ -1074,19 +1074,6 @@ namespace DlcvModules
                 if (byImg == null || byImg.Count == 0)
                 {
                     continue;
-                }
-
-                var direct = payloads.Count == 1;
-                if (direct)
-                {
-                    var used = new bool[perImageResults.Count];
-                    for (int i = 0; i < byImg.Count; i++)
-                    {
-                        if (byImg[i] == null) continue;
-                        int slot = ResolvePerImageTargetIndex(byImg[i], i, used.Length);
-                        if (used[slot] || perImageResults[slot].Count != 0) { direct = false; break; }
-                        used[slot] = true;
-                    }
                 }
 
                 for (int i = 0; i < byImg.Count; i++)
@@ -1107,23 +1094,14 @@ namespace DlcvModules
                     // 扩展模块可能保留原数组。清理内部字段和最终阈值过滤只修改本次聚合的副本。
                     if (!isOwned) source = (JArray)source.DeepClone();
                     FlowMaskStore.Normalize(source);
-                    if (direct)
-                    {
-                        perImageResults[targetIndex] = DistinctResults(source);
-                    }
+                    var target = perImageResults[targetIndex];
+                    if (target.Count == 0) perImageResults[targetIndex] = source;
                     else
                     {
-                        var target = perImageResults[targetIndex];
-                        var seen = perImageSeen[targetIndex];
-                        if (seen == null)
-                        {
-                            seen = new HashSet<string>(StringComparer.Ordinal);
-                            for (int k = 0; k < target.Count; k++)
-                                seen.Add(target[k].ToString(Formatting.None));
-                            perImageSeen[targetIndex] = seen;
-                        }
-                        foreach (var token in source)
-                            if (seen.Add(token.ToString(Formatting.None))) target.Add(token);
+                        // 合并后统一去重，只对候选冲突项序列化。先解绑以免 JArray 再复制。
+                        var entries = new List<JToken>(source);
+                        source.Clear();
+                        foreach (var token in entries) target.Add(token);
                     }
                     if (perImageStatus != null && targetIndex < perImageStatus.Count)
                     {
@@ -1131,6 +1109,7 @@ namespace DlcvModules
                     }
                 }
             }
+            foreach (var results in perImageResults) DistinctResults(results);
         }
 
         private static List<Dictionary<string, object>> CollectFrontendPayloads(ExecutionContext ctx)
@@ -1337,9 +1316,25 @@ namespace DlcvModules
             return reasons.Count > 0 ? string.Join("; ", reasons) : null;
         }
 
+        // 仅在结构化推理内部使用。比较重复项和读取 JsonText 时才需要标准 RLE。
+        internal sealed class OutputMask : JValue
+        {
+            // 引用计数保留只读像素，流程结束可释放原矩阵。调用方得到独立可写副本。
+            private readonly Mat source;
+
+            internal OutputMask(Mat mask) : base((object)null)
+                => source = new Mat(mask, new Rect(0, 0, mask.Cols, mask.Rows));
+
+            internal Mat CopyForCaller() => source.Clone();
+
+            public override void WriteTo(JsonWriter writer, params JsonConverter[] converters)
+                => MaskRleUtils.MatToMaskInfo(source).WriteTo(writer, converters);
+        }
+
         private static JToken ConvertObjectToJTokenFast(object value)
         {
             if (value == null) return JValue.CreateNull();
+            if (value is OutputMask mask) return mask;
             if (value is JToken token) return token.DeepClone();
             if (value is string s) return new JValue(s);
             if (value is int iv) return new JValue(iv);
@@ -1677,7 +1672,12 @@ namespace DlcvModules
             if (includeMask)
             {
                 var maskInfo = entry["mask_rle"];
-                if (maskInfo != null)
+                if (maskInfo is OutputMask native)
+                {
+                    mask = native.CopyForCaller();
+                    withMask = true;
+                }
+                else if (maskInfo != null)
                 {
                     try
                     {

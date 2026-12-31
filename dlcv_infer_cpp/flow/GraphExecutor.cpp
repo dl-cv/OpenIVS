@@ -17,6 +17,9 @@
 namespace dlcv_infer {
 namespace flow {
 
+bool IsContourSmooth(const BaseModule* module);
+bool IsReturnJson(const BaseModule* module);
+
 // Debug 构建默认开启；Release 下由环境变量 DLCV_FLOW_DEBUG=1 打开。
 static bool IsFlowDebugLogEnabled() {
 #if defined(_DEBUG)
@@ -194,25 +197,6 @@ static std::uint64_t BuildOutputChannelKey(int nodeIdx, int srcPairIdx, int chKi
            static_cast<std::uint64_t>(static_cast<unsigned int>(chKind) & 0xFU);
 }
 
-static Json ExtractEffectivePropOverrides(const Json& inferParams) {
-    Json out = Json::object();
-    if (!inferParams.is_object() || inferParams.empty()) return out;
-    for (auto it = inferParams.begin(); it != inferParams.end(); ++it) {
-        std::string keyLower = it.key();
-        std::transform(keyLower.begin(), keyLower.end(), keyLower.begin(), [](unsigned char ch) {
-            return static_cast<char>(std::tolower(ch));
-        });
-        if (keyLower == "with_mask" || keyLower == "threshold") {
-            continue;
-        }
-        const Json& value = it.value();
-        if (value.is_primitive() || value.is_null()) {
-            out[it.key()] = value;
-        }
-    }
-    return out;
-}
-
 static bool IsSingleImageMultiLaneModel(const std::string& nodeType, const std::vector<Json>& inMetaList) {
     auto toLowerCopy = [](std::string s) {
         for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -267,10 +251,9 @@ std::shared_ptr<const CompiledGraphPlan> GraphExecutor::Compile(const std::vecto
 
         try {
             if (node.contains("properties") && node.at("properties").is_object()) {
-                np.RawProperties = node.at("properties");
+                np.BaseProperties = node.at("properties");
             }
-        } catch (...) { np.RawProperties = Json::object(); }
-        np.BaseProperties = np.RawProperties;
+        } catch (...) { np.BaseProperties = Json::object(); }
         try { NormalizeBboxProperties(np.BaseProperties); } catch (...) {}
         try {
             if (np.BaseProperties.is_object() && np.BaseProperties.contains("multi_input")) {
@@ -465,31 +448,22 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
     session.LastUnregisteredNodes.clear();
 
     const Json inferParams = ctx->Get<Json>("infer_params", Json::object());
-    ctx->Set("flow_mask_policy", std::make_shared<FlowMaskPolicy>(plan, inferParams, !ctx->Has("flow_output_payloads")));
-    Json effectiveOverrides = ExtractEffectivePropOverrides(inferParams);
-    const bool hasOverrides = !effectiveOverrides.empty();
-    if (hasOverrides || session.HasCustomInferParams || session.PropertiesDirty) {
-        const bool needRefresh = session.PropertiesDirty || (!hasOverrides) || (effectiveOverrides != session.LastInferParams);
-        if (needRefresh) {
-            session.PropertiesDirty = true;
-            for (size_t i = 0; i < plan.Nodes.size(); i++) {
-                BaseModule* mod = session.Modules[i].get();
-                if (!mod) continue;
-                const CompiledNodePlan& np = plan.Nodes[i];
-                if (hasOverrides) {
-                    Json merged = np.PropertiesWithOverrides(effectiveOverrides);
-                    try { NormalizeBboxProperties(merged); } catch (...) {}
-                    mod->Properties = std::move(merged);
-                } else {
-                    mod->Properties = np.BaseProperties;
-                }
-                mod->OnPropertiesUpdated();
+    const bool internal = ctx->Has("flow_output_payloads");
+    auto masks = std::make_shared<FlowMaskPolicy>(plan, inferParams, !internal);
+    const bool nativeOutput = masks->EmitMask && ctx->Has("flow_native_output");
+    if (internal) {
+        for (size_t i = 0; i < plan.Nodes.size() && i < session.Modules.size(); ++i) {
+            const auto* module = session.Modules[i].get();
+            if (IsContourSmooth(module)) masks->NativeProducers.insert(plan.Nodes[i].NodeId);
+            else if (!nativeOutput || plan.Nodes[i].OutputMask || !IsReturnJson(module)) continue;
+            for (const auto& edge : plan.Nodes[i].ChannelInputs) {
+                if (edge.ChannelKind != 1 || edge.SrcNodeIdx < 0 || static_cast<size_t>(edge.SrcNodeIdx) >= i) continue;
+                const auto& src = plan.Nodes[edge.SrcNodeIdx];
+                if (src.IsModelNode) masks->NativeProducers.insert(src.NodeId);
             }
-            session.HasCustomInferParams = hasOverrides;
-            session.LastInferParams = std::move(effectiveOverrides);
-            session.PropertiesDirty = false;
         }
     }
+    ctx->Set("flow_mask_policy", masks);
 
     struct NodeExecOutput final {
         ModuleChannel Main;
@@ -553,6 +527,9 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
             } else if (cb.ChannelKind == 1) {
                 if (cb.MoveNow) dst.ResultList = std::move(picked->ResultList);
                 else dst.ResultList = picked->ResultList;
+                if (!masks->NativeProducers.empty())
+                    masks->RouteMasks(dst.ResultList, plan.Nodes[cb.SrcNodeIdx].NodeId,
+                        IsContourSmooth(module) || (nativeOutput && !np.OutputMask && IsReturnJson(module)));
             } else if (cb.ChannelKind == 2) {
                 if (cb.MoveNow) dst.TemplateList = std::move(picked->TemplateList);
                 else dst.TemplateList = picked->TemplateList;

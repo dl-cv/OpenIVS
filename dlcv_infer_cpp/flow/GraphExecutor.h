@@ -13,6 +13,7 @@
 
 #include "flow/BaseModule.h"
 #include "flow/ModuleRegistry.h"
+#include "flow/utils/MaskRleUtils.h"
 
 namespace dlcv_infer {
 namespace flow {
@@ -130,7 +131,6 @@ struct CompiledNodePlan final {
     int Order = 0;
     std::string Type;
     std::string Title;
-    Json RawProperties = Json::object();
     Json BaseProperties = Json::object();
     bool IsModelNode = false;
     bool MultiInputEnabled = false;
@@ -142,22 +142,13 @@ struct CompiledNodePlan final {
     std::vector<CompiledScalarInBinding> ScalarInputs;
     std::vector<CompiledScalarOutMeta> ScalarOutputs;
     std::uint64_t OutputMask = 0;
-
-    Json PropertiesWithOverrides(const Json& overrides) const {
-        Json merged = RawProperties;
-        // 模型属性会透传给底层。入口只能覆盖已有的同名模型参数。
-        for (auto it = overrides.begin(); it != overrides.end(); ++it) {
-            if (!IsModelNode || merged.contains(it.key())) merged[it.key()] = it.value();
-        }
-        return merged;
-    }
 };
 
 struct CompiledGraphPlan final {
     std::vector<CompiledNodePlan> Nodes;
 };
 
-// 每次执行单独持有，避免会话复用时沿用上一次的属性覆盖或掩膜。
+// 每次执行单独持有，避免会话复用时沿用上一次的掩膜策略。
 struct FlowMaskPolicy final {
     // Preserve 仅表示输出请求，Required 表示下游计算必须读取掩膜。
     enum Need { Skip, DedupOnly, Preserve, Required };
@@ -166,6 +157,7 @@ struct FlowMaskPolicy final {
     bool EmitMask = true;
     std::unordered_map<int, Need> Models;
     std::vector<cv::Mat> Deferred;
+    std::unordered_set<int> NativeProducers;
     size_t DeferredBytes = 0;
 
     static bool IsDisabled(const Json& v) {
@@ -179,6 +171,27 @@ struct FlowMaskPolicy final {
 
     static bool ShouldEmitMask(const Json& params) {
         return !params.is_object() || !params.contains("with_mask") || !IsDisabled(params.at("with_mask"));
+    }
+
+    // 仅对需要标准掩膜的分支编码。内置节点不采信外部节点提供的索引。
+    void RouteMasks(Json& results, int sourceId, bool acceptNative) const {
+        const bool native = NativeProducers.count(sourceId) != 0;
+        if (native != acceptNative) Materialize(results, native);
+    }
+
+    void Materialize(Json& results, bool native = true) const {
+        if (!results.is_array()) return;
+        for (auto& entry : results) {
+            auto samples = entry.find("sample_results");
+            if (samples == entry.end() || !samples->is_array()) continue;
+            for (auto& det : *samples) {
+                auto index = det.find("_flow_mask_index");
+                if (index == det.end()) continue;
+                if (native && index->is_number_unsigned() && index->get<size_t>() < Deferred.size())
+                    det["mask_rle"] = MatToMaskInfo(Deferred[index->get<size_t>()]);
+                det.erase("_flow_mask_index");
+            }
+        }
     }
 
     bool TryDefer(cv::Mat& mask, size_t& outIndex) {
@@ -251,9 +264,6 @@ struct FlowMaskPolicy final {
 
 struct GraphExecutionSession final {
     std::vector<std::unique_ptr<BaseModule>> Modules;
-    bool HasCustomInferParams = false;
-    bool PropertiesDirty = false;
-    Json LastInferParams = Json::object();
     std::vector<GraphExecutor::NodeTiming> LastNodeTimings;
     std::vector<GraphExecutor::UnregisteredNodeInfo> LastUnregisteredNodes;
 

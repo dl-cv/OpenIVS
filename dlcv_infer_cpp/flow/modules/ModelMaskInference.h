@@ -14,6 +14,7 @@ struct ModelMaskInference {
     bool inferWithMask;
     bool& forceInferMask;
     std::shared_ptr<FlowMaskPolicy> deferred;
+    bool native = false;
 
     template<class ReadInfo>
     ModelMaskInference(const std::type_info& type, int nodeId, ExecutionContext* context,
@@ -36,6 +37,8 @@ struct ModelMaskInference {
             if (need == FlowMaskPolicy::DedupOnly) deferred = policy;
         }
 
+        native = policy && policy->NativeProducers.count(nodeId) && need >= FlowMaskPolicy::Preserve;
+        if (native) deferred = policy;
         inferWithMask = includeMask || force || !CanOmitInferMask(type, readInfo);
     }
 
@@ -114,17 +117,23 @@ struct ModelMaskInference {
                 o["extra_info"] = obj.extraInfo;
             }
 
-            size_t deferredIndex = 0;
+            o["with_mask"] = withMask && (!deferred || native);
             if (withMask && !obj.mask.empty()) {
-                if (deferred && deferred->TryDefer(obj.mask, deferredIndex)) {
-                    o["_flow_mask_index"] = deferredIndex;
-                    o["with_mask"] = false;
+                size_t index;
+                if (native && obj.mask.type() == CV_8UC1) {
+                    // 与 RLE 往返的二值化规则一致，不修改其他目标共享的像素。
+                    double maxValue;
+                    cv::minMaxLoc(obj.mask, nullptr, &maxValue);
+                    cv::Mat binary;
+                    cv::threshold(obj.mask, binary, maxValue > 1 ? 127 : 0, 255, cv::THRESH_BINARY);
+                    obj.mask = std::move(binary);
+                }
+                if (deferred && (!native || obj.mask.type() == CV_8UC1) && deferred->TryDefer(obj.mask, index)) {
+                    o["_flow_mask_index"] = index;
                 } else {
-                    o["with_mask"] = withMask;
+                    o["with_mask"] = true;
                     o["mask_rle"] = MatToMaskInfo(obj.mask);
                 }
-            } else {
-                o["with_mask"] = withMask && !deferred;
             }
             obj.mask.release();
             list.push_back(std::move(o));

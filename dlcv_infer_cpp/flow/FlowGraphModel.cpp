@@ -333,7 +333,7 @@ static bool SameResult(const FlowResultItem& a, const FlowResultItem& b) {
         SameValue(a.Poly, b.Poly) && SameValue(a.Extra, b.Extra) && SameValue(a.MaskRle, b.MaskRle);
 }
 
-static void Deduplicate(std::vector<FlowResultItem>& items, const std::vector<cv::Mat>& masks, bool stripMask) {
+static void Deduplicate(std::vector<FlowResultItem>& items, const std::vector<cv::Mat>& masks, bool stripMask, std::vector<cv::Mat>* outputMasks) {
     for (auto& item : items) {
         if (!item.Extra.is_object()) continue;
         item.Extra.erase("_flow_mask_index");
@@ -402,6 +402,11 @@ static void Deduplicate(std::vector<FlowResultItem>& items, const std::vector<cv
                 if (item.Extra.contains("with_mask")) item.Extra["with_mask"] = false;
             }
         } else if (item.MaskRle.is_number_unsigned()) {
+            const auto index = item.MaskRle.get<size_t>();
+            if (outputMasks && index < masks.size()) {
+                item.Extra["_flow_mask_index"] = outputMasks->size();
+                outputMasks->push_back(masks[index]);
+            }
             item.MaskRle = Json::object();
         }
     }
@@ -485,7 +490,7 @@ static std::vector<FlowFrontendByNodePayload> CollectFrontendPayloads(ExecutionC
     return payloads;
 }
 
-static FlowBatchResult AggregateFrontendResults(ExecutionContext& ctx, int imageCount) {
+static FlowBatchResult AggregateFrontendResults(ExecutionContext& ctx, int imageCount, std::vector<cv::Mat>* outputMasks) {
     FlowBatchResult batch;
     if (imageCount <= 0) return batch;
     batch.PerImageResults.assign(static_cast<size_t>(imageCount), std::vector<FlowResultItem>());
@@ -532,7 +537,7 @@ static FlowBatchResult AggregateFrontendResults(ExecutionContext& ctx, int image
     const auto policy = ctx.Get<std::shared_ptr<FlowMaskPolicy>>("flow_mask_policy");
     const std::vector<cv::Mat> empty;
     const bool stripMask = policy && !policy->EmitMask;
-    for (auto& items : batch.PerImageResults) Deduplicate(items, policy ? policy->Deferred : empty, stripMask);
+    for (auto& items : batch.PerImageResults) Deduplicate(items, policy ? policy->Deferred : empty, stripMask, outputMasks);
     if (policy) {
         policy->Deferred.clear();
         policy->DeferredBytes = 0;
@@ -940,6 +945,11 @@ Json FlowGraphModel::GetDvsModelInfo() const {
 }
 
 Json FlowGraphModel::InferInternal(const std::vector<cv::Mat>& images, const Json& paramsJson) {
+    return InferInternalCore(images, paramsJson, nullptr);
+}
+
+Json FlowGraphModel::InferInternalCore(const std::vector<cv::Mat>& images, const Json& paramsJson,
+                                      std::vector<cv::Mat>* outputMasks) {
     ModelLifecycleReadGuard lifecycleGuard;
     if (!_loaded) throw std::runtime_error("flow graph not loaded");
     if (images.empty()) throw std::invalid_argument("images is empty");
@@ -1003,10 +1013,11 @@ Json FlowGraphModel::InferInternal(const std::vector<cv::Mat>& images, const Jso
     }
 
     const auto runStart = std::chrono::steady_clock::now();
+    if (outputMasks) ctx.Set("flow_native_output", true);
     ctx.Set("flow_output_payloads", std::make_shared<std::vector<FlowFrontendByNodePayload>>());
     (void)GraphExecutor::RunCompiled(*plan, *sessionGuard.Session, &ctx);
 
-    const FlowBatchResult batch = AggregateFrontendResults(ctx, static_cast<int>(images.size()));
+    const FlowBatchResult batch = AggregateFrontendResults(ctx, static_cast<int>(images.size()), outputMasks);
     Json root = batch.ToFlowRootJson();
     ApplyFinalThresholdFilter(root, paramsJson);
     const auto runEnd = std::chrono::steady_clock::now();

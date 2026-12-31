@@ -27,14 +27,17 @@ namespace DlcvModules
         private readonly List<Mat> masks = new List<Mat>();
         private bool disposed;
 
-        internal int Add(Mat mask)
+        internal int Add(Mat mask, bool binary = false)
         {
             lock (masks)
             {
                 if (disposed) throw new ObjectDisposedException(nameof(FlowMaskStore));
                 // 与 MatToMaskInfo 再解码的结果一致，缩放前必须已是 0 和 255。
-                Cv2.MinMaxLoc(mask, out double _, out double max);
-                Cv2.Threshold(mask, mask, max > 1 ? 127 : 0, 255, ThresholdTypes.Binary);
+                if (!binary)
+                {
+                    Cv2.MinMaxLoc(mask, out double _, out double max);
+                    Cv2.Threshold(mask, mask, max > 1 ? 127 : 0, 255, ThresholdTypes.Binary);
+                }
                 masks.Add(mask);
                 return masks.Count - 1;
             }
@@ -89,6 +92,7 @@ namespace DlcvModules
         internal FlowMaskStore Masks { get; set; }
         internal bool[] OwnedInputs { get; set; }
         internal bool OwnsResults { get; set; }
+        internal bool KeepNativeOutputMasks { get; set; }
         internal bool DetachPublishedMasks { get; set; }
 
         public ExecutionContext()

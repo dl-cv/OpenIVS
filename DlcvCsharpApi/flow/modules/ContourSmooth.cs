@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using OpenCvSharp;
 
@@ -38,6 +39,45 @@ namespace DlcvModules
             bool hasImageSize = false,
             int imgW = 0,
             int imgH = 0)
+        {
+            var weights = BuildWeights(samplePoints, cutoff);
+            using (var buffers = new Buffers(weights.Length))
+                return FourierSmoothContour(inputPts, weights, buffers, hasImageSize, imgW, imgH);
+        }
+
+        private sealed class Buffers : IDisposable
+        {
+            internal readonly Mat Signal;
+            internal readonly Mat Padded = new Mat();
+
+            internal Buffers(int n)
+            {
+                Signal = new Mat(1, n, MatType.CV_64FC2);
+            }
+
+            public void Dispose()
+            {
+                Signal.Dispose();
+                Padded.Dispose();
+            }
+        }
+
+        private static double[] BuildWeights(int samplePoints, double cutoff)
+        {
+            int n = Math.Max(32, Math.Min(1024, samplePoints));
+            double effCutoff = Math.Max(1.0, Math.Min(cutoff, n * 0.5));
+            var weights = new double[n];
+            for (int k = 0; k < n; k++)
+            {
+                int freq = k <= n / 2 ? k : k - n;
+                double ratio = freq / effCutoff;
+                weights[k] = Math.Abs(freq) <= 1 ? 1.0 : Math.Exp(-0.5 * ratio * ratio);
+            }
+            return weights;
+        }
+
+        private static List<Point2d> FourierSmoothContour(IReadOnlyList<Point2d> inputPts,
+            double[] weights, Buffers buffers, bool hasImageSize, int imgW, int imgH)
         {
             var result = new List<Point2d>();
             if (inputPts == null || inputPts.Count < 3)
@@ -98,58 +138,46 @@ namespace DlcvModules
                 return pts;
             }
 
-            int n = Math.Max(32, Math.Min(1024, samplePoints));
-            double effCutoff = Math.Max(1.0, Math.Min(cutoff, n * 0.5));
-
-            using (var complexIn = new Mat(1, n, MatType.CV_64FC2))
-            using (var spectrum = new Mat())
-            using (var smoothed = new Mat())
+            int n = weights.Length;
+            var signal = buffers.Signal;
+            var values = signal.GetGenericIndexer<Vec2d>();
+            int segIdx = 0;
+            for (int i = 0; i < n; i++)
             {
-                var inIndexer = complexIn.GetGenericIndexer<Vec2d>();
-                int segIdx = 0;
-                for (int i = 0; i < n; i++)
+                double s = totalLen * i / n;
+                while (segIdx + 1 < m && cum[segIdx + 1] < s)
                 {
-                    double s = totalLen * i / n;
-                    while (segIdx + 1 < m && cum[segIdx + 1] < s)
-                    {
-                        segIdx++;
-                    }
-                    double segStart = cum[segIdx];
-                    double segLen = cum[segIdx + 1] - segStart;
-                    double alpha = segLen > 1e-12 ? Math.Max(0.0, Math.Min(1.0, (s - segStart) / segLen)) : 0.0;
-                    var p0 = pts[segIdx];
-                    var p1 = pts[(segIdx + 1) % m];
-                    inIndexer[0, i] = new Vec2d(
-                        p0.X + (p1.X - p0.X) * alpha,
-                        p0.Y + (p1.Y - p0.Y) * alpha);
+                    segIdx++;
                 }
+                double segStart = cum[segIdx];
+                double segLen = cum[segIdx + 1] - segStart;
+                double alpha = segLen > 1e-12 ? Math.Max(0.0, Math.Min(1.0, (s - segStart) / segLen)) : 0.0;
+                var p0 = pts[segIdx];
+                var p1 = pts[(segIdx + 1) % m];
+                values[0, i] = new Vec2d(
+                    p0.X + (p1.X - p0.X) * alpha,
+                    p0.Y + (p1.Y - p0.Y) * alpha);
+            }
 
-                Cv2.Dft(complexIn, spectrum, DftFlags.ComplexOutput);
-                var specIndexer = spectrum.GetGenericIndexer<Vec2d>();
-                for (int k = 0; k < n; k++)
+            Cv2.Dft(signal, signal, DftFlags.ComplexOutput);
+            for (int k = 0; k < n; k++)
+            {
+                var val = values[0, k];
+                values[0, k] = new Vec2d(val.Item0 * weights[k], val.Item1 * weights[k]);
+            }
+            Cv2.Dft(signal, signal, DftFlags.Inverse | DftFlags.Scale | DftFlags.ComplexOutput);
+            result.Capacity = n;
+            for (int i = 0; i < n; i++)
+            {
+                var val = values[0, i];
+                double x = val.Item0;
+                double y = val.Item1;
+                if (hasImageSize && imgW > 0 && imgH > 0)
                 {
-                    int signedFreq = (k <= n / 2) ? k : (k - n);
-                    double ratio = signedFreq / effCutoff;
-                    double weight = Math.Abs(signedFreq) <= 1 ? 1.0 : Math.Exp(-0.5 * ratio * ratio);
-                    var val = specIndexer[0, k];
-                    specIndexer[0, k] = new Vec2d(val.Item0 * weight, val.Item1 * weight);
+                    x = Math.Max(0.0, Math.Min((double)imgW, x));
+                    y = Math.Max(0.0, Math.Min((double)imgH, y));
                 }
-
-                Cv2.Dft(spectrum, smoothed, DftFlags.Inverse | DftFlags.Scale | DftFlags.ComplexOutput);
-                var outIndexer = smoothed.GetGenericIndexer<Vec2d>();
-                result.Capacity = n;
-                for (int i = 0; i < n; i++)
-                {
-                    var val = outIndexer[0, i];
-                    double x = val.Item0;
-                    double y = val.Item1;
-                    if (hasImageSize && imgW > 0 && imgH > 0)
-                    {
-                        x = Math.Max(0.0, Math.Min((double)imgW, x));
-                        y = Math.Max(0.0, Math.Min((double)imgH, y));
-                    }
-                    result.Add(new Point2d(x, y));
-                }
+                result.Add(new Point2d(x, y));
             }
 
             return result;
@@ -157,58 +185,45 @@ namespace DlcvModules
 
         protected override List<FlowItem> ProcessItems(List<FlowItem> items)
         {
-            double cutoff = ReadCutoff();
-            int samplePoints = ReadSamplePoints();
-            int maskThreshold = ReadMaskThreshold();
-            var targetSet = ParseTargetCategories();
-
-            var outItems = new List<FlowItem>(items.Count);
-            for (int i = 0; i < items.Count; i++)
+            var store = GetType() == typeof(ContourSmooth) ? Context?.Masks : null;
+            bool owns = GetType() == typeof(ContourSmooth) && Context?.OwnsResults == true;
+            var targets = ParseTargetCategories();
+            var jobs = new List<(JObject Detection, int Width, int Height)>();
+            foreach (var item in items)
             {
-                var item = items[i];
-                if (!item.HasLocalEntry || item.Results == null || item.Results.Count == 0)
+                if (!item.HasLocalEntry || item.Results.Count == 0) continue;
+                item.TryGetSize(out int width, out int height);
+                for (int i = 0; i < item.Results.Count; i++)
                 {
-                    outItems.Add(item);
-                    continue;
+                    if (!(item.Results[i] is JObject det) || (targets.Count > 0 &&
+                        !targets.Contains(det["category_name"]?.ToString().Trim() ?? string.Empty))) continue;
+                    // 并行区只修改已经从父数组解绑、且不与其他分支共享的检测项。
+                    if (!owns) item.Results[i] = det = (JObject)det.DeepClone();
+                    jobs.Add((det, width, height));
                 }
-
-                bool hasSize = item.TryGetSize(out int imgW, out int imgH);
-
-                bool anyChanged = false;
-                var newDets = new List<JToken>(item.Results.Count);
-                for (int di = 0; di < item.Results.Count; di++)
-                {
-                    var detObj = item.Results[di] as JObject;
-                    if (detObj == null)
-                    {
-                        newDets.Add(item.Results[di]);
-                        continue;
-                    }
-                    if (targetSet.Count > 0)
-                    {
-                        string cat = detObj["category_name"]?.ToString()?.Trim() ?? string.Empty;
-                        if (cat.Length == 0 || !targetSet.Contains(cat))
-                        {
-                            newDets.Add(detObj);
-                            continue;
-                        }
-                    }
-
-                    if (TrySmoothDetection(detObj, cutoff, samplePoints, maskThreshold, hasSize, imgW, imgH, out JObject outDet))
-                    {
-                        anyChanged = true;
-                        newDets.Add(outDet);
-                    }
-                    else
-                    {
-                        newDets.Add(detObj);
-                    }
-                }
-
-                outItems.Add(anyChanged ? item.WithResults(newDets) : item);
             }
 
-            return outItems;
+            if (jobs.Count == 0) return items;
+            var weights = BuildWeights(ReadSamplePoints(), ReadCutoff());
+            int threshold = ReadMaskThreshold();
+            void Run(int i, Buffers buffers)
+            {
+                var job = jobs[i];
+                SmoothDetection(job.Detection, job.Width, job.Height, weights, threshold, buffers, store);
+            }
+            if (jobs.Count < 32)
+            {
+                using (var buffers = new Buffers(weights.Length))
+                    for (int i = 0; i < jobs.Count; i++) Run(i, buffers);
+            }
+            else
+            {
+                Parallel.For(0, jobs.Count, new ParallelOptions { MaxDegreeOfParallelism = FlowParallel.Degree },
+                    () => new Buffers(weights.Length),
+                    (i, state, buffers) => { Run(i, buffers); return buffers; },
+                    buffers => buffers.Dispose());
+            }
+            return items;
         }
 
         protected static bool SafeDouble(JToken token, out double value)
@@ -471,222 +486,126 @@ namespace DlcvModules
             }
         }
 
-        private static bool TrySmoothDetection(
-            JObject det,
-            double cutoff,
-            int samplePoints,
-            int maskThreshold,
-            bool hasSize,
-            int imgW,
-            int imgH,
-            out JObject outDet)
+        private static void SmoothDetection(JObject det, int width, int height, double[] weights,
+            int threshold, Buffers buffers, FlowMaskStore store)
         {
-            outDet = null;
-            bool hasPolygon = false;
-            List<Point2d> smoothedPolygon = null;
-            if (det["polygon"] is JArray polyToken && TryParseRing(polyToken, out List<Point2d> pRing))
-            {
-                hasPolygon = true;
-                smoothedPolygon = FourierSmoothContour(pRing, samplePoints, cutoff, hasSize, imgW, imgH);
-            }
+            bool hasSize = width > 0 && height > 0;
+            List<Point2d> Filter(List<Point2d> ring) =>
+                FourierSmoothContour(ring, weights, buffers, hasSize, width, height);
 
-            bool hasPoly = false;
-            bool polyIsMulti = false;
-            var smoothedPolyRings = new List<List<Point2d>>();
-            if (det["poly"] is JArray polyArr && polyArr.Count > 0)
+            if (TryParseRing(det["polygon"], out var polygon)) polygon = Filter(polygon);
+            var rings = new List<List<Point2d>>();
+            bool multi = false;
+            if (det["poly"] is JArray poly)
             {
-                if (TryParseRing(polyArr, out List<Point2d> singleRing))
-                {
-                    hasPoly = true;
-                    smoothedPolyRings.Add(FourierSmoothContour(singleRing, samplePoints, cutoff, hasSize, imgW, imgH));
-                }
+                if (TryParseRing(poly, out var single)) rings.Add(Filter(single));
                 else
                 {
-                    for (int i = 0; i < polyArr.Count; i++)
+                    multi = true;
+                    foreach (var token in poly)
+                        if (TryParseRing(token, out var ring)) rings.Add(Filter(ring));
+                }
+            }
+
+            var outer = polygon == null ? rings : new List<List<Point2d>> { polygon };
+            List<List<Point2d>> holes = null;
+            var borrowed = store?.Read(det);
+            bool hasMask;
+            using (var decoded = borrowed == null && det["mask_rle"] is JObject info
+                ? MaskRleUtils.MaskInfoToMat(info) : null)
+            {
+                var raw = borrowed ?? decoded;
+                hasMask = raw != null && !raw.Empty();
+                if (outer.Count == 0)
+                {
+                    if (!hasMask || threshold == 255) return;
+                    double xOff = 0, yOff = 0, sx = 1, sy = 1;
+                    if (TryBboxToXyxy(det, out double x1, out double y1, out double x2, out double y2))
                     {
-                        if (TryParseRing(polyArr[i], out List<Point2d> r))
+                        xOff = Math.Floor(x1);
+                        yOff = Math.Floor(y1);
+                        if (raw.Cols != Math.Ceiling(x2) - xOff || raw.Rows != Math.Ceiling(y2) - yOff)
                         {
-                            smoothedPolyRings.Add(FourierSmoothContour(r, samplePoints, cutoff, hasSize, imgW, imgH));
+                            xOff = x1;
+                            yOff = y1;
+                            sx = (x2 - xOff) / raw.Cols;
+                            sy = (y2 - yOff) / raw.Rows;
                         }
                     }
-                    if (smoothedPolyRings.Count > 0)
+                    // 借用的掩膜可以是子矩阵，边框不能读取父图像像素。
+                    Cv2.CopyMakeBorder(raw, buffers.Padded, 2, 2, 2, 2,
+                        BorderTypes.Constant | BorderTypes.Isolated, Scalar.Black);
+                    Cv2.FindContours(buffers.Padded, out Point[][] contours, out HierarchyIndex[] hierarchy,
+                        RetrievalModes.CComp, ContourApproximationModes.ApproxNone);
+                    if (contours == null || contours.Length == 0 || hierarchy == null) return;
+                    outer = new List<List<Point2d>>();
+                    holes = new List<List<Point2d>>();
+                    for (int i = 0; i < contours.Length; i++)
                     {
-                        hasPoly = true;
-                        polyIsMulti = true;
+                        var cnt = contours[i];
+                        if (cnt == null || cnt.Length < 3) continue;
+                        var points = new List<Point2d>(cnt.Length);
+                        foreach (var p in cnt)
+                            points.Add(new Point2d(xOff + (p.X - 2.0) * sx, yOff + (p.Y - 2.0) * sy));
+                        (hierarchy[i].Parent < 0 ? outer : holes).Add(RingArea(points) >= 4 ? Filter(points) : points);
                     }
                 }
             }
 
-            Mat rawMask = null;
-            var maskInfo = det["mask_rle"] as JObject;
-            bool hasMaskRle = maskInfo != null;
-            if (hasMaskRle)
+            double[] box;
+            double area = 0;
+            if (hasMask)
             {
-                rawMask = MaskRleUtils.MaskInfoToMat(maskInfo);
-                if (rawMask == null || rawMask.Empty())
+                if (!TryRasterizeRings(outer, holes, hasSize, width, height, out var mask, out box)) return;
+                try
                 {
-                    rawMask?.Dispose();
-                    rawMask = null;
-                    hasMaskRle = false;
-                }
-            }
-
-            if (!hasPolygon && !hasPoly && !hasMaskRle)
-            {
-                return false;
-            }
-
-            try
-            {
-                outDet = (JObject)det.DeepClone();
-                outDet.Remove("mask");
-                outDet.Remove("mask_min_area_rect");
-
-                var outerForRaster = new List<List<Point2d>>();
-                var holesForRaster = new List<List<Point2d>>();
-
-                if (hasPolygon)
-                {
-                    outDet["polygon"] = RingToJson(smoothedPolygon);
-                    outerForRaster.Add(smoothedPolygon);
-                }
-                if (hasPoly)
-                {
-                    if (polyIsMulti)
-                    {
-                        var arr = new JArray();
-                        for (int i = 0; i < smoothedPolyRings.Count; i++) arr.Add(RingToJson(smoothedPolyRings[i]));
-                        outDet["poly"] = arr;
-                        if (outerForRaster.Count == 0) outerForRaster.AddRange(smoothedPolyRings);
-                    }
+                    area = Cv2.CountNonZero(mask);
+                    if (store == null) det["mask_rle"] = MaskRleUtils.MatToMaskInfo(mask);
                     else
                     {
-                        outDet["poly"] = RingToJson(smoothedPolyRings[0]);
-                        if (outerForRaster.Count == 0) outerForRaster.Add(smoothedPolyRings[0]);
+                        int id = store.Add(mask, binary: true);
+                        mask = null;
+                        det["_mask_id"] = id;
+                        det.Remove("mask_rle");
+                        det.Remove("mask_array");
                     }
                 }
-
-                if (hasMaskRle)
-                {
-                    Mat newMask = null;
-                    double[] newBboxXywh = null;
-                    try
-                    {
-                        if (outerForRaster.Count > 0)
-                        {
-                            if (!TryRasterizeRings(outerForRaster, holesForRaster, hasSize, imgW, imgH, out newMask, out newBboxXywh))
-                                return false;
-                        }
-                        else
-                        {
-                            double xOff = 0.0, yOff = 0.0, sx = 1.0, sy = 1.0;
-                            if (TryBboxToXyxy(det, out double bx1, out double by1, out double bx2, out double by2))
-                            {
-                                xOff = Math.Floor(bx1);
-                                yOff = Math.Floor(by1);
-                                if (rawMask.Cols != Math.Ceiling(bx2) - xOff ||
-                                    rawMask.Rows != Math.Ceiling(by2) - yOff)
-                                {
-                                    xOff = bx1;
-                                    yOff = by1;
-                                    sx = (bx2 - bx1) / rawMask.Cols;
-                                    sy = (by2 - by1) / rawMask.Rows;
-                                }
-                            }
-
-                            using (var binMask = new Mat())
-                            using (var padded = new Mat())
-                            {
-                                Cv2.Compare(rawMask, Scalar.All(maskThreshold), binMask, CmpType.GT);
-                                Cv2.CopyMakeBorder(binMask, padded, 2, 2, 2, 2, BorderTypes.Constant, Scalar.Black);
-
-                                Cv2.FindContours(padded, out Point[][] contours, out HierarchyIndex[] hierarchy, RetrievalModes.CComp, ContourApproximationModes.ApproxNone);
-                                if (contours == null || contours.Length == 0 || hierarchy == null)
-                                    return false;
-
-                                var extRings = new List<List<Point2d>>();
-                                var holeRings = new List<List<Point2d>>();
-                                for (int i = 0; i < contours.Length; i++)
-                                {
-                                    var cnt = contours[i];
-                                    if (cnt == null || cnt.Length < 3) continue;
-                                    var globalPts = new List<Point2d>(cnt.Length);
-                                    for (int j = 0; j < cnt.Length; j++)
-                                    {
-                                        double lx = cnt[j].X - 2.0;
-                                        double ly = cnt[j].Y - 2.0;
-                                        globalPts.Add(new Point2d(xOff + lx * sx, yOff + ly * sy));
-                                    }
-                                    double areaVal = RingArea(globalPts);
-                                    var smoothedPts = areaVal >= 4.0
-                                        ? FourierSmoothContour(globalPts, samplePoints, cutoff, hasSize, imgW, imgH)
-                                        : globalPts;
-                                    if (hierarchy[i].Parent < 0)
-                                        extRings.Add(smoothedPts);
-                                    else
-                                        holeRings.Add(smoothedPts);
-                                }
-                                if (extRings.Count == 0) return false;
-                                if (!TryRasterizeRings(extRings, holeRings, hasSize, imgW, imgH, out newMask, out newBboxXywh))
-                                    return false;
-                            }
-                        }
-
-                        outDet["mask_rle"] = MaskRleUtils.MatToMaskInfo(newMask);
-                        outDet["bbox"] = new JArray(newBboxXywh[0], newBboxXywh[1], newBboxXywh[2], newBboxXywh[3]);
-                        outDet["with_mask"] = true;
-                        if (outDet["with_bbox"] != null) outDet["with_bbox"] = true;
-                        if ((det["with_angle"]?.Type == JTokenType.Boolean && det["with_angle"].Value<bool>()) ||
-                            (det["bbox"] is JArray origBox && origBox.Count >= 5))
-                        {
-                            outDet["with_angle"] = false;
-                            outDet.Remove("angle");
-                        }
-                        double nz = Cv2.CountNonZero(newMask);
-                        if (outDet["mask_area"] != null) outDet["mask_area"] = nz;
-                        if (outDet["area"] != null) outDet["area"] = nz;
-                        return true;
-                    }
-                    finally
-                    {
-                        newMask?.Dispose();
-                    }
-                }
-
-                if (outerForRaster.Count > 0)
-                {
-                    double minX = double.MaxValue, minY = double.MaxValue;
-                    double maxX = double.MinValue, maxY = double.MinValue;
-                    double maxArea = 0.0;
-                    for (int r = 0; r < outerForRaster.Count; r++)
-                    {
-                        var ring = outerForRaster[r];
-                        double a = RingArea(ring);
-                        if (a > maxArea) maxArea = a;
-                        for (int i = 0; i < ring.Count; i++)
-                        {
-                            if (ring[i].X < minX) minX = ring[i].X;
-                            if (ring[i].Y < minY) minY = ring[i].Y;
-                            if (ring[i].X > maxX) maxX = ring[i].X;
-                            if (ring[i].Y > maxY) maxY = ring[i].Y;
-                        }
-                    }
-                    outDet["bbox"] = new JArray(minX, minY, Math.Max(1.0, maxX - minX), Math.Max(1.0, maxY - minY));
-                    if (outDet["with_bbox"] != null) outDet["with_bbox"] = true;
-                    if ((det["with_angle"]?.Type == JTokenType.Boolean && det["with_angle"].Value<bool>()) ||
-                        (det["bbox"] is JArray origBox && origBox.Count >= 5))
-                    {
-                        outDet["with_angle"] = false;
-                        outDet.Remove("angle");
-                    }
-                    if (outDet["area"] != null) outDet["area"] = maxArea;
-                }
-                return true;
+                finally { mask?.Dispose(); }
+                det["with_mask"] = true;
+                if (det["mask_area"] != null) det["mask_area"] = area;
             }
-            finally
+            else
             {
-                rawMask?.Dispose();
+                double minX = double.MaxValue, minY = double.MaxValue;
+                double maxX = double.MinValue, maxY = double.MinValue;
+                foreach (var ring in outer)
+                {
+                    area = Math.Max(area, RingArea(ring));
+                    foreach (var pt in ring)
+                    {
+                        minX = Math.Min(minX, pt.X);
+                        minY = Math.Min(minY, pt.Y);
+                        maxX = Math.Max(maxX, pt.X);
+                        maxY = Math.Max(maxY, pt.Y);
+                    }
+                }
+                box = new[] { minX, minY, Math.Max(1.0, maxX - minX), Math.Max(1.0, maxY - minY) };
             }
+
+            det.Remove("mask");
+            det.Remove("mask_min_area_rect");
+            if (polygon != null) det["polygon"] = RingToJson(polygon);
+            if (rings.Count > 0)
+                det["poly"] = multi ? new JArray(rings.ConvertAll(r => RingToJson(r))) : RingToJson(rings[0]);
+            if ((det["with_angle"]?.Type == JTokenType.Boolean && det["with_angle"].Value<bool>()) ||
+                (det["bbox"] is JArray origBox && origBox.Count >= 5))
+            {
+                det["with_angle"] = false;
+                det.Remove("angle");
+            }
+            det["bbox"] = new JArray(box);
+            if (det["with_bbox"] != null) det["with_bbox"] = true;
+            if (det["area"] != null) det["area"] = area;
         }
     }
 }

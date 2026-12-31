@@ -1,7 +1,9 @@
 #pragma once
 
 #include "SlidingMergeSelfTest.h"
+#include "flow/FlowGraphModel.h"
 #include "flow/modules/ModelMaskInference.h"
+#include <fstream>
 #include <opencv2/imgproc.hpp>
 #include <random>
 #include <future>
@@ -53,9 +55,6 @@ static void CheckInstanceMaskRequests() {
     link.SrcNodeIdx = 0;
     consumer.ChannelInputs = {link};
     ExecutionContext ctx;
-    node.RawProperties = {{"top_k", 1}, {"with_mask", false}};
-    if (node.PropertiesWithOverrides({{"top_k", 2}, {"unrelated", 42}}) != Json{{"top_k", 2}, {"with_mask", false}})
-        throw std::runtime_error("model properties polluted by flow overrides");
     Json params;
     int batch = -1;
     std::vector<cv::Mat> images{cv::Mat::zeros(12, 12, CV_8UC3)};
@@ -139,8 +138,53 @@ static void CheckInstanceMaskRequests() {
     }
 }
 
+static void CheckInferParamsDoNotOverrideNodes() {
+    using namespace dlcv_infer::flow;
+    const Json flow = Json{{"nodes", Json::array({
+        Json{{"id", 1}, {"order", 1}, {"type", "input/frontend_image"},
+             {"outputs", Json::array({
+                 Json{{"type", "image_chan"}, {"links", Json::array({10})}},
+                 Json{{"type", "result_chan"}, {"links", Json::array({11})}}})}},
+        Json{{"id", 2}, {"order", 2}, {"type", "input/build_results"},
+             {"properties", Json{{"category_name", "orig"}, {"score", 0.9},
+                                 {"bbox_x", 0.0}, {"bbox_y", 0.0}, {"bbox_w", 10.0}, {"bbox_h", 10.0}}},
+             {"inputs", Json::array({
+                 Json{{"type", "image_chan"}, {"link", 10}},
+                 Json{{"type", "result_chan"}, {"link", 11}}})},
+             {"outputs", Json::array({
+                 Json{{"type", "image_chan"}, {"links", Json::array({20})}},
+                 Json{{"type", "result_chan"}, {"links", Json::array({21})}}})}},
+        Json{{"id", 3}, {"order", 3}, {"type", "output/return_json"},
+             {"inputs", Json::array({
+                 Json{{"type", "image_chan"}, {"link", 20}},
+                 Json{{"type", "result_chan"}, {"link", 21}}})},
+             {"outputs", Json::array()}}})}};
+    std::string tempPath;
+#ifdef _WIN32
+    char tmpDirBuf[MAX_PATH] = {0};
+    GetTempPathA(MAX_PATH, tmpDirBuf);
+    tempPath = std::string(tmpDirBuf) + "openivs_no_override_selftest.json";
+#else
+    tempPath = "/tmp/openivs_no_override_selftest.json";
+#endif
+    {
+        std::ofstream ofs(tempPath, std::ios::binary);
+        if (!ofs) throw std::runtime_error("write temp flow json failed");
+        ofs << flow.dump();
+    }
+    struct Cleanup { std::string Path; ~Cleanup() { std::remove(Path.c_str()); } } cleanup{tempPath};
+    FlowGraphModel model;
+    if (model.Load(tempPath, 0).value("code", 1) != 0) throw std::runtime_error("flow load failed");
+    const cv::Mat img(32, 32, CV_8UC3, cv::Scalar::all(0));
+    const Json out = model.InferOneOutJson(img, Json{{"batch_size", 1}, {"top_k", 3}, {"category_name", "hijacked"}});
+    if (!out.is_array() || out.size() != 1 || out[0].value("category_name", std::string()) != "orig") {
+        throw std::runtime_error("infer_params must not override flow node properties");
+    }
+}
+
 static int RunFlowOverheadSelfTest() {
     CheckInstanceMaskRequests();
+    CheckInferParamsDoNotOverrideNodes();
     using namespace dlcv_infer::flow;
     auto require = [](bool ok, const char* message) {
         if (!ok) throw std::runtime_error(message);

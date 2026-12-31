@@ -427,7 +427,7 @@ static void AppendOutResultItemTyped(
         item.Metadata = d.at("metadata");
     }
 
-    const bool polygonOnly = HasResultPolygon(d) && !HasResultMask(d);
+    const bool polygonOnly = HasResultPolygon(d) && !HasResultMask(d) && !d.contains("_flow_mask_index");
     std::vector<double> polygonTransform;
     if (polygonOnly && polygonEntry && polygonEntry->contains("transform")) {
         polygonTransform = PolygonToOriginalTransform(polygonEntry->at("transform"));
@@ -472,7 +472,7 @@ static void AppendOutResultItemTyped(
         if (owned) item.MaskRle = std::move(owned->at("mask_rle"));
         else item.MaskRle = d.at("mask_rle");
     } else if (keepMaskForDedup && d.contains("_flow_mask_index") && d.at("_flow_mask_index").is_number_unsigned()) {
-        // 仅用于汇总时的精确比较，ToJson 只输出对象形式的 mask_rle。
+        // 汇总时按索引去重和传递掩膜，公开 JSON 只输出对象形式的 mask_rle。
         item.MaskRle = d.at("_flow_mask_index");
     } else if (keepMaskForDedup && d.contains("mask_array") && !d.at("mask_array").is_null()) {
         maskArray = &d.at("mask_array");
@@ -608,6 +608,16 @@ private:
             (Context && Context->Has("flow_output_payloads") && Context->Has("flow_mask_policy"));
 
         const bool consumed = HasCurrentNodeOutputConsumer(Context);
+        // 镜像或转轴仍由既有坐标还原逻辑处理。
+        if (ownedResults && !consumed && includeMask && Context && Context->Has("flow_native_output")) {
+            for (const auto& image : images) {
+                const auto t = BuildTC2O(image.TransformState);
+                if (IsAxisAlignedTransform(t) && t[0] > 0 && t[4] > 0) continue;
+                auto policy = Context->Get<std::shared_ptr<FlowMaskPolicy>>("flow_mask_policy");
+                policy->Materialize(*ownedResults);
+                break;
+            }
+        }
         if (CanUseAlignedFastPath(images, results)) {
             for (size_t i = 0; i < images.size(); i++) {
                 const ModuleImage& wrap = images[i];
@@ -709,6 +719,10 @@ private:
         return ModuleIO(images, results, Json::array());
     }
 };
+
+bool IsReturnJson(const BaseModule* module) {
+    return dynamic_cast<const ReturnJsonModule*>(module) != nullptr;
+}
 
 // 注册
 DLCV_FLOW_REGISTER_MODULE("output/save_image", SaveImageModule)

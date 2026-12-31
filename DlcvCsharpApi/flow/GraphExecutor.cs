@@ -70,6 +70,7 @@ namespace DlcvModules
 		public ScalarOutputBinding[] ScalarOutputs;
 		public bool DownstreamNeedsMaskAlways;
 		public bool DownstreamReachesOutput;
+		public bool HasResultOutputConsumer;
 	}
 
 	internal sealed class CompiledGraphPlan
@@ -372,6 +373,7 @@ namespace DlcvModules
 					long key = ((long)src.Item1 << 32) | (uint)(src.Item2 / 2);
 					if (string.Equals(dtype, "result_chan", StringComparison.OrdinalIgnoreCase))
 					{
+						compiledNodes[src.Item1].HasResultOutputConsumer = true;
 						var node = compiledNodes[i];
 						resultConsumers.TryGetValue(key, out var prior);
 						bool retained = prior.Retained || GetMaskAccess(node.ModuleType, node.BaseProperties) == MaskAccess.Standard;
@@ -490,7 +492,7 @@ namespace DlcvModules
 		private static MaskAccess GetMaskAccess(Type type, Dictionary<string, object> props)
 		{
 			if (type == typeof(ReturnJson)) return MaskAccess.Output;
-			if (type == typeof(MaskToRBox) || type == typeof(SlidingMergeResults) || type == typeof(ForegroundBackgroundStatistics)) return MaskAccess.Native;
+			if (type == typeof(ContourSmooth) || type == typeof(MaskToRBox) || type == typeof(SlidingMergeResults) || type == typeof(ForegroundBackgroundStatistics)) return MaskAccess.Native;
 			if (MaskPassThrough.Contains(type)) return MaskAccess.PassThrough;
 			if (type == typeof(ImageGeneration) && !ParseModuleBoolProperty(props, "mask_mode", false))
 				return MaskAccess.PassThrough;
@@ -649,6 +651,8 @@ namespace DlcvModules
 
 				long nodeSetupStart = Stopwatch.GetTimestamp();
 				module.BindExecutionContext(context);
+				bool imageOnly = !buildPublicOutputs && !node.HasResultOutputConsumer && module.GetType() == typeof(ImageGeneration);
+				if (module is ImageGeneration crop) crop.ResultOutputConsumed = !imageOnly;
 				if (module is BaseModelModule modelModule)
 				{
 					if (buildPublicOutputs && !(modelModule is InstanceSegModel))
@@ -691,7 +695,7 @@ namespace DlcvModules
 				bool readsShared = !materialize && (module is BBoxIoUDedup || module is MaskToRBox ||
 					module is MergeResults || module is PadPostProcess || module is TextReplacement ||
 					module is ResultFilter || module is MultiCategoryFilter || module is SlidingMergeResults ||
-					module is ForegroundBackgroundStatistics);
+					module is ForegroundBackgroundStatistics || module.GetType() == typeof(ContourSmooth) || imageOnly);
 				JArray ReadResults(JArray input)
 				{
 					if (input == null) return new JArray();

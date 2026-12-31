@@ -101,6 +101,35 @@ namespace DlcvCSharpTest
                     Require(Math.Abs(outDet["mask_area"].Value<double>() - Cv2.CountNonZero(newMask)) < 1e-6,
                         "mask_area 应与非零像素数一致");
                 }
+
+                using (var store = new FlowMaskStore())
+                {
+                    det.Remove("mask_rle");
+                    det["_mask_id"] = store.Add(mask.Clone());
+                    var samples = (JArray)entry["sample_results"];
+                    for (int i = 1; i < 32; i++) samples.Add(det);
+                    var ctx = new ExecutionContext { Masks = store };
+                    var parallel = new ContourSmooth(1, properties: props, context: ctx)
+                        .Process(new List<ModuleImage> { modImg }, new JArray(entry)).ResultList;
+                    GC.Collect(2, GCCollectionMode.Forced, true, true);
+                    var rows = (JArray)parallel[0]["sample_results"];
+                    Require(rows.Count == 32 && rows[0]["mask_rle"] == null && store.Read((JObject)rows[0]) != null,
+                        "平滑结果未直通内存掩膜");
+                    FlowMaskStore.Normalize(parallel, store);
+                    foreach (var row in rows) Require(JToken.DeepEquals(row, outDet), "并行内存掩膜与串行 RLE 结果不一致");
+                    Require(Cv2.Norm(store.Read(det), mask, NormTypes.INF) == 0, "平滑修改了共享输入");
+                    var gcStress = new ContourSmooth(1, properties: props, context: ctx);
+                    var gcTask = System.Threading.Tasks.Task.Run(() =>
+                        gcStress.Process(new List<ModuleImage> { modImg }, new JArray(entry)).ResultList);
+                    while (!gcTask.IsCompleted)
+                    {
+                        _ = new byte[65536];
+                        GC.Collect();
+                    }
+                    var gcRows = (JArray)gcTask.GetAwaiter().GetResult()[0]["sample_results"];
+                    FlowMaskStore.Normalize(gcTask.Result, store);
+                    foreach (var row in gcRows) Require(JToken.DeepEquals(row, outDet), "GC 压缩后并行平滑结果不一致");
+                }
             }
 
             // 2. polygon 平滑与 target_categories 过滤测试

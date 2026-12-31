@@ -72,6 +72,7 @@ public:
     std::shared_ptr<dlcv_infer::Model> GetLoadedModelByIndex(int modelIndex) const;
 
 private:
+    Json InferInternalCore(const std::vector<cv::Mat>& images, const Json& paramsJson, std::vector<cv::Mat>* outputMasks);
     struct SessionPool;
 
     std::vector<Json> _nodes;

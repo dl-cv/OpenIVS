@@ -677,6 +677,13 @@ namespace DlcvCSharpTest
                 MaskRleUtils.CalculateMaskArea(exported["mask_rle"]) == 64, "统计结果掩码导出异常");
             Check((bool)exported["extra_info"]["with_mean"] && JToken.DeepEquals(exported["extra_info"], stats["extra_info"]),
                 "统计字段导出异常");
+
+            ctx.KeepNativeOutputMasks = true;
+            GraphExecutor.RunCompiled(plan, session, ctx, false);
+            var native = new List<JArray> { new JArray() };
+            FlowGraphModel.AggregateFrontendResults(ctx, native, null);
+            Check(native[0].Single()["mask_rle"] is FlowGraphModel.OutputMask &&
+                native[0].ToString() == perImage[0].ToString(), "结构化输出应延迟编码且保持 JSON 一致");
         }
 
         private static void Results()
@@ -1100,6 +1107,48 @@ namespace DlcvCSharpTest
             Check(new BBoxIoUDedup(1).Process(null, new JArray(first,second)).ResultList.Sum(o => o["sample_results"].Count()) == 4, "strict fallback");
         }
 
+        private static void NativeBatch()
+        {
+            using (var image = new Mat(32, 32, MatType.CV_8UC3, Scalar.Black))
+            using (var second = new Mat())
+            using (var graph = new FlowGraphModel())
+            {
+                Cv2.Rectangle(image, new Rect(6, 8, 10, 12), Scalar.White, -1);
+                var nodes = new[] { Node(0, "input/image"), Node(1, "pre_process/blob_analysis", 0),
+                    Node(2, "features/contour_smooth", 1), Node(3, "output/return_json", 2), Node(4, "output/return_json", 2) };
+                graph.LoadFromRoot(new JObject { ["nodes"] = JArray.FromObject(nodes) }, 0, null);
+                Cv2.Transpose(image, second);
+                var batch = new List<Mat> { image, second };
+                var expected = graph.InferInternal(batch, null).Item1;
+                var result = graph.InferBatch(batch);
+                Check(result.SampleResults.Count == 2, "native batch count");
+                for (int i = 0; i < batch.Count; i++)
+                using (var mask = result.SampleResults[i].Results.Single().Mask)
+                using (var decoded = MaskRleUtils.MaskInfoToMat(expected["result_list"][i]["result_list"][0]["mask_rle"]))
+                {
+                    Check(Cv2.Norm(decoded, mask, NormTypes.INF) == 0, "output pixels");
+                    mask.SetTo(Scalar.Black);
+                }
+                Check(result.JsonText == expected.ToString(Formatting.None), "lazy JSON changed with the returned mask");
+            }
+        }
+
+        private static void ImageOnly(Mat image)
+        {
+            var crop = Node(2, "pre_process/image_generation", 1);
+            ((JArray)crop["outputs"])[1]["links"] = new JArray();
+            var plan = GraphExecutor.Compile(new List<Dictionary<string, object>> {
+                Node(0, "source"), Node(1, "post_process/sliding_merge", 0), crop });
+            Check(!plan.Nodes[2].HasResultOutputConsumer, "unused outputs");
+            var session = new GraphExecutionSession(plan);
+            session.Modules[0] = new Source(image);
+            GraphExecutor.RunCompiled(plan, session, new ExecutionContext(), false);
+            var channel = session.NodeOutputs[2].Main;
+            using (var actual = channel.ImageList.Single().ImageObject)
+            using (var expected = new Mat(image, new Rect(0, 0, 8, 8)))
+                Check(channel.ResultList.Count == 0 && Cv2.Norm(expected, actual, NormTypes.INF) == 0, "image-only crop");
+        }
+
         internal static int Run()
         {
             using (var mat = new Mat(317, 509, MatType.CV_8UC3))
@@ -1117,6 +1166,8 @@ namespace DlcvCSharpTest
                 Crops(mat);
                 CropFailure(mat);
                 Masks(mat);
+                NativeBatch();
+                ImageOnly(mat);
                 Graph(mat);
             }
             Results();
