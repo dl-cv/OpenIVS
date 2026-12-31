@@ -47,14 +47,12 @@ namespace DlcvModules
 
         private sealed class Buffers : IDisposable
         {
-            internal readonly Vec2d[] Values;
             internal readonly Mat Signal;
             internal readonly Mat Padded = new Mat();
 
             internal Buffers(int n)
             {
-                Values = new Vec2d[n];
-                Signal = Mat.FromPixelData(1, n, MatType.CV_64FC2, Values);
+                Signal = new Mat(1, n, MatType.CV_64FC2);
             }
 
             public void Dispose()
@@ -141,8 +139,8 @@ namespace DlcvModules
             }
 
             int n = weights.Length;
-            var values = buffers.Values;
             var signal = buffers.Signal;
+            var values = signal.GetGenericIndexer<Vec2d>();
             int segIdx = 0;
             for (int i = 0; i < n; i++)
             {
@@ -156,7 +154,7 @@ namespace DlcvModules
                 double alpha = segLen > 1e-12 ? Math.Max(0.0, Math.Min(1.0, (s - segStart) / segLen)) : 0.0;
                 var p0 = pts[segIdx];
                 var p1 = pts[(segIdx + 1) % m];
-                values[i] = new Vec2d(
+                values[0, i] = new Vec2d(
                     p0.X + (p1.X - p0.X) * alpha,
                     p0.Y + (p1.Y - p0.Y) * alpha);
             }
@@ -164,14 +162,14 @@ namespace DlcvModules
             Cv2.Dft(signal, signal, DftFlags.ComplexOutput);
             for (int k = 0; k < n; k++)
             {
-                values[k].Item0 *= weights[k];
-                values[k].Item1 *= weights[k];
+                var val = values[0, k];
+                values[0, k] = new Vec2d(val.Item0 * weights[k], val.Item1 * weights[k]);
             }
             Cv2.Dft(signal, signal, DftFlags.Inverse | DftFlags.Scale | DftFlags.ComplexOutput);
             result.Capacity = n;
             for (int i = 0; i < n; i++)
             {
-                var val = values[i];
+                var val = values[0, i];
                 double x = val.Item0;
                 double y = val.Item1;
                 if (hasImageSize && imgW > 0 && imgH > 0)
