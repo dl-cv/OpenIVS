@@ -13,6 +13,7 @@
 
 #include "flow/BaseModule.h"
 #include "flow/ModuleRegistry.h"
+#include "flow/utils/MaskRleUtils.h"
 
 namespace dlcv_infer {
 namespace flow {
@@ -166,6 +167,7 @@ struct FlowMaskPolicy final {
     bool EmitMask = true;
     std::unordered_map<int, Need> Models;
     std::vector<cv::Mat> Deferred;
+    std::unordered_set<int> ContourMaskProducers;
     size_t DeferredBytes = 0;
 
     static bool IsDisabled(const Json& v) {
@@ -179,6 +181,23 @@ struct FlowMaskPolicy final {
 
     static bool ShouldEmitMask(const Json& params) {
         return !params.is_object() || !params.contains("with_mask") || !IsDisabled(params.at("with_mask"));
+    }
+
+    // 仅在离开平滑链时转换当前分支。进入平滑链时不采信外部节点提供的索引。
+    void RouteContourMasks(Json& results, int sourceId, bool smooth) const {
+        const bool native = ContourMaskProducers.count(sourceId) != 0;
+        if (native == smooth || !results.is_array()) return;
+        for (auto& entry : results) {
+            auto samples = entry.find("sample_results");
+            if (samples == entry.end() || !samples->is_array()) continue;
+            for (auto& det : *samples) {
+                auto index = det.find("_flow_mask_index");
+                if (index == det.end()) continue;
+                if (native && index->is_number_unsigned() && index->get<size_t>() < Deferred.size())
+                    det["mask_rle"] = MatToMaskInfo(Deferred[index->get<size_t>()]);
+                det.erase("_flow_mask_index");
+            }
+        }
     }
 
     bool TryDefer(cv::Mat& mask, size_t& outIndex) {

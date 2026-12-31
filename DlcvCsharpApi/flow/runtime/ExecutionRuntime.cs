@@ -27,14 +27,22 @@ namespace DlcvModules
         private readonly List<Mat> masks = new List<Mat>();
         private bool disposed;
 
-        internal int Add(Mat mask)
+        internal int Add(Mat mask) => Add(mask, false);
+
+        // 调用方移交仅含 0 和 255 的 CV_8UC1。
+        internal int AddBinary(Mat mask) => Add(mask, true);
+
+        private int Add(Mat mask, bool alreadyBinary)
         {
             lock (masks)
             {
                 if (disposed) throw new ObjectDisposedException(nameof(FlowMaskStore));
-                // 与 MatToMaskInfo 再解码的结果一致，缩放前必须已是 0 和 255。
-                Cv2.MinMaxLoc(mask, out double _, out double max);
-                Cv2.Threshold(mask, mask, max > 1 ? 127 : 0, 255, ThresholdTypes.Binary);
+                if (!alreadyBinary)
+                {
+                    var values = FixedStretchResizeSpec.ClassifyMask(mask);
+                    if (values != FixedStretchResizeSpec.MaskValues.Binary)
+                        Cv2.Threshold(mask, mask, values == FixedStretchResizeSpec.MaskValues.Unit ? 0 : 127, 255, ThresholdTypes.Binary);
+                }
                 masks.Add(mask);
                 return masks.Count - 1;
             }
@@ -46,7 +54,26 @@ namespace DlcvModules
             int id;
             try { id = (int)det["_mask_id"]; }
             catch (OverflowException) { return null; }
+            return Read(id);
+        }
+
+        internal Mat Read(int id)
+        {
             lock (masks) return id >= 0 && id < masks.Count ? masks[id] : null;
+        }
+
+        // 所有节点执行结束后，最后一个输出直接接管矩阵，其余输出独立持有副本。
+        internal Mat TakeOrClone(int id, bool last)
+        {
+            lock (masks)
+            {
+                if (id < 0 || id >= masks.Count) return null;
+                var mask = masks[id];
+                if (mask == null || mask.IsDisposed || mask.Empty()) return null;
+                if (!last) return mask.Clone();
+                masks[id] = null;
+                return mask;
+            }
         }
 
         // 只解析流程通道的检测项。业务附加信息中的同名字段不属于掩膜协议。
@@ -73,7 +100,7 @@ namespace DlcvModules
             lock (masks)
             {
                 disposed = true;
-                foreach (var mask in masks) mask.Dispose();
+                foreach (var mask in masks) mask?.Dispose();
                 masks.Clear();
             }
         }
@@ -89,6 +116,7 @@ namespace DlcvModules
         internal FlowMaskStore Masks { get; set; }
         internal bool[] OwnedInputs { get; set; }
         internal bool OwnsResults { get; set; }
+        internal bool KeepNativeOutputMasks { get; set; }
         internal bool DetachPublishedMasks { get; set; }
 
         public ExecutionContext()

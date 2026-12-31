@@ -17,6 +17,8 @@
 namespace dlcv_infer {
 namespace flow {
 
+bool IsContourSmooth(const BaseModule* module);
+
 // Debug 构建默认开启；Release 下由环境变量 DLCV_FLOW_DEBUG=1 打开。
 static bool IsFlowDebugLogEnabled() {
 #if defined(_DEBUG)
@@ -465,7 +467,20 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
     session.LastUnregisteredNodes.clear();
 
     const Json inferParams = ctx->Get<Json>("infer_params", Json::object());
-    ctx->Set("flow_mask_policy", std::make_shared<FlowMaskPolicy>(plan, inferParams, !ctx->Has("flow_output_payloads")));
+    const bool internal = ctx->Has("flow_output_payloads");
+    auto masks = std::make_shared<FlowMaskPolicy>(plan, inferParams, !internal);
+    if (internal) {
+        for (size_t i = 0; i < plan.Nodes.size() && i < session.Modules.size(); ++i) {
+            if (!IsContourSmooth(session.Modules[i].get())) continue;
+            masks->ContourMaskProducers.insert(plan.Nodes[i].NodeId);
+            for (const auto& edge : plan.Nodes[i].ChannelInputs) {
+                if (edge.ChannelKind != 1 || edge.SrcNodeIdx < 0 || static_cast<size_t>(edge.SrcNodeIdx) >= i) continue;
+                const auto& src = plan.Nodes[edge.SrcNodeIdx];
+                if (src.IsModelNode) masks->ContourMaskProducers.insert(src.NodeId);
+            }
+        }
+    }
+    ctx->Set("flow_mask_policy", masks);
     Json effectiveOverrides = ExtractEffectivePropOverrides(inferParams);
     const bool hasOverrides = !effectiveOverrides.empty();
     if (hasOverrides || session.HasCustomInferParams || session.PropertiesDirty) {
@@ -553,6 +568,8 @@ std::unordered_map<int, NodePublicOutput> GraphExecutor::RunCompiled(
             } else if (cb.ChannelKind == 1) {
                 if (cb.MoveNow) dst.ResultList = std::move(picked->ResultList);
                 else dst.ResultList = picked->ResultList;
+                if (!masks->ContourMaskProducers.empty())
+                    masks->RouteContourMasks(dst.ResultList, plan.Nodes[cb.SrcNodeIdx].NodeId, IsContourSmooth(module));
             } else if (cb.ChannelKind == 2) {
                 if (cb.MoveNow) dst.TemplateList = std::move(picked->TemplateList);
                 else dst.TemplateList = picked->TemplateList;

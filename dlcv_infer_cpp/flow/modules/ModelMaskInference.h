@@ -14,6 +14,7 @@ struct ModelMaskInference {
     bool inferWithMask;
     bool& forceInferMask;
     std::shared_ptr<FlowMaskPolicy> deferred;
+    bool contour = false;
 
     template<class ReadInfo>
     ModelMaskInference(const std::type_info& type, int nodeId, ExecutionContext* context,
@@ -36,6 +37,8 @@ struct ModelMaskInference {
             if (need == FlowMaskPolicy::DedupOnly) deferred = policy;
         }
 
+        contour = policy && policy->ContourMaskProducers.count(nodeId) && need == FlowMaskPolicy::Required;
+        if (contour) deferred = policy;
         inferWithMask = includeMask || force || !CanOmitInferMask(type, readInfo);
     }
 
@@ -88,7 +91,7 @@ struct ModelMaskInference {
         return res;
     }
 
-    Json ConvertSampleResultToLocalSamples(SampleResult& sr) const {
+    Json ConvertSampleResultToLocalSamples(SampleResult& sr, bool restored = false) const {
         Json list = Json::array();
         list.get_ref<Json::array_t&>().reserve(sr.results.size());
         std::unordered_map<std::string, std::string> categoryNameCache;
@@ -116,15 +119,24 @@ struct ModelMaskInference {
 
             size_t deferredIndex = 0;
             if (withMask && !obj.mask.empty()) {
-                if (deferred && deferred->TryDefer(obj.mask, deferredIndex)) {
+                if (contour && !restored && obj.mask.type() == CV_8UC1) {
+                    const auto values = FixedStretchResizeSpec::ClassifyMask(obj.mask);
+                    if (values != FixedStretchResizeSpec::MaskValues::Binary) {
+                        cv::Mat binary;
+                        cv::threshold(obj.mask, binary, values == FixedStretchResizeSpec::MaskValues::Unit ? 0 : 127,
+                                      255, cv::THRESH_BINARY);
+                        obj.mask = std::move(binary);
+                    }
+                }
+                if (deferred && (!contour || obj.mask.type() == CV_8UC1) && deferred->TryDefer(obj.mask, deferredIndex)) {
                     o["_flow_mask_index"] = deferredIndex;
-                    o["with_mask"] = false;
+                    o["with_mask"] = contour;
                 } else {
                     o["with_mask"] = withMask;
                     o["mask_rle"] = MatToMaskInfo(obj.mask);
                 }
             } else {
-                o["with_mask"] = withMask && !deferred;
+                o["with_mask"] = withMask && (!deferred || contour);
             }
             obj.mask.release();
             list.push_back(std::move(o));

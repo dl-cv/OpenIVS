@@ -10,6 +10,7 @@
 
 #include "MaskAreaSelfTest.h"
 #include "flow/BaseModule.h"
+#include "flow/modules/ModelMaskInference.h"
 #include "flow/FlowGraphModel.h"
 #include "flow/ModuleRegistry.h"
 #include "flow/utils/MaskRleUtils.h"
@@ -102,6 +103,56 @@ inline int RunContourSmoothSelfTest() {
             const int cy = static_cast<int>(std::llround(110.0 - newBox.at(1).get<double>()));
             check(newMask.at<uint8_t>(cy, cx) == 0, "inner hole must remain zero");
             check(outDet.at("mask_area").get<double>() == static_cast<double>(cv::countNonZero(newMask)), "mask_area must match nonzero");
+            // NumPy FFT + fillPoly. Five boundary pixels differ between OpenCV 4.10 and 4.11.
+            uint32_t pixels = 0;
+            for (int y = 0; y < newMask.rows; ++y)
+                for (int x = 0; x < newMask.cols; ++x)
+                    pixels = pixels * 31u + newMask.at<uint8_t>(y, x);
+            const bool v410 = CV_VERSION_MAJOR == 4 && CV_VERSION_MINOR == 10;
+            check(newBox == Json::array({40, 48, 121, 123}) && cv::countNonZero(newMask) == (v410 ? 9662 : 9657) &&
+                  pixels == (v410 ? 844222918u : 1356205383u), "smoothed mask differs from Python");
+            for (int i = 1; i < 32; ++i) entry["sample_results"].push_back(det);
+            const auto parallel = mod->Process({img}, Json::array({entry}));
+            const auto& results = parallel.ResultList.at(0).at("sample_results");
+            check(results.size() == 32, "parallel result count");
+            for (const auto& result : results) check(result == outDet, "parallel mask differs from serial");
+            using namespace dlcv_infer::flow;
+            auto policy = std::make_shared<FlowMaskPolicy>(CompiledGraphPlan{}, Json::object());
+            policy->ContourMaskProducers.insert(1);
+            ctx.Set("flow_mask_policy", policy);
+            policy->Deferred.push_back(mask);
+            for (auto& sample : entry["sample_results"]) {
+                sample.erase("mask_rle");
+                sample["_flow_mask_index"] = size_t{0};
+            }
+            const auto native = mod->ProcessOwned({img}, Json::array({entry}));
+            for (const auto& sample : native.ResultList.at(0).at("sample_results")) {
+                const auto index = sample.at("_flow_mask_index").get<size_t>();
+                check(index > 0 && !sample.contains("mask_rle") && MatToMaskInfo(policy->Deferred.at(index)) ==
+                      outDet.at("mask_rle"), "shared native mask differs from RLE");
+            }
+            check(MatToMaskInfo(policy->Deferred.front()) == det.at("mask_rle"), "borrowed mask mutated");
+
+            // 模型的单位掩膜分别接到轮廓平滑和普通消费者。
+            policy->ContourMaskProducers.insert(0);
+            policy->Models[0] = FlowMaskPolicy::Required;
+            bool force = false;
+            dlcv_infer::flow::detail::ModelMaskInference convert(typeid(InstanceSegModelModule),
+                0, &ctx, true, force, [] { return Json::object(); });
+            cv::Mat unit;
+            mask.convertTo(unit, CV_8U, 1.0 / 255);
+            dlcv_infer::SampleResult sample({dlcv_infer::ObjectResult(1, "pad", 1, 0, {20,30,160,160}, true, unit)});
+            entry["sample_results"] = convert.ConvertSampleResultToLocalSamples(sample);
+            Json branch = Json::array({entry});
+            policy->RouteContourMasks(branch, 0, true);
+            check(branch[0]["sample_results"][0].contains("_flow_mask_index"), "native model mask expected");
+            Json sibling = branch;
+            auto smoothed = mod->ProcessOwned({img}, std::move(branch));
+            policy->RouteContourMasks(smoothed.ResultList, 1, false);
+            policy->RouteContourMasks(sibling, 0, false);
+            const auto& row = smoothed.ResultList[0]["sample_results"][0];
+            check(!row.contains("_flow_mask_index") && row.at("mask_rle") == outDet.at("mask_rle") &&
+                  sibling[0]["sample_results"][0].at("mask_rle") == det.at("mask_rle"), "native mask branch isolation");
         }
 
         // 2. 测试 polygon 平滑与 target_categories 过滤

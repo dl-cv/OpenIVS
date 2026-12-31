@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
+using System.Runtime.ExceptionServices;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using OpenCvSharp;
@@ -160,19 +162,79 @@ namespace DlcvModules
 				? "fix_" + c : mat.Height + "x" + mat.Width + "x" + c;
 		}
 
+		internal static void RunParallel(int count, Action<int> action)
+		{
+			var errors = new ExceptionDispatchInfo[count];
+			Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = FlowParallel.Degree }, (i, state) =>
+			{
+				try { action(i); }
+				catch (Exception ex)
+				{
+					errors[i] = ExceptionDispatchInfo.Capture(ex);
+					state.Break();
+				}
+			});
+			foreach (var error in errors) error?.Throw();
+		}
 		internal bool Prepare(List<Mat> chunk)
 		{
 			if (!IsValid || chunk.Count < 2 || chunk.TrueForAll(m => m.Size() == chunk[0].Size())) return false;
+			var resize = new List<int>();
 			for (int i = 0; i < chunk.Count; i++)
+				if (chunk[i].Size() != Target) resize.Add(i);
+			var resized = new Mat[resize.Count];
+			try
 			{
-				var src = chunk[i];
-				if (src.Size() == Target) continue;
-				chunk[i] = new Mat();
-				Cv2.Resize(src, chunk[i], Target, 0, 0, InterpolationFlags.Linear);
+				void Resize(int i)
+				{
+					resized[i] = new Mat();
+					Cv2.Resize(chunk[resize[i]], resized[i], Target, 0, 0, InterpolationFlags.Linear);
+				}
+				if (chunk.Count >= 4 && resize.Count > 1) RunParallel(resize.Count, Resize);
+				else for (int i = 0; i < resize.Count; i++) Resize(i);
 			}
+			catch
+			{
+				foreach (var mat in resized) mat?.Dispose();
+				throw;
+			}
+			for (int i = 0; i < resize.Count; i++) chunk[resize[i]] = resized[i];
 			return true;
 		}
 
+		internal enum MaskValues { Binary, Unit, Gray }
+
+		// 仅用于 CV_8UC1。混合 1 和 255 与其他灰度掩膜一样使用线性插值。
+		internal static unsafe MaskValues ClassifyMask(Mat mask)
+		{
+			if (mask == null || mask.IsDisposed || mask.Empty() || mask.Type() != MatType.CV_8UC1)
+				throw new ArgumentException("需要有效的单通道字节掩膜", nameof(mask));
+			int width = mask.Cols, height = mask.Rows;
+			long step = mask.Step();
+			byte* data = (byte*)mask.Data;
+			if (width <= 0 || height <= 0 || data == null || step < width ||
+				(height > 1 && step > (long.MaxValue - width) / (height - 1)))
+				throw new ArgumentException("掩膜尺寸或行步长无效", nameof(mask));
+			try
+			{
+				bool one = false, full = false;
+				for (int y = 0; y < height; y++)
+				{
+					var row = data + y * step;
+					for (int x = 0; x < width; x++)
+					{
+						byte value = row[x];
+						if (value == 0) continue;
+						if (value == 255) full = true;
+						else if (value == 1) one = true;
+						else return MaskValues.Gray;
+						if (one && full) return MaskValues.Gray;
+					}
+				}
+				return one ? MaskValues.Unit : MaskValues.Binary;
+			}
+			finally { GC.KeepAlive(mask); }
+		}
 		internal bool TryRestoreSample(Utils.CSharpSampleResult sample, Size original, bool preserveMask = true)
 		{
 			double sx = (double)original.Width / Target.Width, sy = (double)original.Height / Target.Height;
@@ -187,6 +249,7 @@ namespace DlcvModules
 				if (!o.WithBbox || b == null || b.Count != 4 || Polygon(o.ExtraInfo) || (!o.WithAngle && o.Angle > -99) ||
 					b.Exists(v => double.IsNaN(v) || double.IsInfinity(v)) || float.IsNaN(o.Angle) || float.IsInfinity(o.Angle)) return false;
 				double x = b[0], y = b[1], w = b[2], h = b[3], angle = o.Angle;
+				if (o.WithMask && o.Mask?.IsDisposed == true) return false;
 				bool mask = o.WithMask && o.Mask != null && !o.Mask.Empty();
 				double area = o.Area * sx * sy;
 				if (o.WithAngle)
@@ -229,10 +292,13 @@ namespace DlcvModules
 							Math.Abs(w - Target.Width) > eps || Math.Abs(h - Target.Height) > eps)) return false;
 						using (var tmp = new Mat())
 						{
-							Cv2.MinMaxLoc(o.Mask, out _, out double max); Cv2.InRange(o.Mask, Scalar.All(1), Scalar.All(254), tmp);
-							Cv2.Resize(o.Mask, tmp, new Size(mw, mh), 0, 0, max <= 1 || Cv2.CountNonZero(tmp) == 0 ? InterpolationFlags.Nearest : InterpolationFlags.Linear);
-							Cv2.Threshold(tmp, tmp, max <= 1 ? 0 : 127, 255, ThresholdTypes.Binary);
-							area = Cv2.CountNonZero(tmp); if (preserveMask) tmp.CopyTo(o.Mask);
+							var values = ClassifyMask(o.Mask);
+							Cv2.Resize(o.Mask, tmp, new Size(mw, mh), 0, 0,
+								values == MaskValues.Gray ? InterpolationFlags.Linear : InterpolationFlags.Nearest);
+							if (values != MaskValues.Binary)
+								Cv2.Threshold(tmp, tmp, values == MaskValues.Unit ? 0 : 127, 255, ThresholdTypes.Binary);
+							area = Cv2.CountNonZero(tmp);
+							if (preserveMask) tmp.CopyTo(o.Mask);
 						}
 					}
 				}
@@ -707,6 +773,7 @@ namespace DlcvModules
 			var bucketAreas = new Dictionary<string, long>();
 			var bucketBytes = new Dictionary<string, long>();
 			var sampleByLocal = new List<Utils.CSharpSampleResult>();
+			var restored = activeStretch.IsValid && preserveMask && Context?.Masks != null ? new bool[images.Count] : null;
 			int inferCallCount = 0;
 			int maxActualBatch = 0;
 
@@ -793,7 +860,7 @@ namespace DlcvModules
 								if (!string.IsNullOrEmpty(rawJson)) try { rawSamples = JObject.Parse(rawJson)["sample_results"] as JArray; } catch { rawSamples = new JArray(); }
 							}
 							return rawSamples != null && k < rawSamples.Count && FixedStretchResizeSpec.IsUnsafeRawSample(rawSamples[k] as JObject);
-						});
+						}, restored);
 						continue;
 					}
 					var localIndices = buckets[key];
@@ -853,7 +920,7 @@ namespace DlcvModules
 					outImages.Add(images[srcIdx]);
 					var entry = MakeLocalResult(
 						wrap,
-						ConvertToLocalSamplesInternal(sampleByLocal[localIdx], preserveMask, Context?.Masks),
+						ConvertToLocalSamplesInternal(sampleByLocal[localIdx], preserveMask, Context?.Masks, restored?[localIdx] == true),
 						index: outIndex,
 						originIndex: wrap != null ? wrap.OriginalIndex : srcIdx);
 					outResults.Add(entry);
@@ -877,14 +944,32 @@ namespace DlcvModules
 		}
 
 		internal static void RunBucket(FixedStretchResizeSpec spec, List<Mat> inputs, List<int> indices, int limit, bool preserveMask,
-			Func<List<Mat>, bool, List<Utils.CSharpSampleResult>> infer, List<Utils.CSharpSampleResult> output, Func<int, bool> rawUnsafe = null)
+			Func<List<Mat>, bool, List<Utils.CSharpSampleResult>> infer, List<Utils.CSharpSampleResult> output, Func<int, bool> rawUnsafe = null,
+			bool[] restored = null)
 		{
 			void Store(List<int> ids, List<Utils.CSharpSampleResult> samples)
 			{
 				if (samples == null) return;
+				// 重复返回同一列表或矩阵时，在恢复、重试和释放多余样本前分离所有权。
+				var seen = new HashSet<object>(ReferenceEqualityComparer<object>.Instance);
 				for (int i = 0; i < samples.Count; i++)
-					if (i < ids.Count) output[ids[i]] = samples[i];
-					else DisposeSampleMasks(samples[i]);
+				{
+					var sample = samples[i];
+					var rows = sample.Results;
+					if (rows != null)
+					{
+						if (!seen.Add(rows)) sample.Results = rows = new List<Utils.CSharpObjectResult>(rows);
+						for (int j = 0; j < rows.Count; j++)
+						{
+							var obj = rows[j];
+							if (obj.Mask == null || obj.Mask.IsDisposed || seen.Add(obj.Mask)) continue;
+							obj.Mask = obj.Mask.Clone();
+							rows[j] = obj;
+						}
+					}
+					if (i < ids.Count) output[ids[i]] = sample;
+					else DisposeSampleMasks(sample);
+				}
 			}
 			for (int start = 0; start < indices.Count; start += limit)
 			{
@@ -895,14 +980,33 @@ namespace DlcvModules
 					bool mixed = spec.Prepare(chunk);
 					Store(ids, infer(chunk, false));
 					if (!mixed) continue;
+					// 原始 JSON 解析和重试会访问同一个模型，统一留在调用线程。
+					var retry = new bool[ids.Count];
+					var pending = new List<int>();
+					int masked = 0;
 					for (int k = 0; k < ids.Count; k++)
 					{
 						int id = ids[k];
-						var original = inputs[id];
-						if (original.Size() == spec.Target || (!(rawUnsafe?.Invoke(k) ?? false) && spec.TryRestoreSample(output[id], original.Size(), preserveMask))) continue;
+						if (inputs[id].Size() == spec.Target) continue;
+						if (rawUnsafe?.Invoke(k) == true) { retry[k] = true; continue; }
+						pending.Add(k);
+						if (output[id].Results?.Exists(o => o.WithMask && o.Mask != null) == true) masked++;
+					}
+					void Restore(int i)
+					{
+						int k = pending[i], id = ids[k];
+						retry[k] = !spec.TryRestoreSample(output[id], inputs[id].Size(), preserveMask);
+						if (restored != null) restored[id] = !retry[k] && preserveMask;
+					}
+					if (masked > 1) FixedStretchResizeSpec.RunParallel(pending.Count, Restore);
+					else for (int i = 0; i < pending.Count; i++) Restore(i);
+					for (int k = 0; k < ids.Count; k++)
+					{
+						if (!retry[k]) continue;
+						int id = ids[k];
 						DisposeSampleMasks(output[id]);
 						output[id] = default;
-						Store(new List<int> { id }, infer(new List<Mat> { original }, true));
+						Store(new List<int> { id }, infer(new List<Mat> { inputs[id] }, true));
 					}
 				}
 				finally
@@ -931,7 +1035,7 @@ namespace DlcvModules
 			return ConvertToLocalSamplesInternal(sr, preserveMask: true);
 		}
 
-		internal static JArray ConvertToLocalSamplesInternal(Utils.CSharpSampleResult sr, bool preserveMask, FlowMaskStore store = null)
+		internal static JArray ConvertToLocalSamplesInternal(Utils.CSharpSampleResult sr, bool preserveMask, FlowMaskStore store = null, bool restored = false)
 		{
 			var list = new JArray();
 			if (sr.Results == null) return list;
@@ -960,7 +1064,7 @@ namespace DlcvModules
 				{
 					if (store != null && obj.Mask.Type() == MatType.CV_8UC1)
 					{
-						int id = store.Add(obj.Mask);
+						int id = restored ? store.AddBinary(obj.Mask) : store.Add(obj.Mask);
 						obj.Mask = null;
 						sr.Results[i] = obj;
 						o["_mask_id"] = id;

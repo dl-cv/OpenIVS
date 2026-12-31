@@ -70,6 +70,8 @@ namespace DlcvModules
 		public ScalarOutputBinding[] ScalarOutputs;
 		public bool DownstreamNeedsMaskAlways;
 		public bool DownstreamReachesOutput;
+		public bool DownstreamConsumersNeedMask;
+		public bool HasResultOutputConsumer;
 	}
 
 	internal sealed class CompiledGraphPlan
@@ -372,6 +374,7 @@ namespace DlcvModules
 					long key = ((long)src.Item1 << 32) | (uint)(src.Item2 / 2);
 					if (string.Equals(dtype, "result_chan", StringComparison.OrdinalIgnoreCase))
 					{
+						compiledNodes[src.Item1].HasResultOutputConsumer = true;
 						var node = compiledNodes[i];
 						resultConsumers.TryGetValue(key, out var prior);
 						bool retained = prior.Retained || GetMaskAccess(node.ModuleType, node.BaseProperties) == MaskAccess.Standard;
@@ -490,7 +493,7 @@ namespace DlcvModules
 		private static MaskAccess GetMaskAccess(Type type, Dictionary<string, object> props)
 		{
 			if (type == typeof(ReturnJson)) return MaskAccess.Output;
-			if (type == typeof(MaskToRBox) || type == typeof(SlidingMergeResults) || type == typeof(ForegroundBackgroundStatistics)) return MaskAccess.Native;
+			if (type == typeof(ContourSmooth) || type == typeof(MaskToRBox) || type == typeof(SlidingMergeResults) || type == typeof(ForegroundBackgroundStatistics)) return MaskAccess.Native;
 			if (MaskPassThrough.Contains(type)) return MaskAccess.PassThrough;
 			if (type == typeof(ImageGeneration) && !ParseModuleBoolProperty(props, "mask_mode", false))
 				return MaskAccess.PassThrough;
@@ -555,17 +558,12 @@ namespace DlcvModules
 			var reqAlways = new bool[n];
 			var reachesOut = new bool[n];
 
-			for (int i = 0; i < n; i++)
-			{
-				var access = GetMaskAccess(nodes[i].ModuleType, nodes[i].BaseProperties);
-				reqAlways[i] = access == MaskAccess.Native || access == MaskAccess.Standard;
-				reachesOut[i] = access == MaskAccess.Output;
-			}
-
 			for (int i = n - 1; i >= 0; i--)
 			{
-				bool selfAlways = reqAlways[i];
-				bool selfOut = reachesOut[i];
+				nodes[i].DownstreamConsumersNeedMask = reqAlways[i] || reachesOut[i];
+				var access = GetMaskAccess(nodes[i].ModuleType, nodes[i].BaseProperties);
+				bool selfAlways = reqAlways[i] || access == MaskAccess.Native || access == MaskAccess.Standard;
+				bool selfOut = reachesOut[i] || access == MaskAccess.Output;
 				nodes[i].DownstreamNeedsMaskAlways = selfAlways;
 				nodes[i].DownstreamReachesOutput = selfOut;
 
@@ -610,18 +608,21 @@ namespace DlcvModules
 			CompiledGraphPlan plan,
 			GraphExecutionSession session,
 			ExecutionContext context,
-			bool buildPublicOutputs)
+			bool buildPublicOutputs,
+			FlowMaskStore outputMasks = null)
 		{
 			// 公开执行会保留所有中间通道，直接沿用标准掩膜格式。
 			context = context ?? new ExecutionContext();
-			using (var store = buildPublicOutputs ? null : new FlowMaskStore())
+			using (var store = buildPublicOutputs || outputMasks != null ? null : new FlowMaskStore())
 			{
-				context.Masks = store;
+				context.Masks = buildPublicOutputs ? null : outputMasks ?? store;
+				context.KeepNativeOutputMasks = !buildPublicOutputs && outputMasks != null;
 				context.DetachPublishedMasks = true;
 				try { return RunNodes(plan, session, context, buildPublicOutputs); }
 				finally
 				{
 					context.Masks = null;
+					context.KeepNativeOutputMasks = false;
 					context.OwnsResults = false;
 					context.OwnedInputs = null;
 					context.DetachPublishedMasks = false;
@@ -649,6 +650,10 @@ namespace DlcvModules
 
 				long nodeSetupStart = Stopwatch.GetTimestamp();
 				module.BindExecutionContext(context);
+				if (module is SlidingMergeResults slidingMerge && module.GetType() == typeof(SlidingMergeResults))
+					slidingMerge.SetDownstreamNeedsMask(buildPublicOutputs || node.DownstreamConsumersNeedMask);
+				if (module is ImageGeneration imgGen && module.GetType() == typeof(ImageGeneration))
+					imgGen.SetResultOutputConsumed(buildPublicOutputs || node.HasResultOutputConsumer);
 				if (module is BaseModelModule modelModule)
 				{
 					if (buildPublicOutputs && !(modelModule is InstanceSegModel))
@@ -687,11 +692,15 @@ namespace DlcvModules
 				}
 
 				bool materialize = GetMaskAccess(module.GetType(), node.BaseProperties) == MaskAccess.Standard;
-				// 这些模块在共享模式下自行构造独立输出，无需先复制完整输入。
+				// 只读共享输入。透传的 ReturnJson 另在发布时禁止所有权转移。
+				// 有下游的 ReturnJson 透传输入，与兄弟分支共享时沿用拷贝隔离。
+				bool sharedOutput = module.GetType() == typeof(ReturnJson) && !node.HasResultOutputConsumer &&
+					!buildPublicOutputs && !context.OwnsResults;
 				bool readsShared = !materialize && (module is BBoxIoUDedup || module is MaskToRBox ||
 					module is MergeResults || module is PadPostProcess || module is TextReplacement ||
 					module is ResultFilter || module is MultiCategoryFilter || module is SlidingMergeResults ||
-					module is ForegroundBackgroundStatistics);
+					module is ForegroundBackgroundStatistics || module.GetType() == typeof(ContourSmooth) ||
+					sharedOutput || (module.GetType() == typeof(ImageGeneration) && !node.HasResultOutputConsumer));
 				JArray ReadResults(JArray input)
 				{
 					if (input == null) return new JArray();
@@ -875,7 +884,7 @@ namespace DlcvModules
 				long publishStart = Stopwatch.GetTimestamp();
 				var nodeOut = session.NodeOutputs[i];
 				// 白名单外的生产者可能在图外保留主通道或附加通道的结果引用。
-				nodeOut.CanTransferResults = !materialize && !buildPublicOutputs;
+				nodeOut.CanTransferResults = !materialize && !buildPublicOutputs && !sharedOutput;
 				var publishedMainResults = materialize && io.ResultList != null ? (JArray)io.ResultList.DeepClone() : io.ResultList;
 				nodeOut.Main = new ModuleChannel(io.ImageList, publishedMainResults, io.TemplateList);
 				nodeOut.Extra.Clear();
@@ -893,7 +902,8 @@ namespace DlcvModules
 
 				// 扩展模块返回的编号不可信，不能用于读取本次请求的掩膜；先复制再清理，避免修改扩展模块保留的原始对象。
 				if (materialize || buildPublicOutputs) FlowMaskStore.Normalize(nodeOut.Main.ResultList);
-				flowRelations.StampChannelOutputs(nodeOut.Main.ImageList, nodeOut.Main.ResultList, syncIndex: false);
+				if (!sharedOutput)
+					flowRelations.StampChannelOutputs(nodeOut.Main.ImageList, nodeOut.Main.ResultList, syncIndex: false);
 				for (int ei = 0; ei < nodeOut.Extra.Count; ei++)
 				{
 					var extraCh = nodeOut.Extra[ei];

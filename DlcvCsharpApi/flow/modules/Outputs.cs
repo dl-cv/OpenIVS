@@ -464,6 +464,11 @@ namespace DlcvModules
             return outResults;
         }
 
+        // 仅内置输出可以在本次请求内引用掩膜，扩展模块的同名字段不可信。
+        internal sealed class NativeOutput : Dictionary<string, object>
+        {
+            internal NativeOutput() : base(9) { }
+        }
         private void AppendOutResult(
             JObject detObj,
             double[] tC2O,
@@ -473,13 +478,13 @@ namespace DlcvModules
             List<Dictionary<string, object>> outResults)
         {
             // 输出节点仍会透传原始检测，隐藏掩膜不能影响后续节点。
-            var nativeMask = Context?.Masks?.Read(detObj);
-            var item = new Dictionary<string, object>(9)
-            {
-                ["category_id"] = detObj["category_id"]?.Value<int>() ?? 0,
-                ["category_name"] = detObj["category_name"]?.ToString(),
-                ["score"] = detObj["score"]?.Value<double>() ?? 0.0
-            };
+            var nativeMask = detObj["mask_array"] == null ? Context?.Masks?.Read(detObj) : null;
+            bool keepNative = Context?.KeepNativeOutputMasks == true && includeMask &&
+                nativeMask != null && !nativeMask.Empty();
+            var item = keepNative ? new NativeOutput() : new Dictionary<string, object>(9);
+            item["category_id"] = detObj["category_id"]?.Value<int>() ?? 0;
+            item["category_name"] = detObj["category_name"]?.ToString();
+            item["score"] = detObj["score"]?.Value<double>() ?? 0.0;
 
             if (detObj["area"] is JValue area) item["area"] = area.Value;
 
@@ -543,17 +548,26 @@ namespace DlcvModules
                     {
                         if (emitPoly && TryBuildMaskPoly(local, bboxLocal, tC2O, out List<object> poly))
                             item["poly"] = poly;
-                        if (mirror)
+                        Mat mapped = null;
+                        try
                         {
-                            using (var flipped = new Mat())
+                            if (mirror)
                             {
-                                Cv2.Flip(local, flipped, FlipMode.X);
-                                maskInfo = MaskRleUtils.MatToMaskInfo(flipped);
+                                mapped = new Mat();
+                                Cv2.Flip(local, mapped, FlipMode.X);
                             }
+                            else if (mapAxis)
+                                mapped = MapMaskToOriginalMat(local, bboxLocal, tC2O, (List<int>)item["bbox"]);
+                            if (keepNative)
+                            {
+                                int id = mapped == null ? (int)detObj["_mask_id"] : Context.Masks.AddBinary(mapped);
+                                mapped = null;
+                                item["_native_mask_id"] = id;
+                            }
+                            else if (mapped != null || maskInfo == null)
+                                maskInfo = MaskRleUtils.MatToMaskInfo(mapped ?? local);
                         }
-                        else if (mapAxis)
-                            maskInfo = MapMaskToOriginal(local, bboxLocal, tC2O, (List<int>)item["bbox"]) ?? maskInfo;
-                        if (maskInfo == null) maskInfo = MaskRleUtils.MatToMaskInfo(local);
+                        finally { mapped?.Dispose(); }
                     }
                     // 混合通道中，已有的标准掩膜也可能通过父节点关联到同组的内部编号。
                     if (maskInfo != null)
@@ -618,7 +632,7 @@ namespace DlcvModules
 
         // Mask remains bbox-relative; only its axes must follow the original image.
         // Axis permutations use native transpose/flip without resizing or a full-image canvas.
-        private static JToken MapMaskToOriginal(Mat local, JArray bbox, double[] t, List<int> globalBox)
+        private static Mat MapMaskToOriginalMat(Mat local, JArray bbox, double[] t, List<int> globalBox)
         {
             bool diagonal = Math.Abs(t[1]) < 1e-8 && Math.Abs(t[3]) < 1e-8;
             bool swapped = Math.Abs(t[0]) < 1e-8 && Math.Abs(t[4]) < 1e-8;
@@ -626,7 +640,8 @@ namespace DlcvModules
             int height = globalBox[3] - globalBox[1];
             if (width <= 0 || height <= 0 || (long)width * height > int.MaxValue) return null;
 
-            using (var mapped = new Mat())
+            var mapped = new Mat();
+            try
             {
                 if (diagonal || swapped)
                 {
@@ -653,7 +668,12 @@ namespace DlcvModules
                         Cv2.WarpAffine(local, mapped, matrix, new Size(width, height), InterpolationFlags.Nearest, BorderTypes.Constant, Scalar.Black);
                     }
                 }
-                return MaskRleUtils.MatToMaskInfo(mapped);
+                return mapped;
+            }
+            catch
+            {
+                mapped.Dispose();
+                throw;
             }
         }
 
